@@ -693,6 +693,26 @@ const STOP: &[&str] = &[
     "precisa",
     "favor",
     "obrigada",
+    // asking and reporting work, any topic
+    "pedir",
+    "pedi",
+    "peco",
+    "peca",
+    "analisar",
+    "analise",
+    "analisa",
+    "analyze",
+    "analyse",
+    "fiz",
+    "feito",
+    "fazendo",
+    "varias",
+    "varios",
+    "mudanca",
+    "mudancas",
+    "oque",
+    "chamada",
+    "chamado",
 ];
 
 /// A tiny Portuguese ↔ English glossary, applied to the query both ways, so a

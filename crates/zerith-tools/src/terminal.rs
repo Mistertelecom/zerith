@@ -106,6 +106,9 @@ struct TermMeta {
     last_used: Arc<Mutex<Instant>>,
     alive: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    /// The prompt this session showed right after login (see
+    /// [`learn_prompt`]) and the regex that matches it in any mode.
+    prompt: Arc<Mutex<Option<(String, Regex)>>>,
 }
 
 pub(crate) struct Term {
@@ -679,6 +682,7 @@ pub(crate) fn open_with_meta(
         last_used,
         alive,
         busy,
+        prompt: Arc::default(),
     };
     if let Ok(mut m) = meta_table().lock() {
         m.insert(id.clone(), meta.clone());
@@ -860,15 +864,15 @@ pub(crate) fn send_session_command_with(
         tool_name, &t, re, deadline, auto_page, typed_cmd, batch, exec,
     );
     if batch {
-        let prompt = t.meta.vendor.as_deref().and_then(vendor_prompt);
-        text = without_echo(&without_prompt_tail(&text, prompt), typed_cmd);
+        let prompt = session_prompt(&t);
+        text = without_echo(&without_prompt_tail(&text, prompt.as_ref()), typed_cmd);
         // The program asks something (`Password:`, `[y/N]?`): no marker.
         let asking = text
             .lines()
             .last()
             .is_some_and(|l| l.trim_end().ends_with([':', '?']));
         if let Some((late, synced)) = sync_end(&t, note.is_some(), asking, deadline, exec) {
-            let late = without_prompt_tail(&late, prompt);
+            let late = without_prompt_tail(&late, prompt.as_ref());
             if !late.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -998,7 +1002,7 @@ fn collect(
     // waits on a known prompt instead of a fixed sleep.
     let echo = cmd.map(echo_tail).filter(|e| !e.is_empty());
     let mut echo_seen = echo.is_none();
-    let strict = t.meta.vendor.as_deref().and_then(vendor_prompt);
+    let strict = session_prompt(t);
     let mut analyzed = false;
     let mut pager_like = false;
     let mut strict_hit: Option<bool> = None;
@@ -1073,7 +1077,7 @@ fn collect(
                     .unwrap_or_default();
                 echo_seen = echo.as_deref().is_some_and(|e| clean(&head).contains(e));
             }
-            strict_hit = strict.map(|re| {
+            strict_hit = strict.as_ref().map(|re| {
                 !tail_bytes.ends_with(b"\n")
                     && tail_clean.lines().last().is_some_and(|l| re.is_match(l))
             });
@@ -1274,7 +1278,7 @@ fn sync_end(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let prompt = vendor_prompt(vendor);
+    let prompt = session_prompt(t);
     if end_marker(vendor, 0).is_none() {
         if !stopped {
             return None;
@@ -1284,7 +1288,10 @@ fn sync_end(
             std::thread::sleep(Duration::from_millis(50));
             let s = seen();
             let last = s.lines().last().unwrap_or("");
-            if prompt.map_or(looks_like_prompt(&s), |re| re.is_match(last)) {
+            if prompt
+                .as_ref()
+                .map_or(looks_like_prompt(&s), |re| re.is_match(last))
+            {
                 break;
             }
         }
@@ -1326,7 +1333,9 @@ fn sync_end(
                 // marker line (`:put` refused): it will not come.
                 let echoed = s.lines().any(|l| l.contains(&mark));
                 let last = s.lines().last().unwrap_or("");
-                let at_prompt = prompt.map_or(looks_like_prompt(&s), |re| re.is_match(last));
+                let at_prompt = prompt
+                    .as_ref()
+                    .map_or(looks_like_prompt(&s), |re| re.is_match(last));
                 if echoed && at_prompt && changed.elapsed() >= Duration::from_secs(1) {
                     return Some((take(None), Synced::Clean));
                 }
@@ -1597,6 +1606,115 @@ fn echo_tail(cmd: &str) -> String {
 /// [`crate::network::VENDOR_PROFILES`].
 fn vendor_prompt(vendor: &str) -> Option<&'static Regex> {
     crate::network::Vendor::parse(vendor)?.prompt_regex()
+}
+
+/// What ends a command on this session: the prompt learned at login when
+/// the vendor has no end marker (OLTs, Cisco, Huawei, generic), else the
+/// vendor's own shape. RouterOS/Linux keep the vendor regex: their prompt
+/// changes with the path (`/ip/route>`, `:/etc$`) and the marker settles
+/// the end anyway.
+fn session_prompt(t: &Term) -> Option<Regex> {
+    let vendor = t.meta.vendor.as_deref();
+    if !vendor.is_some_and(|v| end_marker(v, 0).is_some()) {
+        let learned = t.meta.prompt.lock().ok().and_then(|g| g.clone());
+        if let Some((_, re)) = learned {
+            return Some(re);
+        }
+    }
+    vendor.and_then(vendor_prompt).cloned()
+}
+
+/// A regex for every mode of a prompt seen once: `R1#` also matches `R1>`
+/// and `R1(config-if)#`; `<HW>` also `[HW]`, `[~HW-GigabitEthernet0/0/1]`;
+/// `MA5800-X7>` also `MA5800-X7(diagnose)%%`; `ubnt@erx:~$` also
+/// `ubnt@erx#`. `None`: does not look like a prompt (too long, ends in
+/// `:`/`?`, a line of `#` from a banner). Idea from netmiko's
+/// `find_prompt`/`set_base_prompt` (MIT): the prompt without its last
+/// character is the base the other modes share.
+pub(crate) fn learned_prompt_regex(prompt: &str) -> Option<Regex> {
+    let p = prompt.trim();
+    if p.is_empty() || p.chars().count() > 64 {
+        return None;
+    }
+    if let Some(inner) = p.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+        if inner.is_empty() || inner.contains(char::is_whitespace) {
+            return None;
+        }
+        let re = format!(r"^(<|\[~?\*?){}([\-.:/\w~]*)?(>|\])$", regex::escape(inner));
+        return Regex::new(&re).ok();
+    }
+    let body = p.trim_end_matches(['>', '#', '$', '%']).trim_end();
+    // A banner line (`Welcome to router #`, `#######`) is not a prompt.
+    if body.len() == p.len()
+        || body.is_empty()
+        || body.contains(char::is_whitespace)
+        || !body.chars().any(char::is_alphanumeric)
+    {
+        return None;
+    }
+    // Fiberhome `Admin\service#` → `Admin`: the directory changes with `cd`.
+    let body = body.split('\\').next().unwrap_or(body);
+    // `user@host:~` → `user@host`: the path after `:` changes with `cd`.
+    let base = match body.split_once('@') {
+        Some((user, rest)) => match rest.split_once(':') {
+            Some((host, _)) => format!("{user}@{host}"),
+            None => body.to_string(),
+        },
+        None => body.to_string(),
+    };
+    let re = format!(
+        r"^{}(\s?\([^)]*\)|:\S*|\s?/\S*|\\[\w\\]+)?\s?(>|#|\$|%{{1,2}})$",
+        regex::escape(&base)
+    );
+    Regex::new(&re).ok()
+}
+
+/// After login: an Enter, and the last line that comes back is the
+/// session's exact prompt, kept for [`session_prompt`]. Returns it, or
+/// `None` when what came back is not a prompt (still at `Password:`, a
+/// banner). Idea from netmiko's `find_prompt` (MIT).
+pub(crate) fn learn_prompt(id: &str, exec: &Exec<'_>) -> Result<Option<String>> {
+    let (out, _) = send_session_command(
+        "net_connect",
+        id,
+        Some(""),
+        None,
+        true,
+        None,
+        Duration::from_secs(4),
+        true,
+        exec,
+    )?;
+    let Some(line) = out
+        .lines()
+        .rev()
+        .map(str::trim)
+        // The reader's own notes (`[sem saída ainda; ...]`), not `[HW]`.
+        .find(|l| !l.is_empty() && !(l.starts_with('[') && l.ends_with(']') && l.contains(' ')))
+    else {
+        return Ok(None);
+    };
+    let Some(re) = learned_prompt_regex(line) else {
+        return Ok(None);
+    };
+    if let Some(slot) = meta_table()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).map(|t| t.prompt.clone()))
+    {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((line.to_string(), re));
+        }
+    }
+    Ok(Some(line.to_string()))
+}
+
+#[cfg(test)]
+/// The prompt [`learn_prompt`] kept for terminal `id`.
+pub(crate) fn learned_prompt(id: &str) -> Option<String> {
+    let slot = meta_table().lock().ok()?.get(id)?.prompt.clone();
+    let g = slot.lock().ok()?;
+    g.as_ref().map(|(p, _)| p.clone())
 }
 
 /// The last line ends like a prompt: `Router#`, `<Huawei>`, `[admin@MikroTik] >`,
@@ -2169,6 +2287,29 @@ mod tests {
         assert!(ok("huawei_vrp", "[~HW-CORE-GigabitEthernet0/0/1]"));
         assert!(ok("juniper_junos", "netops@mx480>"));
         assert!(ok("linux", "root@pve:~#"));
+
+        // Prompt learned at login: every mode of the same device.
+        let learned = |p: &str, l: &str| learned_prompt_regex(p).unwrap().is_match(l);
+        assert!(learned("OLT-CENTRO#", "OLT-CENTRO#"));
+        assert!(learned("OLT-CENTRO#", "OLT-CENTRO>"));
+        assert!(learned("OLT-CENTRO#", "OLT-CENTRO(config-if-gpon-0/1)#"));
+        assert!(!learned("OLT-CENTRO#", "Total: 3 #"));
+        assert!(!learned("OLT-CENTRO#", "OLT-CENTRO#show run"));
+        assert!(learned("<HW-CORE>", "[~HW-CORE-GigabitEthernet0/0/1]"));
+        assert!(learned("<HW-CORE>", "<HW-CORE>"));
+        assert!(learned("MA5800-X7>", "MA5800-X7(diagnose)%%"));
+        assert!(learned("ubnt@erx:~$", "ubnt@erx#"));
+        assert!(learned(r"Admin\service#", "Admin#"));
+        assert!(learned(r"Admin#", r"Admin\vlan#"));
+        for not_prompt in [
+            "Password:",
+            "#######",
+            "Welcome #1 >",
+            "",
+            "[sem saída ainda]",
+        ] {
+            assert!(learned_prompt_regex(not_prompt).is_none(), "{not_prompt}");
+        }
         assert!(vendor_prompt("generic").is_none());
         assert_eq!(
             echo_tail("/ip firewall filter print terse"),

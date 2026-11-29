@@ -3061,6 +3061,14 @@ fn banner_requests_password(text: &str) -> bool {
     tail.contains("password:") || tail.contains("passphrase")
 }
 
+/// What ends a login step: a credential question, or a prompt alone on
+/// the last line (`R1#`, `<HW>`, `[~HW]`, `[admin@MK] >`, `FGT60E #`,
+/// `MA5800-X7(config)#`, `user@host:~$`). Anchored at the end of the text
+/// and of the line: a banner/MOTD with `#` or `>` in a sentence
+/// (`Welcome to router #1 > authorized use only`) or a row of `#####` is
+/// not a prompt.
+const LOGIN_EXPECT: &str = r"(?im)((user\s*name|username|login|login as|user|password|passphrase[^\n]*)\s*:|^[^\s#>$%]*\w\S*( ?\([^)\n]*\))?\s?[>#$%]|^\[[^\]\n]+\])\s*\z";
+
 fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let mut dev = resolve_connect_device(args, ctx)?;
     let root = zerith_core::Paths::resolve().root().to_path_buf();
@@ -3096,10 +3104,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
 
     let secs = args["timeout_secs"].as_u64().unwrap_or(25).clamp(5, 120);
     let disable_paging = args["disable_paging"].as_bool().unwrap_or(true);
-    let re = Regex::new(
-        r"(?i)(username\s*:|login\s*:|user\s*name\s*:|password\s*:|passphrase.*:|>|#|\]\s*>|\]\s*$|\$\s*$)",
-    )
-    .ok();
+    let re = Regex::new(LOGIN_EXPECT).ok();
 
     let open_timeout = if dev.transport == DeviceTransport::Serial {
         Duration::from_secs(secs.min(3))
@@ -3187,6 +3192,17 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         if !after_pw.is_empty() {
             banner.push('\n');
             banner.push_str(&after_pw);
+        }
+    }
+
+    let logged_in =
+        alive && !banner_requests_username(&banner) && !banner_requests_password(&banner);
+    // 3b. The session's exact prompt (netmiko `find_prompt`, MIT): ends
+    // each command on vendors without an end marker (RouterOS/Linux have
+    // one and a prompt that changes with the path).
+    if logged_in && dev.vendor.profile().end_marker.is_none() {
+        if let Some(p) = terminal::learn_prompt(&id, exec)? {
+            banner.push_str(&format!("\n[session prompt: {p}]"));
         }
     }
 
@@ -8019,6 +8035,11 @@ router bgp 65001
                 let _ = reader.read_line(&mut line);
                 let _ = sock.write_all(b"\r\nCORE-RTR-01#");
                 let _ = sock.flush();
+                // The Enter that learns the prompt.
+                line.clear();
+                let _ = reader.read_line(&mut line);
+                let _ = sock.write_all(b"\r\nCORE-RTR-01#");
+                let _ = sock.flush();
                 line.clear();
                 let _ = reader.read_line(&mut line);
                 if line.contains("terminal length 0") {
@@ -8069,6 +8090,7 @@ router bgp 65001
 
         assert!(res.contains("conectado via telnet"), "{res}");
         assert!(res.contains("CORE-RTR-01#"), "{res}");
+        assert!(res.contains("[session prompt: CORE-RTR-01#]"), "{res}");
         assert!(
             res.contains("[paginação desativada: terminal length 0]"),
             "{res}"
@@ -8083,6 +8105,110 @@ router bgp 65001
         );
         let term_id = res.split_whitespace().next().unwrap();
         let _ = crate::terminal::close_terminal(term_id);
+    }
+
+    #[test]
+    fn the_login_regex_stops_on_prompts_and_questions_not_on_banners() {
+        let re = Regex::new(LOGIN_EXPECT).unwrap();
+        for done in [
+            "Username:",
+            "User Access Verification\r\nUsername: ",
+            ">>User name:",
+            "login as: ",
+            "admin@10.0.0.1's password: ",
+            "R1#",
+            "banner\nR1>",
+            "<HW-CORE>",
+            "[~HW-CORE]",
+            "[admin@MK] > ",
+            "FGT60E # ",
+            "MA5800-X7(config)#",
+            "ubnt@erx:~$ ",
+            "Admin\\service#",
+        ] {
+            assert!(re.is_match(done), "{done:?}");
+        }
+        for banner in [
+            "Welcome to router #1 > authorized use only\n",
+            "#############################",
+            "*** Acesso restrito #NOC ***\nCarregando",
+            "Last login: Tue from 10.0.0.9 > ",
+        ] {
+            assert!(!re.is_match(banner), "{banner:?}");
+        }
+    }
+
+    /// An OLT behind a banner full of `#`: login, an Enter that shows the
+    /// prompt, then each command answers after a pause with a line that
+    /// looks like a prompt (`Total: 3 #`) before the real one. The learned
+    /// prompt (`OLT-CENTRO#`) is what ends each command, not the first `#`.
+    #[test]
+    fn the_prompt_learned_at_login_ends_each_command() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let read_line = |s: &mut std::net::TcpStream| -> Option<String> {
+                let (mut line, mut b) = (Vec::new(), [0u8; 1]);
+                loop {
+                    if !matches!(s.read(&mut b), Ok(1)) {
+                        return None;
+                    }
+                    match b[0] {
+                        b'\r' => return Some(String::from_utf8_lossy(&line).into()),
+                        b'\n' => {}
+                        c => line.push(c),
+                    }
+                }
+            };
+            let _ = s.write_all(b"#######################\r\n# NOC #1 > acesso restrito #\r\n#######################\r\nUsername: ");
+            if read_line(&mut s).is_none() {
+                return;
+            }
+            let _ = s.write_all(b"Password: ");
+            if read_line(&mut s).is_none() {
+                return;
+            }
+            let _ = s.write_all(b"\r\nOLT-CENTRO#");
+            while let Some(cmd) = read_line(&mut s) {
+                let _ = s.write_all(format!("{cmd}\r\n").as_bytes());
+                if !cmd.is_empty() {
+                    let _ = s.write_all(b"Total: 3 #\r\n");
+                    std::thread::sleep(Duration::from_millis(400));
+                    let _ = s.write_all(format!("ok: {cmd}\r\n").as_bytes());
+                }
+                let _ = s.write_all(b"OLT-CENTRO#");
+            }
+        });
+        with_env(|ctx, exec| {
+            let out = net_connect(
+                &json!({"transport": "telnet", "host": "127.0.0.1", "port": port,
+                        "user": "admin", "password": "x-senha", "vendor": "generic",
+                        "remember": false}),
+                ctx,
+                exec,
+            )
+            .unwrap();
+            let id = out.split_whitespace().next().unwrap().to_string();
+            assert!(out.contains("[session prompt: OLT-CENTRO#]"), "{out}");
+            assert_eq!(
+                terminal::learned_prompt(&id).as_deref(),
+                Some("OLT-CENTRO#")
+            );
+            let res = terminal_batch(
+                &json!({"id": id, "commands": ["show gpon onu", "show card"]}),
+                ctx,
+                exec,
+            )
+            .unwrap();
+            let _ = terminal::close_terminal(&id);
+            let sections: Vec<&str> = res.split("### ").skip(1).collect();
+            assert_eq!(sections.len(), 2, "{res}");
+            assert!(sections[0].contains("ok: show gpon onu"), "{res}");
+            assert!(!sections[1].contains("ok: show gpon onu"), "{res}");
+            assert!(sections[1].contains("ok: show card"), "{res}");
+        });
     }
 
     #[test]

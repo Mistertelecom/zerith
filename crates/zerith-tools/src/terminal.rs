@@ -1216,11 +1216,7 @@ enum Synced {
 /// command: `None`, the prompt heuristic stays.
 fn end_marker(vendor: &str, n: u64) -> Option<(String, String)> {
     let mark = format!("__ZB_END_{n}__");
-    let cmd = match vendor {
-        "mikrotik_router_os" => format!(":put \"{mark}\""),
-        "linux" => format!("echo {mark}"),
-        _ => return None,
-    };
+    let cmd = crate::network::Vendor::parse(vendor)?.end_marker_cmd(&mark)?;
     Some((cmd, mark))
 }
 
@@ -1484,6 +1480,8 @@ pub(crate) fn looks_like_pager(text: &str) -> bool {
     tail.contains("--more--")
         || tail.contains("-- more --")
         || tail.contains("---- more ----")
+        // Huawei SmartAX: `---- More ( Press 'Q' to break ) ----`.
+        || tail.contains("---- more (")
         || tail.contains("--- more ---")
         || tail.contains("---(more")
         || tail.contains("press any key")
@@ -1594,33 +1592,11 @@ fn echo_tail(cmd: &str) -> String {
 /// A line that is exactly the vendor's prompt (after `clean`, trailing
 /// space gone): RouterOS `[admin@MK] >` / `[admin@MK] /ip/route>`, Cisco
 /// `R1#` / `R1(config-if)#`, Huawei `<HW>` / `[~HW-Gi0/0/1]`, Junos
-/// `user@mx>`, FortiOS `FGT60E #`, Linux `user@host:~$`. `None`: no
-/// known shape, the read waits for quiet.
+/// `user@mx>`, FortiOS `FGT60E #`, Linux `user@host:~$`, the OLTs. `None`:
+/// no known shape, the read waits for quiet. The shapes live in
+/// [`crate::network::VENDOR_PROFILES`].
 fn vendor_prompt(vendor: &str) -> Option<&'static Regex> {
-    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
-    let res = RES.get_or_init(|| {
-        [
-            // `<SAFE>` in safe mode.
-            (
-                "mikrotik_router_os",
-                r"^\[[^\[\]\s]+@[^\[\]]+\] ?(/\S*)?(>|<SAFE>)$",
-            ),
-            ("cisco_ios", r"^[\w.\-/:]+(\([\w.\-]+\))?[#>]$"),
-            ("cisco_nxos", r"^[\w.\-/:]+(\([\w.\-]+\))?[#>]$"),
-            ("cisco_xr", r"^(RP/\S+:)?[\w.\-/]+(\([\w.\-]+\))?[#>]$"),
-            ("huawei_vrp", r"^(<[\w.\-~]+>|\[~?\*?[\w.\-/:~]+\])$"),
-            (
-                "juniper_junos",
-                r"^(\{\w+(:\d+)?\}\s*)?[\w.\-]+@[\w.\-]+[>#%]$",
-            ),
-            ("fortinet_forti_os", r"^[\w.\-]+( \([\w.\-]+\))? [#$]$"),
-            ("linux", r"^[\w.\-]+@[\w.\-]+(:\S*)?\s?[$#]$"),
-        ]
-        .into_iter()
-        .map(|(v, p)| (v, Regex::new(p).expect("static regex")))
-        .collect()
-    });
-    res.iter().find(|(v, _)| *v == vendor).map(|(_, re)| re)
+    crate::network::Vendor::parse(vendor)?.prompt_regex()
 }
 
 /// The last line ends like a prompt: `Router#`, `<Huawei>`, `[admin@MikroTik] >`,
@@ -2173,6 +2149,9 @@ mod tests {
         assert!(looks_like_pager("show bgp\n--More--"));
         assert!(looks_like_pager("---(more 42%)---"));
         assert!(!looks_like_pager("Router#"));
+        assert!(looks_like_pager(
+            "ont 0/1/1\n---- More ( Press 'Q' to break ) ----"
+        ));
     }
 
     #[test]

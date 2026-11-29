@@ -1991,6 +1991,7 @@ pub fn vendor_terms(v: zerith_tools::network::Vendor) -> &'static [&'static str]
         ZteOlt => &["zte", "olt", "gpon"],
         FiberHomeOlt => &["fiberhome", "olt", "gpon"],
         ParksOlt => &["parks", "olt", "gpon"],
+        VsolOlt => &["vsol", "olt", "gpon"],
         Datacom => &["datacom", "dmos", "olt"],
         DatacomDmos => &["datacom", "dmos"],
         DatacomDmswitch => &["datacom", "dmswitch"],

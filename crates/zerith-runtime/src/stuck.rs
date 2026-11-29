@@ -51,6 +51,20 @@ pub(crate) fn is_edit(name: &str) -> bool {
     )
 }
 
+/// A fix made some other way than the edit tools: a shell command that
+/// writes (`cargo add`, `sed -i`, `npm install`, codegen) or a subagent. The
+/// same `cargo test` after it is a new attempt, not a loop.
+fn changes_workspace(name: &str, args: &str) -> bool {
+    match name {
+        "agent" => true,
+        "shell" => serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v["command"].as_str().map(str::to_string))
+            .is_some_and(|c| !zerith_core::shellparse::all_read_only(&c)),
+        _ => false,
+    }
+}
+
 /// Esperar e consultar em volta é legítimo: um ciclo só dessas não avisa.
 fn is_poll(name: &str) -> bool {
     matches!(name, "sleep" | "process" | "shell_output" | "last_status")
@@ -87,7 +101,7 @@ impl Stuck {
     pub fn observe(&mut self, name: &str, args: &str, ok: bool) -> Vec<String> {
         let s = sig(name, args);
         let mut out = Vec::new();
-        if ok && is_edit(name) {
+        if ok && (is_edit(name) || changes_workspace(name, args)) {
             self.fails.clear();
             self.execs.retain(|(n, _), _| {
                 !matches!(
@@ -289,6 +303,30 @@ mod tests {
         assert!(s.observe("shell", ok, true)[0].contains("executada 3x"));
         s.observe("write_file", r#"{"path":"b.rs"}"#, true);
         assert!(s.observe("shell", ok, true).is_empty());
+    }
+
+    #[test]
+    fn a_fix_through_shell_or_a_subagent_resets_failures_too() {
+        let t = r#"{"command":"cargo test"}"#;
+        for fix in [
+            ("shell", r#"{"command":"cargo add serde"}"#),
+            ("agent", r#"{"prompt":"fix the build"}"#),
+        ] {
+            let mut s = Stuck::default();
+            for _ in 0..5 {
+                s.observe("shell", t, false);
+            }
+            assert!(s.blocked("shell", t).is_some());
+            s.observe(fix.0, fix.1, true);
+            assert!(s.blocked("shell", t).is_none(), "{fix:?}");
+        }
+        // A read-only command fixes nothing: still blocked.
+        let mut s = Stuck::default();
+        for _ in 0..5 {
+            s.observe("shell", t, false);
+        }
+        s.observe("shell", r#"{"command":"git status"}"#, true);
+        assert!(s.blocked("shell", t).is_some());
     }
 
     #[test]

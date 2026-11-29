@@ -2393,11 +2393,23 @@ fn net_change_action(args: &Value, _: &CallCtx<'_>) -> Result<Option<Action>> {
     }
     let id = args["id"].as_str().unwrap_or("");
     let prog = terminal::terminal_program(id).unwrap_or_else(|| "terminal".into());
-    Ok(Some(Action::Shell(format!(
+    // Every list is typed on the device; the person approves all of them.
+    let mut text = format!(
         "[{id}: {prog}] net_change ({} cmd): {}",
         cfg.len(),
         cfg.join("; ")
-    ))))
+    );
+    for (label, key) in [
+        ("pre", "pre_checks"),
+        ("post", "post_checks"),
+        ("rollback", "rollback_commands"),
+    ] {
+        let list = str_list(args, key);
+        if !list.is_empty() {
+            text.push_str(&format!(" | {label}: {}", list.join("; ")));
+        }
+    }
+    Ok(Some(Action::Shell(text)))
 }
 
 #[derive(Debug, Clone, Serialize)]

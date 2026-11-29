@@ -34,8 +34,12 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
     // its own style); the CRLF retry is what made a multi-line edit of this
     // very repo fail.
     let crlf = |t: &str| t.replace("\r\n", "\n").replace('\n', "\r\n");
+    // The replacement always takes the file's line endings: a one-line
+    // old_string matches as sent, and a multi-line new_string would then put
+    // bare LF lines into a CRLF file.
     let (old, new) = match (text.matches(old).count(), text.contains("\r\n")) {
         (0, true) => (crlf(old), crlf(new)),
+        (_, true) => (old.to_string(), crlf(new)),
         _ => (old.to_string(), new.to_string()),
     };
     let (old, new) = (old.as_str(), new.as_str());
@@ -417,6 +421,7 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
         }
         let (old_s, new_s) = match (buf.matches(raw_old).count(), has_crlf) {
             (0, true) => (crlf(raw_old), crlf(raw_new)),
+            (_, true) => (raw_old.to_string(), crlf(raw_new)),
             _ => (raw_old.to_string(), raw_new.to_string()),
         };
         let n = buf.matches(&old_s).count();

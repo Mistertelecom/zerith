@@ -1610,6 +1610,22 @@ mod ondav4_tests {
             std::fs::read_to_string(&crlf_path).unwrap(),
             "fn a() {\r\n    let x = 10;\r\n    let y = 20;\r\n}\r\n"
         );
+        // A one-line old_string matches as sent; the multi-line replacement
+        // must still come out CRLF (edit_file and multi_edit).
+        for tool in ["edit_file", "multi_edit"] {
+            std::fs::write(&crlf_path, "a\r\nb\r\n").unwrap();
+            let args = if tool == "edit_file" {
+                json!({"path": "crlf.rs", "old_string": "a", "new_string": "a1\na2"})
+            } else {
+                json!({"path": "crlf.rs", "edits": [{"old_string": "a", "new_string": "a1\na2"}]})
+            };
+            reg.call(tool, &args, &ctx).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&crlf_path).unwrap(),
+                "a1\r\na2\r\nb\r\n",
+                "{tool}"
+            );
+        }
 
         // 3. Ambiguous whitespace fallback must refuse instead of corrupting.
         std::fs::write(root.join("ambig.txt"), "  foo\n  bar\n    foo\n  bar\n").unwrap();

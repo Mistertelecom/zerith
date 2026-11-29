@@ -1341,7 +1341,10 @@ fn an_inbox_message_sent_mid_turn_joins_the_next_request() {
     assert_eq!(second[n - 2]["role"], "tool");
     let steered = second[n - 1]["content"].as_str().unwrap();
     assert!(steered.starts_with("MUDE DE RUMO"), "{steered}");
-    assert!(steered.contains("stop the current plan"), "{steered}");
+    assert!(steered.contains("Reply to it now"), "{steered}");
+    // That request answers in text; the one before could still call tools.
+    assert_eq!(seen[1]["tool_choice"], "none");
+    assert_eq!(seen[0]["tool_choice"], "auto");
     assert_eq!(second[n - 1]["role"], "user");
     // Persisted and logged.
     let rows = store.messages(&sid, 100, 0).unwrap();

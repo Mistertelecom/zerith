@@ -2445,6 +2445,13 @@ struct VendorTxPlan {
     post_checks: Vec<String>,
     confirm_sequence: Vec<String>,
     rollback_sequence: Vec<String>,
+    /// What undoes a change that failed before its commit step ran: nothing
+    /// was committed, so the committed rollback (`rollback 1` on Junos) would
+    /// undo the previous, legitimate commit. Empty: use `rollback_sequence`.
+    abandon_sequence: Vec<String>,
+    /// Index in `apply_sequence` of the step that commits (with the revert
+    /// timer); `None` when the change is live as soon as it is typed.
+    commit_step: Option<usize>,
 }
 
 fn build_tx_plan(
@@ -2459,6 +2466,8 @@ fn build_tx_plan(
     let revert_secs = revert_secs.clamp(60, 600);
     let revert_mins = revert_secs.div_ceil(60).max(1);
 
+    let mut commit_step = None;
+    let mut abandon: Vec<String> = Vec::new();
     let (rollback_mode, apply_sequence, confirm_sequence, rollback_sequence) =
         if !use_vendor_rollback {
             (
@@ -2474,7 +2483,9 @@ fn build_tx_plan(
                     seq.push(format!("configure terminal revert timer {revert_mins}"));
                     seq.extend(config_commands);
                     seq.push("end".into());
-                    let mut rb = vec!["configure revert now".to_string()];
+                    // A stop mid-apply leaves the session in config mode,
+                    // where `configure revert now` (exec) is refused.
+                    let mut rb = vec!["end".to_string(), "configure revert now".to_string()];
                     rb.extend(explicit_rollback);
                     (
                         "iosxe_revert_timer",
@@ -2491,6 +2502,10 @@ fn build_tx_plan(
                     seq.push("end".into());
                     let mut rb = vec!["rollback configuration last 1".to_string()];
                     rb.extend(explicit_rollback);
+                    commit_step = Some(seq.len() - 2);
+                    // Uncommitted target config: drop it, or the next
+                    // `commit` would push it.
+                    abandon = vec!["abort".into()];
                     (
                         "iosxr_commit_confirmed",
                         seq,
@@ -2506,6 +2521,8 @@ fn build_tx_plan(
                     seq.push("exit".into());
                     let mut rb = vec!["rollback".to_string()];
                     rb.extend(explicit_rollback);
+                    commit_step = Some(seq.len() - 2);
+                    abandon = vec!["abort".into()];
                     ("dmos_commit_confirmed", seq, vec!["commit".to_string()], rb)
                 }
                 Vendor::JuniperJunos => {
@@ -2521,6 +2538,10 @@ fn build_tx_plan(
                         "exit".into(),
                     ];
                     rb.extend(explicit_rollback);
+                    commit_step = Some(seq.len() - 2);
+                    // Still in configure mode, nothing committed: discard the
+                    // candidate (`rollback 0`) and leave.
+                    abandon = vec!["rollback 0".into(), "exit configuration-mode".into()];
                     (
                         "junos_commit_confirmed",
                         seq,
@@ -2546,6 +2567,8 @@ fn build_tx_plan(
         post_checks,
         confirm_sequence,
         rollback_sequence,
+        abandon_sequence: abandon,
+        commit_step,
     }
 }
 
@@ -2707,6 +2730,7 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         (Vec::new(), None)
     };
 
+    let apply_ok = apply_err.is_none();
     let mut fail_reasons = Vec::new();
     if let Some(e) = apply_err {
         fail_reasons.push(e);
@@ -2740,14 +2764,18 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         .map_err(|e| ToolError::Failed(e.to_string()));
     }
 
-    let (rb_out, rb_err) = run_change_commands(
-        id,
-        vendor,
-        &plan.rollback_sequence,
-        per_cmd_secs,
-        false,
-        exec,
-    )?;
+    // The commit step never ran (an earlier apply command failed): nothing
+    // is committed, so abandon the candidate instead of rolling back a
+    // commit that is someone else's.
+    // The failing command is the last row, so the commit step went through
+    // only when a row follows it (or the whole apply had no error).
+    let committed = apply_ok || plan.commit_step.is_none_or(|i| apply_out.len() > i + 1);
+    let undo = if committed || plan.abandon_sequence.is_empty() {
+        &plan.rollback_sequence
+    } else {
+        &plan.abandon_sequence
+    };
+    let (rb_out, rb_err) = run_change_commands(id, vendor, undo, per_cmd_secs, false, exec)?;
     if let Some(why) = rb_err {
         return Err(ToolError::Failed(format!(
             "mudança falhou ({}) E rollback encontrou erro ({why}); verifique acesso ao dispositivo imediatamente",
@@ -9657,7 +9685,24 @@ add chain=forward action=drop comment=\"drop-all\"
         assert_eq!(xe.rollback_mode, "iosxe_revert_timer");
         assert_eq!(xe.apply_sequence[0], "configure terminal revert timer 3");
         assert_eq!(xe.confirm_sequence, vec!["configure confirm"]);
-        assert_eq!(xe.rollback_sequence, vec!["configure revert now"]);
+        assert_eq!(xe.rollback_sequence, vec!["end", "configure revert now"]);
+        assert_eq!(xe.commit_step, None);
+
+        // Junos: a failure before `commit confirmed` must discard the
+        // candidate, never `rollback 1` (the previous, legitimate commit).
+        let junos = build_tx_plan(
+            Vendor::JuniperJunos,
+            vec![],
+            vec!["set interfaces lo0 description x".into()],
+            vec![],
+            vec![],
+            180,
+            true,
+        );
+        let at = junos.commit_step.unwrap();
+        assert!(junos.apply_sequence[at].starts_with("commit confirmed"));
+        assert_eq!(junos.abandon_sequence[0], "rollback 0");
+        assert!(junos.rollback_sequence.contains(&"rollback 1".into()));
 
         let dmos = build_tx_plan(
             Vendor::DatacomDmos,

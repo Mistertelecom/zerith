@@ -1029,12 +1029,78 @@ pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, Strin
     Ok(parts.join(" "))
 }
 
+/// Prefix of a telnet session that goes through an SSH bastion: the rest is
+/// an `ssh -W host:port jump` whose stdin/stdout carry the telnet bytes
+/// (`terminal::spawn` runs it without a PTY and answers the IAC
+/// negotiation, like the native `telnet://`). The jump host must accept a
+/// key (`BatchMode=yes`): there is no terminal to type its password in.
+pub const TELNET_VIA_SSH: &str = "telnet+ssh: ";
+
 /// Builds a native in-process TCP Telnet URI (`telnet://host:port`) handled
 /// directly by `terminal::spawn` with RFC 854 IAC negotiation and `TCP_NODELAY`.
+/// With `jump_host`, [`TELNET_VIA_SSH`] + `ssh -W host:port <jump>`.
 pub fn build_telnet_command(dev: &DeviceEntry) -> std::result::Result<String, String> {
     validate_ssh_token("host", &dev.host)?;
     let port = if dev.port == 0 { 23 } else { dev.port };
-    Ok(format!("telnet://{}:{port}", dev.host.trim()))
+    let Some(jump) = dev
+        .jump_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(format!("telnet://{}:{port}", dev.host.trim()));
+    };
+    validate_ssh_token("jump_host", jump)?;
+    let key = match dev
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => {
+            let k = validate_identity_file(k)?;
+            if k.contains(char::is_whitespace) {
+                format!(" -i \"{k}\"")
+            } else {
+                format!(" -i {k}")
+            }
+        }
+        None => String::new(),
+    };
+    // `[v6]:23` for an IPv6 target.
+    let host = dev.host.trim();
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(format!(
+        "{TELNET_VIA_SSH}ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+         -o ConnectTimeout=15{key} -W {target} {jump}"
+    ))
+}
+
+/// The note for an ssh refused because the device's host key changed: what
+/// it means and the exact command that forgets the old key. Never run by
+/// Zerith: a changed key can also be someone in the middle.
+pub fn host_key_changed_note(output: &str, host: &str, port: u16) -> Option<String> {
+    if !output
+        .to_ascii_uppercase()
+        .contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+    {
+        return None;
+    }
+    let entry = if port == 22 || port == 0 {
+        host.trim().to_string()
+    } else {
+        format!("\"[{}]:{port}\"", host.trim())
+    };
+    Some(format!(
+        "[host key changed: {host} now presents a different SSH key than the one in known_hosts \
+         (device replaced or reinstalled, or someone in the middle). Confirm with the user that \
+         the change is expected, then they can run `ssh-keygen -R {entry}` and connect again. \
+         Zerith did not run it.]"
+    ))
 }
 
 fn validate_serial_port(raw: &str) -> std::result::Result<String, String> {
@@ -1674,7 +1740,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "role": {"type": "string", "description": "core|border|distribution|access|firewall|olt|bng|switch|cpe|lab|server"},
                 "secret_ref": {"type": "string", "description": "chave no cofre (zerith secret set <nome>)"},
                 "password": {"type": "string", "description": "senha direta (vai para o cofre se remember=true)"},
-                "jump_host": {"type": "string"},
+                "jump_host": {"type": "string", "description": "SSH bastion (`user@host`); for telnet the connection goes through `ssh -W`"},
                 "identity_file": {"type": "string", "description": "SSH private key passed as `ssh -i`"},
                 "enable_secret_ref": {"type": "string", "description": "vault entry with the enable/super password, sent when the login lands in user mode"},
                 "enable_password": {"type": "string", "description": "enable password typed once; goes to the vault when remember=true"},
@@ -2223,6 +2289,9 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
         }
         if let Some(id_file) = opt_str(args, "identity_file") {
             dev.identity_file = Some(id_file.to_string());
+        }
+        if let Some(j) = opt_str(args, "jump_host") {
+            dev.jump_host = Some(j.to_string());
         }
         return Ok(dev);
     }
@@ -3442,6 +3511,11 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             }
         }
         terminal::remember_reopen(&id, again);
+    }
+
+    if let Some(note) = host_key_changed_note(&banner, &dev.host, dev.port) {
+        banner.push('\n');
+        banner.push_str(&note);
     }
 
     Ok(format!(
@@ -8496,6 +8570,56 @@ router bgp 65001
         assert!(in_user_mode(Vendor::HuaweiVrp, "<HW>"));
         assert!(!in_user_mode(Vendor::HuaweiVrp, "[HW]"));
         assert!(!in_user_mode(Vendor::DatacomDmos, "DM4610>"));
+    }
+
+    #[test]
+    fn telnet_through_a_jump_host_and_changed_host_key() {
+        let mut dev = DeviceEntry {
+            host: "10.0.0.1".into(),
+            user: "noc".into(),
+            transport: DeviceTransport::Telnet,
+            port: 23,
+            ..Default::default()
+        };
+        assert_eq!(build_telnet_command(&dev).unwrap(), "telnet://10.0.0.1:23");
+        dev.jump_host = Some("noc@bastiao.isp.net".into());
+        dev.identity_file = Some(r"C:\Users\João Pedro\.ssh\id_ed25519".into());
+        let t = build_telnet_command(&dev).unwrap();
+        assert!(t.starts_with(TELNET_VIA_SSH), "{t}");
+        assert!(t.ends_with(" -W 10.0.0.1:23 noc@bastiao.isp.net"), "{t}");
+        assert!(t.contains("BatchMode=yes"), "{t}");
+        assert!(
+            t.contains(r#" -i "C:\Users\João Pedro\.ssh\id_ed25519" "#),
+            "{t}"
+        );
+        dev.identity_file = Some("-oProxyCommand=x".into());
+        assert!(build_telnet_command(&dev).is_err());
+        dev.identity_file = None;
+        dev.jump_host = Some("-oProxyCommand=calc".into());
+        assert!(build_telnet_command(&dev).is_err());
+
+        let refused = "@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                       Host key verification failed.";
+        let note = host_key_changed_note(refused, "10.0.0.1", 22).unwrap();
+        assert!(note.contains("`ssh-keygen -R 10.0.0.1`"), "{note}");
+        assert!(note.contains("did not run it"), "{note}");
+        let note = host_key_changed_note(refused, "10.0.0.1", 2222).unwrap();
+        assert!(
+            note.contains(r#"`ssh-keygen -R "[10.0.0.1]:2222"`"#),
+            "{note}"
+        );
+        assert!(host_key_changed_note("Permission denied", "h", 22).is_none());
+
+        let inv = parse_inventory(
+            "[[devices]]\nname = \"olt-1\"\nhost = \"10.0.0.9\"\nvendor = \"zte_olt\"\nrole = \"olt\"\n\
+             identity_file = \"~/.ssh/olt\"\nenable_secret_ref = \"net_olt_1_enable\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inv[0].enable_secret_ref.as_deref(),
+            Some("net_olt_1_enable")
+        );
+        assert_eq!(inv[0].role, DeviceRole::Olt);
     }
 
     #[test]

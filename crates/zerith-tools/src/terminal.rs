@@ -1904,6 +1904,11 @@ enum Proc {
         alive: Arc<AtomicBool>,
         stream: std::net::TcpStream,
     },
+    /// A program on pipes (telnet over `ssh -W`).
+    Child {
+        alive: Arc<AtomicBool>,
+        child: Mutex<std::process::Child>,
+    },
 }
 
 impl Proc {
@@ -1911,6 +1916,12 @@ impl Proc {
         match self {
             Self::Os(p) => p.alive(),
             Self::Socket { alive, .. } => alive.load(Ordering::SeqCst),
+            Self::Child { alive, child } => {
+                alive.load(Ordering::SeqCst)
+                    && child
+                        .lock()
+                        .is_ok_and(|mut c| matches!(c.try_wait(), Ok(None)))
+            }
         }
     }
 
@@ -1920,6 +1931,13 @@ impl Proc {
             Self::Socket { alive, stream } => {
                 alive.store(false, Ordering::SeqCst);
                 let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Child { alive, child } => {
+                alive.store(false, Ordering::SeqCst);
+                if let Ok(c) = child.get_mut() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
         }
     }
@@ -2040,8 +2058,11 @@ impl TelnetIacParser {
     }
 }
 
+/// Telnet bytes in: IAC negotiation answered on `reply`, the rest handed
+/// on. Over a socket, or over an `ssh -W` tunnel's stdout.
 struct TelnetReader {
-    stream: std::net::TcpStream,
+    stream: Box<dyn Read + Send>,
+    reply: Box<dyn Write + Send>,
     alive: Arc<AtomicBool>,
     iac: TelnetIacParser,
     pending_clean: Vec<u8>,
@@ -2073,8 +2094,8 @@ impl Read for TelnetReader {
             };
             let (clean_bytes, reply) = self.iac.process(&raw[..n]);
             if !reply.is_empty() {
-                let _ = self.stream.write_all(&reply);
-                let _ = self.stream.flush();
+                let _ = self.reply.write_all(&reply);
+                let _ = self.reply.flush();
             }
             if !clean_bytes.is_empty() {
                 let copy_len = clean_bytes.len().min(out_buf.len());
@@ -2090,7 +2111,26 @@ impl Read for TelnetReader {
 }
 
 struct TelnetWriter {
-    stream: std::net::TcpStream,
+    stream: Box<dyn Write + Send>,
+}
+
+/// A writer several owners share (an `ssh -W` stdin: typed input and the
+/// IAC replies).
+struct SharedWrite<W>(Arc<Mutex<W>>);
+
+impl<W: Write> Write for SharedWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?
+            .write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?
+            .flush()
+    }
 }
 
 impl Write for TelnetWriter {
@@ -2130,15 +2170,19 @@ fn spawn_telnet(target: &str) -> std::io::Result<Spawned> {
     let _ = stream.set_nodelay(true);
     let r_stream = stream.try_clone()?;
     let w_stream = stream.try_clone()?;
+    let reply = stream.try_clone()?;
     let alive = Arc::new(AtomicBool::new(true));
     Ok((
         Proc::Socket {
             alive: alive.clone(),
             stream,
         },
-        Box::new(TelnetWriter { stream: w_stream }),
+        Box::new(TelnetWriter {
+            stream: Box::new(w_stream),
+        }),
         Box::new(TelnetReader {
-            stream: r_stream,
+            stream: Box::new(r_stream),
+            reply: Box::new(reply),
             alive,
             iac: TelnetIacParser::default(),
             pending_clean: Vec::new(),
@@ -2146,9 +2190,140 @@ fn spawn_telnet(target: &str) -> std::io::Result<Spawned> {
     ))
 }
 
+/// Words of a command line: blanks split, double quotes group (a key path
+/// with spaces). No escapes: the builder never produces them.
+fn split_words(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Telnet through an SSH bastion: `ssh -W host:port jump` carries the
+/// session's bytes on its stdin/stdout (no PTY: the device's echo and the
+/// IAC negotiation are the telnet ones). Idea from OpenSSH's `-W`
+/// (stdio forwarding), the same that `ProxyJump` uses.
+fn spawn_via_ssh(command: &str, cwd: &std::path::Path) -> std::io::Result<Spawned> {
+    use std::process::{Command, Stdio};
+    let words = split_words(command);
+    let (prog, args) = words
+        .split_first()
+        .ok_or_else(|| std::io::Error::other("empty command"))?;
+    let mut c = Command::new(prog);
+    c.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The desktop app has no console: no window for ssh.
+        c.creation_flags(0x0800_0000);
+    }
+    let mut child = c.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("no stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("no stdout"))?;
+    let stderr = child.stderr.take();
+    let input = Arc::new(Mutex::new(stdin));
+    let alive = Arc::new(AtomicBool::new(true));
+    // ssh's own errors (`Permission denied`, `REMOTE HOST IDENTIFICATION
+    // HAS CHANGED`) come on stderr: read into the session like output.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut err) = stderr {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 2048];
+            while let Ok(n) = err.read(&mut b) {
+                if n == 0 || tx.send(b[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let alive = alive.clone();
+        let reply = SharedWrite(input.clone());
+        std::thread::spawn(move || {
+            let mut r = TelnetReader {
+                stream: Box::new(stdout),
+                reply: Box::new(reply),
+                alive,
+                iac: TelnetIacParser::default(),
+                pending_clean: Vec::new(),
+            };
+            let mut b = [0u8; 4096];
+            while let Ok(n) = r.read(&mut b) {
+                if n == 0 || tx.send(b[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok((
+        Proc::Child {
+            alive,
+            child: Mutex::new(child),
+        },
+        Box::new(TelnetWriter {
+            stream: Box::new(SharedWrite(input)),
+        }),
+        Box::new(ChannelReader {
+            rx,
+            pending: Vec::new(),
+        }),
+    ))
+}
+
+/// Bytes from several reader threads (stdout and stderr) as one stream.
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pending.is_empty() {
+            match self.rx.recv() {
+                Ok(v) => self.pending = v,
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = self.pending.len().min(out.len());
+        out[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
 fn spawn(command: &str, cwd: &std::path::Path) -> std::io::Result<Spawned> {
     if let Some(target) = command.trim().strip_prefix("telnet://") {
         return spawn_telnet(target);
+    }
+    if let Some(ssh) = command.trim().strip_prefix(crate::network::TELNET_VIA_SSH) {
+        return spawn_via_ssh(ssh, cwd);
     }
     spawn_os(command, cwd)
 }
@@ -2442,6 +2617,14 @@ mod tests {
         // Nothing left to reopen: the file goes away.
         write_saved(&path, &HashMap::new());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn telnet_via_ssh_words_keep_a_quoted_key_path_whole() {
+        assert_eq!(
+            split_words(r#"ssh -i "C:\a b\k" -W h:23 j"#),
+            ["ssh", "-i", r"C:\a b\k", "-W", "h:23", "j"]
+        );
     }
 
     #[test]

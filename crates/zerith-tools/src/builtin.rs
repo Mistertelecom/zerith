@@ -510,16 +510,22 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
             "[offset {offset} além do fim do arquivo ({total} linhas)]\n"
         ));
     }
-    if lossy {
-        eprintln!(
-            "zerith: {} não está em UTF-8, lido como Latin-1",
-            path.display()
-        );
-    }
     // Line and total caps after Hermes `read_file` (MIT: 2000 chars per
     // line, ~100K chars per read with a next offset): a minified JSON of one
     // 500 KB line used to come back whole and fill the window.
     let mut out = String::new();
+    if lossy {
+        // The model must know: a UTF-8 file with one stray byte reads as
+        // "Ã§Ã£o", and writing "ção" back would mix two encodings.
+        let utf8_inside = raw
+            .windows(2)
+            .any(|w| w[0] >= 0xC2 && w[0] <= 0xF4 && (0x80..=0xBF).contains(&w[1]));
+        out.push_str(if utf8_inside {
+            "[warning: not valid UTF-8, read as Latin-1; it also holds UTF-8 sequences, so it is probably a UTF-8 file with a few bad bytes. Accented text below may be garbled; fix the bad bytes before editing accented lines]\n"
+        } else {
+            "[file is Latin-1 (not UTF-8); edits are written back as Latin-1]\n"
+        });
+    }
     let mut last = offset - 1;
     for (i, l) in text.lines().enumerate().skip(offset - 1).take(limit) {
         if last >= offset && out.len() >= READ_TOTAL_CHARS {
@@ -1686,6 +1692,16 @@ mod ondav4_tests {
             std::fs::read(&latin_path).unwrap(),
             b"N\xfamero 1\nlinha B\n"
         );
+        // read_file tells the model which case it is in.
+        let pure = reg
+            .call("read_file", &json!({"path": "legacy.txt"}), &ctx)
+            .unwrap();
+        assert!(pure.starts_with("[file is Latin-1"), "{pure}");
+        std::fs::write(root.join("mixed.txt"), b"a\xc3\xa7\xc3\xa3o \xff\n").unwrap();
+        let mixed = reg
+            .call("read_file", &json!({"path": "mixed.txt"}), &ctx)
+            .unwrap();
+        assert!(mixed.starts_with("[warning: not valid UTF-8"), "{mixed}");
     }
 
     #[test]

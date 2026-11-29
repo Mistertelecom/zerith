@@ -1198,7 +1198,9 @@ fn classify_terminal_call(
         }
         _ => {}
     }
-    if tool == "net_broadcast" {
+    // `net_backup` types its custom `command` (when given; the vendor's own
+    // backup command only reads) into every target, just like a broadcast.
+    if matches!(tool, "net_broadcast" | "net_backup") {
         let mut cmds: Vec<&str> = Vec::new();
         if let Some(c) = args.get("command").and_then(Value::as_str) {
             if !c.trim().is_empty() {
@@ -1305,11 +1307,12 @@ fn classify_terminal_call(
         } else {
             "all".to_string()
         };
-        let grant_key = match worst {
-            NetCmdRisk::ReadOnly => format!("net_broadcast:readonly:{scope}"),
-            NetCmdRisk::Mutation => format!("net_broadcast:mutation:{scope}"),
-            NetCmdRisk::Dangerous => format!("net_broadcast:dangerous:{scope}"),
+        let level = match worst {
+            NetCmdRisk::ReadOnly => "readonly",
+            NetCmdRisk::Mutation => "mutation",
+            NetCmdRisk::Dangerous => "dangerous",
         };
+        let grant_key = format!("{tool}:{level}:{scope}");
         return Some((worst, critical, grant_key));
     }
     if !matches!(tool, "terminal_send" | "terminal_batch") {
@@ -1398,7 +1401,7 @@ fn command_for_risk_advisory(tool: &str, args: &Value) -> Option<(String, Option
                         .join("; ")
                 })
                 .unwrap_or_default(),
-            "net_broadcast" => {
+            "net_broadcast" | "net_backup" => {
                 let mut parts: Vec<&str> = Vec::new();
                 if let Some(c) = args.get("command").and_then(Value::as_str) {
                     if !c.trim().is_empty() {
@@ -1912,6 +1915,75 @@ mod remote_tests {
         )
         .expect("classified");
         assert_eq!(batch_danger.0, NetCmdRisk::Dangerous);
+    }
+
+    #[test]
+    fn net_backup_custom_command_is_classified_like_a_broadcast() {
+        use super::classify_terminal_call;
+        use zerith_tools::network::NetCmdRisk;
+
+        let risk = |args: serde_json::Value| classify_terminal_call("net_backup", &args);
+        // No `command`: the vendor's own backup command only reads.
+        assert!(risk(json!({ "ids": ["term-backup-x"] })).is_none());
+        let ro = risk(json!({ "command": "show running-config", "ids": ["term-backup-x"] }))
+            .expect("classified");
+        assert_eq!(ro.0, NetCmdRisk::ReadOnly);
+        let danger = risk(json!({ "command": "show run; write erase", "ids": ["term-backup-x"] }))
+            .expect("classified");
+        assert_eq!(danger.0, NetCmdRisk::Dangerous);
+        assert_eq!(danger.2, "net_backup:dangerous:term-backup-x");
+    }
+
+    #[test]
+    fn a_destructive_fanout_asks_even_in_bypass() {
+        use super::Pipeline;
+        use zerith_providers::{Cancel, ToolCall};
+        use zerith_security::{preset, Mode, Policy};
+        use zerith_tools::Registry;
+
+        let reg = Registry::new();
+        let policy = Policy::new(
+            preset("workspace-write").unwrap(),
+            Mode::Bypass,
+            std::path::Path::new("."),
+        );
+        let cancel = Cancel::default();
+        let pipe = Pipeline {
+            core: Some((&reg, &policy)),
+            memory: None,
+            scope: None,
+            middleware: &[],
+            approvals: None,
+            relay: true,
+            inbox: None,
+            spill_dir: None,
+            session_id: "s-fanout",
+            cancel: &cancel,
+            orchestrator_root: false,
+            offered: &[],
+            decision: None,
+        };
+        let call = |name: &str, args: serde_json::Value| ToolCall {
+            id: "f1".into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+        let ids = json!(["term-fanout-y"]);
+        for (tool, args) in [
+            ("net_broadcast", json!({ "command": "reload", "ids": ids })),
+            (
+                "net_backup",
+                json!({ "command": "erase startup-config", "ids": ids }),
+            ),
+        ] {
+            let prep = pipe.prepare(&call(tool, args), &mut |_| {});
+            let s = prep.settled.expect("must stop for approval");
+            assert!(
+                !s.ok && s.output.contains("COMANDO DESTRUTIVO"),
+                "{}",
+                s.output
+            );
+        }
     }
 
     #[test]

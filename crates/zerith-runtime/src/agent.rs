@@ -1048,6 +1048,7 @@ fn turn_body(
 
         if let Some(b) = budget {
             if hist.tokens() > shrink_at(window, schema_tokens, b, folded()) {
+                let before = hist.tokens();
                 shrink(
                     store,
                     session_id,
@@ -1061,6 +1062,15 @@ fn turn_body(
                     ctx.settings,
                     &cwd,
                 );
+                // Signed thinking blocks are bound to the history they were
+                // made on; once shrink rewrote it, replaying them is a 400
+                // that never clears. Without them the provider just sends
+                // this loop without thinking.
+                if hist.tokens() != before {
+                    for item in &mut hist.items {
+                        item.msg.thinking_blocks.clear();
+                    }
+                }
             }
         }
 

@@ -2248,12 +2248,24 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         use_vendor_rollback,
     );
 
+    // No native rollback and no rollback_commands: a failed check would leave
+    // the change in place while the result said "rolled_back".
+    let no_rollback = plan.rollback_sequence.is_empty().then(|| {
+        format!(
+            "no rollback for this change: vendor {vendor:?} has no native rollback here (or use_vendor_rollback=false), so pass `rollback_commands` that undo `config_commands`"
+        )
+    });
+
     if dry_run {
         return serde_json::to_string_pretty(&json!({
             "status": "dry_run",
             "plan": plan,
+            "warning": no_rollback,
         }))
         .map_err(|e| ToolError::Failed(e.to_string()));
+    }
+    if let Some(why) = no_rollback {
+        return Err(ToolError::BadArguments(why));
     }
 
     let id = id.ok_or_else(|| {
@@ -8730,6 +8742,50 @@ add chain=forward action=drop comment=\"drop-all\"
         assert!(dmos.apply_sequence.contains(&"commit confirmed 120".into()));
         assert_eq!(dmos.confirm_sequence, vec!["commit"]);
         assert_eq!(dmos.rollback_sequence, vec!["rollback"]);
+
+        // MikroTik has no native rollback here: without rollback_commands the
+        // plan reverts nothing, and net_change refuses it before applying.
+        let mt = build_tx_plan(
+            Vendor::MikrotikRouterOs,
+            vec![],
+            vec!["/ip address add address=10.9.9.1/24 interface=ether2".into()],
+            vec![],
+            vec![],
+            120,
+            true,
+        );
+        assert!(mt.rollback_sequence.is_empty());
+        let ws = std::env::current_dir().unwrap();
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::Bypass,
+            &ws,
+        );
+        let ctx = CallCtx {
+            workspace: &ws,
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let cancel = zerith_providers::Cancel::default();
+        let host = crate::Host::default();
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+            host: &host,
+        };
+        let change = json!({
+            "id": "term-none",
+            "vendor": "mikrotik",
+            "config_commands": ["/ip address add address=10.9.9.1/24 interface=ether2"],
+        });
+        let err = net_change(&change, &ctx, &exec).unwrap_err();
+        assert!(err.to_string().contains("rollback_commands"), "{err}");
+        let mut dry = change.clone();
+        dry["dry_run"] = json!(true);
+        let plan = net_change(&dry, &ctx, &exec).unwrap();
+        assert!(plan.contains("rollback_commands"), "{plan}");
 
         assert!(evaluate_post_checks(
             &[("show bgp".into(), "192.0.2.1 Estab 120".into())],

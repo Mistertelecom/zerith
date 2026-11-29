@@ -1664,6 +1664,35 @@ fn has_cli_error(output: &str) -> Option<&'static str> {
             return Some(label);
         }
     }
+    // Rejections that are not syntax: the device refused the change. Matched
+    // at the start of a line, where the CLI prints them, so a config or log
+    // that merely mentions "failure:" in a description is not an error.
+    for (pat, label) in [
+        ("failure: ", "falha (RouterOS/SmartAX)"),
+        ("expected end of command", "erro de sintaxe (RouterOS)"),
+        (
+            "input does not match any value",
+            "valor inválido (RouterOS)",
+        ),
+        ("no such item", "item inexistente (RouterOS)"),
+        ("% failed to commit", "commit falhou (IOS-XR)"),
+        ("error: commit failed", "commit falhou (Junos)"),
+        (
+            "error: configuration check-out failed",
+            "commit falhou (Junos)",
+        ),
+        ("aborted: ", "abortado (DmOS/ConfD)"),
+        (
+            "command authorization failed",
+            "autorização negada (TACACS)",
+        ),
+        ("error: too many parameters", "parâmetros em excesso (VRP)"),
+        ("%error ", "erro (ZTE)"),
+    ] {
+        if low.lines().any(|l| l.trim_start().starts_with(pat)) {
+            return Some(label);
+        }
+    }
     None
 }
 
@@ -9556,6 +9585,23 @@ add chain=forward action=drop comment=\"drop-all\"
         assert!(has_cli_error("% Unknown command, the error locates at '^'").is_some());
         assert!(has_cli_error("% Parameter error").is_some());
         assert!(has_cli_error("bash: pvesh: command not found").is_some());
+        // Refusals that are not syntax errors, one per vendor family.
+        for refused in [
+            "failure: already have such address",
+            "Failure: SN already exists",
+            "% Failed to commit one or more configuration items",
+            "error: commit failed: (statements constraint check failed)",
+            "Aborted: 'interface gigabit-ethernet 1/1/1': invalid",
+            "Command authorization failed.",
+            "%Error 20206: Invalid ONU",
+        ] {
+            assert!(
+                has_cli_error(&format!("cmd\n{refused}\n")).is_some(),
+                "{refused}"
+            );
+        }
+        // The same words inside a description are not an error.
+        assert!(has_cli_error(" description \"link failure: backup\"").is_none());
     }
 
     #[test]

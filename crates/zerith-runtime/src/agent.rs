@@ -756,7 +756,10 @@ fn turn_body(
     // billion-context folds the history on the wire: it gets the whole
     // conversation, and nothing here prunes or summarizes it (two compressors
     // over one history fight, and a rewritten prefix loses its cache).
-    let folded = || zerith_providers::bili::routes(routed_cfg);
+    // Decided once from the routed config: an owned flag, so the gateway can
+    // be renewed in place between steps.
+    let folded_now = zerith_providers::bili::routes(routed_cfg);
+    let folded = || folded_now;
     // A 1M window holds far more than the profile's 40 prompts.
     // ponytail: 2000 prompts through the proxy; the proxy's own store is the
     // real history past that.
@@ -1044,6 +1047,7 @@ fn turn_body(
     let mut reply_now = false;
     for step in 1..=max_steps {
         on_event(RunEvent::Step { n: step });
+        crate::renew_gateway_oauth(&mut gateway);
         reply_now |= steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0;
 
         if let Some(b) = budget {

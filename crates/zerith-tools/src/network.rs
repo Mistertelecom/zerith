@@ -1173,6 +1173,39 @@ pub enum NetCmdRisk {
 }
 
 fn is_dangerous_segment(low: &str) -> bool {
+    // The same command behind a wrapper or in another spelling: `do reload`
+    // in config mode, `run request system reboot` on Junos, `sudo reboot`,
+    // RouterOS v7 `/system/reboot` and `system reboot` without the slash.
+    let mut low = low.trim();
+    for wrap in ["do ", "run ", "sudo "] {
+        if let Some(rest) = low.strip_prefix(wrap) {
+            low = rest.trim_start();
+        }
+    }
+    let spaced = low.replace('/', " ");
+    let spaced = spaced.trim();
+    if spaced != low && is_dangerous_core(spaced) {
+        return true;
+    }
+    // IOS takes unique abbreviations: `rel`, `relo`, `wr er`.
+    let words: Vec<&str> = low.split_whitespace().collect();
+    // `iptables -t nat -F`: the flush flag after the table.
+    if words.first() == Some(&"iptables") && words.iter().any(|w| *w == "-f" || *w == "--flush") {
+        return true;
+    }
+    match words.as_slice() {
+        [w] if w.len() >= 3 && "reload".starts_with(w) => return true,
+        [a, b]
+            if a.len() >= 2 && "write".starts_with(a) && b.len() >= 2 && "erase".starts_with(b) =>
+        {
+            return true
+        }
+        _ => {}
+    }
+    is_dangerous_core(low)
+}
+
+fn is_dangerous_core(low: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "reload",
         "reboot",
@@ -1219,6 +1252,21 @@ fn is_dangerous_segment(low: &str) -> bool {
         "pvecm delnode",
         "zpool destroy",
         "zfs destroy",
+        // Missed spellings and whole-config replacements.
+        "system reboot",
+        "system shutdown",
+        "system reset-configuration",
+        "shutdown -r",
+        "shutdown -h",
+        "shutdown now",
+        "systemctl reboot",
+        "systemctl poweroff",
+        "configure replace",
+        "commit replace",
+        "load override",
+        "undo bgp",
+        "undo ospf",
+        "ont delete ",
     ];
     if PREFIXES
         .iter()
@@ -7378,6 +7426,43 @@ tags = ["bgp"]
             (Vendor::UbiquitiAirOs, "mca-status"),
         ] {
             assert_eq!(classify_network_command(v, c), NetCmdRisk::ReadOnly, "{c}");
+        }
+    }
+
+    #[test]
+    fn dangerous_commands_behind_wrappers_and_other_spellings() {
+        for (v, c) in [
+            (Vendor::CiscoIos, "do reload"),
+            (Vendor::CiscoIos, "rel"),
+            (Vendor::CiscoIos, "wr er"),
+            (Vendor::CiscoIos, "configure replace flash:base.cfg force"),
+            (Vendor::CiscoXr, "commit replace"),
+            (Vendor::JuniperJunos, "run request system reboot"),
+            (Vendor::JuniperJunos, "load override terminal"),
+            (Vendor::MikrotikRouterOs, "/system/reboot"),
+            (Vendor::MikrotikRouterOs, "system reboot"),
+            (Vendor::MikrotikRouterOs, "/system/reset-configuration"),
+            (Vendor::Linux, "sudo reboot"),
+            (Vendor::Linux, "shutdown -r now"),
+            (Vendor::Linux, "systemctl reboot"),
+            (Vendor::Linux, "iptables -t nat -F"),
+            (Vendor::HuaweiVrp, "undo bgp 65000"),
+            (Vendor::HuaweiOlt, "ont delete 0 all"),
+        ] {
+            assert_eq!(
+                classify_network_command(v, c),
+                NetCmdRisk::Dangerous,
+                "{v:?} {c}"
+            );
+        }
+        // Not dangerous: words that only look alike.
+        for (v, c) in [
+            (Vendor::CiscoIos, "show reload"),
+            (Vendor::CiscoIos, "write memory"),
+            (Vendor::CiscoIos, "no shutdown"),
+            (Vendor::Linux, "iptables -L -n"),
+        ] {
+            assert_ne!(classify_network_command(v, c), NetCmdRisk::Dangerous, "{c}");
         }
     }
 

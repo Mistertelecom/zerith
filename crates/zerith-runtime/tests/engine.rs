@@ -1386,6 +1386,55 @@ fn a_steer_sent_while_the_final_answer_streams_keeps_the_turn_going() {
     assert!(!tx.send("tarde demais"));
 }
 
+// ---- step retry ------------------------------------------------------------
+
+#[test]
+fn an_overloaded_answer_before_any_text_is_sent_again() {
+    // A 200 whose stream carries only an overload error, then a real answer.
+    let overloaded = sse(&[json!({"error": {"type": "overloaded_error", "message": "busy"}})]);
+    let fake = serve(vec![overloaded, text("pronto")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "oi",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.text, "pronto");
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+    assert!(kinds(&store, &sid).contains(&"assistant/step_retry".to_string()));
+}
+
+#[test]
+fn a_bad_request_is_not_sent_again() {
+    // The stream's 400 falls back to one non-streaming call: both refuse.
+    let bad = http(400, "application/json", r#"{"error":{"message":"bad"}}"#);
+    let fake = serve(vec![bad.clone(), bad]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let err = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "oi",
+        &Cancel::default(),
+        |_| {},
+    );
+    assert!(err.is_err());
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+    assert!(!kinds(&store, &sid).contains(&"assistant/step_retry".to_string()));
+}
+
 // ---- gateway failover & token saver ---------------------------------------
 
 #[test]

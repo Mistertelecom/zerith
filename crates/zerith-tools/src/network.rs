@@ -1362,6 +1362,9 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
                     || low.ends_with(" export")
                     || low == "export")
                 && !low.contains("file=")
+                // `[ ... ]` runs a command inside the print (`/user print
+                // where [/user/add ...]`), `{ }` a script block.
+                && !low.contains(['[', '{'])
             {
                 return NetCmdRisk::ReadOnly;
             }
@@ -1510,13 +1513,21 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
                 "file list ",
                 "request support information",
             ];
-            if RO_PREFIXES
-                .iter()
-                .any(|p| low == p.trim() || low.starts_with(p))
+            // `show ... > bootflash:x` (NX-OS) or `| save` writes a file.
+            let writes_file = low.contains('>') && !low.contains("->");
+            if !writes_file
+                && RO_PREFIXES
+                    .iter()
+                    .any(|p| low == p.trim() || low.starts_with(p))
             {
                 return NetCmdRisk::ReadOnly;
             }
-            if (low == "sh" || low.starts_with("sh ")) && vendor != Vendor::Generic {
+            // `sh` abbreviates `show` on IOS-like CLIs; on VyOS/EdgeOS it is
+            // the POSIX shell (`sh -c 'sudo reboot'`).
+            if !writes_file
+                && (low == "sh" || low.starts_with("sh "))
+                && !matches!(vendor, Vendor::Generic | Vendor::VyOS)
+            {
                 return NetCmdRisk::ReadOnly;
             }
             NetCmdRisk::Mutation
@@ -7424,6 +7435,32 @@ tags = ["bgp"]
             (Vendor::Linux, "uptime"),
             (Vendor::Proxmox, "qm list"),
             (Vendor::UbiquitiAirOs, "mca-status"),
+        ] {
+            assert_eq!(classify_network_command(v, c), NetCmdRisk::ReadOnly, "{c}");
+        }
+    }
+
+    #[test]
+    fn vendor_syntax_cannot_hide_a_command_in_a_read() {
+        for (v, c) in [
+            (
+                Vendor::MikrotikRouterOs,
+                "/user print where [/user/add name=x group=full password=y]",
+            ),
+            (
+                Vendor::MikrotikRouterOs,
+                "/interface print where [/interface/disable ether1]",
+            ),
+            (Vendor::CiscoNxos, "show run > bootflash:x.cfg"),
+            (Vendor::VyOS, "sh -c 'sudo reboot'"),
+        ] {
+            assert_ne!(classify_network_command(v, c), NetCmdRisk::ReadOnly, "{c}");
+        }
+        for (v, c) in [
+            (Vendor::MikrotikRouterOs, "/ip address print"),
+            (Vendor::CiscoNxos, "show run"),
+            (Vendor::CiscoIos, "sh ip int br"),
+            (Vendor::VyOS, "show interfaces"),
         ] {
             assert_eq!(classify_network_command(v, c), NetCmdRisk::ReadOnly, "{c}");
         }

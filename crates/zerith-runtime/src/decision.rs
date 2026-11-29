@@ -370,6 +370,61 @@ fn parse_plain_text_score(trimmed: &str, options: &[&str]) -> Option<HashMap<Str
     })
 }
 
+/// Whether the prompt only asks to look (analyse, review, explain) and names
+/// no change. Steers the turn to read-and-report; it blocks nothing.
+pub fn is_analysis_only(prompt: &str) -> bool {
+    const LOOK: &[&str] = &[
+        "analis", "analys", "analyz", "revis", "review", "expliq", "explain", "entend", "avali",
+        "inspec", "inspect",
+    ];
+    const CHANGE: &[&str] = &[
+        "corrij",
+        "corrig",
+        "consert",
+        "fix",
+        "implement",
+        "alter",
+        "mude",
+        "mudar",
+        "modifiq",
+        "modific",
+        "modify",
+        "crie",
+        "criar",
+        "create",
+        "adicion",
+        "refator",
+        "refactor",
+        "atualiz",
+        "update",
+        "remov",
+        "remove",
+        "delet",
+        "apag",
+        "escrev",
+        "edit",
+        "resolv",
+        "resolve",
+        "apliq",
+        "aplic",
+        "apply",
+        "rode",
+        "rodar",
+        "execut",
+        "teste",
+        "compil",
+        "build",
+        "deploy",
+        "suba",
+        "subir",
+        "commit",
+        "push",
+    ];
+    let lower = prompt.to_lowercase();
+    LOOK.iter().any(|w| contains_word_prefix(&lower, w))
+        && !CHANGE.iter().any(|w| contains_word_prefix(&lower, w))
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -618,6 +673,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use zerith_providers::ProviderKind;
+
+    #[test]
+    fn analysis_only_is_look_without_change() {
+        assert!(is_analysis_only("analise o projeto fiz varias mudancas"));
+        assert!(is_analysis_only(
+            "so pedir para analisar o codigo oque esta fazendo"
+        ));
+        assert!(is_analysis_only("Review this module and explain the flow"));
+        assert!(!is_analysis_only("analise e corrija o bug do login"));
+        assert!(!is_analysis_only("crie um site de reservas"));
+        assert!(!is_analysis_only("revise e rode os testes"));
+    }
 
     fn map(pairs: &[(&str, f64)]) -> HashMap<String, f64> {
         pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()

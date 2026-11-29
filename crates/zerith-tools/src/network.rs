@@ -67,6 +67,9 @@ pub struct VendorProfile {
     pub disable_paging: Option<&'static str>,
     pub end_marker: Option<&'static str>,
     pub backup: &'static str,
+    /// The command that leaves user mode (`R1>` to `R1#`): `enable`, or
+    /// `super` on VRP. `None`: the login already lands where it configures.
+    pub enable: Option<&'static str>,
 }
 
 const CISCO_PROMPT: &str = r"^[\w.\-/:]+(\([\w.\-]+\))?[#>]$";
@@ -85,6 +88,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     VendorProfile {
         vendor: Vendor::CiscoIosXe,
@@ -102,6 +106,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     VendorProfile {
         vendor: Vendor::CiscoNxos,
@@ -111,6 +116,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     VendorProfile {
         vendor: Vendor::CiscoXr,
@@ -120,6 +126,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::HuaweiVrp,
@@ -130,6 +137,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("screen-length 0 temporary"),
         end_marker: None,
         backup: "display current-configuration",
+        enable: Some("super"),
     },
     // Huawei SmartAX (MA5600T/MA5608T/MA5800): `MA5800-X7>`, `#`,
     // `(config)#`, `(diagnose)%%`. netmiko `huawei/huawei_smartax.py`,
@@ -151,6 +159,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("scroll"),
         end_marker: None,
         backup: "display current-configuration",
+        enable: Some("enable"),
     },
     // ZTE ZXA10/ZXAN (C300/C320/C6xx): `ZXAN>`, `ZXAN#`, `ZXAN(config)#`.
     // netmiko `zte/zte_zxros.py`, Oxidized `zteolt.rb`.
@@ -173,6 +182,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     // Fiberhome AN5516/AN6000: `User>`, `Admin#`, directories
     // `Admin\service#`. CLI manual AN5116-06B, 3.22.
@@ -191,6 +201,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     // Parks (Fiberlink): `Parks>`, `Parks#`, `Parks(config)#`. Manual OLT
     // 300xx, 8.1.7 (`terminal length 0`), 8.3.3 (`show running-config`).
@@ -202,6 +213,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     // VSOL V1600D/G: `V1600G>`, `V1600G#`, `V1600G(config-pon-0/1)#`; the
     // hostname may hold `|` (Oxidized `vsololt.rb`). `terminal length` is
@@ -215,6 +227,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: None,
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     VendorProfile {
         vendor: Vendor::Datacom,
@@ -224,6 +237,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("paginate false"),
         end_marker: None,
         backup: "show running-config",
+        enable: None,
     },
     // Datacom DmOS (DM4610 OLT, DM4xxx): `DM4610#`,
     // `DM4610(config-gigabit-ethernet-1/1/1)#`, straight into `#`.
@@ -236,6 +250,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("paginate false"),
         end_marker: None,
         backup: "show running-config",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::DatacomDmswitch,
@@ -245,6 +260,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("paginate false"),
         end_marker: None,
         backup: "show running-config",
+        enable: None,
     },
     // VyOS and Ubiquiti EdgeOS (Vyatta base): `user@host:~$` operational,
     // `user@host#` in `configure`. netmiko `ubiquiti/edgerouter_ssh.py`,
@@ -264,6 +280,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("set terminal length 0"),
         end_marker: None,
         backup: "show configuration commands",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::AristaEos,
@@ -273,6 +290,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("terminal length 0"),
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
     VendorProfile {
         vendor: Vendor::Proxmox,
@@ -282,6 +300,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("export SYSTEMCTL_PAGER=cat"),
         end_marker: Some("echo {mark}"),
         backup: "pvesh get /nodes/$(hostname)/status",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::JuniperJunos,
@@ -291,6 +310,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("set cli screen-length 0"),
         end_marker: None,
         backup: "show configuration",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::MikrotikRouterOs,
@@ -304,6 +324,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         // `:put` writes to the console and changes no configuration.
         end_marker: Some(":put \"{mark}\""),
         backup: "/export",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::FortinetFortiOs,
@@ -313,6 +334,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: Some("config system console\nset output standard\nend"),
         end_marker: None,
         backup: "show full-configuration",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::UbiquitiAirOs,
@@ -322,6 +344,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: None,
         end_marker: None,
         backup: "cat /tmp/system.cfg",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::UbiquitiUnifi,
@@ -331,6 +354,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: None,
         end_marker: None,
         backup: "mca-cli-op info && cat /tmp/system.cfg",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::Linux,
@@ -340,6 +364,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: None,
         end_marker: Some("echo {mark}"),
         backup: "uname -a && ip -br addr && ip route",
+        enable: None,
     },
     VendorProfile {
         vendor: Vendor::Generic,
@@ -349,6 +374,7 @@ pub static VENDOR_PROFILES: &[VendorProfile] = &[
         disable_paging: None,
         end_marker: None,
         backup: "show running-config",
+        enable: Some("enable"),
     },
 ];
 
@@ -1180,6 +1206,20 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
     if is_dangerous_segment(&low) {
         return NetCmdRisk::Dangerous;
     }
+    // Changing privilege level reads nothing and changes nothing: `enable`
+    // (`en`, `enable 15`), VRP `super`, and back with `disable`. The
+    // configuration commands typed after it are judged on their own.
+    if let Some(cmd) = vendor.profile().enable {
+        let mut words = low.split_whitespace();
+        let first = words.next().unwrap_or("");
+        let level = words.next();
+        if words.next().is_none() && level.is_none_or(|w| w.chars().all(|c| c.is_ascii_digit())) {
+            let is_enable = first == cmd || (cmd == "enable" && first == "en");
+            if is_enable || first == "disable" {
+                return NetCmdRisk::ReadOnly;
+            }
+        }
+    }
     // Check safe CLI pipe filter on a single `|` (`show ... | inc ...`)
     if let Some((lhs, rhs)) = low.split_once('|') {
         if !rhs.contains('|') && is_safe_pipe_filter(rhs) {
@@ -1565,6 +1605,9 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "vendor": {"type": "string", "description": "cisco_ios|cisco_iosxe|cisco_nxos|cisco_xr|huawei_vrp|huawei_olt|zte_olt|fiberhome_olt|parks_olt|vsol_olt|datacom|datacom_dmos|datacom_dmswitch|vyos|arista_eos|proxmox|juniper_junos|mikrotik_router_os|fortinet_forti_os|ubiquiti_airos|ubiquiti_unifi|linux|generic"},
                 "role": {"type": "string"},
                 "jump_host": {"type": "string"},
+                "identity_file": {"type": "string", "description": "SSH private key passed as `ssh -i`"},
+                "enable_secret_ref": {"type": "string"},
+                "enable_password": {"type": "string", "description": "upsert: stored in the vault as enable_secret_ref"},
                 "legacy_ssh": {"type": "boolean"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "description": {"type": "string"},
@@ -1632,6 +1675,9 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "secret_ref": {"type": "string", "description": "chave no cofre (zerith secret set <nome>)"},
                 "password": {"type": "string", "description": "senha direta (vai para o cofre se remember=true)"},
                 "jump_host": {"type": "string"},
+                "identity_file": {"type": "string", "description": "SSH private key passed as `ssh -i`"},
+                "enable_secret_ref": {"type": "string", "description": "vault entry with the enable/super password, sent when the login lands in user mode"},
+                "enable_password": {"type": "string", "description": "enable password typed once; goes to the vault when remember=true"},
                 "legacy_ssh": {"type": "boolean"},
                 "disable_paging": {"type": "boolean", "description": "padrão true"},
                 "timeout_secs": {"type": "integer", "description": "padrão 25"}
@@ -2711,6 +2757,24 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                     }
                 }
             }
+            // `enable_password` follows the same path: vault, never the file.
+            let mut enable_secret_ref = opt_str(args, "enable_secret_ref").map(str::to_string);
+            if let Some(pw) = opt_str(args, "enable_password") {
+                let s_name = enable_secret_ref.clone().unwrap_or_else(|| {
+                    format!(
+                        "{}_enable",
+                        derive_secret_ref_name(client.as_deref(), &name)
+                    )
+                });
+                match zerith_core::secrets::set_secret(&s_name, pw) {
+                    Ok(()) => {
+                        enable_secret_ref = Some(s_name.clone());
+                        vault_note
+                            .push_str(&format!(" + enable password in the vault (`{s_name}`)"));
+                    }
+                    Err(e) => vault_note.push_str(&format!(" (enable vault warning: {e})")),
+                }
+            }
 
             let explicit_transport = opt_str(args, "transport").and_then(DeviceTransport::parse);
             let serial_port = opt_str(args, "serial_port").map(str::to_string);
@@ -2751,7 +2815,7 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 serial_port,
                 baud_rate: args["baud_rate"].as_u64().unwrap_or(9600) as u32,
                 secret_ref,
-                enable_secret_ref: opt_str(args, "enable_secret_ref").map(str::to_string),
+                enable_secret_ref,
                 identity_file: opt_str(args, "identity_file").map(str::to_string),
                 jump_host: opt_str(args, "jump_host").map(str::to_string),
                 legacy_ssh: args["legacy_ssh"].as_bool().unwrap_or(false),
@@ -2921,6 +2985,12 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
         if d.secret_ref.is_some() {
             meta.push("secret_ref=configurado".into());
         }
+        if d.enable_secret_ref.is_some() {
+            meta.push("enable_secret_ref=configured".into());
+        }
+        if let Some(k) = &d.identity_file {
+            meta.push(format!("identity_file={k}"));
+        }
         if !d.tags.is_empty() {
             meta.push(format!("tags=[{}]", d.tags.join(",")));
         }
@@ -3069,6 +3139,17 @@ fn banner_requests_password(text: &str) -> bool {
 /// not a prompt.
 const LOGIN_EXPECT: &str = r"(?im)((user\s*name|username|login|login as|user|password|passphrase[^\n]*)\s*:|^[^\s#>$%]*\w\S*( ?\([^)\n]*\))?\s?[>#$%]|^\[[^\]\n]+\])\s*\z";
 
+/// The prompt is the user (non-privileged) mode of a vendor with
+/// `enable`/`super`: `R1>`, `ZXAN>`, `MA5800-X7>`, `User>`; Huawei VRP
+/// `<HW>`.
+fn in_user_mode(vendor: Vendor, prompt: &str) -> bool {
+    let p = prompt.trim();
+    match vendor {
+        Vendor::HuaweiVrp => p.starts_with('<') && p.ends_with('>'),
+        _ => vendor.profile().enable.is_some() && p.ends_with('>') && !p.starts_with('<'),
+    }
+}
+
 fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let mut dev = resolve_connect_device(args, ctx)?;
     let root = zerith_core::Paths::resolve().root().to_path_buf();
@@ -3100,6 +3181,23 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         Some(val)
     } else {
         None
+    };
+    let direct_enable = opt_str(args, "enable_password").map(str::to_string);
+    if let Some(pw) = &direct_enable {
+        secrets.push(pw.clone());
+    }
+    let enable_password = match dev.enable_secret_ref.as_deref() {
+        _ if direct_enable.is_some() => direct_enable.clone(),
+        Some(name) => {
+            let val = zerith_core::secrets::get_secret(name).map_err(|e| {
+                ToolError::Failed(format!(
+                    "segredo `{name}` não encontrado no cofre ({e}); peça: zerith secret set {name}"
+                ))
+            })?;
+            secrets.push(val.clone());
+            Some(val)
+        }
+        None => None,
     };
 
     let secs = args["timeout_secs"].as_u64().unwrap_or(25).clamp(5, 120);
@@ -3200,9 +3298,67 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
     // 3b. The session's exact prompt (netmiko `find_prompt`, MIT): ends
     // each command on vendors without an end marker (RouterOS/Linux have
     // one and a prompt that changes with the path).
+    let mut prompt = None;
     if logged_in && dev.vendor.profile().end_marker.is_none() {
-        if let Some(p) = terminal::learn_prompt(&id, exec)? {
+        prompt = terminal::learn_prompt(&id, exec)?;
+        if let Some(p) = &prompt {
             banner.push_str(&format!("\n[session prompt: {p}]"));
+        }
+    }
+
+    // 3c. User mode (`R1>`, `ZXAN>`, `<HW>`): `enable`/`super` and the
+    // vault's enable password when asked. Idea from netmiko's `enable()`
+    // (MIT). Huawei VRP's `<HW>` is every user's view and `generic` may
+    // not know `enable`: only when the inventory gave an enable secret.
+    if prompt
+        .as_deref()
+        .is_some_and(|p| in_user_mode(dev.vendor, p))
+    {
+        let wanted =
+            enable_password.is_some() || !matches!(dev.vendor, Vendor::HuaweiVrp | Vendor::Generic);
+        if let (true, Some(cmd)) = (wanted, dev.vendor.profile().enable) {
+            let (out, still) = terminal::send_session_command(
+                "net_connect",
+                &id,
+                Some(cmd),
+                None,
+                true,
+                re.as_ref(),
+                Duration::from_secs(8),
+                true,
+                exec,
+            )?;
+            alive = still;
+            let mut note = format!("\n[{cmd}]\n{out}");
+            if alive && banner_requests_password(&out) {
+                match enable_password {
+                    Some(pw) => {
+                        let (after, still) = terminal::send_session_command(
+                            "net_connect",
+                            &id,
+                            None,
+                            Some(pw),
+                            true,
+                            re.as_ref(),
+                            Duration::from_secs(8),
+                            true,
+                            exec,
+                        )?;
+                        alive = still;
+                        note.push('\n');
+                        note.push_str(&after);
+                    }
+                    None => {
+                        // Nothing to type: leave the question with Ctrl+C.
+                        let _ = terminal::interrupt_terminal(&id);
+                        note.push_str(&format!(
+                            "\n[`{cmd}` asked for a password and the device has no \
+                             enable_secret_ref in the inventory; the session stays in user mode]"
+                        ));
+                    }
+                }
+            }
+            banner.push_str(&note);
         }
     }
 
@@ -3246,6 +3402,17 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
                 dev.secret_ref = Some(s_name);
             }
         }
+        if let Some(ref pw) = direct_enable {
+            let s_name = dev.enable_secret_ref.clone().unwrap_or_else(|| {
+                format!(
+                    "{}_enable",
+                    derive_secret_ref_name(dev.client.as_deref(), &dev.name)
+                )
+            });
+            if zerith_core::secrets::set_secret(&s_name, pw).is_ok() {
+                dev.enable_secret_ref = Some(s_name);
+            }
+        }
         let inv_path = root.join("inventory.toml");
         if upsert_inventory_device(&inv_path, dev.clone()).is_ok() {
             banner.push_str(&format!(
@@ -3266,6 +3433,12 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             o.insert("remember".into(), Value::Bool(false));
             if direct_password.is_some() {
                 o.insert("secret_ref".into(), json!(dev.secret_ref));
+            }
+            // The enable password typed here goes too; its vault entry, if
+            // `remember` made one, comes back on the reopen.
+            o.remove("enable_password");
+            if let Some(r) = &dev.enable_secret_ref {
+                o.insert("enable_secret_ref".into(), json!(r));
             }
         }
         terminal::remember_reopen(&id, again);
@@ -8209,6 +8382,120 @@ router bgp 65001
             assert!(!sections[1].contains("ok: show gpon onu"), "{res}");
             assert!(sections[1].contains("ok: show card"), "{res}");
         });
+    }
+
+    /// A ZTE OLT that logs in to `ZXAN>`; `enable` asks `Password:` and
+    /// takes only `zxr10-teste`, then the prompt is `ZXAN#`. Records what
+    /// was typed.
+    fn fake_zte(typed: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let read_line = |s: &mut std::net::TcpStream| -> Option<String> {
+                let (mut line, mut b) = (Vec::new(), [0u8; 1]);
+                loop {
+                    if !matches!(s.read(&mut b), Ok(1)) {
+                        return None;
+                    }
+                    match b[0] {
+                        b'\r' => {
+                            let l: String = String::from_utf8_lossy(&line).into();
+                            typed.lock().unwrap().push(l.clone());
+                            return Some(l);
+                        }
+                        b'\n' => {}
+                        c => line.push(c),
+                    }
+                }
+            };
+            let _ = s.write_all(b"Username:");
+            let _ = read_line(&mut s);
+            let _ = s.write_all(b"Password:");
+            let _ = read_line(&mut s);
+            let mut prompt = "ZXAN>";
+            let _ = s.write_all(format!("\r\n{prompt}").as_bytes());
+            while let Some(cmd) = read_line(&mut s) {
+                let _ = s.write_all(format!("{cmd}\r\n").as_bytes());
+                if cmd == "enable" {
+                    let _ = s.write_all(b"Password:");
+                    let pw = read_line(&mut s).unwrap_or_default();
+                    if pw == "zxr10-teste" {
+                        prompt = "ZXAN#";
+                    } else {
+                        let _ = s.write_all(b"\r\n% Bad passwords\r\n");
+                    }
+                    let _ = s.write_all(format!("\r\n{prompt}").as_bytes());
+                    continue;
+                }
+                if !cmd.is_empty() {
+                    let _ = s.write_all(format!("ok: {cmd}\r\n").as_bytes());
+                }
+                let _ = s.write_all(prompt.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_login_in_user_mode_runs_enable_with_the_vault_password() {
+        let typed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = fake_zte(typed.clone());
+        with_env(|ctx, exec| {
+            let out = net_connect(
+                &json!({"transport": "telnet", "host": "127.0.0.1", "port": port,
+                        "user": "zte", "password": "login-pw", "vendor": "zte",
+                        "enable_password": "zxr10-teste", "remember": false}),
+                ctx,
+                exec,
+            )
+            .unwrap();
+            let id = out.split_whitespace().next().unwrap().to_string();
+            assert!(out.contains("[session prompt: ZXAN>]"), "{out}");
+            assert!(out.contains("[enable]"), "{out}");
+            assert!(out.contains("ZXAN#"), "{out}");
+            assert!(!out.contains("zxr10-teste"), "{out}");
+            let res =
+                terminal_batch(&json!({"id": id, "commands": ["show card"]}), ctx, exec).unwrap();
+            let _ = terminal::close_terminal(&id);
+            assert!(res.contains("ok: show card"), "{res}");
+            let typed = typed.lock().unwrap().clone();
+            let at = typed
+                .iter()
+                .position(|l| l == "enable")
+                .expect("enable sent");
+            assert_eq!(typed[at + 1], "zxr10-teste", "{typed:?}");
+            assert!(
+                typed.contains(&"terminal length 0".to_string()),
+                "{typed:?}"
+            );
+        });
+        // `enable` itself changes nothing; what comes after is judged alone.
+        for c in ["enable", "en", "enable 15", "disable"] {
+            assert_eq!(
+                classify_network_command(Vendor::ZteOlt, c),
+                NetCmdRisk::ReadOnly,
+                "{c}"
+            );
+        }
+        assert_eq!(
+            classify_network_command(Vendor::HuaweiVrp, "super"),
+            NetCmdRisk::ReadOnly
+        );
+        assert_eq!(
+            classify_network_command(Vendor::CiscoIos, "enable secret x"),
+            NetCmdRisk::Mutation
+        );
+        assert_eq!(
+            classify_network_command(Vendor::MikrotikRouterOs, "enable"),
+            NetCmdRisk::Mutation
+        );
+        assert!(in_user_mode(Vendor::CiscoIos, "R1>"));
+        assert!(!in_user_mode(Vendor::CiscoIos, "R1#"));
+        assert!(in_user_mode(Vendor::HuaweiVrp, "<HW>"));
+        assert!(!in_user_mode(Vendor::HuaweiVrp, "[HW]"));
+        assert!(!in_user_mode(Vendor::DatacomDmos, "DM4610>"));
     }
 
     #[test]

@@ -1137,6 +1137,26 @@ fn refresh_lock(account: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
+/// Renews, in place, every OAuth credential of the turn's gateway that is
+/// about to expire. The gateway is built once per turn; a tool loop that
+/// outlives an access token (Google's last an hour) would otherwise get a 401
+/// on every step after that. A failed renew keeps the old one (failover).
+pub(crate) fn renew_gateway_oauth(gateway: &mut zerith_providers::gateway::Gateway) {
+    let now = oauth_now();
+    for cand in &mut gateway.candidates {
+        if cand
+            .config
+            .oauth
+            .as_ref()
+            .is_some_and(|c| c.needs_refresh(now))
+        {
+            if let Ok(fresh) = fresh_oauth(&cand.account_id) {
+                cand.config.oauth = Some(fresh);
+            }
+        }
+    }
+}
+
 fn oauth_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

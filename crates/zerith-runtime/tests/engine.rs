@@ -1333,11 +1333,15 @@ fn an_inbox_message_sent_mid_turn_joins_the_next_request() {
     // First request: no steer yet. Second: tool result, then the steer.
     let seen = fake.seen.lock().unwrap();
     let first = seen[0]["messages"].as_array().unwrap();
-    assert!(first.iter().all(|m| m["content"] != "MUDE DE RUMO"));
+    assert!(first
+        .iter()
+        .all(|m| !m["content"].as_str().unwrap_or("").contains("MUDE DE RUMO")));
     let second = seen[1]["messages"].as_array().unwrap();
     let n = second.len();
     assert_eq!(second[n - 2]["role"], "tool");
-    assert_eq!(second[n - 1]["content"], "MUDE DE RUMO");
+    let steered = second[n - 1]["content"].as_str().unwrap();
+    assert!(steered.starts_with("MUDE DE RUMO"), "{steered}");
+    assert!(steered.contains("stop the current plan"), "{steered}");
     assert_eq!(second[n - 1]["role"], "user");
     // Persisted and logged.
     let rows = store.messages(&sid, 100, 0).unwrap();

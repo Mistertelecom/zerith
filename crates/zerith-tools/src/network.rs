@@ -31,6 +31,7 @@ pub enum Vendor {
     #[serde(rename = "fiberhome_olt")]
     FiberHomeOlt,
     ParksOlt,
+    VsolOlt,
     Datacom,
     DatacomDmos,
     DatacomDmswitch,
@@ -49,100 +50,350 @@ pub enum Vendor {
     Generic,
 }
 
+/// Everything Zerith knows about a vendor's CLI session, in one place: the
+/// inventory name, aliases [`Vendor::parse`] accepts, the exact prompt shape
+/// (a whole line, after `clean`), the command that turns paging off for the
+/// session, the end-marker command (`{mark}` is replaced by the marker) and
+/// the read-only backup command. `None`: not confirmed in public docs, so
+/// the generic behaviour applies (pager answered with a space, end of
+/// output by quiet). Per-vendor risk classification and rollback stay in
+/// `classify_single_segment` and `negate_cli_command`.
+#[derive(Debug)]
+pub struct VendorProfile {
+    pub vendor: Vendor,
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub prompt: Option<&'static str>,
+    pub disable_paging: Option<&'static str>,
+    pub end_marker: Option<&'static str>,
+    pub backup: &'static str,
+}
+
+const CISCO_PROMPT: &str = r"^[\w.\-/:]+(\([\w.\-]+\))?[#>]$";
+const LINUX_PROMPT: &str = r"^[\w.\-]+@[\w.\-]+(:\S*)?\s?[$#]$";
+const OLT_PROMPT: &str = r"^[\w.\-]+(\([\w.\-/]+\))?[#>]$";
+
+/// The table. Sources (ideas only, nothing copied): netmiko 4.x (MIT)
+/// platform drivers, Oxidized (Apache-2.0) `lib/oxidized/model/*.rb`,
+/// scrapli_community (MIT) and the public manuals cited per row.
+pub static VENDOR_PROFILES: &[VendorProfile] = &[
+    VendorProfile {
+        vendor: Vendor::CiscoIos,
+        name: "cisco_ios",
+        aliases: &["cisco", "ios"],
+        prompt: Some(CISCO_PROMPT),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::CiscoIosXe,
+        name: "cisco_iosxe",
+        aliases: &[
+            "ios_xe",
+            "iosxe",
+            "asr1001",
+            "asr1001x",
+            "asr1001hx",
+            "asr1002x",
+            "asr1000",
+        ],
+        prompt: Some(CISCO_PROMPT),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::CiscoNxos,
+        name: "cisco_nxos",
+        aliases: &["nxos"],
+        prompt: Some(CISCO_PROMPT),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::CiscoXr,
+        name: "cisco_xr",
+        aliases: &["iosxr", "xr", "cisco_iosxr"],
+        prompt: Some(r"^(RP/\S+:)?[\w.\-/]+(\([\w.\-]+\))?[#>]$"),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::HuaweiVrp,
+        name: "huawei_vrp",
+        aliases: &["huawei", "vrp"],
+        prompt: Some(r"^(<[\w.\-~]+>|\[~?\*?[\w.\-/:~]+\])$"),
+        // VRP5 and VRP8; `| no-more` only exists on VRP8/CE.
+        disable_paging: Some("screen-length 0 temporary"),
+        end_marker: None,
+        backup: "display current-configuration",
+    },
+    // Huawei SmartAX (MA5600T/MA5608T/MA5800): `MA5800-X7>`, `#`,
+    // `(config)#`, `(diagnose)%%`. netmiko `huawei/huawei_smartax.py`,
+    // Oxidized `smartax.rb`.
+    VendorProfile {
+        vendor: Vendor::HuaweiOlt,
+        name: "huawei_olt",
+        aliases: &[
+            "smartax",
+            "huawei_smartax",
+            "ma5600",
+            "ma5600t",
+            "ma5608",
+            "ma5608t",
+            "ma5800",
+            "olt_huawei",
+        ],
+        prompt: Some(r"^[\w.\-]+(\([\w.\-/: ]+\))?(>|#|%%)$"),
+        disable_paging: Some("scroll"),
+        end_marker: None,
+        backup: "display current-configuration",
+    },
+    // ZTE ZXA10/ZXAN (C300/C320/C6xx): `ZXAN>`, `ZXAN#`, `ZXAN(config)#`.
+    // netmiko `zte/zte_zxros.py`, Oxidized `zteolt.rb`.
+    VendorProfile {
+        vendor: Vendor::ZteOlt,
+        name: "zte_olt",
+        aliases: &[
+            "zte",
+            "zxa10",
+            "zxan",
+            "zxros",
+            "zte_zxros",
+            "zte_zxan",
+            "c300",
+            "c320",
+            "c600",
+            "c650",
+        ],
+        prompt: Some(r"^[\w.@\-]+(\([\w.\-/: ]+\))?[#>]$"),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    // Fiberhome AN5516/AN6000: `User>`, `Admin#`, directories
+    // `Admin\service#`. CLI manual AN5116-06B, 3.22.
+    VendorProfile {
+        vendor: Vendor::FiberHomeOlt,
+        name: "fiberhome_olt",
+        aliases: &[
+            "fiberhome",
+            "fiber_home_olt",
+            "fiberhome_an5516",
+            "an5516",
+            "an6000",
+            "fh_olt",
+        ],
+        prompt: Some(r"^[\w.\-]+(\\[\w\\]+)?[#>]$"),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    // Parks (Fiberlink): `Parks>`, `Parks#`, `Parks(config)#`. Manual OLT
+    // 300xx, 8.1.7 (`terminal length 0`), 8.3.3 (`show running-config`).
+    VendorProfile {
+        vendor: Vendor::ParksOlt,
+        name: "parks_olt",
+        aliases: &["parks", "fiberlink", "parks_fiberlink"],
+        prompt: Some(OLT_PROMPT),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    // VSOL V1600D/G: `V1600G>`, `V1600G#`, `V1600G(config-pon-0/1)#`; the
+    // hostname may hold `|` (Oxidized `vsololt.rb`). `terminal length` is
+    // only documented on the V1600D: `None`, the ` --More-- ` is answered
+    // with a space as Oxidized does.
+    VendorProfile {
+        vendor: Vendor::VsolOlt,
+        name: "vsol_olt",
+        aliases: &["vsol", "v1600", "v1600d", "v1600g"],
+        prompt: Some(r"^[\w.@|/\-]+(\([\w.\-/]+\))?[#>]$"),
+        disable_paging: None,
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::Datacom,
+        name: "datacom",
+        aliases: &["dmos", "dmswitch"],
+        prompt: Some(OLT_PROMPT),
+        disable_paging: Some("paginate false"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    // Datacom DmOS (DM4610 OLT, DM4xxx): `DM4610#`,
+    // `DM4610(config-gigabit-ethernet-1/1/1)#`, straight into `#`.
+    // scrapli_community `datacom_dmos.py`.
+    VendorProfile {
+        vendor: Vendor::DatacomDmos,
+        name: "datacom_dmos",
+        aliases: &["dm4050", "dm4170", "dm4360", "dm4370", "dm4610"],
+        prompt: Some(r"^[\w.\-]+(\([\w.\-/]+\))?#$"),
+        disable_paging: Some("paginate false"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::DatacomDmswitch,
+        name: "datacom_dmswitch",
+        aliases: &["dm2104", "dm2104g2", "dm3000", "dm4000", "dm4100"],
+        prompt: Some(OLT_PROMPT),
+        disable_paging: Some("paginate false"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    // VyOS and Ubiquiti EdgeOS (Vyatta base): `user@host:~$` operational,
+    // `user@host#` in `configure`. netmiko `ubiquiti/edgerouter_ssh.py`,
+    // Oxidized `edgeos.rb`.
+    VendorProfile {
+        vendor: Vendor::VyOS,
+        name: "vyos",
+        aliases: &[
+            "vy_os",
+            "vyatta",
+            "edgeos",
+            "ubiquiti_edgeos",
+            "edgerouter",
+            "ubiquiti_edgerouter",
+        ],
+        prompt: Some(LINUX_PROMPT),
+        disable_paging: Some("set terminal length 0"),
+        end_marker: None,
+        backup: "show configuration commands",
+    },
+    VendorProfile {
+        vendor: Vendor::AristaEos,
+        name: "arista_eos",
+        aliases: &["arista", "eos"],
+        prompt: Some(CISCO_PROMPT),
+        disable_paging: Some("terminal length 0"),
+        end_marker: None,
+        backup: "show running-config",
+    },
+    VendorProfile {
+        vendor: Vendor::Proxmox,
+        name: "proxmox",
+        aliases: &["pve", "proxmox_ve"],
+        prompt: Some(LINUX_PROMPT),
+        disable_paging: Some("export SYSTEMCTL_PAGER=cat"),
+        end_marker: Some("echo {mark}"),
+        backup: "pvesh get /nodes/$(hostname)/status",
+    },
+    VendorProfile {
+        vendor: Vendor::JuniperJunos,
+        name: "juniper_junos",
+        aliases: &["juniper", "junos"],
+        prompt: Some(r"^(\{\w+(:\d+)?\}\s*)?[\w.\-]+@[\w.\-]+[>#%]$"),
+        disable_paging: Some("set cli screen-length 0"),
+        end_marker: None,
+        backup: "show configuration",
+    },
+    VendorProfile {
+        vendor: Vendor::MikrotikRouterOs,
+        name: "mikrotik_router_os",
+        aliases: &["mikrotik", "routeros", "mikrotik_routeros"],
+        // `<SAFE>` in safe mode.
+        prompt: Some(r"^\[[^\[\]\s]+@[^\[\]]+\] ?(/\S*)?(>|<SAFE>)$"),
+        // No session-wide paging off: `without-paging` on each `print`
+        // (prepare_network_command).
+        disable_paging: None,
+        // `:put` writes to the console and changes no configuration.
+        end_marker: Some(":put \"{mark}\""),
+        backup: "/export",
+    },
+    VendorProfile {
+        vendor: Vendor::FortinetFortiOs,
+        name: "fortinet_forti_os",
+        aliases: &["fortinet", "fortios", "fortigate", "fortinet_fortios"],
+        prompt: Some(r"^[\w.\-]+( \([\w.\-]+\))? [#$]$"),
+        disable_paging: Some("config system console\nset output standard\nend"),
+        end_marker: None,
+        backup: "show full-configuration",
+    },
+    VendorProfile {
+        vendor: Vendor::UbiquitiAirOs,
+        name: "ubiquiti_airos",
+        aliases: &["airos", "airmax", "airmax_ac", "airfiber", "ltu", "ubnt"],
+        prompt: None,
+        disable_paging: None,
+        end_marker: None,
+        backup: "cat /tmp/system.cfg",
+    },
+    VendorProfile {
+        vendor: Vendor::UbiquitiUnifi,
+        name: "ubiquiti_unifi",
+        aliases: &["unifi", "uisp"],
+        prompt: None,
+        disable_paging: None,
+        end_marker: None,
+        backup: "mca-cli-op info && cat /tmp/system.cfg",
+    },
+    VendorProfile {
+        vendor: Vendor::Linux,
+        name: "linux",
+        aliases: &["frr"],
+        prompt: Some(LINUX_PROMPT),
+        disable_paging: None,
+        end_marker: Some("echo {mark}"),
+        backup: "uname -a && ip -br addr && ip route",
+    },
+    VendorProfile {
+        vendor: Vendor::Generic,
+        name: "generic",
+        aliases: &["other"],
+        prompt: None,
+        disable_paging: None,
+        end_marker: None,
+        backup: "show running-config",
+    },
+];
+
 impl Vendor {
+    /// This vendor's row of [`VENDOR_PROFILES`].
+    pub fn profile(self) -> &'static VendorProfile {
+        VENDOR_PROFILES
+            .iter()
+            .find(|p| p.vendor == self)
+            .expect("every vendor has a profile")
+    }
+
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CiscoIos => "cisco_ios",
-            Self::CiscoIosXe => "cisco_iosxe",
-            Self::CiscoNxos => "cisco_nxos",
-            Self::CiscoXr => "cisco_xr",
-            Self::HuaweiVrp => "huawei_vrp",
-            Self::HuaweiOlt => "huawei_olt",
-            Self::ZteOlt => "zte_olt",
-            Self::FiberHomeOlt => "fiberhome_olt",
-            Self::ParksOlt => "parks_olt",
-            Self::Datacom => "datacom",
-            Self::DatacomDmos => "datacom_dmos",
-            Self::DatacomDmswitch => "datacom_dmswitch",
-            Self::VyOS => "vyos",
-            Self::AristaEos => "arista_eos",
-            Self::Proxmox => "proxmox",
-            Self::JuniperJunos => "juniper_junos",
-            Self::MikrotikRouterOs => "mikrotik_router_os",
-            Self::FortinetFortiOs => "fortinet_forti_os",
-            Self::UbiquitiAirOs => "ubiquiti_airos",
-            Self::UbiquitiUnifi => "ubiquiti_unifi",
-            Self::Linux => "linux",
-            Self::Generic => "generic",
-        }
+        self.profile().name
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "cisco" | "ios" | "cisco_ios" => Some(Self::CiscoIos),
-            "cisco_iosxe" | "ios_xe" | "iosxe" | "asr1001" | "asr1001x" | "asr1001hx"
-            | "asr1002x" | "asr1000" => Some(Self::CiscoIosXe),
-            "nxos" | "cisco_nxos" => Some(Self::CiscoNxos),
-            "iosxr" | "xr" | "cisco_xr" | "cisco_iosxr" => Some(Self::CiscoXr),
-            "huawei" | "vrp" | "huawei_vrp" => Some(Self::HuaweiVrp),
-            "huawei_olt" | "smartax" | "ma5600" | "ma5600t" | "ma5800" | "olt_huawei" => {
-                Some(Self::HuaweiOlt)
-            }
-            "zte" | "zte_olt" | "zxa10" | "c300" | "c320" | "c600" | "c650" => Some(Self::ZteOlt),
-            "fiberhome" | "fiberhome_olt" | "fiber_home_olt" | "an5516" | "an6000" | "fh_olt" => {
-                Some(Self::FiberHomeOlt)
-            }
-            "parks" | "parks_olt" | "fiberlink" => Some(Self::ParksOlt),
-            "datacom" | "dmos" | "dmswitch" => Some(Self::Datacom),
-            "datacom_dmos" | "dm4050" | "dm4170" | "dm4360" | "dm4370" | "dm4610" => {
-                Some(Self::DatacomDmos)
-            }
-            "datacom_dmswitch" | "dm2104" | "dm2104g2" | "dm3000" | "dm4000" | "dm4100" => {
-                Some(Self::DatacomDmswitch)
-            }
-            "vyos" | "vy_os" | "vyatta" | "edgeos" => Some(Self::VyOS),
-            "arista" | "eos" | "arista_eos" => Some(Self::AristaEos),
-            "proxmox" | "pve" | "proxmox_ve" => Some(Self::Proxmox),
-            "juniper" | "junos" | "juniper_junos" => Some(Self::JuniperJunos),
-            "mikrotik" | "routeros" | "mikrotik_router_os" | "mikrotik_routeros" => {
-                Some(Self::MikrotikRouterOs)
-            }
-            "fortinet" | "fortios" | "fortigate" | "fortinet_forti_os" | "fortinet_fortios" => {
-                Some(Self::FortinetFortiOs)
-            }
-            "ubiquiti_airos" | "airos" | "airmax" | "airmax_ac" | "airfiber" | "ltu" | "ubnt" => {
-                Some(Self::UbiquitiAirOs)
-            }
-            "ubiquiti_unifi" | "unifi" | "uisp" => Some(Self::UbiquitiUnifi),
-            "linux" | "frr" => Some(Self::Linux),
-            "generic" | "other" => Some(Self::Generic),
-            _ => None,
-        }
+        let key = raw.trim().to_ascii_lowercase().replace('-', "_");
+        VENDOR_PROFILES
+            .iter()
+            .find(|p| p.name == key || p.aliases.contains(&key.as_str()))
+            .map(|p| p.vendor)
     }
 
     pub fn disable_paging_cmd(self) -> Option<&'static str> {
-        match self {
-            Self::CiscoIos
-            | Self::CiscoIosXe
-            | Self::CiscoNxos
-            | Self::CiscoXr
-            | Self::ZteOlt
-            | Self::FiberHomeOlt
-            | Self::ParksOlt
-            | Self::AristaEos => Some("terminal length 0"),
-            Self::HuaweiVrp => Some("screen-length 0 temporary"),
-            Self::HuaweiOlt => Some("scroll"),
-            Self::Datacom | Self::DatacomDmos | Self::DatacomDmswitch => Some("paginate false"),
-            Self::VyOS => Some("set terminal length 0"),
-            Self::Proxmox => Some("export SYSTEMCTL_PAGER=cat"),
-            Self::JuniperJunos => Some("set cli screen-length 0"),
-            Self::FortinetFortiOs => Some("config system console\nset output standard\nend"),
-            Self::MikrotikRouterOs
-            | Self::UbiquitiAirOs
-            | Self::UbiquitiUnifi
-            | Self::Linux
-            | Self::Generic => None,
-        }
+        self.profile().disable_paging
+    }
+
+    /// The vendor's prompt as a compiled regex (see [`VendorProfile::prompt`]).
+    pub fn prompt_regex(self) -> Option<&'static Regex> {
+        static RES: std::sync::OnceLock<Vec<(Vendor, Regex)>> = std::sync::OnceLock::new();
+        RES.get_or_init(|| {
+            VENDOR_PROFILES
+                .iter()
+                .filter_map(|p| Some((p.vendor, Regex::new(p.prompt?).expect("static regex"))))
+                .collect()
+        })
+        .iter()
+        .find(|(v, _)| *v == self)
+        .map(|(_, re)| re)
+    }
+
+    /// The end-marker command for marker `mark`, when the vendor has one.
+    pub fn end_marker_cmd(self, mark: &str) -> Option<String> {
+        self.profile().end_marker.map(|t| t.replace("{mark}", mark))
     }
 }
 
@@ -157,6 +408,10 @@ pub enum DeviceRole {
     #[default]
     Lab,
     Server,
+    Olt,
+    Bng,
+    Switch,
+    Cpe,
 }
 
 impl DeviceRole {
@@ -169,6 +424,10 @@ impl DeviceRole {
             Self::Firewall => "firewall",
             Self::Lab => "lab",
             Self::Server => "server",
+            Self::Olt => "olt",
+            Self::Bng => "bng",
+            Self::Switch => "switch",
+            Self::Cpe => "cpe",
         }
     }
 
@@ -181,12 +440,21 @@ impl DeviceRole {
             "firewall" | "fw" => Some(Self::Firewall),
             "lab" | "staging" | "test" => Some(Self::Lab),
             "server" | "linux" | "host" => Some(Self::Server),
+            "olt" => Some(Self::Olt),
+            "bng" | "bras" | "concentrador" | "pppoe" => Some(Self::Bng),
+            "switch" | "sw" => Some(Self::Switch),
+            "cpe" | "onu" | "ont" | "radio" => Some(Self::Cpe),
             _ => None,
         }
     }
 
+    /// An OLT takes down every customer on its PONs, a BNG every PPPoE
+    /// session: as critical as the core.
     pub fn is_critical(self) -> bool {
-        matches!(self, Self::Core | Self::Border | Self::Firewall)
+        matches!(
+            self,
+            Self::Core | Self::Border | Self::Firewall | Self::Olt | Self::Bng
+        )
     }
 }
 
@@ -1294,7 +1562,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "transport": {"type": "string", "description": "ssh | telnet | serial"},
                 "serial_port": {"type": "string"},
                 "baud_rate": {"type": "integer"},
-                "vendor": {"type": "string", "description": "cisco_ios|cisco_iosxe|cisco_nxos|cisco_xr|huawei_vrp|huawei_olt|zte_olt|fiberhome_olt|parks_olt|datacom|datacom_dmos|datacom_dmswitch|vyos|arista_eos|proxmox|juniper_junos|mikrotik_router_os|fortinet_forti_os|ubiquiti_airos|ubiquiti_unifi|linux|generic"},
+                "vendor": {"type": "string", "description": "cisco_ios|cisco_iosxe|cisco_nxos|cisco_xr|huawei_vrp|huawei_olt|zte_olt|fiberhome_olt|parks_olt|vsol_olt|datacom|datacom_dmos|datacom_dmswitch|vyos|arista_eos|proxmox|juniper_junos|mikrotik_router_os|fortinet_forti_os|ubiquiti_airos|ubiquiti_unifi|linux|generic"},
                 "role": {"type": "string"},
                 "jump_host": {"type": "string"},
                 "legacy_ssh": {"type": "boolean"},
@@ -1359,8 +1627,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "baud_rate": {"type": "integer", "description": "velocidade da serial (ex.: 9600, 115200), padrão 9600"},
                 "user": {"type": "string"},
                 "port": {"type": "integer", "description": "padrão 22 para SSH, 23 para Telnet"},
-                "vendor": {"type": "string", "description": "cisco_ios|cisco_iosxe|cisco_nxos|cisco_xr|huawei_vrp|huawei_olt|zte_olt|fiberhome_olt|parks_olt|datacom|datacom_dmos|datacom_dmswitch|vyos|arista_eos|proxmox|juniper_junos|mikrotik_router_os|fortinet_forti_os|ubiquiti_airos|ubiquiti_unifi|linux|generic"},
-                "role": {"type": "string", "description": "core|border|distribution|access|firewall|lab|server"},
+                "vendor": {"type": "string", "description": "cisco_ios|cisco_iosxe|cisco_nxos|cisco_xr|huawei_vrp|huawei_olt|zte_olt|fiberhome_olt|parks_olt|vsol_olt|datacom|datacom_dmos|datacom_dmswitch|vyos|arista_eos|proxmox|juniper_junos|mikrotik_router_os|fortinet_forti_os|ubiquiti_airos|ubiquiti_unifi|linux|generic"},
+                "role": {"type": "string", "description": "core|border|distribution|access|firewall|olt|bng|switch|cpe|lab|server"},
                 "secret_ref": {"type": "string", "description": "chave no cofre (zerith secret set <nome>)"},
                 "password": {"type": "string", "description": "senha direta (vai para o cofre se remember=true)"},
                 "jump_host": {"type": "string"},
@@ -4326,6 +4594,19 @@ pub fn fingerprint_probed_host(
             vec!["parks_olt".into(), "olt".into(), "auto-discovered".into()],
         ));
     }
+    if banners.contains("vsol") || banners.contains("v1600") {
+        return Some((
+            Vendor::VsolOlt,
+            DeviceRole::Access,
+            if has_port(22) {
+                DeviceTransport::Ssh
+            } else {
+                DeviceTransport::Telnet
+            },
+            if has_port(22) { 22 } else { 23 },
+            vec!["vsol_olt".into(), "olt".into(), "auto-discovered".into()],
+        ));
+    }
     if banners.contains("datacom") || banners.contains("dmos") || banners.contains("dmswitch") {
         return Some((
             Vendor::Datacom,
@@ -5028,7 +5309,8 @@ fn net_probe(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
                     Vendor::HuaweiOlt
                     | Vendor::ZteOlt
                     | Vendor::FiberHomeOlt
-                    | Vendor::ParksOlt => "olt",
+                    | Vendor::ParksOlt
+                    | Vendor::VsolOlt => "olt",
                     Vendor::Datacom | Vendor::DatacomDmos | Vendor::DatacomDmswitch => "dm",
                     Vendor::VyOS => "vyos",
                     Vendor::AristaEos => "arista",
@@ -5361,32 +5643,11 @@ fn net_broadcast(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Str
 }
 
 fn default_backup_command_for_vendor(vendor_str: Option<&str>) -> &'static str {
-    match vendor_str
+    vendor_str
         .and_then(Vendor::parse)
-        .unwrap_or(Vendor::Generic)
-    {
-        Vendor::CiscoIos
-        | Vendor::CiscoIosXe
-        | Vendor::CiscoNxos
-        | Vendor::CiscoXr
-        | Vendor::ZteOlt
-        | Vendor::FiberHomeOlt
-        | Vendor::ParksOlt
-        | Vendor::Datacom
-        | Vendor::DatacomDmos
-        | Vendor::DatacomDmswitch
-        | Vendor::AristaEos => "show running-config",
-        Vendor::HuaweiVrp | Vendor::HuaweiOlt => "display current-configuration",
-        Vendor::JuniperJunos => "show configuration",
-        Vendor::VyOS => "show configuration commands",
-        Vendor::MikrotikRouterOs => "/export",
-        Vendor::FortinetFortiOs => "show full-configuration",
-        Vendor::Proxmox => "pvesh get /nodes/$(hostname)/status",
-        Vendor::UbiquitiAirOs => "cat /tmp/system.cfg",
-        Vendor::UbiquitiUnifi => "mca-cli-op info && cat /tmp/system.cfg",
-        Vendor::Linux => "uname -a && ip -br addr && ip route",
-        Vendor::Generic => "show running-config",
-    }
+        .unwrap_or_default()
+        .profile()
+        .backup
 }
 
 fn sanitize_path_component(raw: &str) -> String {
@@ -6778,6 +7039,71 @@ tags = ["bgp"]
             Some("set cli screen-length 0")
         );
         assert_eq!(Vendor::MikrotikRouterOs.disable_paging_cmd(), None);
+    }
+
+    #[test]
+    fn vendor_table_names_aliases_prompts_markers_and_roles() {
+        // Every vendor has one row, its name and aliases parse back to it,
+        // and serde writes the same name.
+        for p in VENDOR_PROFILES {
+            assert_eq!(Vendor::parse(p.name), Some(p.vendor), "{}", p.name);
+            assert_eq!(p.vendor.as_str(), p.name);
+            assert_eq!(
+                serde_json::to_string(&p.vendor).unwrap(),
+                format!("\"{}\"", p.name)
+            );
+            for a in p.aliases {
+                assert_eq!(Vendor::parse(a), Some(p.vendor), "{a}");
+            }
+        }
+        for (raw, v) in [
+            ("MA5608T", Vendor::HuaweiOlt),
+            ("huawei-smartax", Vendor::HuaweiOlt),
+            ("zxan", Vendor::ZteOlt),
+            ("vsol", Vendor::VsolOlt),
+            ("V1600G", Vendor::VsolOlt),
+            ("edgerouter", Vendor::VyOS),
+        ] {
+            assert_eq!(Vendor::parse(raw), Some(v), "{raw}");
+        }
+
+        let prompt = |v: Vendor, l: &str| v.prompt_regex().unwrap().is_match(l);
+        assert!(prompt(Vendor::HuaweiOlt, "MA5800-X7>"));
+        assert!(prompt(Vendor::HuaweiOlt, "MA5800-X7(config-if-gpon-0/1)#"));
+        assert!(!prompt(Vendor::HuaweiOlt, "MA5800-X7#display board 0"));
+        assert!(prompt(Vendor::ZteOlt, "ZXAN(config)#"));
+        assert!(prompt(Vendor::ZteOlt, "C320-OLT>"));
+        assert!(prompt(Vendor::ParksOlt, "Parks(config)#"));
+        assert!(prompt(Vendor::VsolOlt, "V1600G(config-pon-0/1)#"));
+        assert!(prompt(Vendor::VsolOlt, "OLT|POP-1#"));
+        assert!(prompt(Vendor::FiberHomeOlt, r"Admin\service#"));
+        assert!(prompt(Vendor::FiberHomeOlt, "User>"));
+        assert!(prompt(
+            Vendor::DatacomDmos,
+            "DM4610(config-gigabit-ethernet-1/1/1)#"
+        ));
+        assert!(prompt(Vendor::VyOS, "ubnt@erx:~$"));
+        assert!(Vendor::Generic.prompt_regex().is_none());
+
+        assert_eq!(
+            Vendor::MikrotikRouterOs.end_marker_cmd("M").as_deref(),
+            Some(":put \"M\"")
+        );
+        assert_eq!(Vendor::Linux.end_marker_cmd("M").as_deref(), Some("echo M"));
+        assert_eq!(Vendor::ZteOlt.end_marker_cmd("M"), None);
+        assert_eq!(
+            default_backup_command_for_vendor(Some("vsol")),
+            "show running-config"
+        );
+        assert_eq!(
+            classify_network_command(Vendor::VsolOlt, "show onu info"),
+            NetCmdRisk::ReadOnly
+        );
+
+        assert!(DeviceRole::parse("olt").unwrap().is_critical());
+        assert!(DeviceRole::parse("bras").unwrap().is_critical());
+        assert!(!DeviceRole::parse("switch").unwrap().is_critical());
+        assert!(!DeviceRole::parse("onu").unwrap().is_critical());
     }
 
     #[test]

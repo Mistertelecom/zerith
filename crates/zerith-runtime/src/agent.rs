@@ -1038,9 +1038,13 @@ fn turn_body(
     let mut unverified: Vec<String> = Vec::new();
     let mut verify_nudged = false;
 
+    // The person spoke while the turn ran: the next request answers them in
+    // text (tool_choice none) instead of carrying on. One step only; a hint
+    // alone still left the model running 8-18 more tools in live runs.
+    let mut reply_now = false;
     for step in 1..=max_steps {
         on_event(RunEvent::Step { n: step });
-        steer(store, session_id, agent, &mut hist, log, on_event, false)?;
+        reply_now |= steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0;
 
         if let Some(b) = budget {
             if hist.tokens() > shrink_at(window, schema_tokens, b, folded()) {
@@ -1086,7 +1090,12 @@ fn turn_body(
             req = req.reasoning_effort(effort);
         }
         if !defs.is_empty() {
-            req = req.tools(defs.clone()).tool_choice("auto");
+            let choice = if std::mem::take(&mut reply_now) && agent.subagents.depth == 0 {
+                "none"
+            } else {
+                "auto"
+            };
+            req = req.tools(defs.clone()).tool_choice(choice);
         }
         let mut failed = Vec::new();
         // What this step painted, kept if the step dies (error or stop).
@@ -1202,6 +1211,7 @@ fn turn_body(
             if step < max_steps
                 && steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0
             {
+                reply_now = true;
                 continue;
             }
             // Background children the model never collected: the turn waits
@@ -1326,6 +1336,7 @@ fn turn_body(
             if steer(store, session_id, agent, &mut hist, log, on_event, true)? > 0
                 && step < max_steps
             {
+                reply_now = true;
                 continue;
             }
             break;
@@ -1892,7 +1903,7 @@ pub(crate) fn stop_message(out: &HookOutcome) -> String {
 /// Appended to a message the person sent while the turn ran.
 const STEER_HINT: &str = "
 
-[Sent by the user while you were working. Address it before anything else: if it questions, narrows or redirects the task, stop the current plan and reply to the user now instead of calling more tools.]";
+[Sent by the user while you were working. Reply to it now, in text: say where you are and what you will do about it. Do not resume the previous plan unless the user asks.]";
 
 /// Appends what the user said while the turn ran. Returns how many messages.
 fn steer(

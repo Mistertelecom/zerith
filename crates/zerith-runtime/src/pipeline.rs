@@ -1169,6 +1169,20 @@ pub(crate) fn strip_external(text: &str) -> &str {
 /// Classifies commands sent to an active remote/network terminal session.
 /// Returns `Some((worst_risk, is_critical_device, grant_key))` when the call
 /// targets a remote or vendor-tagged terminal session.
+/// The commands a `terminal_batch` will type, in both shapes it runs:
+/// `"cmd"` and `{"cmd": "cmd"}`. Reading only strings let
+/// `{"cmd":"reload"}` ride a read-only grant.
+fn batch_commands(args: &Value) -> Vec<&str> {
+    args.get("commands")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().or_else(|| v["cmd"].as_str()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn classify_terminal_call(
     tool: &str,
     args: &Value,
@@ -1338,11 +1352,7 @@ fn classify_terminal_call(
             .and_then(Value::as_str)
             .map(|s| vec![s])
             .unwrap_or_default(),
-        "terminal_batch" => args
-            .get("commands")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default(),
+        "terminal_batch" => batch_commands(args),
         _ => Vec::new(),
     };
     if cmds.is_empty() {
@@ -1869,6 +1879,12 @@ mod remote_tests {
             "net_transfer",
             &json!({ "direction": "download", "local_path": "a", "remote_path": "b" })
         ));
+    }
+
+    #[test]
+    fn a_batch_command_written_as_an_object_is_classified() {
+        let args = json!({"commands": ["show version", {"cmd": "reload", "timeout_secs": 5}]});
+        assert_eq!(super::batch_commands(&args), ["show version", "reload"]);
     }
 
     #[test]

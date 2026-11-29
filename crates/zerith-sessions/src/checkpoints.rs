@@ -81,6 +81,10 @@ struct Entry {
     /// Blob file name inside the turn directory (only when `existed`).
     blob: Option<String>,
     size: u64,
+    /// Copied before the turn's workspace snapshot: the snapshot already
+    /// holds a later state of this path, so the copy goes back after it.
+    #[serde(default)]
+    pre_snapshot: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -315,6 +319,7 @@ impl Checkpoint {
         if seen.contains(&dedup_key) {
             return Ok(());
         }
+        let pre_snapshot = !self.snapped.is_completed();
         let entry = match std::fs::metadata(&abs) {
             Ok(meta) if meta.is_file() => {
                 if meta.len() > MAX_FILE_BYTES {
@@ -339,6 +344,7 @@ impl Checkpoint {
                     existed: true,
                     blob: Some(blob),
                     size: meta.len(),
+                    pre_snapshot,
                 }
             }
             Ok(_) => return Err(CheckpointError::NotAFile(key)),
@@ -347,6 +353,7 @@ impl Checkpoint {
                 existed: false,
                 blob: None,
                 size: 0,
+                pre_snapshot,
             },
             Err(e) => return Err(e.into()),
         };
@@ -544,10 +551,10 @@ pub fn restore(
             let rows = st.query_map(params![session, turn], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        // Newest turn first, each one's copies before its snapshot: the
-        // earliest state wins, and a snapshot (taken at the turn's first
-        // mutation) wins over copies of the same turn, which can be later
-        // (a file the shell deleted and `write_file` then recreated).
+        // Newest turn first; within a turn, earliest state last so it wins:
+        // copies made after the snapshot, then the snapshot, then copies made
+        // before it (an edit_file ahead of the turn's first shell command:
+        // the snapshot holds the edited file, the copy the original).
         // Copies still cover what a snapshot does not: ignored files and
         // paths outside the workspace.
         // Final outcome per path (restored or removed): the last write wins.
@@ -555,13 +562,11 @@ pub fn restore(
         let mut undo = None;
         for t in turns.iter().rev() {
             let dir = turn_dir(data_root, session, *t);
-            for e in read_manifest(&dir)?.entries {
-                match put_back(&dir, &e) {
-                    Ok(Some(back)) => drop(outcome.insert(e.path, back)),
-                    Ok(None) => {}
-                    Err(err) => report.errors.push(err),
-                }
-            }
+            let (before, after): (Vec<Entry>, Vec<Entry>) = read_manifest(&dir)?
+                .entries
+                .into_iter()
+                .partition(|e| e.pre_snapshot);
+            put_all(&dir, after, &mut outcome, &mut report);
             match shadow::load(&dir) {
                 Some(Ok(snap)) => match shadow::restore(data_root, &snap, true) {
                     Ok(o) => {
@@ -576,6 +581,7 @@ pub fn restore(
                 Some(Err(why)) => report.notes.push(no_snapshot(*t, &why)),
                 None => {}
             }
+            put_all(&dir, before, &mut outcome, &mut report);
         }
         report.files_restored = outcome.values().filter(|b| **b).count();
         report.files_removed = outcome.len() - report.files_restored;
@@ -630,6 +636,22 @@ pub fn restore(
 /// Puts one recorded file back to its pre-turn state (or removes it when the
 /// turn created it): `Some(true)` restored, `Some(false)` removed, `None`
 /// nothing to do.
+/// Puts each entry's copy back, recording the outcome per path.
+fn put_all(
+    dir: &Path,
+    entries: Vec<Entry>,
+    outcome: &mut std::collections::HashMap<String, bool>,
+    report: &mut RestoreReport,
+) {
+    for e in entries {
+        match put_back(dir, &e) {
+            Ok(Some(back)) => drop(outcome.insert(e.path, back)),
+            Ok(None) => {}
+            Err(err) => report.errors.push(err),
+        }
+    }
+}
+
 fn put_back(dir: &Path, e: &Entry) -> std::result::Result<Option<bool>, String> {
     let target = PathBuf::from(&e.path);
     let outcome = match (&e.blob, e.existed) {

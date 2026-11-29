@@ -34,10 +34,28 @@ pub struct Limits {
 }
 
 impl Default for Limits {
+    /// Sized for a parallel `cargo`/`link.exe`/node build, which commits well
+    /// over 4 GB; still stops a fork bomb or a runaway leak. Override with
+    /// `ZERITH_JAIL_MEMORY_GB` and `ZERITH_JAIL_MAX_PROCS` (0 = no limit).
     fn default() -> Self {
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let memory_bytes = match env("ZERITH_JAIL_MEMORY_GB") {
+            Some(0) => usize::MAX,
+            Some(gb) => usize::try_from(gb << 30).unwrap_or(usize::MAX),
+            None => 16 << 30,
+        };
+        let max_processes = match env("ZERITH_JAIL_MAX_PROCS") {
+            Some(0) => u32::MAX,
+            Some(n) => u32::try_from(n).unwrap_or(u32::MAX),
+            None => 512,
+        };
         Self {
-            max_processes: 128,
-            memory_bytes: 4 << 30,
+            max_processes,
+            memory_bytes,
         }
     }
 }
@@ -794,10 +812,16 @@ mod win {
             let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if jail.level != Sandbox::DangerFullAccess {
-                ext.BasicLimitInformation.LimitFlags |=
-                    JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
-                ext.BasicLimitInformation.ActiveProcessLimit = jail.limits.max_processes;
-                ext.JobMemoryLimit = jail.limits.memory_bytes;
+                // `usize::MAX` / `u32::MAX` mean "no limit" (set to 0 by the
+                // user): the flag stays off rather than passing a bogus cap.
+                if jail.limits.max_processes != u32::MAX {
+                    ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                    ext.BasicLimitInformation.ActiveProcessLimit = jail.limits.max_processes;
+                }
+                if jail.limits.memory_bytes != usize::MAX {
+                    ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    ext.JobMemoryLimit = jail.limits.memory_bytes;
+                }
             }
             if SetInformationJobObject(
                 h,

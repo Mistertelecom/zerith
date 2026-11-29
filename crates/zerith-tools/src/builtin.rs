@@ -973,6 +973,10 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
             text.push_str(&hint);
             text.push('\n');
         }
+        if let Some(hint) = memory_hint(&format!("{stderr}\n{stdout}")) {
+            text.push_str(hint);
+            text.push('\n');
+        }
     }
     for (name, body) in parts.iter().filter(|(_, b)| !b.is_empty()) {
         if !text.ends_with('\n') {
@@ -1022,6 +1026,28 @@ fn exit_note(cmd: &str, code: i32) -> Option<(&'static str, bool)> {
         (_, 143) => Some(("terminado (SIGTERM)", false)),
         _ => None,
     }
+}
+
+/// Out-of-memory signs from rustc, MSVC link, node, the C++ runtime and Windows.
+const OOM_SIGNS: [&str; 7] = [
+    "memory allocation of",
+    "out of memory",
+    "heap out of memory",
+    "lnk1102",
+    "c1060",
+    "std::bad_alloc",
+    "0xc0000017",
+];
+
+/// A build that died for lack of memory: say the shell's own cap may be the
+/// cause, so the model does not go debug the code.
+fn memory_hint(output: &str) -> Option<&'static str> {
+    let low = output.to_ascii_lowercase();
+    OOM_SIGNS.iter().any(|s| low.contains(s)).then_some(
+        "[out of memory: the shell sandbox caps the process tree (16 GB by default). \
+         Lower the parallelism (`-j 2`, `CARGO_BUILD_JOBS=2`) or ask the user to raise \
+         ZERITH_JAIL_MEMORY_GB (0 = no limit). This is not a bug in the code]",
+    )
 }
 
 const ROOT_SIGNS: [&str; 7] = [
@@ -1272,7 +1298,7 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 
 #[cfg(test)]
 mod root_hint_tests {
-    use super::{error_lines, root_hint};
+    use super::{error_lines, memory_hint, root_hint};
 
     #[test]
     fn missing_root_gets_a_note_and_a_ready_ssh_sudo_command() {
@@ -1300,6 +1326,9 @@ mod root_hint_tests {
             .unwrap()
             .ends_with("comando pronto: sudo iptables -S"));
         assert!(root_hint("ls /nope", "ls: cannot access '/nope': No such file").is_none());
+        assert!(memory_hint("LINK : fatal error LNK1102: out of memory").is_some());
+        assert!(memory_hint("memory allocation of 4194304 bytes failed").is_some());
+        assert!(memory_hint("error[E0425]: cannot find value `x`").is_none());
         let errs = error_lines(ipt, "Chain INPUT\nline\n");
         assert_eq!(errs.len(), 1);
     }

@@ -2805,9 +2805,16 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         &plan.abandon_sequence
     };
     let (rb_out, rb_err) = run_change_commands(id, vendor, undo, per_cmd_secs, false, exec)?;
+    // The rollback runs to the end (stop_on_error=false), so a refused step
+    // shows only in its output: read it, or "rolled_back" may be a lie.
+    let rb_err = rb_err.or_else(|| {
+        rb_out
+            .iter()
+            .find_map(|(cmd, out)| has_cli_error(out).map(|kind| format!("`{cmd}`: {kind}")))
+    });
     if let Some(why) = rb_err {
         return Err(ToolError::Failed(format!(
-            "mudança falhou ({}) E rollback encontrou erro ({why}); verifique acesso ao dispositivo imediatamente",
+            "rollback_failed: a mudança falhou ({}) E o rollback encontrou erro ({why}); o equipamento pode ter ficado com a mudança. Verifique acesso e configuração imediatamente",
             fail_reasons.join("; ")
         )));
     }

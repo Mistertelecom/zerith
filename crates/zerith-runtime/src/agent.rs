@@ -1889,6 +1889,11 @@ pub(crate) fn stop_message(out: &HookOutcome) -> String {
     }
 }
 
+/// Appended to a message the person sent while the turn ran.
+const STEER_HINT: &str = "
+
+[Sent by the user while you were working. Address it before anything else: if it questions, narrows or redirects the task, stop the current plan and reply to the user now instead of calling more tools.]";
+
 /// Appends what the user said while the turn ran. Returns how many messages.
 fn steer(
     store: &Store,
@@ -1918,11 +1923,14 @@ fn steer(
         on_event(RunEvent::Steered { text: text.clone() });
         // A child's inbox carries notes from the runtime (orchestrator or
         // relayed person), not a real user turn: synthetic, like a monitor's.
+        // The person interrupted: the model reads it as a correction to act
+        // on now, not one more note while it carries on with its plan. Only
+        // the request carries the hint; the stored message stays verbatim.
         hist.push(
             if agent.subagents.depth > 0 {
                 ChatMessage::synthetic_user(text.clone())
             } else {
-                ChatMessage::user(text.clone())
+                ChatMessage::user(format!("{text}{STEER_HINT}"))
             },
             id,
         );

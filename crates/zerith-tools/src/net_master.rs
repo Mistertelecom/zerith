@@ -181,12 +181,10 @@ fn is_topology_mutation(args: &Value) -> bool {
 
 fn net_audit_action(args: &Value, ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Action>> {
     if is_topology_mutation(args) {
-        let dir = if let Some(d) = opt_str(args, "store_dir") {
-            ctx.resolve(d)
-        } else {
-            ctx.workspace.join(".zerith/topologies")
-        };
-        Ok(Some(zerith_security::Action::Write(dir)))
+        // The same directory the write goes to, or the check guards another.
+        Ok(Some(zerith_security::Action::Write(resolve_topology_dir(
+            args, ctx,
+        ))))
     } else {
         Ok(None)
     }
@@ -2843,7 +2841,7 @@ fn sanitize_client_slug(raw: &str) -> Result<String> {
         })
         .collect();
     let clean = slug.trim_matches('-').to_string();
-    if clean.is_empty() || clean.contains("..") {
+    if clean.is_empty() {
         return Err(ToolError::BadArguments(format!(
             "nome de cliente inválido para topologia: `{raw}`"
         )));
@@ -3399,6 +3397,32 @@ cpu=0 found=10 invalid=0 insert=5 insert_failed=3 drop=12 early_drop=0
         assert_eq!(blast["impacted_links_count"], 3);
         let isolated = blast["isolated_downstream_nodes"].as_array().unwrap();
         assert!(isolated.contains(&json!("olt-01")));
+    }
+
+    #[test]
+    fn topology_write_check_guards_the_directory_it_writes() {
+        let pol = Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::Default,
+            Path::new("."),
+        );
+        let ctx = CallCtx {
+            workspace: Path::new("."),
+            policy: &pol,
+            memory: None,
+            scope: None,
+        };
+        for args in [
+            json!({"action": "topology_store", "op": "save", "client": "x"}),
+            json!({"action": "topology_store", "op": "save", "client": "x", "scope": "workspace"}),
+            json!({"action": "topology_store", "op": "save", "client": "x", "store_dir": "snap"}),
+        ] {
+            let Some(zerith_security::Action::Write(dir)) = net_audit_action(&args, &ctx).unwrap()
+            else {
+                panic!("no write action for {args}");
+            };
+            assert_eq!(dir, resolve_topology_dir(&args, &ctx), "{args}");
+        }
     }
 
     #[test]

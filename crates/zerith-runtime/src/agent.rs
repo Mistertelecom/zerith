@@ -1207,7 +1207,11 @@ fn turn_body(
             &NewMessage {
                 reasoning: out.reasoning.clone(),
                 token_count: out.usage.as_ref().map(|u| u.completion_tokens as i64),
-                tool_calls: (!out.calls.is_empty()).then(|| json!(out.calls)),
+                // Stored and replayed masked: a password typed into
+                // net_connect must not sit in the session DB or ride every
+                // later request; the call already ran with the real value.
+                tool_calls: (!out.calls.is_empty())
+                    .then(|| zerith_security::redact_json(&json!(out.calls))),
                 ..NewMessage::new(Role::Assistant, out.text.clone())
             },
         )?;
@@ -1428,7 +1432,9 @@ fn turn_body(
                 });
                 log.emit(
                     "tool/call",
-                    json!({"id": call.id, "name": call.name, "args": call.arguments}),
+                    zerith_security::redact_json(
+                        &json!({"id": call.id, "name": call.name, "arguments": call.arguments}),
+                    ),
                 );
                 // Já falhou idêntica vezes demais: não executa (nem pede
                 // aprovação) e diz ao modelo para mudar de abordagem.

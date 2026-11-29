@@ -305,7 +305,22 @@ fn write_saved(path: &std::path::Path, r: &HashMap<String, Remembered>) {
 /// named like a password is left out of what is kept.
 pub(crate) fn remember_reopen(id: &str, mut args: Value) {
     if let Some(o) = args.as_object_mut() {
-        o.retain(|k, _| !k.contains("password"));
+        // Vault references (`secret_ref`, `enable_secret_ref`) stay: they name
+        // an entry, not its value. Anything else that smells of a secret goes.
+        o.retain(|k, _| {
+            let k = k.to_ascii_lowercase();
+            k.ends_with("_ref")
+                || ![
+                    "password",
+                    "secret",
+                    "token",
+                    "community",
+                    "key",
+                    "passphrase",
+                ]
+                .iter()
+                .any(|w| k.contains(w))
+        });
     }
     let mut r = remembered();
     if let Some(e) = r.get_mut(id) {
@@ -2617,6 +2632,40 @@ mod tests {
         // Nothing left to reopen: the file goes away.
         write_saved(&path, &HashMap::new());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn reopen_args_keep_vault_refs_and_drop_secret_values() {
+        let id = "term-reopen-filter";
+        remembered().insert(
+            id.into(),
+            Remembered {
+                owner: None,
+                command: String::new(),
+                vendor: None,
+                device: None,
+                role: None,
+                reopen: None,
+                last_used: Arc::new(Mutex::new(Instant::now())),
+            },
+        );
+        remember_reopen(
+            id,
+            json!({
+                "host": "10.0.0.1",
+                "secret_ref": "cofre/core",
+                "enable_secret_ref": "cofre/core-en",
+                "password": "x",
+                "snmp_community": "public",
+                "api_token": "t",
+                "private_key": "k",
+            }),
+        );
+        let kept = remembered().remove(id).unwrap().reopen.unwrap();
+        assert_eq!(
+            kept,
+            json!({"host": "10.0.0.1", "secret_ref": "cofre/core", "enable_secret_ref": "cofre/core-en"})
+        );
     }
 
     #[test]

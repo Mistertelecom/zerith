@@ -295,16 +295,22 @@ impl History {
         }
     }
 
+    /// Index of the latest message the person typed (not a synthetic note).
+    fn last_real_user(&self) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|i| i.msg.role == PRole::User && !i.msg.synthetic)
+    }
+
     /// Phase 3: whole oldest turns go until `budget` fits. Everything from the
     /// latest user message on is kept.
     /// Returns how many items went.
     pub fn drop_oldest(&mut self, budget: usize) -> usize {
         let start_len = self.items.len();
-        let mut last_user = self
-            .items
-            .iter()
-            .rposition(|i| i.msg.role == PRole::User)
-            .unwrap_or(0);
+        // The person's own latest message, not a synthetic note (budget,
+        // loop warning, verify nudge) that a long turn adds after it: the
+        // task itself must never be dropped.
+        let mut last_user = self.last_real_user().unwrap_or(0);
         while self.tokens() > budget {
             if last_user == 0 {
                 break;
@@ -328,7 +334,7 @@ impl History {
     /// message that is not a tool result (a call never loses its answer), and
     /// never swallows the latest user message. `None`: nothing worth summarizing.
     pub fn plan_span(&self, keep: usize) -> Option<usize> {
-        let last_user = self.items.iter().rposition(|i| i.msg.role == PRole::User)?;
+        let last_user = self.last_real_user()?;
         let mut tail = 0;
         let mut b0 = self.items.len();
         for i in (0..self.items.len()).rev() {
@@ -1321,6 +1327,30 @@ mod tests {
 
     fn items(msgs: Vec<ChatMessage>) -> History {
         History::new(Vec::new(), msgs.into_iter().map(Item::plain).collect())
+    }
+
+    /// Synthetic notes (budget, loop warning) arrive late in a long turn; the
+    /// person's task, before them, must stay in the kept tail and never be
+    /// dropped.
+    #[test]
+    fn the_users_task_survives_synthetic_notes_after_it() {
+        let big = || "x".repeat(4000);
+        let mut h = items(vec![
+            ChatMessage::user(format!("antigo {}", big())),
+            ChatMessage::assistant(big(), vec![]),
+            ChatMessage::user("TAREFA: refatore o módulo X"),
+            ChatMessage::assistant(big(), vec![]),
+            ChatMessage::synthetic_user("[orçamento: passo 80]"),
+            ChatMessage::assistant(big(), vec![]),
+            ChatMessage::synthetic_user("[aviso de loop]"),
+        ]);
+        let b = h.plan_span(10).unwrap();
+        assert!(
+            b <= 2,
+            "the task at 2 must stay out of the span, cut at {b}"
+        );
+        h.drop_oldest(1);
+        assert!(h.items.iter().any(|i| i.msg.content.starts_with("TAREFA")));
     }
 
     /// The same `show running-config` twice: the older copy becomes the

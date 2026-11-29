@@ -1395,7 +1395,30 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
                 "ubntbox ",
                 "mca-cli-op info",
             ];
+            // A read-only prefix is not enough: `ip route del default`,
+            // `ip addr flush dev eth0` and `cat $(systemctl stop x)` start
+            // like reads. The shell parser must agree (it knows `del`,
+            // `flush`, `replace`, `$(...)`), except for `systemctl status`,
+            // which it does not list. `ss -K` kills the sockets it matches.
+            // The parser only knows generic tools; vendor programs (`qm`,
+            // `mca-status`, `uptime`) it would reject, so they get the
+            // substitution check alone.
+            let generic = ["ip ", "cat ", "ls ", "ss ", "netstat "]
+                .iter()
+                .any(|p| low.starts_with(p));
+            let parser_agrees = if generic {
+                zerith_core::shellparse::all_read_only_in(
+                    &low,
+                    zerith_core::shellparse::Dialect::Sh,
+                )
+            } else {
+                !low.contains("$(") && !low.contains('`')
+            };
+            let kills_sockets = low.starts_with("ss ")
+                && low.split_whitespace().any(|w| w == "-k" || w == "--kill");
             if !low.contains('>')
+                && parser_agrees
+                && !kills_sockets
                 && (LINUX_RO
                     .iter()
                     .any(|p| low == p.trim() || low.starts_with(p))
@@ -7232,6 +7255,38 @@ tags = ["bgp"]
         ] {
             dev.host = bad.into();
             assert!(build_ssh_command(&dev).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn linux_reads_that_change_state_are_not_read_only() {
+        for c in [
+            "ip route del default",
+            "ip route flush table main",
+            "ip route replace default via 10.0.0.1",
+            "ip addr flush dev eth0",
+            "ip addr del 10.0.0.2/24 dev eth0",
+            "ip neigh flush all",
+            "ss -K dst 10.0.0.1",
+            "cat $(systemctl stop networking)",
+            "uptime `reboot`",
+        ] {
+            assert_eq!(
+                classify_network_command(Vendor::Linux, c),
+                NetCmdRisk::Mutation,
+                "{c}"
+            );
+        }
+        for (v, c) in [
+            (Vendor::Linux, "ip route"),
+            (Vendor::Linux, "ip -br addr"),
+            (Vendor::Linux, "ss -tunap"),
+            (Vendor::Linux, "systemctl status bird"),
+            (Vendor::Linux, "uptime"),
+            (Vendor::Proxmox, "qm list"),
+            (Vendor::UbiquitiAirOs, "mca-status"),
+        ] {
+            assert_eq!(classify_network_command(v, c), NetCmdRisk::ReadOnly, "{c}");
         }
     }
 

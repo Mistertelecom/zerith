@@ -300,8 +300,16 @@ fn apply_chunks(path: &str, text: &str, chunks: &[Chunk]) -> Result<String> {
                 )));
             }
             cursor = anchor_hits[0];
+            // Only `+` lines under `@@ fn foo`: they go after the anchor line,
+            // not above it.
+            if c.old.is_empty() {
+                cursor += 1;
+            }
         }
-        let (hits, fuzzy_indent) = seek_all(&lines, &c.old, cursor, c.eof);
+        // Only `+` lines and no anchor: appended at the end, as Codex's
+        // applier (whose format this is) does, not at the top of the file.
+        let eof = c.eof || (c.old.is_empty() && c.anchor.is_none());
+        let (hits, fuzzy_indent) = seek_all(&lines, &c.old, cursor, eof);
         let at = match hits.as_slice() {
             [] => {
                 let hint = closest_lines_hint(&lines, &c.old);
@@ -629,6 +637,49 @@ mod tests {
             }],
         );
         assert!(miss.is_err());
+    }
+
+    #[test]
+    fn a_hunk_of_only_additions_lands_after_its_anchor_or_at_the_end() {
+        let src = "impl Foo {
+    fn a() {}
+}
+";
+        let under = apply_chunks(
+            "x",
+            src,
+            &[Chunk {
+                anchor: Some("impl Foo {".into()),
+                new: lines("    fn new() {}"),
+                ..Chunk::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            under,
+            "impl Foo {
+    fn new() {}
+    fn a() {}
+}
+"
+        );
+        let bare = apply_chunks(
+            "x",
+            src,
+            &[Chunk {
+                new: lines("fn tail() {}"),
+                ..Chunk::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            bare,
+            "impl Foo {
+    fn a() {}
+}
+fn tail() {}
+"
+        );
     }
 
     #[test]

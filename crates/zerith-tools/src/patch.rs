@@ -457,6 +457,12 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
                 let (text, is_latin1) = read_patch_text(&p)?;
                 let new = apply_chunks(path, &text, chunks)?;
                 let target = to.as_ref().map_or_else(|| p.clone(), |t| ctx.resolve(t));
+                if to.is_some() && target.exists() {
+                    return Err(ToolError::Failed(format!(
+                        "{}: `Move to` não sobrescreve um arquivo que existe. Nada foi alterado",
+                        target.display()
+                    )));
+                }
                 let bytes = encode_patch_bytes(&target, new, is_latin1)?;
                 match to {
                     Some(t) => {
@@ -471,6 +477,22 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
                     }
                 }
             }
+        }
+    }
+    // Two blocks on one file would both be computed from the original, and
+    // the second write would drop the first block's changes.
+    let mut seen_paths = std::collections::HashSet::new();
+    for s in &plan {
+        let p = match s {
+            Step::Write(p, _) | Step::Remove(p) => p,
+        };
+        let key = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        let key = key.to_string_lossy().to_lowercase();
+        if !seen_paths.insert(key) {
+            return Err(ToolError::Failed(format!(
+                "{}: aparece em mais de um bloco do patch; junte as mudanças desse arquivo num só `Update File`. Nada foi alterado",
+                p.display()
+            )));
         }
     }
     // Conteúdo final inválido barra o patch inteiro antes de tocar o disco.
@@ -488,21 +510,65 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             exec.host.before_write(p)?;
         }
     }
+    // All or nothing: what is on disk now is kept in memory, and a failure
+    // halfway (a file locked by antivirus or the IDE) puts it all back.
+    let originals: Vec<(PathBuf, Option<Vec<u8>>)> = plan
+        .iter()
+        .map(|s| {
+            let p = match s {
+                Step::Write(p, _) | Step::Remove(p) => p.clone(),
+            };
+            let before = std::fs::read(&p).ok();
+            (p, before)
+        })
+        .collect();
     let mut checked = Vec::new();
-    for s in plan {
-        match s {
-            Step::Write(p, body) => {
-                // Num `Move to`, o "antes" é o arquivo de origem.
-                let pc = crate::postcheck::before(ctx.workspace, moved_from.get(&p).unwrap_or(&p));
-                if let Some(d) = p.parent() {
-                    std::fs::create_dir_all(d)?;
+    let mut done = 0usize;
+    let applied: std::io::Result<()> = (|| {
+        for s in &plan {
+            match s {
+                Step::Write(p, body) => {
+                    // Num `Move to`, o "antes" é o arquivo de origem.
+                    let pc =
+                        crate::postcheck::before(ctx.workspace, moved_from.get(p).unwrap_or(p));
+                    if let Some(d) = p.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    write_atomic(p, body)?;
+                    exec.host.note_read(p);
+                    checked.push((p.clone(), pc));
                 }
-                write_atomic(&p, &body)?;
-                exec.host.note_read(&p);
-                checked.push((p, pc));
+                Step::Remove(p) => std::fs::remove_file(p)?,
             }
-            Step::Remove(p) => std::fs::remove_file(&p)?,
+            done += 1;
         }
+        Ok(())
+    })();
+    if let Err(e) = applied {
+        let mut left = Vec::new();
+        for (p, before) in originals.iter().take(done + 1) {
+            let back = match before {
+                Some(b) => write_atomic(p, b),
+                None => std::fs::remove_file(p).or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                }),
+            };
+            if back.is_err() {
+                left.push(p.display().to_string());
+            }
+        }
+        return Err(ToolError::Failed(if left.is_empty() {
+            format!("patch falhou no meio ({e}); os arquivos já escritos voltaram ao que eram. Nada foi alterado")
+        } else {
+            format!(
+                "patch falhou no meio ({e}) e NÃO foi possível desfazer: {}. Confira esses arquivos",
+                left.join(", ")
+            )
+        }));
     }
     let mut msg = format!("patch aplicado:\n{}", summary.join("\n"));
     for (p, pc) in checked {
@@ -698,6 +764,75 @@ fn tail() {}
         .to_string();
         assert!(err.contains("ambíguo"), "{err}");
         assert!(err.contains("2, 5"), "{err}");
+    }
+
+    #[test]
+    fn a_patch_that_would_lose_or_clobber_work_changes_nothing() {
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(scratch).unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "um
+dois
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.rs"),
+            "b
+",
+        )
+        .unwrap();
+        let pol = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let reg = crate::Registry::new();
+        let ctx = CallCtx {
+            workspace: pol.workspace.as_path(),
+            policy: &pol,
+            memory: None,
+            scope: None,
+        };
+        // Two blocks on one file: the second would drop the first's change.
+        let twice = "*** Begin Patch
+*** Update File: a.rs
+-um
++UM
+*** Update File: a.rs
+-dois
++DOIS
+*** End Patch
+";
+        let err = reg
+            .call("apply_patch", &json!({"patch": twice}), &ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("mais de um bloco"), "{err}");
+        // Move onto a file that exists.
+        let clobber = "*** Begin Patch
+*** Update File: a.rs
+*** Move to: b.rs
+-um
++UM
+*** End Patch
+";
+        let err = reg
+            .call("apply_patch", &json!({"patch": clobber}), &ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("Move to"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "um
+dois
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.rs")).unwrap(),
+            "b
+"
+        );
     }
 
     #[test]

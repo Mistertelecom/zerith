@@ -133,8 +133,11 @@ pub(crate) fn stream_error(e: &Value) -> ProviderError {
         .or_else(|| e["code"].as_str().and_then(|s| s.parse().ok()))
         .or_else(|| e["status"].as_u64())
         .filter(|c| (400..600).contains(c));
+    // Codex sends the whole event (`{"type":"error","code":"rate_limit_exceeded"}`):
+    // its `type` names the envelope, the kind is in `code`.
     let kind = e["type"]
         .as_str()
+        .filter(|t| *t != "error")
         .or_else(|| e["code"].as_str())
         .or_else(|| e["status"].as_str());
     match (kind, code) {
@@ -280,6 +283,20 @@ impl OpenAiStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_codex_error_event_is_typed_by_its_code_not_its_envelope() {
+        let e = json!({"type": "error", "code": "rate_limit_exceeded", "message": "slow down"});
+        assert!(matches!(
+            stream_error(&e),
+            ProviderError::RateLimited { .. }
+        ));
+        let anthropic = json!({"type": "overloaded_error", "message": "busy"});
+        assert!(matches!(
+            stream_error(&anthropic),
+            ProviderError::Http { status: 529, .. }
+        ));
+    }
 
     #[test]
     fn a_delta_is_extracted_and_an_empty_one_is_not_an_event() {

@@ -697,6 +697,13 @@ pub fn build_prompt_context_with_skill_query(
         );
     }
 
+    if decision::is_analysis_only(prompt) {
+        dyn_parts.push(
+            "This request asks for analysis only. Read what is needed (git status/diff/log, read_file, grep) and answer with your findings. Do not edit, create or delete files, and do not run builds, full test suites or long jobs unless the user asks for them. Keep the scope to what was asked and report back early rather than auditing everything."
+                .to_string(),
+        );
+    }
+
     if let (Some(mem), Some(scope)) = (ctx.memory, ctx.scope) {
         if let Some(f) = zerith_memory::extract_allowed(mem, session_id, prompt) {
             let _ = mem.remember(scope, f.kind, &f.text, f.confidence, Some(session_id));

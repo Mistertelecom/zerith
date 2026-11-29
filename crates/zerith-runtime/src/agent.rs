@@ -1100,25 +1100,44 @@ fn turn_body(
         let mut failed = Vec::new();
         // What this step painted, kept if the step dies (error or stop).
         let mut painted = String::new();
-        let out = request(
-            store,
-            &gateway,
-            ctx,
-            agent,
-            session_id,
-            step,
-            &req,
-            cancel,
-            &mut |e: RunEvent| {
-                if let RunEvent::Delta(t) = &e {
-                    painted.push_str(t);
-                }
-                on_event(e)
-            },
-            log,
-            &mut failed,
-            &mut pending_rtk_tokens,
-        );
+        // A transient provider error before anything reached the screen (no
+        // tool ran, nothing painted): the same request is sent again after a
+        // pause, instead of ending a long task on one overloaded answer.
+        let mut step_retry = 0u32;
+        let out = loop {
+            let out = request(
+                store,
+                &gateway,
+                ctx,
+                agent,
+                session_id,
+                step,
+                &req,
+                cancel,
+                &mut |e: RunEvent| {
+                    if let RunEvent::Delta(t) = &e {
+                        painted.push_str(t);
+                    }
+                    on_event(e)
+                },
+                log,
+                &mut failed,
+                &mut pending_rtk_tokens,
+            );
+            let wait = match &out {
+                Err(RunError::Provider(e)) if painted.is_empty() => step_retry_wait(e, step_retry),
+                _ => None,
+            };
+            let Some(wait) = wait else { break out };
+            step_retry += 1;
+            log.emit(
+                "assistant/step_retry",
+                json!({"step": step, "retry": step_retry, "wait_ms": wait.as_millis() as u64}),
+            );
+            if !sleep_unless_cancelled(wait, cancel) {
+                break out;
+            }
+        };
         // A failed or abandoned attempt is evidence, not history: it goes to
         // the log and never to `messages`.
         for f in failed {
@@ -1898,6 +1917,45 @@ pub(crate) fn stop_message(out: &HookOutcome) -> String {
     } else {
         parts.join("\n")
     }
+}
+
+/// How long to wait before re-sending a step that failed before anything was
+/// shown, or `None` to give up. Only what the HTTP layer's own retry
+/// (`retry.rs`, statuses before the body) never sees: an error the server
+/// put inside a 200 stream (overload, 5xx, rate limit, marked by its JSON
+/// body) and a connection that dropped mid-stream.
+fn step_retry_wait(e: &ProviderError, done: u32) -> Option<Duration> {
+    const MAX: u32 = 3;
+    const MAX_WAIT_MS: u64 = 60_000;
+    if done >= MAX {
+        return None;
+    }
+    let backoff = 2_000u64 << done; // 2, 4, 8 s
+    let in_stream = |body: &str| body.starts_with("{\"error\"");
+    let ms = match e {
+        ProviderError::RateLimited {
+            retry_after_ms,
+            body,
+        } if in_stream(body) => retry_after_ms.unwrap_or(backoff).min(MAX_WAIT_MS),
+        ProviderError::Http { status, body } if matches!(*status, 500..=599) && in_stream(body) => {
+            backoff
+        }
+        ProviderError::Transport(_) => backoff,
+        _ => return None,
+    };
+    Some(Duration::from_millis(ms))
+}
+
+/// Sleeps `wait`, waking early to return false when the turn is cancelled.
+fn sleep_unless_cancelled(wait: Duration, cancel: &Cancel) -> bool {
+    let end = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < end {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(end - std::time::Instant::now()));
+    }
+    !cancel.is_cancelled()
 }
 
 /// Appended to a message the person sent while the turn ran.

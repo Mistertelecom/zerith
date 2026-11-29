@@ -246,6 +246,29 @@ fn read(p: &Path) -> String {
 }
 
 #[test]
+fn an_edit_before_the_first_shell_command_is_undone_too() {
+    let dir = scratch("edit-then-shell");
+    let (root, work) = (dir.join("data"), dir.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.rs"), "v0").unwrap();
+    let st = Store::open_in_memory().unwrap();
+    let s = st.create_session("t", SessionSource::Native).unwrap().id;
+
+    let cp = Checkpoint::begin(&st, &root, &s, 1).unwrap();
+    // edit_file twice, then `cargo test`: the snapshot sees the edited file.
+    cp.record_file(&work.join("a.rs")).unwrap();
+    std::fs::write(work.join("a.rs"), "v1").unwrap();
+    cp.record_file(&work.join("a.rs")).unwrap();
+    std::fs::write(work.join("a.rs"), "v2").unwrap();
+    cp.snapshot(&work);
+    std::fs::write(work.join("out.log"), "build").unwrap();
+
+    restore(&st, &root, &s, 1, Mode::Code).unwrap();
+    assert_eq!(read(&work.join("a.rs")), "v0");
+    assert!(!work.join("out.log").exists());
+}
+
+#[test]
 fn code_restore_undoes_what_the_shell_changed_in_a_folder_without_git() {
     let dir = scratch("shell");
     let (root, work) = (dir.join("data"), dir.join("work"));

@@ -8,3 +8,5 @@ _data/
 crates/zerith-desktop/gen/
 .settings*.json
 *.log
+# Device config exports from net_backup (contain secrets)
+backups/

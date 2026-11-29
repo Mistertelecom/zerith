@@ -374,8 +374,8 @@ fn parse_plain_text_score(trimmed: &str, options: &[&str]) -> Option<HashMap<Str
 /// no change. Steers the turn to read-and-report; it blocks nothing.
 pub fn is_analysis_only(prompt: &str) -> bool {
     const LOOK: &[&str] = &[
-        "analis", "analys", "analyz", "revis", "review", "expliq", "explain", "entend", "avali",
-        "inspec", "inspect",
+        "analis", "análi", "analys", "analyz", "revis", "review", "expliq", "explain", "entend",
+        "avali", "inspec", "inspect",
     ];
     const CHANGE: &[&str] = &[
         "corrij",
@@ -411,7 +411,8 @@ pub fn is_analysis_only(prompt: &str) -> bool {
         "rode",
         "rodar",
         "execut",
-        "teste",
+        "rode os teste",
+        "rodar os teste",
         "compil",
         "build",
         "deploy",
@@ -684,6 +685,8 @@ mod tests {
         assert!(!is_analysis_only("analise e corrija o bug do login"));
         assert!(!is_analysis_only("crie um site de reservas"));
         assert!(!is_analysis_only("revise e rode os testes"));
+        assert!(is_analysis_only("faça uma análise do projeto"));
+        assert!(is_analysis_only("o teste está falhando, explique por quê"));
     }
 
     fn map(pairs: &[(&str, f64)]) -> HashMap<String, f64> {

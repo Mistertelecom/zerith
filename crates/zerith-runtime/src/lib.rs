@@ -843,10 +843,10 @@ pub(crate) fn system_prompt(
 /// A failed recall is not a failed turn: memory is an aid, and losing it must
 /// degrade the answer, not block it.
 pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &str) -> String {
-    // Instructions, preferences, entities (people, clients, hosts) and decisions
-    // apply to every turn, whatever was asked (Hermes parity); general facts and
-    // project notes join when FTS matches or when the user asks a profile/memory
-    // question.
+    // Instructions, preferences and decisions apply to every turn, whatever
+    // was asked. Entities (people, clients, hosts, IPs), general facts and
+    // project notes join only when FTS matches or when the user asks a
+    // profile/memory question: a router's IP in a "build a site" turn is noise.
     let recent = memory.list(scope, 50).unwrap_or_default();
     let q_low = query.to_lowercase();
     let asks_profile = [
@@ -872,7 +872,6 @@ pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &st
                 f.kind,
                 zerith_memory::FactKind::Instruction
                     | zerith_memory::FactKind::Preference
-                    | zerith_memory::FactKind::Entity
                     | zerith_memory::FactKind::Decision
             )
     });
@@ -1566,10 +1565,20 @@ mod tests {
         .unwrap();
         mem.remember(&s, FactKind::Fact, "o gato se chama Rex", c, None)
             .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "VPS 45.232.67.234: servidor Minecraft",
+            c,
+            None,
+        )
+        .unwrap();
         let block = recall_block(&mem, &s, "qual meu editor favorito?");
         assert!(block.contains("prefere respostas curtas"), "{block}");
         assert!(!block.contains("Rex"), "{block}");
+        assert!(!block.contains("VPS"), "{block}");
         assert!(recall_block(&mem, &s, "gato").contains("Rex"));
+        assert!(recall_block(&mem, &s, "reinicie o minecraft na vps").contains("45.232.67.234"));
     }
 
     #[test]

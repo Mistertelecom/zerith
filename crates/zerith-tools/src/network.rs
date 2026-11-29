@@ -1512,7 +1512,13 @@ fn slow_command_secs(vendor: Vendor, cmd: &str) -> Option<u64> {
     let conntrack = words
         .windows(3)
         .any(|w| w == ["firewall", "connection", "print"]);
-    (vendor == Vendor::MikrotikRouterOs && conntrack).then_some(120)
+    if vendor == Vendor::MikrotikRouterOs && conntrack {
+        return Some(120);
+    }
+    // A commit on a big Junos/XR/ConfD box takes well over the 20 s default;
+    // cutting it off would count a running commit as failed (or, before,
+    // as done).
+    (words.first() == Some(&"commit")).then_some(180)
 }
 
 pub fn prepare_network_command(
@@ -2666,16 +2672,21 @@ fn run_change_commands(
             true,
             exec,
         )?;
-        let err = has_cli_error(&out);
+        // A step that timed out (Ctrl+C or `q` was sent) or lost track of the
+        // prompt did not finish: in apply/confirm that is a failure, not a
+        // pass (a slow Junos/XR commit used to be counted as done).
+        let err = has_cli_error(&out).map(str::to_string).or_else(|| {
+            (out.contains("[tempo esgotado") || out.contains(terminal::UNSYNCED_NOTE))
+                .then(|| format!("sem resposta dentro de {secs}s"))
+        });
         rows.push((cmd.clone(), out.clone()));
         if !alive {
             return Ok((rows, Some(format!("sessão encerrou durante `{cmd}`"))));
         }
-        if stop_on_error && err.is_some() {
-            return Ok((
-                rows,
-                Some(format!("erro CLI em `{cmd}`: {}", err.unwrap_or_default())),
-            ));
+        if stop_on_error {
+            if let Some(why) = err {
+                return Ok((rows, Some(format!("erro CLI em `{cmd}`: {why}"))));
+            }
         }
     }
     Ok((rows, None))
@@ -2753,6 +2764,9 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
 
     let (apply_out, apply_err) =
         run_change_commands(id, vendor, &plan.apply_sequence, per_cmd_secs, true, exec)?;
+    // The revert timer starts at the commit (end of apply), not here; this
+    // is when it was armed, give or take the last step.
+    let armed_at = std::time::Instant::now();
     let (post_out, post_err) = if apply_err.is_none() {
         run_change_commands(id, vendor, &plan.post_checks, per_cmd_secs, false, exec)?
     } else {
@@ -2772,6 +2786,19 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         fail_reasons.append(&mut check_errs);
     }
 
+    // Slow post-checks can outlast the revert timer: the device has already
+    // put the old config back, and a confirm now would "succeed" on nothing.
+    let timed = !plan.confirm_sequence.is_empty();
+    if fail_reasons.is_empty()
+        && timed
+        && armed_at.elapsed().as_secs() + 5 >= plan.revert_timer_secs
+    {
+        return Err(ToolError::Failed(format!(
+            "expired: os pós-checks levaram {}s e o timer de reversão é {}s; o equipamento provavelmente já voltou a configuração anterior sozinho. Confira o estado e reaplique com revert_timer_secs maior",
+            armed_at.elapsed().as_secs(),
+            plan.revert_timer_secs
+        )));
+    }
     if fail_reasons.is_empty() {
         let (confirm_out, confirm_err) =
             run_change_commands(id, vendor, &plan.confirm_sequence, per_cmd_secs, true, exec)?;
@@ -8286,6 +8313,15 @@ router bgp 65001
         assert_eq!(slow_command_secs(ros, "/ip firewall filter print"), None);
         assert_eq!(
             slow_command_secs(Vendor::CiscoIos, "show ip firewall connection print"),
+            None
+        );
+        assert_eq!(
+            slow_command_secs(Vendor::JuniperJunos, "commit confirmed 3"),
+            Some(180)
+        );
+        assert_eq!(slow_command_secs(Vendor::CiscoXr, "commit"), Some(180));
+        assert_eq!(
+            slow_command_secs(Vendor::CiscoXr, "show commit changes"),
             None
         );
     }

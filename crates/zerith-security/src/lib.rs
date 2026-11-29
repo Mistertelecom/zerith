@@ -1187,6 +1187,44 @@ fn is_secret_name(k: &str) -> bool {
     .any(|w| k.contains(w))
 }
 
+/// Masks secrets in tool-call arguments before they are stored or logged:
+/// the value of any key whose name says secret (`password`,
+/// `enable_password`, `api_token`, `community`), and [`redact`] over every
+/// other string (a WireGuard `PrivateKey = ...` inside `vpn_config`). Vault
+/// references (`*_ref`) name an entry, not its value, and stay. `arguments`
+/// that are themselves JSON text (a stored tool call) are masked inside.
+pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let secret_key = |k: &str| {
+        let low = k.to_ascii_lowercase();
+        !low.ends_with("_ref") && (is_secret_name(&low) || low.contains("community"))
+    };
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, val)| {
+                    let masked = match val {
+                        Value::String(s) if secret_key(k) && !s.is_empty() => {
+                            Value::String("[redacted]".into())
+                        }
+                        Value::String(s) if k == "arguments" => {
+                            match serde_json::from_str::<Value>(s) {
+                                Ok(inner) => Value::String(redact_json(&inner).to_string()),
+                                Err(_) => Value::String(redact(s)),
+                            }
+                        }
+                        other => redact_json(other),
+                    };
+                    (k.clone(), masked)
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(redact_json).collect()),
+        Value::String(s) => Value::String(redact(s)),
+        other => other.clone(),
+    }
+}
+
 /// `-----BEGIN ... PRIVATE KEY-----` blocks, through their END line (or to
 /// the end of the text when it is cut off).
 fn redact_pem(text: &str) -> std::borrow::Cow<'_, str> {
@@ -1353,6 +1391,32 @@ mod tests {
     fn a_key_is_replaced_and_ordinary_text_survives() {
         let s = redact("chave sk-f7949b9d5b2e4f1a e texto normal");
         assert_eq!(s, "chave [redacted] e texto normal");
+    }
+
+    #[test]
+    fn tool_call_arguments_lose_their_secrets_but_keep_vault_refs() {
+        use serde_json::json;
+        let args = json!({
+            "host": "10.0.0.1",
+            "password": "S3nh@Forte",
+            "enable_password": "xyz123",
+            "secret_ref": "cofre/core",
+            "snmp_community": "public",
+            "vpn_config": "[Interface]\nPrivateKey = aGVsbG8gd29ybGQgdGhpcyBpcyBhIGtleQ==\n",
+        });
+        let out = redact_json(&args);
+        assert_eq!(out["host"], "10.0.0.1");
+        assert_eq!(out["password"], "[redacted]");
+        assert_eq!(out["enable_password"], "[redacted]");
+        assert_eq!(out["secret_ref"], "cofre/core");
+        assert_eq!(out["snmp_community"], "[redacted]");
+        assert!(!out["vpn_config"].as_str().unwrap().contains("aGVsbG8"));
+        // A stored call carries its arguments as JSON text.
+        let calls = json!([{"id": "c1", "name": "net_connect",
+            "arguments": "{\"host\":\"10.0.0.1\",\"password\":\"abc\"}"}]);
+        let stored = redact_json(&calls).to_string();
+        assert!(!stored.contains("abc"), "{stored}");
+        assert!(stored.contains("10.0.0.1"));
     }
 
     #[test]

@@ -941,8 +941,12 @@ fn turn_body(
     // ponytail: floor at a quarter of the window so a huge non-deferred
     // toolset does not drop all history; a per-model window fixes it properly.
     let schema_tokens = serde_json::to_string(&defs).map_or(0, |s| s.len() / 4);
+    // The window holds the answer too: Anthropic refuses prompt + max_tokens
+    // over it, and OpenAI's 400k counts its 128k of output. Reserve the
+    // output before taking 80% of what is left for history.
+    let input_window = window.saturating_sub(OUTPUT_RESERVE.min(window / 4));
     let budget = Some(
-        (window * 8 / 10)
+        (input_window * 8 / 10)
             .saturating_sub(schema_tokens)
             .max(window / 4),
     );
@@ -1932,6 +1936,10 @@ pub(crate) fn stop_message(out: &HookOutcome) -> String {
         parts.join("\n")
     }
 }
+
+/// Room kept in the window for the model's answer (the 32k max_tokens the
+/// Claude 4+ requests carry; GPT-5's 128k output is mostly unused).
+const OUTPUT_RESERVE: usize = 32_000;
 
 /// How long to wait before re-sending a step that failed before anything was
 /// shown, or `None` to give up. Only what the HTTP layer's own retry

@@ -153,8 +153,9 @@ fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Term>> {
 /// so the id alone names it. Forgotten on `terminal_close` and when the
 /// conversation is deleted. Idea from Hermes Agent's `process_registry.py`
 /// (MIT), which keeps a session's processes findable after they exit.
-// ponytail: memory only, so an app restart forgets it (the model then gets
-// the "chame net_connect de novo" error); a file per session if that matters.
+/// The ones `net_connect` can reopen also live in `<root>/terminals.json`
+/// (no secrets: the arguments carry the vault name, never a password), so
+/// a conversation picks its device sessions up after the app restarts.
 #[derive(Clone)]
 struct Remembered {
     owner: Option<String>,
@@ -173,17 +174,143 @@ struct Remembered {
 /// hours later behind the user's back).
 const REOPEN_WINDOW: Duration = Duration::from_secs(2 * 3600);
 
+/// One entry of `terminals.json`.
+#[derive(Serialize, serde::Deserialize)]
+struct SavedTerm {
+    id: String,
+    owner: Option<String>,
+    command: String,
+    vendor: Option<String>,
+    device: Option<String>,
+    role: Option<String>,
+    reopen: Value,
+    /// Seconds since the Unix epoch of the last use.
+    last_used: u64,
+}
+
+/// Next `term-N`. Starts past the ids loaded from `terminals.json`: a new
+/// session must not take the id of one the model may still reopen.
+static NEXT_TERM: AtomicU64 = AtomicU64::new(1);
+
+fn terminals_file() -> std::path::PathBuf {
+    // Tests never touch the person's real registry.
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join(format!("zerith-terminals-test-{}.json", std::process::id()));
+    }
+    zerith_core::Paths::resolve().root().join("terminals.json")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn remembered() -> std::sync::MutexGuard<'static, HashMap<String, Remembered>> {
     static R: OnceLock<Mutex<HashMap<String, Remembered>>> = OnceLock::new();
-    R.get_or_init(Default::default)
+    R.get_or_init(|| Mutex::new(load_saved(&terminals_file())))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Records the `net_connect` arguments that reopen terminal `id`.
-pub(crate) fn remember_reopen(id: &str, args: Value) {
-    if let Some(r) = remembered().get_mut(id) {
-        r.reopen = Some(args);
+/// The registry left by the previous run, within the reopen window.
+// ponytail: an entry older than the machine's uptime (reboot, then the app
+// opened right away) cannot become an `Instant` and is dropped; store wall
+// time in `Remembered` if that ever matters.
+fn load_saved(path: &std::path::Path) -> HashMap<String, Remembered> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let saved: Vec<SavedTerm> = serde_json::from_str(&raw).unwrap_or_default();
+    let now = unix_now();
+    let mut out = HashMap::new();
+    for s in saved {
+        let age = Duration::from_secs(now.saturating_sub(s.last_used));
+        let Some(at) = Instant::now()
+            .checked_sub(age)
+            .filter(|_| age < REOPEN_WINDOW)
+        else {
+            continue;
+        };
+        if let Some(n) =
+            s.id.strip_prefix("term-")
+                .and_then(|n| n.parse::<u64>().ok())
+        {
+            NEXT_TERM.fetch_max(n + 1, Ordering::Relaxed);
+        }
+        out.insert(
+            s.id,
+            Remembered {
+                owner: s.owner,
+                command: s.command,
+                vendor: s.vendor,
+                device: s.device,
+                role: s.role,
+                reopen: Some(s.reopen),
+                last_used: Arc::new(Mutex::new(at)),
+            },
+        );
+    }
+    out
+}
+
+/// Writes the reopenable entries of `r` to `terminals.json`. `force`:
+/// now; else at most every 30 s (the reaper calls it to refresh the clocks).
+fn save_remembered(r: &HashMap<String, Remembered>, force: bool) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Ok(mut last) = LAST.lock() {
+        if !force && last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    write_saved(&terminals_file(), r);
+}
+
+fn write_saved(path: &std::path::Path, r: &HashMap<String, Remembered>) {
+    let now = unix_now();
+    let saved: Vec<SavedTerm> = r
+        .iter()
+        .filter_map(|(id, e)| {
+            let age = e.last_used.lock().map_or(REOPEN_WINDOW, |t| t.elapsed());
+            Some(SavedTerm {
+                id: id.clone(),
+                owner: e.owner.clone(),
+                command: e.command.clone(),
+                vendor: e.vendor.clone(),
+                device: e.device.clone(),
+                role: e.role.clone(),
+                reopen: e.reopen.clone()?,
+                last_used: now.saturating_sub(age.as_secs()),
+            })
+        })
+        .collect();
+    if saved.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&saved) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Records the `net_connect` arguments that reopen terminal `id`. Anything
+/// named like a password is left out of what is kept.
+pub(crate) fn remember_reopen(id: &str, mut args: Value) {
+    if let Some(o) = args.as_object_mut() {
+        o.retain(|k, _| !k.contains("password"));
+    }
+    let mut r = remembered();
+    if let Some(e) = r.get_mut(id) {
+        e.reopen = Some(args);
+        save_remembered(&r, true);
     }
 }
 
@@ -221,6 +348,7 @@ pub(crate) fn rename_terminal(from: &str, to: &str) {
     if let Some(entry) = r.remove(from) {
         r.insert(to.to_string(), entry);
     }
+    save_remembered(&r, true);
     t.insert(to.to_string(), term);
     drop((t, r));
     notify_changed();
@@ -389,7 +517,14 @@ pub fn interrupt_terminal(id: &str) -> std::result::Result<(), String> {
 /// Closes terminal session `id` and terminates its child process.
 pub fn close_terminal(id: &str) -> std::result::Result<(), String> {
     // Closed on purpose: never reopened behind the user's back.
-    let forgot = remembered().remove(id).is_some();
+    let forgot = {
+        let mut r = remembered();
+        let gone = r.remove(id).is_some();
+        if gone {
+            save_remembered(&r, true);
+        }
+        gone
+    };
     let removed = lock().remove(id);
     if let Some(term) = removed {
         drop(term);
@@ -600,12 +735,16 @@ fn reap() {
     }
     // Past the reopen window a closed session is only an error message.
     let live: Vec<String> = lock().keys().cloned().collect();
-    remembered().retain(|id, r| {
+    let mut r = remembered();
+    let before = r.len();
+    r.retain(|id, r| {
         live.contains(id)
             || r.last_used
                 .lock()
                 .is_ok_and(|t| t.elapsed() < REOPEN_WINDOW)
     });
+    let dropped = r.len() != before;
+    save_remembered(&r, dropped);
 }
 
 pub(crate) struct OpenSpec<'a> {
@@ -661,8 +800,9 @@ pub(crate) fn open_with_meta(
         alive_reader.store(false, Ordering::SeqCst);
         notify_changed();
     });
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = format!("term-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    // Loads `terminals.json` first, so `NEXT_TERM` starts past its ids.
+    drop(remembered());
+    let id = format!("term-{}", NEXT_TERM.fetch_add(1, Ordering::Relaxed));
     let input = Arc::new(Mutex::new(input_w));
     let last_used = Arc::new(Mutex::new(Instant::now()));
     let busy = Arc::new(AtomicBool::new(true));
@@ -2270,6 +2410,38 @@ mod tests {
         assert!(looks_like_pager(
             "ont 0/1/1\n---- More ( Press 'Q' to break ) ----"
         ));
+    }
+
+    #[test]
+    fn reopenable_sessions_survive_a_restart_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminals.json");
+        let entry = |reopen: Option<Value>, ago: Duration| Remembered {
+            owner: Some("s1".into()),
+            command: "ssh -tt noc@10.0.0.1".into(),
+            vendor: Some("cisco_ios".into()),
+            device: Some("core-1".into()),
+            role: Some("core".into()),
+            reopen,
+            last_used: Arc::new(Mutex::new(Instant::now() - ago)),
+        };
+        let mut r = HashMap::new();
+        r.insert(
+            "term-41".to_string(),
+            entry(Some(json!({"device": "core-1"})), Duration::from_secs(60)),
+        );
+        // `terminal_open`: never reopened, never saved.
+        r.insert("term-42".to_string(), entry(None, Duration::from_secs(1)));
+        write_saved(&path, &r);
+        let back = load_saved(&path);
+        assert_eq!(back.len(), 1);
+        let e = &back["term-41"];
+        assert_eq!(e.reopen, Some(json!({"device": "core-1"})));
+        assert_eq!(e.owner.as_deref(), Some("s1"));
+        assert!(NEXT_TERM.load(Ordering::Relaxed) > 41);
+        // Nothing left to reopen: the file goes away.
+        write_saved(&path, &HashMap::new());
+        assert!(!path.exists());
     }
 
     #[test]

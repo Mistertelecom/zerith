@@ -1169,6 +1169,52 @@ pub(crate) fn strip_external(text: &str) -> &str {
 /// Classifies commands sent to an active remote/network terminal session.
 /// Returns `Some((worst_risk, is_critical_device, grant_key))` when the call
 /// targets a remote or vendor-tagged terminal session.
+/// `net_change` types four lists on the terminal `id`: all of them count
+/// (`pre_checks: ["reload"]` is as real as `config_commands`). A real run is
+/// a change, so at least Mutation; dry_run touches nothing. The grant is per
+/// terminal and level, never the whole tool: one "allow for session" used to
+/// let every later change on any device through.
+fn classify_net_change(args: &Value) -> Option<(zerith_tools::network::NetCmdRisk, bool, String)> {
+    use zerith_tools::network::{classify_network_command, DeviceRole, NetCmdRisk, Vendor};
+    if args["dry_run"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let id = args["id"].as_str().unwrap_or("");
+    let meta = zerith_tools::terminal_meta(id);
+    let vendor = args["vendor"]
+        .as_str()
+        .or_else(|| meta.as_ref().and_then(|m| m.0.as_deref()))
+        .and_then(Vendor::parse)
+        .unwrap_or(Vendor::Generic);
+    let critical = meta
+        .as_ref()
+        .and_then(|m| m.2.as_deref())
+        .and_then(DeviceRole::parse)
+        .is_some_and(DeviceRole::is_critical);
+    let mut worst = NetCmdRisk::Mutation;
+    for list in [
+        "pre_checks",
+        "config_commands",
+        "post_checks",
+        "rollback_commands",
+    ] {
+        for cmd in args[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            worst = worst.max(classify_network_command(vendor, cmd));
+        }
+    }
+    let level = if worst == NetCmdRisk::Dangerous {
+        "dangerous"
+    } else {
+        "mutation"
+    };
+    Some((worst, critical, format!("net_change:{level}:{id}")))
+}
+
 /// The commands a `terminal_batch` will type, in both shapes it runs:
 /// `"cmd"` and `{"cmd": "cmd"}`. Reading only strings let
 /// `{"cmd":"reload"}` ride a read-only grant.
@@ -1328,6 +1374,9 @@ fn classify_terminal_call(
         };
         let grant_key = format!("{tool}:{level}:{scope}");
         return Some((worst, critical, grant_key));
+    }
+    if tool == "net_change" {
+        return classify_net_change(args);
     }
     if !matches!(tool, "terminal_send" | "terminal_batch") {
         return None;
@@ -1730,7 +1779,13 @@ pub fn save_always(paths: &zerith_core::Paths, workspace: &Path, rule: &str) -> 
 fn remote_access(tool: &str, args: &Value) -> bool {
     if matches!(
         tool,
-        "net_connect" | "net_broadcast" | "net_transfer" | "net_snmp" | "net_api" | "net_zabbix"
+        "net_connect"
+            | "net_broadcast"
+            | "net_transfer"
+            | "net_snmp"
+            | "net_api"
+            | "net_zabbix"
+            | "net_change"
     ) {
         return true;
     }
@@ -1879,6 +1934,26 @@ mod remote_tests {
             "net_transfer",
             &json!({ "direction": "download", "local_path": "a", "remote_path": "b" })
         ));
+    }
+
+    #[test]
+    fn net_change_is_classified_per_terminal_over_all_its_lists() {
+        use super::classify_terminal_call;
+        use zerith_tools::network::NetCmdRisk;
+        let plain =
+            json!({"id": "term-9", "vendor": "cisco_ios", "config_commands": ["interface Lo9"]});
+        let (r, _, key) = classify_terminal_call("net_change", &plain).unwrap();
+        assert_eq!(r, NetCmdRisk::Mutation);
+        assert_eq!(key, "net_change:mutation:term-9");
+        // A destructive command hidden in pre_checks counts.
+        let hidden = json!({"id": "term-9", "vendor": "cisco_ios",
+            "config_commands": ["interface Lo9"], "pre_checks": ["reload"]});
+        let (r, _, key) = classify_terminal_call("net_change", &hidden).unwrap();
+        assert_eq!(r, NetCmdRisk::Dangerous);
+        assert_eq!(key, "net_change:dangerous:term-9");
+        let dry = json!({"id": "term-9", "config_commands": ["reload"], "dry_run": true});
+        assert!(classify_terminal_call("net_change", &dry).is_none());
+        assert!(remote_access("net_change", &plain));
     }
 
     #[test]

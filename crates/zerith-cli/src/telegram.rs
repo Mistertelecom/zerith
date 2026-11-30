@@ -39,6 +39,17 @@ pub fn is_chat_allowed(allowed: &[i64], chat_id: i64) -> bool {
     !allowed.is_empty() && allowed.contains(&chat_id)
 }
 
+/// Whether this sender may drive the agent. In a private chat the chat id is
+/// the person's own. In a group (negative id) every member shares it, so a
+/// listed group is not enough: the sender's own user id must be listed too,
+/// or anyone added later could start turns and approve shell commands.
+pub fn is_sender_allowed(allowed: &[i64], chat_id: i64, from_id: Option<i64>) -> bool {
+    if !is_chat_allowed(allowed, chat_id) {
+        return false;
+    }
+    chat_id > 0 || from_id.is_some_and(|u| allowed.contains(&u))
+}
+
 /// De onde veio o pedido de aprovação: turno do próprio gateway (`approve:`)
 /// ou tarefa agendada do daemon (`sched:`), que espera a decisão pelo banco.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -981,8 +992,8 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
             let Some(chat_id) = msg["chat"]["id"].as_i64() else {
                 continue;
             };
-            if !is_chat_allowed(&allowed, chat_id) {
-                eprintln!("zerith: mensagem ignorada de chat não autorizado ({chat_id})");
+            if !is_sender_allowed(&allowed, chat_id, msg["from"]["id"].as_i64()) {
+                eprintln!("zerith: mensagem ignorada de remetente não autorizado ({chat_id})");
                 continue;
             }
             let Some(text) = msg["text"]
@@ -1147,8 +1158,9 @@ fn handle_callback(
     };
     let message_id = cq["message"]["message_id"].as_i64();
     let text = cq["message"]["text"].as_str().unwrap_or("");
-    if !is_chat_allowed(allowed, chat_id) {
-        eprintln!("zerith: callback ignorado de chat não autorizado ({chat_id})");
+    // The click counts for who pressed it, not for the chat it is in.
+    if !is_sender_allowed(allowed, chat_id, cq["from"]["id"].as_i64()) {
+        eprintln!("zerith: callback ignorado de remetente não autorizado ({chat_id})");
         answer(Refusal::ChatNotAllowed.ack());
         return;
     }
@@ -1382,6 +1394,12 @@ mod tests {
         assert!(is_chat_allowed(&[12345, -98765], 12345));
         assert!(is_chat_allowed(&[12345, -98765], -98765));
         assert!(!is_chat_allowed(&[12345], 99999));
+        // A private chat: the chat is the person.
+        assert!(is_sender_allowed(&[12345], 12345, Some(12345)));
+        // A listed group: only a listed member counts, not every member.
+        assert!(is_sender_allowed(&[12345, -98765], -98765, Some(12345)));
+        assert!(!is_sender_allowed(&[12345, -98765], -98765, Some(55555)));
+        assert!(!is_sender_allowed(&[-98765], -98765, None));
     }
 
     #[test]

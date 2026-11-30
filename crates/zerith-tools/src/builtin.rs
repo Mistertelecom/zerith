@@ -978,6 +978,10 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
             text.push_str(hint);
             text.push('\n');
         }
+        if let Some(hint) = missing_tool_hint(&format!("{stderr}\n{stdout}")) {
+            text.push_str(&hint);
+            text.push('\n');
+        }
     }
     for (name, body) in parts.iter().filter(|(_, b)| !b.is_empty()) {
         if !text.ends_with('\n') {
@@ -1065,6 +1069,44 @@ impl Capture {
         out.extend(self.tail.iter());
         out
     }
+}
+
+/// A program or module that is not installed. In a real run the model spent 6
+/// of 11 steps (each resending ~17k tokens) hunting pytest across every
+/// Python on the machine. One line saying what is missing and what to do
+/// next ends the search.
+fn missing_tool_hint(output: &str) -> Option<String> {
+    let low = output.to_ascii_lowercase();
+    let module = low
+        .split("no module named ")
+        .nth(1)
+        .map(|r| {
+            r.trim_start_matches(['\'', '"'])
+                .split(['\'', '"', ' ', '\n', '\r'])
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .filter(|m| !m.is_empty());
+    if let Some(m) = module {
+        return Some(format!(
+            "[`{m}` is not installed for this Python. Do not search other interpreters: install it \
+             (`python -m pip install {m}`, or `uv run --with {m} ...`) if the task allows, or work \
+             without it (pytest: run the test functions directly with `python -c`)]"
+        ));
+    }
+    let not_found = [
+        ": command not found",
+        "is not recognized as an internal or external command",
+        "não é reconhecido como um comando interno",
+    ]
+    .iter()
+    .any(|s| low.contains(s));
+    not_found.then(|| {
+        "[the program is not on PATH. Do not search the disk for it: install it if the task \
+         allows, use an equivalent that is installed, or tell the user what is missing]"
+            .to_string()
+    })
 }
 
 /// Out-of-memory signs from rustc, MSVC link, node, the C++ runtime and Windows.
@@ -1362,7 +1404,19 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 
 #[cfg(test)]
 mod root_hint_tests {
-    use super::{error_lines, memory_hint, root_hint, Capture, CAPTURE_HALF};
+    use super::{error_lines, memory_hint, missing_tool_hint, root_hint, Capture, CAPTURE_HALF};
+
+    #[test]
+    fn a_missing_module_or_program_says_so_once() {
+        let h = missing_tool_hint(r"C:\Python314\python.exe: No module named pytest").unwrap();
+        assert!(h.contains("`pytest` is not installed"), "{h}");
+        assert!(missing_tool_hint("bash: pytest: command not found").is_some());
+        assert!(
+            missing_tool_hint("'pytest' não é reconhecido como um comando interno ou externo")
+                .is_some()
+        );
+        assert!(missing_tool_hint("FAILED test_calc.py::test_media").is_none());
+    }
 
     #[test]
     fn a_huge_log_keeps_its_start_and_its_end() {

@@ -2611,7 +2611,10 @@ fn build_tx_plan(
                     let mut seq = Vec::with_capacity(config_commands.len() + 3);
                     seq.push("config".into());
                     seq.extend(config_commands);
-                    seq.push(format!("commit confirmed {revert_secs}"));
+                    // DmOS (ConfD) takes the timeout in minutes (Command
+                    // Reference: "Sets the timeout (in minutes) to undo the
+                    // commit", default 10). Seconds here meant 180 = 3 hours.
+                    seq.push(format!("commit confirmed {revert_mins}"));
                     seq.push("exit".into());
                     let mut rb = vec!["rollback".to_string()];
                     rb.extend(explicit_rollback);
@@ -9946,7 +9949,7 @@ add chain=forward action=drop comment=\"drop-all\"
             true,
         );
         assert_eq!(dmos.rollback_mode, "dmos_commit_confirmed");
-        assert!(dmos.apply_sequence.contains(&"commit confirmed 120".into()));
+        assert!(dmos.apply_sequence.contains(&"commit confirmed 2".into()));
         assert_eq!(dmos.confirm_sequence, vec!["commit"]);
         assert_eq!(dmos.rollback_sequence, vec!["rollback"]);
 

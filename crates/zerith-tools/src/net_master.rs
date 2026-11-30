@@ -1294,7 +1294,11 @@ fn datacom_plan_change(args: &Value, model: &str) -> Value {
             "steps": [
                 "1. Backup prévio via `net_backup`.",
                 "2. Entrar em configuração (`config`) e validar sintaxe com `commit check`.",
-                format!("3. Aplicar com rollback automático: `commit confirmed {revert_secs}`"),
+                // DmOS takes minutes, not seconds.
+                format!(
+                    "3. Aplicar com rollback automático: `commit confirmed {}` (minutos)",
+                    revert_secs.div_ceil(60).max(1)
+                ),
                 "4. Validar ERPS/EAPS (`show erps`), MACs (`show mac-address-table`) e BGP/OSPF.",
                 "5. Confirmar definitivamente: `commit`."
             ],
@@ -3261,9 +3265,10 @@ ERPS Ring 10: ring-sul
             "revert_seconds": 180
         }))
         .unwrap();
+        // DmOS counts minutes: 180 s is `commit confirmed 3`, not 180 (3 h).
         assert!(dmos_plan["steps"]
             .to_string()
-            .contains("commit confirmed 180"));
+            .contains("commit confirmed 3`"));
     }
 
     #[test]

@@ -154,8 +154,11 @@ pub fn suggested_cooldown_ms(err: &ProviderError) -> u64 {
         ProviderError::Http { status: 404, .. } => 0,
         ProviderError::Http {
             status: 500..=599, ..
-        }
-        | ProviderError::Transport(_) => 15_000,
+        } => 15_000,
+        // A dropped connection is this machine's Wi-Fi or VPN, not the
+        // account: cooling every account down for it refused the next step
+        // unsent after a 3 s blip. The step retry handles the blip itself.
+        ProviderError::Transport(_) => 0,
         _ => 10_000,
     }
 }
@@ -1063,9 +1066,10 @@ mod tests {
             }),
             15_000
         );
+        // A local network drop does not put the account on hold.
         assert_eq!(
             suggested_cooldown_ms(&ProviderError::Transport("x".into())),
-            15_000
+            0
         );
         assert_eq!(suggested_cooldown_ms(&ProviderError::NoKey), 10_000);
     }

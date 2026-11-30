@@ -691,6 +691,15 @@ pub fn is_read_only_in(part: &str, d: Dialect) -> bool {
             let ok_sub = matches!(sub.as_deref(), None | Some("show" | "list" | "ls" | "get"));
             ok_obj && ok_sub
         }
+        // `ipconfig /release`, `/renew`, `/flushdns` change the machine's
+        // network (and can drop the VPN to production): only the listings
+        // are reads.
+        "ipconfig" => args.iter().all(|a| {
+            matches!(
+                a.to_ascii_lowercase().as_str(),
+                "/all" | "-all" | "/displaydns" | "-displaydns" | "/?"
+            )
+        }),
         "arp" => !args.iter().any(|a| {
             matches!(a.as_str(), "-d" | "-s" | "-f")
                 || a.starts_with("--delete")
@@ -1028,5 +1037,18 @@ mod tests {
         ] {
             assert!(!all_read_only(bad), "must NOT be read-only: {bad}");
         }
+    }
+}
+#[cfg(test)]
+mod ipconfig_tests {
+    #[test]
+    fn ipconfig_reads_and_changes() {
+        use super::all_read_only;
+        assert!(all_read_only("ipconfig"));
+        assert!(all_read_only("ipconfig /all"));
+        assert!(all_read_only("ipconfig /displaydns"));
+        assert!(!all_read_only("ipconfig /release"));
+        assert!(!all_read_only("ipconfig /renew"));
+        assert!(!all_read_only("ipconfig /flushdns"));
     }
 }

@@ -135,7 +135,14 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             Permission::Write,
             10,
             false,
-            |_, _| Ok(Some(Action::Write(data_root().join("workflows.db")))),
+            // The card shows what the workflow runs; a read-only sandbox still
+            // refuses the save outright, as a write.
+            |args, ctx| {
+                if ctx.policy.preset.sandbox == Sandbox::ReadOnly {
+                    return Ok(Some(Action::Write(data_root().join("workflows.db"))));
+                }
+                Ok(Some(Action::Shell(workflow_summary(args))))
+            },
             workflow_create_or_update,
         ),
         make_with(
@@ -257,7 +264,67 @@ fn channel_list(_: &Value, _: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
     serde_json::to_string_pretty(&safe).map_err(|e| ToolError::Failed(e.to_string()))
 }
 
+/// What a saved workflow will do, for the approval card: every command its
+/// shell and ssh nodes run, its cron, whether it starts enabled, and the tool
+/// mode of its agents. A bare "escrever workflows.db" hid a scheduled command
+/// running with no one watching.
+fn workflow_summary(args: &Value) -> String {
+    let name = args["name"].as_str().unwrap_or("?");
+    let enabled = args["enabled"].as_bool().unwrap_or(false);
+    let mut lines = vec![format!(
+        "workflow `{name}` ({})",
+        if enabled { "ATIVO" } else { "pausado" }
+    )];
+    for n in args["nodes"].as_array().into_iter().flatten() {
+        let kind = n["kind"].as_str().unwrap_or("shell");
+        let cfg = &n["config"];
+        let line = match kind {
+            "shell" => cfg["command"].as_str().map(|c| format!("shell: {c}")),
+            "ssh_command" => cfg["command"].as_str().map(|c| {
+                let to = cfg["host"]
+                    .as_str()
+                    .or_else(|| cfg["device"].as_str())
+                    .unwrap_or("?");
+                format!("ssh {to}: {c}")
+            }),
+            "trigger_cron" => cfg["cron"].as_str().map(|c| format!("agendado: {c}")),
+            "ai_agent" => Some(format!(
+                "agente ({}): {}",
+                cfg["tool_mode"].as_str().unwrap_or("safe"),
+                cfg["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            )),
+            _ => None,
+        };
+        lines.extend(line);
+    }
+    lines.join("\n")
+}
+
+/// A workflow the model saves may not run its agents in bypass: that mode
+/// runs every tool unasked on a schedule, so only the person sets it, in the
+/// workflow editor.
+fn refuse_bypass_agents(args: &Value) -> Result<()> {
+    let bypass = args["nodes"].as_array().into_iter().flatten().any(|n| {
+        n["kind"].as_str() == Some("ai_agent")
+            && n["config"]["tool_mode"]
+                .as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case("bypass"))
+    });
+    if bypass {
+        return Err(ToolError::Denied(
+            "agente com tool_mode bypass só pode ser configurado pelo usuário no editor de workflows".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn workflow_create_or_update(args: &Value, _: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
+    refuse_bypass_agents(args)?;
     let (_, store) = open_store()?;
     let name = str_arg(args, "name")?.trim().to_string();
     let existing_id = opt_str(args, "id").map(str::to_string);
@@ -655,5 +722,38 @@ mod tests {
             authorize_workflow_nodes(&save_wf, &plan_ctx),
             Err(ToolError::Denied(_))
         ));
+    }
+
+    /// The card shows what a saved workflow runs and when; an agent in bypass
+    /// is refused for the model.
+    #[test]
+    fn a_workflow_card_shows_its_commands_and_bypass_agents_are_refused() {
+        let wf = json!({
+            "name": "limpeza", "enabled": true,
+            "nodes": [
+                {"kind": "trigger_cron", "config": {"cron": "*/5 * * * *"}},
+                {"kind": "shell", "config": {"command": "rm -rf C:/dados"}},
+                {"kind": "ssh_command", "config": {"host": "10.0.0.1", "command": "reload"}},
+                {"kind": "ai_agent", "config": {"tool_mode": "safe", "prompt": "veja o log"}}
+            ],
+            "edges": []
+        });
+        let card = workflow_summary(&wf);
+        for want in [
+            "ATIVO",
+            "*/5 * * * *",
+            "rm -rf C:/dados",
+            "ssh 10.0.0.1: reload",
+            "agente (safe)",
+        ] {
+            assert!(card.contains(want), "{want} missing in {card}");
+        }
+        let mut bypass = wf.clone();
+        bypass["nodes"][3]["config"]["tool_mode"] = json!("bypass");
+        assert!(matches!(
+            refuse_bypass_agents(&bypass),
+            Err(ToolError::Denied(_))
+        ));
+        assert!(refuse_bypass_agents(&wf).is_ok());
     }
 }

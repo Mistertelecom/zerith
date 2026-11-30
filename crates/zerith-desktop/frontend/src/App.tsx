@@ -1677,7 +1677,9 @@ export default function App() {
               model: bot.model ?? "",
               use_tools: true,
               max_turns: 6,
-              tool_mode: "bypass",
+              // An hourly loop with no one watching starts in the safe mode;
+              // the person can raise it in the editor.
+              tool_mode: "safe",
               system: "",
               prompt: taskPrompt,
             },

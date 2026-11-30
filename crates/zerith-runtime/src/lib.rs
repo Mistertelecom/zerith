@@ -2122,10 +2122,27 @@ pub fn likely_skills(
     let boost: Vec<&str> = boost.iter().map(String::as_str).collect();
     let hits = zerith_skills::search::search_boosted(lib, prompt, &boost, LIKELY_SKILLS);
     let floor = hits.first().map_or(0.0, |h| h.score / 5.0);
-    hits.into_iter()
+    let mut out: Vec<String> = hits
+        .into_iter()
         .filter(|h| h.score >= floor)
         .map(|h| h.name)
-        .collect()
+        .collect();
+    // Analysing or changing a device: reading its whole configuration first
+    // comes before any vendor or protocol recipe (the cause usually sits
+    // outside the block that looks obvious). First in the list when the
+    // request is about the network and the skill is installed.
+    const WHOLE_CONFIG: &str = "config-completa-primeiro";
+    let network = zerith_skills::search::is_network_request(prompt) || !boost.is_empty();
+    if network
+        && !out.iter().any(|n| n == WHOLE_CONFIG)
+        && lib
+            .catalog()
+            .is_ok_and(|c| c.iter().any(|(n, _)| n == WHOLE_CONFIG))
+    {
+        out.insert(0, WHOLE_CONFIG.to_string());
+        out.truncate(LIKELY_SKILLS);
+    }
+    out
 }
 
 /// Header of a device skill body in a tool result; [`device_skills_seen`]

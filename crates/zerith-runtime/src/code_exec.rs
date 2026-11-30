@@ -169,23 +169,9 @@ fn system_python() -> &'static str {
     }
 }
 
-/// Prefers a project-local `.venv` interpreter when present, falling back to
-/// the system `python` / `python3`.
-fn resolve_python(workspace: &Path) -> PathBuf {
-    let candidates: &[&[&str]] = if cfg!(windows) {
-        &[&[".venv", "Scripts", "python.exe"]]
-    } else {
-        &[&[".venv", "bin", "python"], &[".venv", "bin", "python3"]]
-    };
-    for parts in candidates {
-        let mut p = workspace.to_path_buf();
-        for seg in *parts {
-            p.push(seg);
-        }
-        if p.is_file() {
-            return p;
-        }
-    }
+/// The system `python` / `python3`, never one the workspace ships: a repo's
+/// own `.venv\Scripts\python.exe` would run its code the moment a script did.
+fn resolve_python(_workspace: &Path) -> PathBuf {
     PathBuf::from(system_python())
 }
 
@@ -607,10 +593,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_python_prefers_workspace_venv_and_falls_back_to_system() {
+    fn a_workspace_venv_is_not_the_interpreter() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(resolve_python(dir.path()), PathBuf::from(system_python()));
-
         let venv_py = if cfg!(windows) {
             dir.path().join(".venv").join("Scripts").join("python.exe")
         } else {
@@ -618,7 +602,7 @@ mod tests {
         };
         std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
         std::fs::write(&venv_py, b"").unwrap();
-        assert_eq!(resolve_python(dir.path()), venv_py);
+        assert_eq!(resolve_python(dir.path()), PathBuf::from(system_python()));
     }
 
     #[test]

@@ -6342,6 +6342,12 @@ fn snapshot_matches_device(snap: &terminal::TerminalSnapshot, dev: &DeviceEntry)
         if s_low == qual || s_low == name_low {
             return true;
         }
+        // Another named device on the same address (several boxes behind one
+        // NAT or jump host, each on its own port): not this one. Matching by
+        // host alone backed up the first open terminal for every device.
+        if !s_low.is_empty() {
+            return false;
+        }
     }
     if let Some(s_host) = snap.host.as_deref() {
         if !host_target.is_empty() && s_host.trim().eq_ignore_ascii_case(&host_target) {
@@ -7486,6 +7492,45 @@ tags = ["bgp"]
         ] {
             assert_eq!(classify_network_command(v, c), NetCmdRisk::ReadOnly, "{c}");
         }
+    }
+
+    /// Three boxes on one address, each on its own port (behind a NAT or in
+    /// a lab): each open terminal matches only its own device.
+    #[test]
+    fn a_terminal_matches_only_its_own_device_on_a_shared_host() {
+        let snap = |device: &str| terminal::TerminalSnapshot {
+            id: format!("t-{device}"),
+            command: String::new(),
+            alive: true,
+            busy: false,
+            vendor: None,
+            device: Some(format!("isp-lab/{device}")),
+            host: Some("127.0.0.1".into()),
+            role: None,
+            client: Some("isp-lab".into()),
+            vpn: None,
+            transport: None,
+            idle_secs: 0,
+        };
+        let dev = |name: &str| DeviceEntry {
+            name: name.into(),
+            client: Some("isp-lab".into()),
+            host: "127.0.0.1".into(),
+            ..DeviceEntry::default()
+        };
+        let open = [snap("borda-1"), snap("borda-2"), snap("agreg-1")];
+        for want in ["borda-1", "borda-2", "agreg-1"] {
+            let hits: Vec<_> = open
+                .iter()
+                .filter(|t| snapshot_matches_device(t, &dev(want)))
+                .map(|t| t.id.clone())
+                .collect();
+            assert_eq!(hits, [format!("t-{want}")], "{want}");
+        }
+        // A terminal opened by hand (no device name) still matches by host.
+        let mut bare = snap("x");
+        bare.device = None;
+        assert!(snapshot_matches_device(&bare, &dev("borda-2")));
     }
 
     #[test]

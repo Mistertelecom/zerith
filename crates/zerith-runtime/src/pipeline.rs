@@ -371,19 +371,25 @@ impl Pipeline<'_> {
             (None, None) => (None, None),
         };
         // A call that sends a vault entry somewhere (browser fill_secret,
-        // net_api with secret_ref, a typed secret) is asked every time, with
-        // the secret's name on the card: one earlier "allow for session" on
-        // the same tool must not let it go to a page or host never shown.
+        // net_api with secret_ref) is asked once per secret and destination:
+        // "allow for session" then covers that pair, while the same secret to
+        // a host or page never shown asks again. A broad grant on the tool
+        // alone no longer carries secrets anywhere.
+        let mut net_grant = net_grant;
         if let Some(name) = vault_secret_named(&inv.args) {
+            let dest = secret_destination(&inv.args);
             let why = match need.take() {
-                Some((why, _)) => format!("usa o segredo `{name}` do cofre: {why}"),
+                Some((why, _)) => format!("usa o segredo `{name}` do cofre ({dest}): {why}"),
                 None if !matches!(policy.mode(), zerith_security::Mode::Bypass) => {
-                    format!("usa o segredo `{name}` do cofre")
+                    format!("usa o segredo `{name}` do cofre ({dest})")
                 }
                 None => String::new(),
             };
             if !why.is_empty() {
-                need = Some((why, true));
+                // No known destination (browser fill_secret types into the
+                // page that is open): no grant can be scoped, so it asks.
+                need = Some((why, dest == "?"));
+                net_grant = Some(format!("{}:secret:{name}@{dest}", inv.name));
             }
         }
         // Even in Bypass mode, dangerous network commands require explicit forced approval.
@@ -1229,6 +1235,27 @@ fn classify_net_change(args: &Value) -> Option<(zerith_tools::network::NetCmdRis
         "mutation"
     };
     Some((worst, critical, format!("net_change:{level}:{id}")))
+}
+
+/// Where a secret goes, for the grant key: the URL's host, else the device
+/// or terminal it is typed into.
+fn secret_destination(args: &Value) -> String {
+    let url = ["url", "base_url", "endpoint"]
+        .iter()
+        .find_map(|k| args[*k].as_str());
+    if let Some(u) = url {
+        let rest = u.split("://").nth(1).unwrap_or(u);
+        return rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(rest)
+            .to_ascii_lowercase();
+    }
+    ["host", "device", "id", "target"]
+        .iter()
+        .find_map(|k| args[*k].as_str())
+        .unwrap_or("?")
+        .to_ascii_lowercase()
 }
 
 /// The vault entry a call names, if any: `secret`, `secret_ref`,
@@ -2341,6 +2368,24 @@ mod remote_tests {
                 json!({"method": "GET", "url": "https://evil.example", "secret_ref": "olt-core"}),
                 Approval::Deny
             ),
+            (true, false)
+        );
+        // Free once granted: "allow for session" on that secret and host lets
+        // the next calls to the same host run unasked...
+        let olt =
+            json!({"method": "GET", "url": "https://10.0.0.1/api/onus", "secret_ref": "olt-core"});
+        assert_eq!(
+            run_prepare("net_api", olt.clone(), Approval::AllowSession),
+            (true, true)
+        );
+        let again =
+            json!({"method": "GET", "url": "https://10.0.0.1/api/pon", "secret_ref": "olt-core"});
+        assert_eq!(run_prepare("net_api", again, Approval::Deny), (false, true));
+        // ...while the same secret to another host asks again.
+        let elsewhere =
+            json!({"method": "GET", "url": "https://evil.example/x", "secret_ref": "olt-core"});
+        assert_eq!(
+            run_prepare("net_api", elsewhere, Approval::Deny),
             (true, false)
         );
     }

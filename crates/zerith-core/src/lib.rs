@@ -53,7 +53,10 @@ pub fn system_prompt_base() -> String {
      tests (Tkinter/PyQt/etc.), redirect/mock network hosts and blocking modal \
      dialogs (`messagebox`) and pass a short `timeout_secs` (20-30s). Fix what \
      fails and repeat before you finish; then say what you ran and its result. \
-     If none exists or it cannot run here, say so instead of claiming it works."
+     If none exists or it cannot run here, say so instead of claiming it works. \
+     When you built or changed code, the final answer also covers what you \
+     made, the decisions a reader would not guess (and why), and what you \
+     left out or could not do; the test run alone is not the report."
         .to_string()
 }
 

@@ -2142,6 +2142,19 @@ pub fn likely_skills(
         out.insert(0, WHOLE_CONFIG.to_string());
         out.truncate(LIKELY_SKILLS);
     }
+    // Building a screen: a visual direction before the code. Word ranking
+    // never brought it ("site" matched a downloader), and the page came out
+    // as the generic template.
+    const DESIGN: &str = "frontend-design";
+    if zerith_skills::search::is_ui_request(prompt)
+        && !out.iter().any(|n| n == DESIGN)
+        && lib
+            .catalog()
+            .is_ok_and(|c| c.iter().any(|(n, _)| n == DESIGN))
+    {
+        out.insert(0, DESIGN.to_string());
+        out.truncate(LIKELY_SKILLS);
+    }
     out
 }
 

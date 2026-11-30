@@ -527,6 +527,8 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
             &cancel,
             |e| {
                 sink(&e);
+                // Subagents' spend counts too (priced at the root's rates:
+                // the cap is a ceiling, and a child usually runs cheaper).
                 if let (
                     RunEvent::Usage {
                         input,
@@ -534,6 +536,12 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
                         cache_read,
                         cache_write,
                         ..
+                    }
+                    | RunEvent::SubagentUsage {
+                        input,
+                        output,
+                        cache_read,
+                        cache_write,
                     },
                     Some(p),
                     Some(max),

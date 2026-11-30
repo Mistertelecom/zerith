@@ -1016,6 +1016,8 @@ fn turn_body(
     let mut stuck = crate::stuck::Stuck::default();
     // Passos e contexto gastos, ditos ao modelo a 50/75/90%.
     let mut turn_budget = crate::budget::Budget::default();
+    // What of the subagents' spend was already reported as Usage.
+    let mut kids_reported = subagent::Saved::default();
     // Text answers the output cap cut that the turn resumed: a long plan or
     // file pasted as text would otherwise end the task mid-sentence.
     let mut cut_resumes = 0u8;
@@ -1773,6 +1775,24 @@ fn turn_body(
                     },
                 )?;
                 hist.push(ChatMessage::synthetic_user(note), id);
+            }
+        }
+        // Subagents that finished in this step spent tokens the parent never
+        // saw: report the increase now as their own event (not Usage, which
+        // the UI reads as this window's size), so a --max-budget-usd cap
+        // counts them while the turn runs, not only in the final report.
+        if let Some(now) = kids_saved.as_ref().and_then(|k| k.lock().ok().map(|k| *k)) {
+            let d = |a: u64, b: u64| a.saturating_sub(b);
+            let input = d(now.prompt, kids_reported.prompt);
+            let output = d(now.completion, kids_reported.completion);
+            if input + output > 0 {
+                on_event(RunEvent::SubagentUsage {
+                    input,
+                    output,
+                    cache_read: d(now.cache_read, kids_reported.cache_read),
+                    cache_write: d(now.cache_write, kids_reported.cache_write),
+                });
+                kids_reported = now;
             }
         }
         if cancel.is_cancelled() {

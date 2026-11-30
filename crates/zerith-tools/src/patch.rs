@@ -416,6 +416,20 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             return Err(ToolError::Denied(format!("{}: {why}", p.display())));
         }
     }
+    // Every file the patch touches is held until the writes end, taken in
+    // sorted order so two patches over the same files cannot deadlock.
+    // Keyed like lock_path (canonical): two spellings of one file must not
+    // be taken twice, or the patch would wait on itself.
+    let mut paths: Vec<PathBuf> = targets(&ops)
+        .into_iter()
+        .map(|t| {
+            let p = ctx.resolve(t);
+            std::fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let _held: Vec<_> = paths.iter().map(|p| crate::Host::lock_path(p)).collect();
     // Plan everything first; touch the disk only when every file is ready.
     enum Step {
         Write(PathBuf, Vec<u8>),

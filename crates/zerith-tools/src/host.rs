@@ -161,6 +161,23 @@ type Reads = HashMap<PathBuf, SystemTime>;
 /// every file it already knows.
 static READS: Mutex<Option<HashMap<String, Reads>>> = Mutex::new(None);
 
+/// Files being edited right now (see [`Host::lock_path`]).
+static EDITING: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+static EDIT_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Releases a file held by [`Host::lock_path`] when the edit ends.
+pub struct PathGuard(PathBuf);
+
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        let mut held = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.as_mut() {
+            h.remove(&self.0);
+        }
+        EDIT_FREED.notify_all();
+    }
+}
+
 /// Runs before a tool mutates a file; an `Err` cancels the edit.
 type WriteHook = Arc<dyn Fn(&Path) -> std::result::Result<(), String> + Send + Sync>;
 /// Runs with the workspace before a shell command that may mutate it.
@@ -378,6 +395,22 @@ impl Host {
         if let Some(f) = hook {
             f(workspace);
         }
+    }
+
+    /// Holds `path` for one edit, from the read-before-write check to the
+    /// write. Parallel `agent` calls share the workspace: two children editing
+    /// the same file inside that window both passed the mtime check and one
+    /// change was lost. The guard serializes edits of one file, so the second
+    /// sees the first's write and is told to read again.
+    pub fn lock_path(path: &Path) -> PathGuard {
+        let key = Self::key(path);
+        let mut held = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+        while held.get_or_insert_with(Default::default).contains(&key) {
+            held = EDIT_FREED.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        held.get_or_insert_with(Default::default)
+            .insert(key.clone());
+        PathGuard(key)
     }
 
     /// Err (pt-BR, for the model) when `path` exists, this session never read

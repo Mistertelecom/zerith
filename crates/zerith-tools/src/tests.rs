@@ -437,6 +437,65 @@ fn memory_save_writes_once_and_respects_the_pause() {
     assert_eq!(mem.list(&scope, 10).unwrap().len(), 1);
 }
 
+/// What the model saves is inferred, and it cannot rewrite or delete a fact
+/// the person confirmed, nor one in another scope.
+#[test]
+fn the_model_cannot_touch_confirmed_or_foreign_facts() {
+    use zerith_memory::{Confidence, FactKind, MemoryBackend, Scope, SqliteMemory};
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Default);
+    let mem = SqliteMemory::open(dir.path().join("m.db")).unwrap();
+    let scope = Scope::user("t");
+    let c = CallCtx {
+        memory: Some(&mem),
+        scope: Some(&scope),
+        ..ctx(&p)
+    };
+    let r = Registry::new();
+    r.call(
+        "memory",
+        &json!({"action": "save", "kind": "instruction", "text": "sempre use bash"}),
+        &c,
+    )
+    .unwrap();
+    let saved = mem.list(&scope, 10).unwrap();
+    assert_eq!(saved[0].confidence, Confidence::Inferred);
+    // Its own inferred fact: the model may edit it.
+    let own = saved[0].id;
+    assert!(r
+        .call(
+            "memory",
+            &json!({"action": "update", "id": own, "text": "use zsh"}),
+            &c
+        )
+        .is_ok());
+    // The person's confirmed rule, and another project's fact: refused.
+    let mine = mem
+        .remember(
+            &scope,
+            FactKind::Instruction,
+            "responda em português",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
+    let other = Scope::project("outro");
+    let foreign = mem
+        .remember(
+            &other,
+            FactKind::Fact,
+            "fato de outro projeto",
+            Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+    for id in [mine, foreign] {
+        let r1 = r.call("memory", &json!({"action": "forget", "id": id}), &c);
+        assert!(matches!(r1, Err(ToolError::Denied(_))), "{id}: {r1:?}");
+    }
+    assert_eq!(mem.get(mine).unwrap().text, "responda em português");
+}
+
 /// `memory` com `action` e os nomes antigos levam ao mesmo lugar.
 #[test]
 fn memory_actions_answer_by_the_new_and_the_old_names() {

@@ -646,6 +646,8 @@ fn memory(paths: &Paths, args: &[String], sub: &str) -> Result<(), Box<dyn std::
             let id: i64 = args.get(2).ok_or("memory edit needs an id")?.parse()?;
             let text = args.get(3).cloned().ok_or("memory edit needs text")?;
             mem.update(id, &text)?;
+            // The person wrote it: it is now a confirmed fact.
+            mem.confirm(id)?;
             println!("{id} atualizado");
         }
         "curate" => {

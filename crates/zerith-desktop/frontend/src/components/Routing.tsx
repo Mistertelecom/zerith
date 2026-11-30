@@ -42,7 +42,7 @@ import {
   type ProviderView,
   type Routing,
 } from "../lib/api";
-import { catalogEntry } from "../lib/catalog";
+import { catalogEntry, NOT_CHAT as CHAT_EXCLUDE } from "../lib/catalog";
 import { resolveAccountModelIds } from "../lib/accountModels";
 import { Card, EmptyState, Logo } from "./ui";
 
@@ -181,7 +181,8 @@ const nameOf = (presets: Preset[], id: string) =>
   id.charAt(0).toUpperCase() + id.slice(1);
 
 // ponytail: name-based filter for non-chat catalogue models (no modality field); add one if it misfires.
-const NOT_CHAT = /image|embed|tts|transcri|whisper|voice|rerank|moderation/i;
+// One filter for every chat picker (lib/catalog), plus `voice` models here.
+const NOT_CHAT = new RegExp(CHAT_EXCLUDE.source + "|image|voice", "i");
 
 /** Same prefixes the Rust router infers a provider from (gateway.rs infer_provider). */
 const infer = (m: string) =>

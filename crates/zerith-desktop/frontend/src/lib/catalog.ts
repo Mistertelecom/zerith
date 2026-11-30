@@ -7,8 +7,10 @@
 export type CatalogAuth = "oauth" | "apikey" | "local";
 
 /** Catalogue entries that are not chat models (embeddings, voice, image). */
+// Image, video and audio generators answer no chat request: listed in the
+// chat picker, a pick fails every turn. (OpenRouter's catalogue mixes them in.)
 export const NOT_CHAT =
-  /embed|tts|whisper|dall-e|moderation|rerank|transcribe/i;
+  /embed|tts|whisper|dall-e|moderation|rerank|transcri|gpt-image|imagen|flux|stable-diffusion|sdxl|\bveo\b|veo-\d|sora|seedance|kling|runway|lyria|musicgen/i;
 
 export type CatalogEntry = {
   /** Provider name written to settings (and the logo key). */

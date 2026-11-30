@@ -1480,6 +1480,34 @@ fn a_malformed_tool_call_is_retried_once_more() {
     assert_eq!(fake.seen.lock().unwrap().len(), 2);
 }
 
+#[test]
+fn a_402_that_names_what_the_credit_covers_is_retried_within_it() {
+    let low = http(
+        402,
+        "application/json",
+        r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 32768 tokens, but can only afford 3391."}}"#,
+    );
+    let fake = serve(vec![low, text("coube")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "oi",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.text, "coube");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1]["max_tokens"], 3391 - 64);
+}
+
 // ---- gateway failover & token saver ---------------------------------------
 
 #[test]

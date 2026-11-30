@@ -1144,6 +1144,21 @@ fn turn_body(
                 &mut failed,
                 &mut pending_rtk_tokens,
             );
+            // OpenRouter refuses with 402 when the credit cannot cover the
+            // max_tokens asked, and says what it can: ask for that once,
+            // rather than failing a turn the balance could still answer.
+            if let Err(RunError::Provider(ProviderError::Http { status: 402, body })) = &out {
+                if painted.is_empty() && req.max_tokens.is_none() {
+                    if let Some(n) = affordable_tokens(body) {
+                        log.emit(
+                            "assistant/low_credit",
+                            json!({"step": step, "max_tokens": n}),
+                        );
+                        req = req.max_tokens(n);
+                        continue;
+                    }
+                }
+            }
             let wait = match &out {
                 Err(RunError::Provider(e)) if painted.is_empty() => step_retry_wait(e, step_retry),
                 _ => None,
@@ -2009,6 +2024,22 @@ pub(crate) fn stop_message(out: &HookOutcome) -> String {
 /// Room kept in the window for the model's answer (the 32k max_tokens the
 /// Claude 4+ requests carry; GPT-5's 128k output is mostly unused).
 const OUTPUT_RESERVE: usize = 32_000;
+
+/// The output budget a 402 says the credit still covers (OpenRouter: "You
+/// requested up to 32768 tokens, but can only afford 3391"), kept a little
+/// under it. `None` when the body does not say, or too little is left to
+/// answer anything.
+fn affordable_tokens(body: &str) -> Option<u32> {
+    let at = body.find("can only afford ")? + "can only afford ".len();
+    let n: u32 = body[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let n = n.saturating_sub(64);
+    (n >= 512).then_some(n)
+}
 
 /// How long to wait before re-sending a step that failed before anything was
 /// shown, or `None` to give up. Only what the HTTP layer's own retry

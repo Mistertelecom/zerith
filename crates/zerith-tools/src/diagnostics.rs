@@ -169,7 +169,12 @@ fn args_of(args: &Value, ctx: &CallCtx<'_>) -> Result<(Vec<Plan>, Vec<String>, b
             return Ok((Vec::new(), files, true));
         }
     }
-    let mut detected = plans(&start, &files, opt_str(args, "command"))?;
+    let mut detected = plans_within(
+        &start,
+        Some(ctx.workspace),
+        &files,
+        opt_str(args, "command"),
+    )?;
     // When scoped to specific files in a monorepo, skip subproject checkers
     // that contain none of the target files.
     if !files.is_empty() && detected.len() > 1 && opt_str(args, "command").is_none() {
@@ -218,7 +223,20 @@ fn is_cargo_workspace_root(dir: &Path) -> bool {
 
 /// Detects ALL project stacks in `start` + monorepo subdirectories, or walks
 /// up from `start` to the nearest enclosing project root(s); `command` overrides.
+#[cfg(test)]
 fn plans(start: &Path, files: &[String], command: Option<&str>) -> Result<Vec<Plan>> {
+    plans_within(start, None, files, command)
+}
+
+/// [`plans`], never walking up past `ceiling` (the workspace). A Python
+/// project with its code in packages (`arena/`, `tests/`) and nothing at the
+/// root walked up to the enclosing repository and compiled all of it.
+fn plans_within(
+    start: &Path,
+    ceiling: Option<&Path>,
+    files: &[String],
+    command: Option<&str>,
+) -> Result<Vec<Plan>> {
     let start = if start.is_file() {
         start.parent().unwrap_or(start)
     } else {
@@ -271,8 +289,26 @@ fn plans(start: &Path, files: &[String], command: Option<&str>) -> Result<Vec<Pl
         return Ok(found);
     }
 
-    // 3. `start` is inside a project directory (e.g. `src/`): walk up to the nearest root.
+    // 2b. Python code only in packages below `start` (`arena/*.py`): the
+    // project is `start` itself; compile it here rather than walk up.
+    let py_below = walkdir::WalkDir::new(start)
+        .min_depth(2)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| !e.file_name().to_str().is_some_and(is_skipped_monorepo_dir))
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "py"));
+    if py_below {
+        let (label, command) = python(files);
+        return Ok(vec![at(label, command)]);
+    }
+
+    // 3. `start` is inside a project directory (e.g. `src/`): walk up to the
+    // nearest root, but not past the workspace.
     for dir in start.ancestors().skip(1) {
+        if ceiling.is_some_and(|c| !dir.starts_with(c)) {
+            break;
+        }
         let up = detect_all(dir, files, true, &cargo_ws_roots);
         if !up.is_empty() {
             return Ok(up);
@@ -1064,6 +1100,27 @@ src\\main.rs:2:18: error[E0308]: mismatched types: expected `u32`, found `&str`\
         let web_plans = plans(&root.join("apps/web/src"), &[], None).unwrap();
         assert_eq!(web_plans.len(), 2, "{web_plans:?}");
         assert_eq!(web_plans[0].dir, root.join("apps/web"));
+    }
+
+    /// A Python project with its code only in packages (`arena/`, `tests/`),
+    /// inside a bigger repository: checked where it is, never walking up to
+    /// the repository (where another project's files live).
+    #[test]
+    fn a_python_package_project_is_checked_in_place_not_its_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path();
+        std::fs::write(outer.join("pyproject.toml"), "[project]\nname='outer'").unwrap();
+        let ws = outer.join("runs/x/ws");
+        std::fs::create_dir_all(ws.join("arena")).unwrap();
+        std::fs::write(ws.join("arena/pricing.py"), "x = 1\n").unwrap();
+        let found = plans_within(&ws, Some(&ws), &[], None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].dir, ws, "{:?}", found[0]);
+        // Nothing at all to check: stops at the workspace instead of
+        // borrowing the enclosing repository's project.
+        let empty = outer.join("runs/y/ws");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(plans_within(&empty, Some(&empty), &[], None).is_err());
     }
 
     #[test]

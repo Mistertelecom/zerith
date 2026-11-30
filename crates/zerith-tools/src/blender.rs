@@ -215,14 +215,17 @@ fn blender_action(args: &Value, ctx: &CallCtx<'_>) -> Result<Option<Action>> {
             let out = opt_str(args, "output_path").unwrap_or(".zerith/blender/render_views.png");
             Ok(Some(Action::Write(ctx.resolve(out))))
         }
+        // bpy Python runs anything (os.system included): always a shell
+        // command showing the code, even when it also saves a .blend, which
+        // made it a plain file write that acceptEdits let through unseen.
         "exec_bpy" => {
-            if let Some(save) = opt_str(args, "save_blend") {
-                Ok(Some(Action::Write(ctx.resolve(save))))
-            } else {
-                Ok(Some(Action::Shell(
-                    "blender --background --python <exec_bpy>".into(),
-                )))
-            }
+            let code = opt_str(args, "code").unwrap_or("");
+            let save = opt_str(args, "save_blend")
+                .map(|s| format!(" (salva {})", ctx.resolve(s).display()))
+                .unwrap_or_default();
+            Ok(Some(Action::Shell(format!(
+                "blender --background --python <exec_bpy>{save}\n{code}"
+            ))))
         }
         "batch" => {
             let steps = validate_batch_steps(args)?;
@@ -2263,6 +2266,18 @@ mod tests {
         assert!(auto_png.starts_with(tmp.path()));
         assert_eq!(auto_png.extension().and_then(|e| e.to_str()), Some("png"));
         assert!(resolve_render_output_path(&json!({"output_path": "out.jpg"}), &ctx).is_err());
+    }
+
+    #[test]
+    fn exec_bpy_is_a_shell_command_showing_its_code_even_when_it_saves() {
+        let ws = std::env::current_dir().unwrap();
+        let ctx = test_ctx(&ws);
+        let args = json!({"action": "exec_bpy", "code": "import os; os.system('x')", "save_blend": "out.blend"});
+        let Some(Action::Shell(text)) = blender_action(&args, &ctx).unwrap() else {
+            panic!("exec_bpy must be a shell action");
+        };
+        assert!(text.contains("os.system('x')"), "{text}");
+        assert!(text.contains("out.blend"), "{text}");
     }
 
     #[test]

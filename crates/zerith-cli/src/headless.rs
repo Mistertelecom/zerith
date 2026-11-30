@@ -617,9 +617,10 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
         };
 
         let stopped_at_limit = report.stop_reason == "max_steps";
+        let refused = report.stop_reason == "refused";
         // Skip synchronous learning on incomplete turns that hit max_steps so
         // headless runs return immediately without polluting memory/skills.
-        if !stopped_at_limit {
+        if !stopped_at_limit && !refused {
             digest.answer = report.text.clone();
             let learned = learn_after(
                 &settings,
@@ -665,6 +666,9 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
         if stopped_at_limit {
             obj["stop_reason"] = "max_turns".into();
         }
+        if refused {
+            obj["stop_reason"] = "refused".into();
+        }
         match &structured {
             Some(Ok(v)) => obj["structured_output"] = v.clone(),
             Some(Err(errs)) => obj["schema_errors"] = errs.clone().into(),
@@ -688,6 +692,13 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
             return Err(Box::new(ExitWith(
                 1,
                 format!("parado no limite de {} passos", opts_steps(&h)),
+            )));
+        }
+        // A refusal is not a finished task: a script must not read exit 0.
+        if refused {
+            return Err(Box::new(ExitWith(
+                1,
+                "o modelo recusou ou foi bloqueado pelo filtro do provedor".into(),
             )));
         }
         Ok(())

@@ -1183,6 +1183,31 @@ fn turn_body(
             out.text.push_str(CUT_TEXT);
             on_event(RunEvent::Delta(CUT_TEXT.into()));
         }
+        let stop = out
+            .stop_reason
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // A refusal or a content filter is not a finished task: say so
+        // instead of ending as "done" with an empty answer.
+        let refused = out.calls.is_empty()
+            && [
+                "refusal",
+                "content_filter",
+                "safety",
+                "recitation",
+                "blocklist",
+            ]
+            .iter()
+            .any(|r| stop.contains(r));
+        // Nothing said and nothing called: read before the text moves on.
+        let out_empty = out.calls.is_empty() && out.text.trim().is_empty();
+        if refused && out_empty {
+            let note =
+                format!("[o modelo recusou ou foi bloqueado pelo filtro do provedor: {stop}]");
+            on_event(RunEvent::Delta(note.clone()));
+            out.text = note;
+        }
         total_saved_ponytail_tokens += step_savings.ponytail;
         total_saved_caveman_tokens += step_savings.caveman;
         last_account_id = Some(gw_outcome.account_id);
@@ -1242,11 +1267,29 @@ fn turn_body(
             hist.push(ChatMessage::synthetic_user(note), id);
             continue;
         }
+        // Gemini gave up on a tool call it could not form: nothing ran and
+        // nothing was said. One more try, bounded like the output-cut resume.
+        if out_empty && stop.contains("malformed") && step < max_steps && cut_resumes < 2 {
+            cut_resumes += 1;
+            let note = "[The previous tool call was malformed and did not run. Call the tool again with valid JSON arguments.]".to_string();
+            let id = store.append(
+                session_id,
+                &NewMessage {
+                    raw: Some(json!({"malformed_resume": true})),
+                    ..NewMessage::new(Role::User, note.clone())
+                },
+            )?;
+            hist.push(ChatMessage::synthetic_user(note), id);
+            continue;
+        }
         if out.calls.is_empty() {
             // The answer to the wrap-up asked one step ago: the step limit cut
             // the task, however finished the summary reads.
             if step == max_steps && max_steps > 1 {
                 reason = "max_steps";
+            }
+            if refused {
+                reason = "refused";
             }
             // Told something while the answer streamed: the turn is not over.
             if step < max_steps

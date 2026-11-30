@@ -7,53 +7,22 @@ tags: gui ui ux frontend interface design web desktop react tkinter pyqt css lay
 
 # Engenharia de Interfaces Gráficas (Web e Desktop)
 
-## 1. Direção visual antes do código (anti-slop)
-Uma tela nova (site, landing, app) só fica bonita com uma direção escolhida para **este** assunto. Se a skill `frontend-design` estiver instalada, carregue-a também.
+## 1. Direção visual antes do código
+Uma tela nova (site, landing, app) só fica bonita com uma direção escolhida para **este** assunto. A direção vem de uma skill de design. Carregue a primeira que estiver instalada:
+- **`impeccable`** (preferida): siga o playbook dela para trabalho novo e o *craft floor* antes de editar. No fim, rode o detector, `scripts/impeccable.cmd detect <html> <css>` na pasta da skill (`impeccable` sem `.cmd` fora do Windows), e corrija o que ele apontar.
+- `frontend-design`;
+- `claude-design`.
 
-1. **Plano curto antes do código**, escrito na resposta:
-   - o assunto e quem usa;
-   - 4–6 cores com hex e papel;
-   - 1–2 famílias de fonte com papel;
-   - o layout em ASCII;
-   - **o elemento memorável**: a única coisa ousada da página, tirada do mundo do assunto. Exemplos: a quadra desenhada em SVG com as linhas reais, a foto da casa sangrando a tela, um número enorme. Todo o resto fica quieto.
-2. **Confira o plano contra os vícios de página feita por IA.** Se ele cair em um destes sem o pedido mandar, refaça:
-   - fundo creme com serifa de alto contraste e um só acento verde ou terracota;
-   - fundo quase preto com um só acento neon;
-   - tudo em cartões iguais, com o mesmo raio e a mesma sombra;
-   - rótulo em CAPS espaçadas acima de cada título;
-   - textos juntados com ponto no meio ("A · B · C");
-   - uma palavra do título em outra cor;
-   - passos numerados "1 · 2 · 3" que não são uma sequência real;
-   - `system-ui` como única fonte;
-   - **cores de framework**: o azul do Tailwind (`#2563eb`, `#1d4ed8`, `#3b82f6`), o índigo e o violeta (`#6366f1`, `#8b5cf6`), os cinzas-azulados de "slate" (`#f1f5f9`, `#f2f5f8`, `#0f172a`, `#0d1722`) e o verde e o vermelho puros de alerta como cores da marca. São o sinal mais forte de "feito por IA";
-   - **botão de framework**: retângulo azul com cantos de 8–12 px e texto branco em negrito, e chips de borda fina iguais ao botão.
-3. **Fotos reais e fontes com personalidade fazem a maior diferença.** Uma página de produto ou de lugar (casa, quadra, restaurante, loja) sem foto parece um app genérico. Quando a rede e o projeto permitem:
-   - **Fotos:** baixe de 4 a 8 fotos reais do assunto para `assets/img/`. Use Unsplash (`https://images.unsplash.com/photo-<id>?w=1600&q=80&auto=format&fit=crop`) ou Pexels, com `curl -fL` ou `urllib`, e confira que o código HTTP é 200 e que o arquivo tem mais de 20 KB.
-   - **Olhe cada foto** com `view_image` antes de usar. Descarte as que não mostram o assunto, as escuras demais e as que repetem enquadramento.
-   - Escolha a melhor para o topo, sangrando a tela com um véu escuro por cima para o texto ler.
-   - **Fontes:** uma display com caráter (Fraunces, Playfair Display, DM Serif Display, Bricolage Grotesque, Syne) mais uma de texto limpa (Inter, Manrope, DM Sans). Pode carregar do Google Fonts ou baixar o `.woff2` para `assets/fonts/`.
-   - Se o pedido ou o SPEC proibir CDN, baixe tudo para a pasta local e sirva de lá: isso não é CDN.
-4. **Sem rede nenhuma, sem fotos?** A identidade tem que vir de outro lugar:
-   - uma pilha de fontes locais com personalidade (`"Iowan Old Style", "Palatino Linotype", Georgia, serif` ou `"Avenir Next", "Segoe UI Variable Display", "Helvetica Neue", sans-serif`), usada com escala e peso bem marcados;
-   - um desenho próprio em SVG inline (planta, quadra, mapa, objeto do assunto);
-   - textura de cor feita com CSS (faixas, `conic-gradient`, grão sutil).
-5. **Paleta tirada do assunto, não do framework.** As cores saem do que o lugar tem: das fotos baixadas, dos materiais e da luz. Uma casa de praia dá areia, verde-mar profundo e latão. Um clube de beach tennis dá areia quente, o verde da rede ou da lona, o tom da bola e um escuro de madeira ou de lona. Dê às cores os nomes do assunto (`--sand`, `--deep`, `--brass`), não `--primary` e `--accent`. Uma página de lugar que deu certo usou estes tokens:
-   ```css
-   --sand:#F5EFE6; --cream:#FCFAF6; --deep:#0F2E2B; --deep-soft:#163B37;
-   --ink:#14211F; --muted:#6B7B77; --line:#E3DACB; --brass:#B98344; --sea:#1D6F6A;
-   ```
-   - **O fundo é quente ou neutro, nunca o cinza-azulado de app.** O texto é um quase-preto puxado para a cor da marca.
-   - **O botão principal é a cor profunda da marca**, com o texto na cor clara da marca (`background: var(--deep); color: var(--sand)`), não azul com branco. A forma vem do assunto: pílula (`border-radius: 999px`) para algo leve e hospitaleiro, canto reto para algo técnico ou editorial. Escolha uma e use em todos os botões.
-   - Os botões secundários são contorno fino na cor da linha, ou texto com seta; nunca um segundo botão cheio competindo com o primeiro.
-   - Sombras grandes e fracas (`0 30px 70px -30px rgba(<ink>,.4)`), não a sombra cinza padrão de cartão.
-   - Na seção 1, o plano deve dar a origem de cada cor ("areia: do piso da quadra na foto").
-6. **Tokens claros:**
-   - superfícies (base, elevada, borda sutil);
-   - hierarquia tipográfica de 3–4 níveis no máximo;
-   - escala de espaçamento consistente;
-   - uma cor de destaque reservada para ação primária e foco.
-7. **Hierarquia por tamanho e espaço, não por caixa.** Nem todo grupo precisa de cartão: alterne a seção cheia, a lista solta e o bloco destacado.
-8. **Em projeto existente, respeite o design system dele** (tokens CSS, componentes base, biblioteca de ícones).
+O que esta skill acrescenta, valendo com qualquer uma delas:
+- **Fotos reais e fontes com personalidade.** Uma página de lugar ou produto sem foto parece app genérico.
+  - Baixe de 4 a 8 fotos reais do assunto (Unsplash `https://images.unsplash.com/photo-<id>?w=1600&q=80&auto=format&fit=crop`, Pexels ou Wikimedia) para `assets/img/`.
+  - Confira que o código HTTP é 200 e que cada arquivo tem mais de 20 KB.
+  - Olhe cada foto com `view_image` antes de usar.
+  - Use fontes web (Google Fonts) ou o `.woff2` baixado para `assets/fonts/`.
+  - "Sem CDN" quer dizer baixar e servir local, não ficar sem foto e sem fonte.
+- **Paleta tirada do assunto e das fotos, com nomes do assunto** (`--sand`, `--clay`, `--deep`), nunca as cores padrão de framework. O azul do Tailwind (`#2563eb`, `#1d4ed8`, `#3b82f6`), o índigo (`#6366f1`) e os cinzas "slate" (`#f1f5f9`, `#0f172a`) na marca são o sinal mais forte de página feita por IA.
+- **O botão principal leva a cor profunda da marca**, com o texto na cor clara dela, numa forma só (pílula ou canto reto) em todos os botões. Os secundários são contorno fino ou texto com seta.
+- **Em projeto existente, respeite o design system dele** (tokens CSS, componentes base, biblioteca de ícones).
 
 ## 2. Ergonomia e estados completos
 Toda tela funcional deve cobrir os 4 estados:
@@ -83,11 +52,9 @@ Toda tela funcional deve cobrir os 4 estados:
    - **A interface só está pronta com `ok: true` nas duas larguras.** Para cada item de `errors`, corrija a causa (deixe o texto quebrar linha com `white-space: normal`, dê `min-width: 0` ao item flex/grid, reduza o conteúdo, ou mude o layout em telas estreitas) em vez de esconder o corte.
    - Rode a auditoria de novo depois de corrigir e cite o resultado (`ok: true` em 390 e 1440) no relatório final.
 4. Corrija também qualquer sobreposição, contraste fraco ou desalinhamento visível nos prints e faça uma nova verificação em lote confirmando a correção.
-5. **Rodada de crítica visual (obrigatória numa tela nova).** Olhe os prints de desktop e celular como um diretor de arte que recusa template:
+5. **Rodada de crítica visual (obrigatória numa tela nova).** Olhe os prints de desktop e celular como um diretor de arte que recusa template. Se a `impeccable` estiver carregada, use o `critique` dela:
    - O que nesta página só existe porque o assunto é este?
-   - Ela continuaria igual se o assunto fosse outro?
-   - Qual vício da seção 1 apareceu? Procure no CSS por `#1d4ed8`, `#2563eb`, `#3b82f6`, `#6366f1`, `#0f172a`, `#f1f5f9`: qualquer um deles na marca é retrabalho.
    - Os botões parecem de um kit de componentes, ou da marca deste lugar?
-   - O elemento memorável está visível sem rolar?
+   - Há cor de framework no CSS (`#1d4ed8`, `#2563eb`, `#3b82f6`, `#6366f1`, `#0f172a`, `#f1f5f9`)?
    
    Escreva os 3 piores problemas, corrija os três num lote só, tire os prints de novo e olhe outra vez. Uma página que passa nos testes e na auditoria mas parece formulário não está pronta.

@@ -358,6 +358,13 @@ fn two_agent_calls_run_in_parallel_and_the_parent_sees_only_the_summaries() {
     .unwrap();
     assert_eq!(report.text, "li os dois");
     assert_eq!(peak.load(Ordering::SeqCst), 2, "children did not overlap");
+    // The children's spend reaches the parent during the turn (budget caps
+    // count it), not only in the final report: 5 + 1 tokens each.
+    let (kid_in, kid_out) = events.iter().fold((0, 0), |(i, o), ev| match ev {
+        RunEvent::SubagentUsage { input, output, .. } => (i + input, o + output),
+        _ => (i, o),
+    });
+    assert_eq!((kid_in, kid_out), (10, 2));
 
     // Both results reached the parent, in the model's order.
     let second = parent_second.lock().unwrap().clone().unwrap();

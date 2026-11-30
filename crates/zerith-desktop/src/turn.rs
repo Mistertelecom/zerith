@@ -169,7 +169,7 @@ fn shape(ev: RunEvent) -> Option<TurnEvent> {
     Some(match ev {
         RunEvent::Delta(text) => TurnEvent::Delta { text },
         RunEvent::Reasoning(text) => TurnEvent::Reasoning { text },
-        RunEvent::Done { .. } => return None,
+        RunEvent::Done { .. } | RunEvent::SubagentUsage { .. } => return None,
         RunEvent::Step { n } => TurnEvent::Step { n },
         RunEvent::ToolCall { id, name, args } => TurnEvent::ToolCall { id, name, args },
         RunEvent::ToolResult {

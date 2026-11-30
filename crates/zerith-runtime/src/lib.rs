@@ -119,6 +119,14 @@ pub enum RunEvent {
         cache_write: u64,
         ttft_ms: u64,
     },
+    /// Tokens subagents spent since the last such event: for budget caps,
+    /// not the window gauge (their windows are not this one).
+    SubagentUsage {
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+    },
     /// The history was summarized to fit the context window (token estimates).
     Compacted {
         before: usize,

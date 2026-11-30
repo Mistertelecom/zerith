@@ -1435,6 +1435,51 @@ fn a_bad_request_is_not_sent_again() {
     assert!(!kinds(&store, &sid).contains(&"assistant/step_retry".to_string()));
 }
 
+#[test]
+fn a_content_filter_stop_is_reported_not_done() {
+    let filtered = sse(&[json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]})]);
+    let fake = serve(vec![filtered]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "oi",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.stop_reason, "refused");
+    assert!(report.text.contains("content_filter"), "{}", report.text);
+}
+
+#[test]
+fn a_malformed_tool_call_is_retried_once_more() {
+    let malformed =
+        sse(&[json!({"choices":[{"delta":{},"finish_reason":"MALFORMED_FUNCTION_CALL"}]})]);
+    let fake = serve(vec![malformed, text("pronto")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "oi",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.text, "pronto");
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+}
+
 // ---- gateway failover & token saver ---------------------------------------
 
 #[test]

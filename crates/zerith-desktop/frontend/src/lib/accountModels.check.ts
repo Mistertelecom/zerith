@@ -53,7 +53,9 @@ const fallback = resolveAccountModelIds({
   enabled_models: [],
 });
 assertEq(fallback[0], "openai/gpt-5.4", "fallback default first");
-assertTrue(fallback.length > 3, "should include openrouter catalogue models");
+// The static OpenRouter catalogue is mostly image/video generators, which
+// NOT_CHAT keeps out; the chat ones (decision, jev) still come along.
+assertTrue(fallback.length >= 3, "should include openrouter catalogue chat models");
 assertTrue(
   fallback.every((m) => !/embed|tts|whisper/i.test(m)),
   "should exclude non-chat models by default",
@@ -115,3 +117,41 @@ assertEq(
 );
 
 console.log("accountModels.check.ts: all checks passed");
+
+// 9. Image/video generators never reach a chat picker by default, while chat
+//    models with similar words stay ("flux" in a vendor, "image" in a vision
+//    chat model is not excluded here: only generator families are).
+{
+  const ids = resolveAccountModelIds({
+    provider: "openrouter",
+    oauth_tool: null,
+    default_model: "deepseek/deepseek-v4.1-flash-1017",
+    enabled_models: [],
+  });
+  for (const gen of [
+    "openai/gpt-image-1",
+    "google/imagen-3.0-generate-002",
+    "black-forest-labs/FLUX.1-schnell",
+    "google/veo-3.1",
+    "openai/sora-2-pro",
+    "bytedance/seedance-2.0",
+  ]) {
+    assertTrue(!ids.includes(gen), `generator ${gen} kept out of chat`);
+  }
+  assertTrue(
+    ids.includes("deepseek/deepseek-v4.1-flash-1017"),
+    "chat default stays",
+  );
+  // An explicit pick is never stripped (WYSIWYG whitelist).
+  assertEq(
+    resolveAccountModelIds({
+      provider: "openrouter",
+      oauth_tool: null,
+      default_model: null,
+      enabled_models: ["openai/gpt-image-1"],
+    }),
+    ["openai/gpt-image-1"],
+    "explicit pick kept",
+  );
+}
+console.log("accountModels.check: generators filtered");

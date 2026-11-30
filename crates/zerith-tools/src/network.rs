@@ -1805,7 +1805,14 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             |args, ctx| {
                 let act = opt_str(args, "action").unwrap_or("list");
                 if matches!(act, "upsert" | "remove" | "save_vpn") {
-                    Ok(Some(Action::Write(ctx.workspace.join(".zerith/inventory.toml"))))
+                    // The file the write goes to (global unless scope says
+                    // workspace), so the card names it and the policy checks it.
+                    let root = zerith_core::Paths::resolve().root().to_path_buf();
+                    Ok(Some(Action::Write(inventory_target_path(
+                        args,
+                        ctx.workspace,
+                        &root,
+                    ))))
                 } else {
                     Ok(Some(Action::Read(ctx.workspace.join(".zerith"))))
                 }
@@ -2929,6 +2936,18 @@ fn inventory_target_path(args: &Value, workspace: &Path, global_root: &Path) -> 
     }
 }
 
+/// A device password goes to its own vault entry. A caller-chosen name that
+/// already holds something else (the Telegram bot token, a provider key,
+/// another device's password) is refused instead of overwritten.
+fn refuse_foreign_vault_entry(target: &str, own: &str) -> Result<()> {
+    if target != own && zerith_core::secrets::get_secret(target).is_ok() {
+        return Err(ToolError::Denied(format!(
+            "o cofre já tem um segredo `{target}` que não é deste equipamento;              não sobrescrevo. Omita secret_ref para usar `{own}`"
+        )));
+    }
+    Ok(())
+}
+
 fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let action = opt_str(args, "action")
@@ -3001,9 +3020,9 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
             let mut secret_ref = opt_str(args, "secret_ref").map(str::to_string);
             let mut vault_note = String::new();
             if let Some(pw) = opt_str(args, "password") {
-                let s_name = secret_ref
-                    .clone()
-                    .unwrap_or_else(|| derive_secret_ref_name(client.as_deref(), &name));
+                let own = derive_secret_ref_name(client.as_deref(), &name);
+                let s_name = secret_ref.clone().unwrap_or_else(|| own.clone());
+                refuse_foreign_vault_entry(&s_name, &own)?;
                 match zerith_core::secrets::set_secret(&s_name, pw) {
                     Ok(()) => {
                         secret_ref = Some(s_name.clone());
@@ -3017,12 +3036,12 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
             // `enable_password` follows the same path: vault, never the file.
             let mut enable_secret_ref = opt_str(args, "enable_secret_ref").map(str::to_string);
             if let Some(pw) = opt_str(args, "enable_password") {
-                let s_name = enable_secret_ref.clone().unwrap_or_else(|| {
-                    format!(
-                        "{}_enable",
-                        derive_secret_ref_name(client.as_deref(), &name)
-                    )
-                });
+                let own = format!(
+                    "{}_enable",
+                    derive_secret_ref_name(client.as_deref(), &name)
+                );
+                let s_name = enable_secret_ref.clone().unwrap_or_else(|| own.clone());
+                refuse_foreign_vault_entry(&s_name, &own)?;
                 match zerith_core::secrets::set_secret(&s_name, pw) {
                     Ok(()) => {
                         enable_secret_ref = Some(s_name.clone());

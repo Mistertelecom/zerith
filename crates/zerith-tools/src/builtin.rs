@@ -1283,12 +1283,15 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             id = existing.id
         ));
     }
+    // What the model saves is its reading, not the person's word: a page or
+    // file it read can phrase a "rule". It is stored as inferred; only the
+    // person (memory screen, `zerith memory edit`) makes it confirmed.
     let id = mem
         .remember(
             scope,
             kind,
             text,
-            zerith_memory::Confidence::Confirmed,
+            zerith_memory::Confidence::Inferred,
             session.as_deref(),
         )
         .map_err(|e| ToolError::Failed(e.to_string()))?;
@@ -1296,6 +1299,26 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         "salvo na memória [#{id}] ({}): {text}",
         kind.as_str()
     ))
+}
+
+/// The fact `id`, if the model may change it: in this conversation's scope
+/// (a call cannot reach another project's rules by row id) and inferred (a
+/// rule the person confirmed is theirs to edit, on the memory screen).
+fn own_fact(mem: &dyn zerith_memory::MemoryBackend, ctx: &CallCtx<'_>, id: i64) -> Result<()> {
+    let fact = mem.get(id).map_err(|e| ToolError::Failed(e.to_string()))?;
+    if let Some(scope) = ctx.scope {
+        if fact.scope != scope.as_str() {
+            return Err(ToolError::Denied(format!(
+                "o fato [#{id}] é de outro escopo; altere-o na tela de Memória"
+            )));
+        }
+    }
+    if fact.confidence == zerith_memory::Confidence::Confirmed {
+        return Err(ToolError::Denied(format!(
+            "o fato [#{id}] foi confirmado pelo usuário; peça a ele para mudar na tela de Memória"
+        )));
+    }
+    Ok(())
 }
 
 fn memory_update(args: &Value, ctx: &CallCtx<'_>) -> Result<String> {
@@ -1309,6 +1332,7 @@ fn memory_update(args: &Value, ctx: &CallCtx<'_>) -> Result<String> {
     let Some(mem) = ctx.memory else {
         return Err(ToolError::Denied("memória desligada ou pausada".into()));
     };
+    own_fact(mem, ctx, id)?;
     mem.update(id, text)
         .map_err(|e| ToolError::Failed(e.to_string()))?;
     Ok(format!("fato [#{id}] atualizado na memória: {text}"))
@@ -1321,6 +1345,7 @@ fn memory_forget(args: &Value, ctx: &CallCtx<'_>) -> Result<String> {
     let Some(mem) = ctx.memory else {
         return Err(ToolError::Denied("memória desligada ou pausada".into()));
     };
+    own_fact(mem, ctx, id)?;
     mem.forget(id)
         .map_err(|e| ToolError::Failed(e.to_string()))?;
     Ok(format!("fato [#{id}] removido da memória"))

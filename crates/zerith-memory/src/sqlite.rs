@@ -167,6 +167,22 @@ impl SqliteMemory {
     }
 }
 
+impl SqliteMemory {
+    /// The person vouched for fact `id` (edited it on the memory screen or
+    /// with `zerith memory edit`): it becomes confirmed, so a rule rides on
+    /// every turn. The model's own saves stay inferred until then.
+    pub fn confirm(&self, id: i64) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE memory_facts SET confidence = 'confirmed', updated_at = ?1 WHERE id = ?2 AND deleted = 0",
+            params![now_ms(), id],
+        )?;
+        if n == 0 {
+            return Err(MemoryError::NotFound(id));
+        }
+        Ok(())
+    }
+}
+
 impl MemoryBackend for SqliteMemory {
     fn remember(
         &self,

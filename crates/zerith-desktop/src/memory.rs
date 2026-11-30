@@ -59,7 +59,11 @@ pub async fn memory_update(
     }
     let db = state.db().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
-        open_at(&db).and_then(|m| m.update(id, &new).map_err(|e| e.to_string()))
+        // Edited on the memory screen = the person vouches for it.
+        open_at(&db).and_then(|m| {
+            m.update(id, &new).map_err(|e| e.to_string())?;
+            m.confirm(id).map_err(|e| e.to_string())
+        })
     })
     .await
     .map_err(|e| e.to_string())?

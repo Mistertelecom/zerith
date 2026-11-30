@@ -148,6 +148,54 @@ pub fn approval_grant_key(tool: &str, args: &Value) -> String {
         return format!("shell:exact:{normalized}");
     }
     let tok0 = tokens[0];
+    // A shell, an interpreter or a package runner runs any code: approving
+    // `python manage.py test` for the session must not grant `python *`
+    // (then `python -c "..."` would run unasked). Those stay exact.
+    let prog = tok0
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(tok0)
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    const RUNS_ANY_CODE: &[&str] = &[
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "ksh",
+        "fish",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "python",
+        "python3",
+        "py",
+        "pypy",
+        "pypy3",
+        "node",
+        "nodejs",
+        "deno",
+        "bun",
+        "perl",
+        "ruby",
+        "php",
+        "lua",
+        "julia",
+        "rscript",
+        "osascript",
+        "env",
+        "npx",
+        "pnpx",
+        "xargs",
+        "eval",
+        "exec",
+        "source",
+        "wsl",
+        "runas",
+    ];
+    if RUNS_ANY_CODE.contains(&prog.as_str()) {
+        return format!("shell:exact:{normalized}");
+    }
     if let Some(tok1) = tokens.get(1) {
         let plain_subcmd = !tok1.starts_with('-')
             && !tok1.contains(['/', '\\', '.', '='])
@@ -3507,6 +3555,20 @@ mod approval_grant_tests {
             approval_grant_key("shell", &json!({"command": "ls | xargs rm"})),
             "shell:exact:ls | xargs rm"
         );
+        // An interpreter or shell runs any code: its grant is never a prefix.
+        for cmd in [
+            "python manage.py test",
+            "powershell -File x.ps1",
+            "cmd /c dir",
+            "node x.js",
+            "C:\\Python314\\python.exe -m pytest",
+        ] {
+            assert_eq!(
+                approval_grant_key("shell", &json!({ "command": cmd })),
+                format!("shell:exact:{cmd}"),
+                "{cmd}"
+            );
+        }
         assert_eq!(
             approval_grant_key("write_file", &json!({"path": "a.txt"})),
             "write_file"

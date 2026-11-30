@@ -194,7 +194,27 @@ pub fn approval_grant_key(tool: &str, args: &Value) -> String {
         "runas",
     ];
     if RUNS_ANY_CODE.contains(&prog.as_str()) {
-        return format!("shell:exact:{normalized}");
+        // The program alone must not be granted (then `python -c "..."` runs
+        // unasked), but the script or module it runs can be: approving
+        // `python manage.py test` covers `python manage.py migrate`. Inline
+        // code (`-c`, `-e`, `-Command`, `/c`) stays exact.
+        let script = tokens.get(1).filter(|t| {
+            let low = t.to_ascii_lowercase();
+            !matches!(
+                low.as_str(),
+                "-c" | "-e" | "-p" | "-r" | "-command" | "-encodedcommand" | "-enc" | "/c" | "/k"
+            ) && !low.starts_with("-c")
+                && !low.starts_with("-e")
+        });
+        return match script {
+            // `python -m pytest`: the module is the script.
+            Some(&"-m") => match tokens.get(2) {
+                Some(module) => format!("shell:prefix:{tok0} -m {module} *"),
+                None => format!("shell:exact:{normalized}"),
+            },
+            Some(s) if !s.starts_with('-') => format!("shell:prefix:{tok0} {s} *"),
+            _ => format!("shell:exact:{normalized}"),
+        };
     }
     if let Some(tok1) = tokens.get(1) {
         let plain_subcmd = !tok1.starts_with('-')
@@ -3555,13 +3575,26 @@ mod approval_grant_tests {
             approval_grant_key("shell", &json!({"command": "ls | xargs rm"})),
             "shell:exact:ls | xargs rm"
         );
-        // An interpreter or shell runs any code: its grant is never a prefix.
+        // An interpreter is granted per script or module, never as a whole:
+        // `python manage.py test` covers `python manage.py migrate`, while
+        // inline code stays exact.
+        for (cmd, key) in [
+            ("python manage.py test", "shell:prefix:python manage.py *"),
+            ("node x.js --port 3", "shell:prefix:node x.js *"),
+            ("python -m pytest -q", "shell:prefix:python -m pytest *"),
+        ] {
+            assert_eq!(
+                approval_grant_key("shell", &json!({ "command": cmd })),
+                key,
+                "{cmd}"
+            );
+        }
         for cmd in [
-            "python manage.py test",
-            "powershell -File x.ps1",
+            "python -c print(1)",
+            "powershell -Command Get-Process",
+            "powershell -enc ZQBjAGgAbwA=",
             "cmd /c dir",
-            "node x.js",
-            "C:\\Python314\\python.exe -m pytest",
+            "node -e 1",
         ] {
             assert_eq!(
                 approval_grant_key("shell", &json!({ "command": cmd })),

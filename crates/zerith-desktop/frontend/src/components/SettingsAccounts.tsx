@@ -47,6 +47,7 @@ import {
 import {
   mergeModelChoices,
   normalizeModelList,
+  type ModelChoice,
 } from "../lib/accountModels";
 import { Card, EmptyState, Logo, Stat, Switch, Field, ProbeResult } from "./ui";
 import { fmt, compact, nameOf, host, isOauth } from "./settingsFmt";
@@ -754,11 +755,26 @@ function ConnectSheet(p: {
         return false;
       return true;
     });
+    // While searching, the exact id first, then ids that start or end with
+    // the query, then the rest in API order: typing `gpt-6.2-sol` listed
+    // `gpt-6.2-sol-pro` above it and the wrong one got ticked.
+    const rank = (c: ModelChoice) => {
+      const id = c.id.toLowerCase();
+      const tail = id.slice(id.indexOf("/") + 1);
+      if (id === q || tail === q) return 0;
+      if (tail.startsWith(q) || id.startsWith(q)) return 1;
+      return 2;
+    };
     const matched = q
-      ? base.filter(
-          (c) =>
-            c.id.toLowerCase().includes(q) || c.name.toLowerCase().includes(q),
-        )
+      ? base
+          .filter(
+            (c) =>
+              c.id.toLowerCase().includes(q) ||
+              c.name.toLowerCase().includes(q),
+          )
+          .map((c, i) => ({ c, i, r: rank(c) }))
+          .sort((a, b) => a.r - b.r || a.i - b.i)
+          .map((x) => x.c)
       : base;
     // Without a search query, float checked models to the top so the user sees
     // their active whitelist right away; while searching, keep API order (newest first).

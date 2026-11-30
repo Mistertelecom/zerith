@@ -626,6 +626,7 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
 fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
     let content = str_arg(args, "content")?;
+    let _held = crate::Host::lock_path(&path);
     exec.host.check_editable(&path)?;
     crate::lint::check(&path, content.as_bytes())?;
     let pc = crate::postcheck::before(ctx.workspace, &path);
@@ -1550,6 +1551,34 @@ mod ondav4_tests {
     use crate::{CallCtx, Registry};
     use serde_json::json;
     use zerith_security::{preset, Mode, Policy};
+
+    /// Two edits of one file never overlap: the second waits for the first
+    /// to release it (then its read-before-write check sees the new mtime).
+    #[test]
+    fn edits_of_one_file_are_serialized() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let dir = scratch();
+        let file = dir.path().join("shared.rs");
+        std::fs::write(&file, "x").unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first_in = Arc::new(Barrier::new(2));
+        let guard = crate::Host::lock_path(&file);
+        let (o, b, f) = (order.clone(), first_in.clone(), file.clone());
+        let waiter = std::thread::spawn(move || {
+            b.wait();
+            let _g = crate::Host::lock_path(&f);
+            o.lock().unwrap().push("second");
+        });
+        first_in.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        order.lock().unwrap().push("first");
+        drop(guard);
+        waiter.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+        // A different file is not held up by it.
+        let _a = crate::Host::lock_path(&file);
+        let _b = crate::Host::lock_path(&dir.path().join("other.rs"));
+    }
 
     fn scratch() -> tempfile::TempDir {
         let p =

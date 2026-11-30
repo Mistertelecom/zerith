@@ -8,6 +8,7 @@ use crate::{CallCtx, Exec, Result, ToolError};
 
 pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
+    let held = crate::Host::lock_path(&path);
     exec.host.check_editable(&path)?;
     let old = str_arg(args, "old_string")?;
     let new = str_arg(args, "new_string")?;
@@ -27,6 +28,8 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
             "path": args["path"],
             "edits": [{"old_string": old, "new_string": new, "replace_all": all}],
         });
+        // multi_edit takes the path itself (and checks it again).
+        drop(held);
         return multi_edit(&one, ctx, exec);
     };
     // A Windows file uses CRLF while the model, which sees lines through
@@ -385,6 +388,7 @@ fn find_unique_whitespace_span(buf: &str, old: &str) -> WhitespaceFallback {
 
 pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
+    let _held = crate::Host::lock_path(&path);
     exec.host.check_editable(&path)?;
     let edits = args["edits"]
         .as_array()

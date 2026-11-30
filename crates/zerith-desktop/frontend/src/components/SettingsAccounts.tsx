@@ -520,7 +520,17 @@ export function AccountsTab(p: {
                       className={"hub-tile" + (n ? " on" : "")}
                       data-entry={e.id}
                       title={e.name + (n ? " · conectado" : "")}
-                      onClick={() => setSheet({ entry: e })}
+                      // A connected card opens that account (its models, its
+                      // Salvar), not a blank "connect another" form whose
+                      // Conectar stays off until a new key is pasted.
+                      onClick={() => {
+                        const own =
+                          e.auth === "oauth"
+                            ? undefined
+                            : p.accounts.filter((a) => entryOf(a) === e);
+                        if (own?.length === 1) edit(own[0], true);
+                        else setSheet({ entry: e });
+                      }}
                     >
                       <span className="hub-tile-top">
                         <Logo id={e.id} size={32} />

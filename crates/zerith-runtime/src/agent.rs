@@ -947,7 +947,7 @@ fn turn_body(
         s
     };
 
-    let defs: Vec<ToolDef> = agent
+    let mut defs: Vec<ToolDef> = agent
         .tools
         .map(|r| {
             let specs = r.specs();
@@ -1719,6 +1719,22 @@ fn turn_body(
                         crate::device_skills_note(lib, &outcome.output, &mut device_skills)
                     }) {
                         outcome.output.push_str(&note);
+                    }
+                }
+                // A skill loaded mid-turn may name a tool the keywords left
+                // out (gui-engineering asks for `browser`): offer it from the
+                // next step on. One prompt-cache miss, then the group stays.
+                // ponytail: `schema_tokens` keeps the start-of-turn size; the
+                // 20% history margin absorbs a group or two.
+                if outcome.ok && call.name == "skill" && !is_root_orchestrator {
+                    if let Some(r) = agent.tools {
+                        let added = skill_tool_defs(&r.specs(), &defs, &outcome.output);
+                        if !added.is_empty() {
+                            let names: Vec<String> = added.iter().map(|d| d.name.clone()).collect();
+                            log.emit("turn/tools_added", json!({"by": "skill", "tools": names}));
+                            remember_groups(session_id, &names);
+                            defs.extend(added);
+                        }
                     }
                 }
                 record(store, session_id, call, &outcome.output, &mut hist)?;
@@ -3013,6 +3029,39 @@ pub(crate) fn tool_group(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The gated tools (see [`tool_group`]) a loaded skill's text names by their
+/// exact name (`browser{...}`, `net_backup`) that `offered` lacks. The name
+/// and not the group keywords: a GUI skill saying "console" must not bring
+/// the network group.
+fn skill_tool_defs(
+    specs: &[&zerith_tools::ToolSpec],
+    offered: &[ToolDef],
+    text: &str,
+) -> Vec<ToolDef> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let names = |name: &str| {
+        text.match_indices(name).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(ident)
+                && !text[i + name.len()..].chars().next().is_some_and(ident)
+        })
+    };
+    specs
+        .iter()
+        .filter(|s| {
+            tool_group(&s.name).is_some()
+                && !s.source.starts_with(zerith_tools::DEFERRED_SOURCE)
+                && !s.source.starts_with(zerith_tools::ALIAS_SOURCE)
+                && !offered.iter().any(|d| d.name == s.name)
+                && names(&s.name)
+        })
+        .map(|s| ToolDef {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            parameters: s.parameters.clone(),
+        })
+        .collect()
+}
+
 /// Compact excerpt of the last few prior user/assistant turns for auxiliary
 /// `"auto"` effort scoring (never includes the current prompt itself).
 fn recent_turn_summary(rows: &[zerith_sessions::Message]) -> String {
@@ -3466,6 +3515,23 @@ mod sticky_group_tests {
         assert_eq!(tool_group("generate_image"), Some("midia"));
         assert_eq!(tool_group("generate_video"), Some("midia"));
         assert_eq!(tool_group("shell"), None);
+
+        // A loaded skill brings the gated tools it names, by exact name only.
+        let reg = Registry::new();
+        let specs = reg.specs();
+        let body = "Rode `browser{action: \"eval\"}` e cheque o `console`; nada de browser_like.";
+        let added: Vec<String> = skill_tool_defs(&specs, &[], body)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(added, ["browser"], "{added:?}");
+        let have = [ToolDef {
+            name: "browser".into(),
+            description: String::new(),
+            parameters: json!({}),
+        }];
+        assert!(skill_tool_defs(&specs, &have, body).is_empty());
+        assert!(skill_tool_defs(&specs, &[], "use o shell e read_file").is_empty());
 
         // Once media tools are offered in a session, "midia" stays sticky.
         let media_sid = store.create_session("m", SessionSource::Native).unwrap().id;

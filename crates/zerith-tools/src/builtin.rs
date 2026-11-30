@@ -776,7 +776,7 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
     // Pipes are drained on threads: a child that fills a pipe buffer would
     // otherwise block forever while we wait for it to exit.
     let drain = |r: Option<Box<dyn Read + Send>>, sink: crate::EventSink| {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Capture::default()));
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (fill, finished, activity) = (buf.clone(), done.clone(), last_activity_ms.clone());
         std::thread::spawn(move || {
@@ -792,14 +792,9 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
                         started.elapsed().as_millis() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                    {
-                        let mut v = fill.lock().unwrap_or_else(|e| e.into_inner());
-                        // ponytail: 8 MB per stream is a log's worth; a runaway
-                        // producer is cut here instead of in RAM.
-                        if v.len() < 8 * 1024 * 1024 {
-                            v.extend_from_slice(&chunk[..n]);
-                        }
-                    }
+                    fill.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(&chunk[..n]);
                     if pending.len() < 1024 {
                         let take = (1024 - pending.len()).min(n);
                         pending.extend_from_slice(&chunk[..take]);
@@ -833,9 +828,8 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
         jailed.child.stderr.take().map(|s| Box::new(s) as _),
         sink.clone(),
     );
-    let text_of = |b: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
-        let v = b.lock().unwrap_or_else(|e| e.into_inner());
-        decode(&v)
+    let text_of = |b: &std::sync::Arc<std::sync::Mutex<Capture>>| {
+        decode(&b.lock().unwrap_or_else(|e| e.into_inner()).bytes())
     };
     let mut last_heartbeat = started;
     let mut last_modal_check = started;
@@ -1031,6 +1025,44 @@ fn exit_note(cmd: &str, code: i32) -> Option<(&'static str, bool)> {
         (_, 137) => Some(("morto (SIGKILL/OOM?)", false)),
         (_, 143) => Some(("terminado (SIGTERM)", false)),
         _ => None,
+    }
+}
+
+/// One stream of a shell command, held to 8 MB: the first 4 MB and a rolling
+/// last 4 MB. A runaway log used to keep only its start, so the end the model
+/// needs (the failed-test list, the final error) was lost without a mark.
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+}
+
+const CAPTURE_HALF: usize = 4 * 1024 * 1024;
+
+impl Capture {
+    fn push(&mut self, mut data: &[u8]) {
+        if self.head.len() < CAPTURE_HALF {
+            let take = (CAPTURE_HALF - self.head.len()).min(data.len());
+            self.head.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        self.tail.extend(data);
+        let over = self.tail.len().saturating_sub(CAPTURE_HALF);
+        if over > 0 {
+            self.tail.drain(..over);
+            self.dropped += over;
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = self.head.clone();
+        if self.dropped > 0 {
+            let mark = format!("\n[... {} bytes omitted ...]\n", self.dropped);
+            out.extend_from_slice(mark.as_bytes());
+        }
+        out.extend(self.tail.iter());
+        out
     }
 }
 
@@ -1304,7 +1336,28 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 
 #[cfg(test)]
 mod root_hint_tests {
-    use super::{error_lines, memory_hint, root_hint};
+    use super::{error_lines, memory_hint, root_hint, Capture, CAPTURE_HALF};
+
+    #[test]
+    fn a_huge_log_keeps_its_start_and_its_end() {
+        let mut c = Capture::default();
+        c.push(b"START\n");
+        let filler = vec![b'x'; 1024 * 1024];
+        for _ in 0..12 {
+            c.push(&filler);
+        }
+        c.push(b"\ntest result: FAILED. 3 failed\n");
+        let out = c.bytes();
+        assert!(out.starts_with(b"START"));
+        assert!(out.ends_with(b"test result: FAILED. 3 failed\n"));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("bytes omitted"), "marker");
+        assert!(out.len() <= 2 * CAPTURE_HALF + 64);
+        // A small one is whole, with no marker.
+        let mut small = Capture::default();
+        small.push(b"ok\n");
+        assert_eq!(small.bytes(), b"ok\n");
+    }
 
     #[test]
     fn missing_root_gets_a_note_and_a_ready_ssh_sudo_command() {

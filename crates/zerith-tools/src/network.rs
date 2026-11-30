@@ -8393,6 +8393,27 @@ router bgp 65001
         assert!(err.contains("abertos:"), "{err}");
     }
 
+    /// What is typed into a device session is shown with its terminal, so the
+    /// policy always asks and the network classifier decides (not the local
+    /// shell's rules, which call `hostname X` harmless).
+    #[test]
+    fn terminal_send_on_a_device_is_judged_as_a_device_command() {
+        with_fake_router("R1# ", "cisco_ios", |id, ctx, _| {
+            let tool = terminal::all()
+                .into_iter()
+                .find(|t| t.spec().name == "terminal_send")
+                .unwrap();
+            let act = tool
+                .action(&json!({"id": id, "input": "hostname CORE-X"}), ctx)
+                .unwrap();
+            let Some(Action::Shell(text)) = act else {
+                panic!("expected a shell action");
+            };
+            assert!(text.starts_with(&format!("[{id}: ")), "{text}");
+            assert!(text.ends_with("hostname CORE-X"), "{text}");
+        });
+    }
+
     #[test]
     fn batch_stops_routeros_monitor_and_slow_command_then_moves_on() {
         with_fake_router("[admin@MK] > ", "mikrotik_router_os", |id, ctx, exec| {

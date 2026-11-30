@@ -702,6 +702,16 @@ fn send_action(args: &Value, _: &CallCtx<'_>) -> Result<Option<Action>> {
         (None, Some(i)) if !i.trim().is_empty() => i.to_string(),
         _ => return Ok(None),
     };
+    // A device session: what is typed reaches a router, judged by its own
+    // vendor rules, not the local shell's (`hostname CORE-X` in config mode
+    // read as the harmless `hostname`). The prefix makes the policy ask, and
+    // the network classifier then decides, as for `terminal_batch`.
+    let id = args["id"].as_str().unwrap_or("");
+    let device = terminal_meta(id).is_some_and(|m| m.0.is_some());
+    if device {
+        let prog = terminal_program(id).unwrap_or_else(|| "terminal".into());
+        return Ok(Some(Action::Shell(format!("[{id}: {prog}] {what}"))));
+    }
     Ok(Some(Action::Shell(what)))
 }
 
@@ -2859,12 +2869,14 @@ mod tests {
             memory: None,
             scope: None,
         };
+        // A local shell (no vendor): the raw text, for shell policy rules.
+        // The id is one no parallel test opens with a vendor.
         assert_eq!(
-            send_action(&json!({"id": "term-1", "input": "rm -rf /\n"}), &ctx).unwrap(),
+            send_action(&json!({"id": "term-local-x", "input": "rm -rf /\n"}), &ctx).unwrap(),
             Some(Action::Shell("rm -rf /\n".into()))
         );
         assert_eq!(
-            send_action(&json!({"id": "term-1", "input": "   "}), &ctx).unwrap(),
+            send_action(&json!({"id": "term-local-x", "input": "   "}), &ctx).unwrap(),
             None
         );
         let cancel = zerith_providers::Cancel::default();

@@ -2143,17 +2143,20 @@ pub fn likely_skills(
         out.truncate(LIKELY_SKILLS);
     }
     // Building a screen: a visual direction before the code. Word ranking
-    // never brought it ("site" matched a downloader), and the page came out
-    // as the generic template.
-    const DESIGN: &str = "frontend-design";
-    if zerith_skills::search::is_ui_request(prompt)
-        && !out.iter().any(|n| n == DESIGN)
-        && lib
-            .catalog()
-            .is_ok_and(|c| c.iter().any(|(n, _)| n == DESIGN))
-    {
-        out.insert(0, DESIGN.to_string());
-        out.truncate(LIKELY_SKILLS);
+    // never brought one ("site" matched a downloader), and the page came out
+    // as the generic template. The first design skill installed leads:
+    // impeccable (playbooks and a detector), then the lighter ones.
+    const DESIGN: [&str; 3] = ["impeccable", "frontend-design", "claude-design"];
+    if zerith_skills::search::is_ui_request(prompt) {
+        let installed = lib.catalog().unwrap_or_default();
+        if let Some(d) = DESIGN
+            .iter()
+            .find(|d| installed.iter().any(|(n, _)| n == *d))
+        {
+            out.retain(|n| n != d);
+            out.insert(0, d.to_string());
+            out.truncate(LIKELY_SKILLS);
+        }
     }
     out
 }

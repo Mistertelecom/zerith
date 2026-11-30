@@ -862,12 +862,12 @@ fn turn_body(
         hist.push(ChatMessage::synthetic_user(note), id);
     }
 
+    // What decides which tool groups ride along: the request and the last
+    // turns. Not the dynamic reminder: it carries memory facts and skill
+    // names (BGP, OLT, Zabbix…) whatever was asked, and it switched every
+    // network group on, ~70 KB of schemas on a "reply ok".
     let context_probe = {
         let mut s = prompt.to_lowercase();
-        if let Some(rem) = &dynamic_reminder {
-            s.push(' ');
-            s.push_str(&rem.to_lowercase());
-        }
         for row in rows.iter().rev().take(6) {
             s.push(' ');
             s.push_str(&row.content.to_lowercase());

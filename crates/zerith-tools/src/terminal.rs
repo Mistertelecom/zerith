@@ -1192,6 +1192,10 @@ fn collect(
                 for s in &t.secrets {
                     text = text.replace(s.as_str(), "[segredo]");
                 }
+                // A streamed `show run` / `/export` carries communities, keys
+                // and PPP secrets that were never typed here; the final result
+                // is redacted, the live view must be too.
+                let text = zerith_security::redact(&text);
                 if !text.is_empty() {
                     exec.host.sink().push(crate::HostEvent::ToolProgress {
                         tool: tool.to_string(),

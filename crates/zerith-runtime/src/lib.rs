@@ -1077,7 +1077,14 @@ pub fn hydrate_oauth_with(
             let _ = zerith_core::secrets::save_oauth(store, &acc.id, &fresh);
             Some(fresh)
         }
-        Err(_) => Some(cred),
+        // Another process (the desktop, a `zerith -p`, the Telegram worker)
+        // may have just used the same rotating refresh token: ours is then
+        // refused, but its fresh credential is already in the vault.
+        Err(_) => Some(
+            load()
+                .filter(|c| !c.needs_refresh(oauth_now()))
+                .unwrap_or(cred),
+        ),
     }
 }
 
@@ -1118,7 +1125,13 @@ pub fn fresh_oauth_with(
         Ok(fresh) => fresh,
         // An imported credential the CLI has not renewed yet is used as is.
         Err(_) if cred.is_imported() => return Ok(cred),
-        Err(e) => return Err(e),
+        // Lost the race to another process: it saved a fresh one.
+        Err(e) => {
+            return match load() {
+                Ok(c) if !c.needs_refresh(oauth_now()) => Ok(c),
+                _ => Err(e),
+            }
+        }
     };
     zerith_core::secrets::save_oauth(store, account, &fresh).map_err(|e| e.to_string())?;
     Ok(fresh)
@@ -3428,6 +3441,38 @@ mod gateway_tests {
                 "hydrate_oauth must observe the saved fresh token instead of refreshing again"
             );
         });
+
+        // Another process wins the race: it saves its fresh token while ours
+        // is being refused (the refresh token already rotated). Both paths
+        // then return what the vault holds, not an error or the stale one.
+        let other_acc = "other-process-acc";
+        secrets::save_oauth(&store, other_acc, &expired).unwrap();
+        let theirs = OAuthCredential {
+            access_token: "theirs".into(),
+            expires_at: oauth_now() + 3600,
+            ..expired.clone()
+        };
+        let lost = |_: &OAuthCredential| {
+            secrets::save_oauth(&store, other_acc, &theirs).unwrap();
+            Err("invalid_grant".to_string())
+        };
+        assert_eq!(
+            fresh_oauth_with(other_acc, &store, &lost)
+                .unwrap()
+                .access_token,
+            "theirs"
+        );
+        secrets::save_oauth(&store, other_acc, &expired).unwrap();
+        let acc2 = AccountEntry {
+            id: other_acc.into(),
+            ..acc.clone()
+        };
+        assert_eq!(
+            hydrate_oauth_with(&acc2, &store, &lost)
+                .unwrap()
+                .access_token,
+            "theirs"
+        );
     }
 
     #[test]

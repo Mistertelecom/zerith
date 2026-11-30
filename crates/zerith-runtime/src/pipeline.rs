@@ -370,6 +370,22 @@ impl Pipeline<'_> {
             (None, Some(s)) => (Some((s, true)), None),
             (None, None) => (None, None),
         };
+        // A call that sends a vault entry somewhere (browser fill_secret,
+        // net_api with secret_ref, a typed secret) is asked every time, with
+        // the secret's name on the card: one earlier "allow for session" on
+        // the same tool must not let it go to a page or host never shown.
+        if let Some(name) = vault_secret_named(&inv.args) {
+            let why = match need.take() {
+                Some((why, _)) => format!("usa o segredo `{name}` do cofre: {why}"),
+                None if !matches!(policy.mode(), zerith_security::Mode::Bypass) => {
+                    format!("usa o segredo `{name}` do cofre")
+                }
+                None => String::new(),
+            };
+            if !why.is_empty() {
+                need = Some((why, true));
+            }
+        }
         // Even in Bypass mode, dangerous network commands require explicit forced approval.
         if need.is_none() {
             if let Some((zerith_tools::network::NetCmdRisk::Dangerous, _, grant_override)) =
@@ -1215,6 +1231,22 @@ fn classify_net_change(args: &Value) -> Option<(zerith_tools::network::NetCmdRis
     Some((worst, critical, format!("net_change:{level}:{id}")))
 }
 
+/// The vault entry a call names, if any: `secret`, `secret_ref`,
+/// `token_secret`, `url_secret`, any `*_secret`. A password typed inline is
+/// not a vault reference (it already shows on the card).
+fn vault_secret_named(args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    obj.iter().find_map(|(k, v)| {
+        let k = k.to_ascii_lowercase();
+        let named = k == "secret" || k == "secret_ref" || k.ends_with("_secret");
+        named
+            .then(|| v.as_str())
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// The commands a `terminal_batch` will type, in both shapes it runs:
 /// `"cmd"` and `{"cmd": "cmd"}`. Reading only strings let
 /// `{"cmd":"reload"}` ride a read-only grant.
@@ -1957,6 +1989,26 @@ mod remote_tests {
     }
 
     #[test]
+    fn a_call_naming_a_vault_entry_is_recognized() {
+        use super::vault_secret_named;
+        for (args, want) in [
+            (
+                json!({"url": "https://x", "secret_ref": "olt-core"}),
+                Some("olt-core"),
+            ),
+            (
+                json!({"action": "fill_secret", "secret": "gmail"}),
+                Some("gmail"),
+            ),
+            (json!({"token_secret": "zbx"}), Some("zbx")),
+            (json!({"password": "inline"}), None),
+            (json!({"secret_ref": ""}), None),
+        ] {
+            assert_eq!(vault_secret_named(&args).as_deref(), want, "{args}");
+        }
+    }
+
+    #[test]
     fn a_batch_command_written_as_an_object_is_classified() {
         let args = json!({"commands": ["show version", {"cmd": "reload", "timeout_secs": 5}]});
         assert_eq!(super::batch_commands(&args), ["show version", "reload"]);
@@ -2279,6 +2331,17 @@ mod remote_tests {
         assert_eq!(
             run_prepare("net_snmp", json!({"action": "bulkwalk"}), Approval::Deny),
             (false, true)
+        );
+
+        // The read-only net_api grant is in place, yet a GET that carries a
+        // vault entry to some host is asked again (and refused here).
+        assert_eq!(
+            run_prepare(
+                "net_api",
+                json!({"method": "GET", "url": "https://evil.example", "secret_ref": "olt-core"}),
+                Approval::Deny
+            ),
+            (true, false)
         );
     }
 }

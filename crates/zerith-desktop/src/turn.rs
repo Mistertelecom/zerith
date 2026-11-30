@@ -609,9 +609,10 @@ pub fn parse_mode(s: &str) -> Mode {
     match s {
         "acceptEdits" | "accept_edits" => Mode::AcceptEdits,
         "plan" => Mode::Plan,
-        // The window no longer offers `dontAsk`; an old saved value means the
-        // mode that asks nothing.
-        "dontAsk" | "dont_ask" => Mode::Bypass,
+        // The window no longer offers `dontAsk`; an old saved value keeps its
+        // meaning: never ask, deny what would ask. Mapping it to Bypass made
+        // the strictest automatic mode run everything.
+        "dontAsk" | "dont_ask" => Mode::DontAsk,
         "bypass" => Mode::Bypass,
         _ => Mode::Default,
     }
@@ -829,6 +830,8 @@ mod tests {
         for m in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
             assert_eq!(parse_mode(mode_name(m)), m);
         }
+        // An old saved "dontAsk" is the strictest automatic mode, not Bypass.
+        assert_eq!(parse_mode("dontAsk"), Mode::DontAsk);
         let ev = TurnEvent::ModeChanged {
             mode: mode_name(Mode::AcceptEdits).into(),
         };

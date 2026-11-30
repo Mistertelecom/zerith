@@ -615,7 +615,18 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
         }
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, &target)
+        // Windows refuses a rename onto a file another rename (or an
+        // antivirus scan) holds for a moment: "Acesso negado". Retry briefly.
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, &target) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5 * tries));
+                }
+                r => break r,
+            }
+        }
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

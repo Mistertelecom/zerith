@@ -209,6 +209,65 @@ pub fn is_network_request(text: &str) -> bool {
         >= 2
 }
 
+/// Words of a request for a screen people look at (site, page, interface).
+const UI: &[&str] = &[
+    "site",
+    "website",
+    "landing",
+    "pagina",
+    "page",
+    "interface",
+    "ui",
+    "ux",
+    "tela",
+    "telas",
+    "design",
+    "layout",
+    "frontend",
+    "dashboard",
+    "visual",
+    "bonita",
+    "bonito",
+    "beautiful",
+    "mockup",
+];
+
+/// Verbs that make something new or remake it.
+const MAKE: &[&str] = &[
+    "crie",
+    "criar",
+    "cria",
+    "faca",
+    "faz",
+    "fazer",
+    "construa",
+    "construir",
+    "monte",
+    "montar",
+    "desenhe",
+    "redesenhe",
+    "refaca",
+    "build",
+    "create",
+    "make",
+    "design",
+    "redesign",
+];
+
+/// Whether `text` asks to build or remake a user interface: a UI word with a
+/// making verb ("crie um site", "faz uma landing") or two UI words ("capriche
+/// no design da interface"). A fix ("corrija o css") or a look at a tool's
+/// panel ("olha o painel do grafana") is not.
+pub fn is_ui_request(text: &str) -> bool {
+    let words = tokens(text);
+    let ui: HashSet<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| UI.contains(w))
+        .collect();
+    !ui.is_empty() && (ui.len() >= 2 || words.iter().any(|w| MAKE.contains(&w.as_str())))
+}
+
 /// How many skills the index holds (the enabled ones).
 pub fn count(lib: &Library) -> usize {
     index(lib).map_or(0, |i| i.docs.len())
@@ -822,6 +881,12 @@ mod tests {
         assert!(is_network_request("nat nat no concentrador"));
         assert!(!is_network_request("corrija o teste de firewall"));
         assert!(!is_network_request("refatore o parser em Rust"));
+        assert!(is_ui_request("crie um site para uma casa de temporada"));
+        assert!(is_ui_request("faz uma landing pra minha loja"));
+        assert!(is_ui_request("capriche no design da interface"));
+        assert!(!is_ui_request("corrija o css"));
+        assert!(!is_ui_request("olha o painel do grafana"));
+        assert!(!is_ui_request("refatore o parser em Rust"));
     }
 
     fn scratch() -> PathBuf {

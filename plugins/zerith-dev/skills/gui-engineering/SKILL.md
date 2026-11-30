@@ -8,9 +8,34 @@ tags: gui ui ux frontend interface design web desktop react tkinter pyqt css lay
 # Engenharia de Interfaces Gráficas (Web e Desktop)
 
 ## 1. Direção visual antes do código (anti-slop)
-- Defina primeiro **tokens claros**: superfícies (base, elevada, borda sutil), hierarquia tipográfica (3–4 níveis no máximo), escala de espaçamento consistente e **uma única cor de destaque** reservada para ação primária e foco.
-- Evite vícios genéricos de IA: gradientes neon sem propósito, excesso de cards aninhados, sombras pesadas, badges coloridos demais e botões competindo pelo mesmo peso visual.
-- Respeite rigorosamente o design system existente quando editar um projeto já iniciado (tokens CSS, componentes base, biblioteca de ícones).
+Uma tela nova (site, landing, app) só fica bonita com uma direção escolhida para **este** assunto. Se a skill `frontend-design` estiver instalada, carregue-a também.
+
+1. **Plano curto antes do código**, escrito na resposta:
+   - o assunto e quem usa;
+   - 4–6 cores com hex e papel;
+   - 1–2 famílias de fonte com papel;
+   - o layout em ASCII;
+   - **o elemento memorável**: a única coisa ousada da página, tirada do mundo do assunto. Exemplos: a quadra desenhada em SVG com as linhas reais, a foto da casa sangrando a tela, um número enorme. Todo o resto fica quieto.
+2. **Confira o plano contra os vícios de página feita por IA.** Se ele cair em um destes sem o pedido mandar, refaça:
+   - fundo creme com serifa de alto contraste e um só acento verde ou terracota;
+   - fundo quase preto com um só acento neon;
+   - tudo em cartões iguais, com o mesmo raio e a mesma sombra;
+   - rótulo em CAPS espaçadas acima de cada título;
+   - textos juntados com ponto no meio ("A · B · C");
+   - uma palavra do título em outra cor;
+   - passos numerados "1 · 2 · 3" que não são uma sequência real;
+   - `system-ui` como única fonte.
+3. **Sem CDN, sem fontes externas, sem fotos?** A identidade tem que vir de outro lugar:
+   - uma pilha de fontes locais com personalidade (`"Iowan Old Style", "Palatino Linotype", Georgia, serif` ou `"Avenir Next", "Segoe UI Variable Display", "Helvetica Neue", sans-serif`), usada com escala e peso bem marcados;
+   - um desenho próprio em SVG inline (planta, quadra, mapa, objeto do assunto);
+   - textura de cor feita com CSS (faixas, `conic-gradient`, grão sutil).
+4. **Tokens claros:**
+   - superfícies (base, elevada, borda sutil);
+   - hierarquia tipográfica de 3–4 níveis no máximo;
+   - escala de espaçamento consistente;
+   - uma cor de destaque reservada para ação primária e foco.
+5. **Hierarquia por tamanho e espaço, não por caixa.** Nem todo grupo precisa de cartão: alterne a seção cheia, a lista solta e o bloco destacado.
+6. **Em projeto existente, respeite o design system dele** (tokens CSS, componentes base, biblioteca de ícones).
 
 ## 2. Ergonomia e estados completos
 Toda tela funcional deve cobrir os 4 estados:
@@ -40,3 +65,10 @@ Toda tela funcional deve cobrir os 4 estados:
    - **A interface só está pronta com `ok: true` nas duas larguras.** Para cada item de `errors`, corrija a causa (deixe o texto quebrar linha com `white-space: normal`, dê `min-width: 0` ao item flex/grid, reduza o conteúdo, ou mude o layout em telas estreitas) em vez de esconder o corte.
    - Rode a auditoria de novo depois de corrigir e cite o resultado (`ok: true` em 390 e 1440) no relatório final.
 4. Corrija também qualquer sobreposição, contraste fraco ou desalinhamento visível nos prints e faça uma nova verificação em lote confirmando a correção.
+5. **Rodada de crítica visual (obrigatória numa tela nova).** Olhe os prints de desktop e celular como um diretor de arte que recusa template:
+   - O que nesta página só existe porque o assunto é este?
+   - Ela continuaria igual se o assunto fosse outro?
+   - Qual vício da seção 1 apareceu?
+   - O elemento memorável está visível sem rolar?
+   
+   Escreva os 3 piores problemas, corrija os três num lote só, tire os prints de novo e olhe outra vez. Uma página que passa nos testes e na auditoria mas parece formulário não está pronta.

@@ -2349,7 +2349,7 @@ fn verify_nudge(files: &[String]) -> String {
         list.push(format!("- ... e mais {}", files.len() - 8));
     }
     format!(
-        "[Verificação] Você editou código neste turno e não rodou nada para conferir:\n{}\nRode agora o teste, build ou lint que cobre essa mudança (ou execute o programa), leia o resultado e corrija o que falhar. Se não for possível verificar, diga o motivo concreto em vez de dar o trabalho como pronto.\n[aviso automático do Zerith, não escrito pelo usuário]",
+        "[Verificação] Você editou código neste turno e não rodou nada para conferir:\n{}\nRode agora o teste, build ou lint que cobre essa mudança (ou execute o programa), leia o resultado e corrija o que falhar. Se não for possível verificar, diga o motivo concreto em vez de dar o trabalho como pronto. Sua próxima resposta substitui a anterior para o usuário: depois de verificar, repita o relatório completo (o que fez, decisões, o que ficou de fora) com o resultado novo, não só a verificação.\n[aviso automático do Zerith, não escrito pelo usuário]",
         list.join("\n")
     )
 }

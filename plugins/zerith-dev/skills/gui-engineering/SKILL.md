@@ -25,17 +25,23 @@ Uma tela nova (site, landing, app) só fica bonita com uma direção escolhida p
    - uma palavra do título em outra cor;
    - passos numerados "1 · 2 · 3" que não são uma sequência real;
    - `system-ui` como única fonte.
-3. **Sem CDN, sem fontes externas, sem fotos?** A identidade tem que vir de outro lugar:
+3. **Fotos reais e fontes com personalidade fazem a maior diferença.** Uma página de produto ou de lugar (casa, quadra, restaurante, loja) sem foto parece um app genérico. Quando a rede e o projeto permitem:
+   - **Fotos:** baixe de 4 a 8 fotos reais do assunto para `assets/img/`. Use Unsplash (`https://images.unsplash.com/photo-<id>?w=1600&q=80&auto=format&fit=crop`) ou Pexels, com `curl -fL` ou `urllib`, e confira que o código HTTP é 200 e que o arquivo tem mais de 20 KB.
+   - **Olhe cada foto** com `view_image` antes de usar. Descarte as que não mostram o assunto, as escuras demais e as que repetem enquadramento.
+   - Escolha a melhor para o topo, sangrando a tela com um véu escuro por cima para o texto ler.
+   - **Fontes:** uma display com caráter (Fraunces, Playfair Display, DM Serif Display, Bricolage Grotesque, Syne) mais uma de texto limpa (Inter, Manrope, DM Sans). Pode carregar do Google Fonts ou baixar o `.woff2` para `assets/fonts/`.
+   - Se o pedido ou o SPEC proibir CDN, baixe tudo para a pasta local e sirva de lá: isso não é CDN.
+4. **Sem rede nenhuma, sem fotos?** A identidade tem que vir de outro lugar:
    - uma pilha de fontes locais com personalidade (`"Iowan Old Style", "Palatino Linotype", Georgia, serif` ou `"Avenir Next", "Segoe UI Variable Display", "Helvetica Neue", sans-serif`), usada com escala e peso bem marcados;
    - um desenho próprio em SVG inline (planta, quadra, mapa, objeto do assunto);
    - textura de cor feita com CSS (faixas, `conic-gradient`, grão sutil).
-4. **Tokens claros:**
+5. **Tokens claros:**
    - superfícies (base, elevada, borda sutil);
    - hierarquia tipográfica de 3–4 níveis no máximo;
    - escala de espaçamento consistente;
    - uma cor de destaque reservada para ação primária e foco.
-5. **Hierarquia por tamanho e espaço, não por caixa.** Nem todo grupo precisa de cartão: alterne a seção cheia, a lista solta e o bloco destacado.
-6. **Em projeto existente, respeite o design system dele** (tokens CSS, componentes base, biblioteca de ícones).
+6. **Hierarquia por tamanho e espaço, não por caixa.** Nem todo grupo precisa de cartão: alterne a seção cheia, a lista solta e o bloco destacado.
+7. **Em projeto existente, respeite o design system dele** (tokens CSS, componentes base, biblioteca de ícones).
 
 ## 2. Ergonomia e estados completos
 Toda tela funcional deve cobrir os 4 estados:

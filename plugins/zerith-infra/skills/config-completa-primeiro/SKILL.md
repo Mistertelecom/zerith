@@ -16,7 +16,7 @@ configuração inteira** e monte o mapa.
 Antes de concluir "não alcanço", procure o caminho que já funcionou:
 - `net_inventory` do cliente: `jump_host`, `vpn`, porta e se a senha está no cofre.
 - A memória: um fato do tipo "acesso pelo salto X", "túnel Y alcança a rede Z".
-- `net_path` / `net_vpn` para testar o túnel antes de montar SSH à mão.
+- `net_vpn(action="status", host="<ip>")`: quais túneis WireGuard estão no ar no PC (inclusive os do app do WireGuard) e por qual o IP sai. Se nenhum roteia o destino, um host de outro túnel serve de `jump_host`.
 
 Use `net_connect` com o equipamento do inventário. Ele já monta o salto (`-J`), as opções de SSH legado (kex, cifras e MACs antigos) e oferece só a chave cadastrada. Montar `ssh -J ... -o ...` em `shell` a cada passo gasta passos e erra opção ("Too many authentication failures", "no matching MAC").
 

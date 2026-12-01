@@ -1057,10 +1057,14 @@ export function installMock(theme: string) {
           return facts;
         case "inventory_set_password":
           return null;
+        case "inventory_save":
+          return null;
+        case "inventory_remove":
+          return true;
         case "inventory_list": {
           const dev = (name: string, host: string, extra: Record<string, unknown> = {}) => ({
             name, site: null, host, port: 22, user: "noc", vendor: "cisco_iosxe", role: "core",
-            transport: "ssh", jump_host: null, vpn: null, tags: [], description: null,
+            transport: "ssh", jump_host: null, legacy_ssh: false, vpn: null, tags: [], description: null,
             secret_ref: `${name}_ssh`, secret_set: true, ...extra,
           });
           return [

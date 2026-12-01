@@ -819,3 +819,25 @@ button.pn-tile:hover .pn-tile-cta {
   height: 20px;
   padding: 0 8px;
 }
+.inv-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.inv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 10px 14px;
+}
+.inv-form-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.inv-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-small);
+  color: var(--label-secondary);
+}

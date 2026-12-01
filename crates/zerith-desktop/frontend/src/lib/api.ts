@@ -301,12 +301,32 @@ export interface DeviceRow {
   role: string;
   transport: string;
   jump_host: string | null;
+  legacy_ssh: boolean;
   vpn: string | null;
   tags: string[];
   description: string | null;
   secret_ref: string | null;
   /** null: nenhuma entrada do cofre nomeada. */
   secret_set: boolean | null;
+}
+
+/** O formulário de equipamento; a senha vai à parte, para o cofre. */
+export interface DeviceForm {
+  name: string;
+  client: string | null;
+  site: string | null;
+  host: string;
+  port: number | null;
+  user: string;
+  vendor: string;
+  role: string;
+  transport: string;
+  jump_host: string | null;
+  legacy_ssh: boolean;
+  tags: string[];
+  description: string | null;
+  /** [cliente, nome] antigos quando o formulário renomeia. */
+  previous: [string | null, string] | null;
 }
 
 export interface ClientGroup {
@@ -747,6 +767,9 @@ export const api = {
   /** Grava a senha na entrada do cofre que o próprio equipamento indica; "" apaga. */
   inventorySetPassword: (client: string | null, name: string, password: string) =>
     invoke<void>("inventory_set_password", { client, name, password }),
+  inventorySave: (device: DeviceForm) => invoke<void>("inventory_save", { device }),
+  inventoryRemove: (client: string | null, name: string) =>
+    invoke<boolean>("inventory_remove", { client, name }),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>

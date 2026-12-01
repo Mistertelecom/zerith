@@ -21,6 +21,7 @@ pub struct DeviceRow {
     pub transport: String,
     /// The jump host the SSH goes through, if any.
     pub jump_host: Option<String>,
+    pub legacy_ssh: bool,
     pub vpn: Option<String>,
     pub tags: Vec<String>,
     pub description: Option<String>,
@@ -59,6 +60,7 @@ fn group(
             role: d.role.as_str().to_string(),
             transport: d.transport.as_str().to_string(),
             jump_host: d.jump_host,
+            legacy_ssh: d.legacy_ssh,
             vpn: d.vpn,
             tags: d.tags,
             description: d.description,
@@ -101,6 +103,148 @@ pub async fn inventory_list(state: State<'_, AppState>) -> Result<Vec<ClientGrou
         let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
         let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
         Ok(group(devices, &Configured))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// A device as the Inventário form sends it. No password: that goes through
+/// [`inventory_set_password`], to the vault.
+#[derive(serde::Deserialize)]
+pub struct DeviceForm {
+    pub name: String,
+    pub client: Option<String>,
+    pub site: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub user: String,
+    pub vendor: String,
+    pub role: String,
+    pub transport: String,
+    pub jump_host: Option<String>,
+    pub legacy_ssh: bool,
+    pub tags: Vec<String>,
+    pub description: Option<String>,
+    /// The device's previous name and client, when the form renamed it.
+    pub previous: Option<(Option<String>, String)>,
+}
+
+fn blank_none(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// The form as an inventory row: vendor/role/transport parsed, the same
+/// SSH token rules `net_connect` applies, and a vault entry of its own when
+/// none is set (kept across edits).
+fn form_to_entry(
+    f: DeviceForm,
+    existing: Option<&zerith_tools::network::DeviceEntry>,
+) -> Result<zerith_tools::network::DeviceEntry, String> {
+    use zerith_tools::network::{DeviceRole, DeviceTransport, Vendor};
+    let name = f.name.trim().to_string();
+    if name.is_empty() {
+        return Err("o nome do equipamento não pode ficar vazio".into());
+    }
+    let client = blank_none(f.client);
+    let vendor =
+        Vendor::parse(&f.vendor).ok_or_else(|| format!("fabricante desconhecido: {}", f.vendor))?;
+    let role =
+        DeviceRole::parse(&f.role).ok_or_else(|| format!("papel desconhecido: {}", f.role))?;
+    let transport = DeviceTransport::parse(&f.transport)
+        .ok_or_else(|| format!("transporte desconhecido: {}", f.transport))?;
+    let port = f.port.unwrap_or(match transport {
+        DeviceTransport::Telnet => 23,
+        _ => 22,
+    });
+    let entry = zerith_tools::network::DeviceEntry {
+        secret_ref: existing.and_then(|e| e.secret_ref.clone()).or_else(|| {
+            Some(zerith_tools::network::derive_secret_ref_name(
+                client.as_deref(),
+                &name,
+            ))
+        }),
+        enable_secret_ref: existing.and_then(|e| e.enable_secret_ref.clone()),
+        identity_file: existing.and_then(|e| e.identity_file.clone()),
+        vpn: existing.and_then(|e| e.vpn.clone()),
+        serial_port: existing.and_then(|e| e.serial_port.clone()),
+        baud_rate: existing.map_or(9600, |e| e.baud_rate),
+        name,
+        client,
+        site: blank_none(f.site),
+        host: f.host.trim().to_string(),
+        port,
+        user: f.user.trim().to_string(),
+        vendor,
+        role,
+        transport,
+        jump_host: blank_none(f.jump_host),
+        legacy_ssh: f.legacy_ssh,
+        tags: f
+            .tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        description: blank_none(f.description),
+    };
+    // The command net_connect will build must be valid: host, user and jump
+    // pass the same injection checks.
+    if transport != DeviceTransport::Serial {
+        zerith_tools::network::build_connect_command(&entry)?;
+    }
+    Ok(entry)
+}
+
+/// Adds or updates a device in the global inventory. A rename removes the
+/// old row first; the vault entry stays the same.
+#[tauri::command]
+pub async fn inventory_save(state: State<'_, AppState>, device: DeviceForm) -> Result<(), String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = root.join("inventory.toml");
+        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let devices = zerith_tools::network::load_inventory(&here, Some(&root)).unwrap_or_default();
+        let lower = |s: Option<&str>| s.map(str::to_lowercase);
+        let (old_client, old_name) = device
+            .previous
+            .clone()
+            .unwrap_or_else(|| (device.client.clone(), device.name.clone()));
+        let existing = devices.iter().find(|d| {
+            d.name == old_name && lower(d.client.as_deref()) == lower(old_client.as_deref())
+        });
+        let renamed = device.previous.is_some()
+            && (old_name != device.name.trim()
+                || lower(old_client.as_deref())
+                    != lower(blank_none(device.client.clone()).as_deref()));
+        let entry = form_to_entry(device, existing)?;
+        if renamed {
+            zerith_tools::network::remove_inventory_device(
+                &path,
+                old_client.as_deref(),
+                &old_name,
+            )?;
+        }
+        zerith_tools::network::upsert_inventory_device(&path, entry)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Removes a device from the global inventory. Its vault entry is left
+/// alone (another device may share it; `zerith secret delete` clears it).
+#[tauri::command]
+pub async fn inventory_remove(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<bool, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        zerith_tools::network::remove_inventory_device(
+            &root.join("inventory.toml"),
+            client.as_deref(),
+            &name,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -244,5 +388,56 @@ mod tests {
         );
         assert!(device_secret_ref(&inv, None, "lab").is_err());
         assert!(device_secret_ref(&inv, Some("AlphanNet"), "anthropic").is_err());
+    }
+
+    fn form(name: &str, host: &str, user: &str) -> DeviceForm {
+        DeviceForm {
+            name: name.into(),
+            client: Some("AlphanNet".into()),
+            site: Some(" ".into()),
+            host: host.into(),
+            port: None,
+            user: user.into(),
+            vendor: "cisco_iosxe".into(),
+            role: "core".into(),
+            transport: "ssh".into(),
+            jump_host: Some("198.18.251.1".into()),
+            legacy_ssh: true,
+            tags: vec!["bng".into(), " ".into()],
+            description: None,
+            previous: None,
+        }
+    }
+
+    #[test]
+    fn the_device_form_becomes_a_checked_inventory_row() {
+        let e = form_to_entry(form("cisco-core", "172.25.254.1", "alex"), None).unwrap();
+        assert_eq!(e.port, 22);
+        assert_eq!(e.site, None);
+        assert_eq!(e.tags, ["bng"]);
+        assert_eq!(e.jump_host.as_deref(), Some("198.18.251.1"));
+        // A vault entry of its own when none is set.
+        assert!(
+            e.secret_ref.as_deref().is_some_and(|r| r.contains("cisco")),
+            "{:?}",
+            e.secret_ref
+        );
+        // An edit keeps the entry the device already had.
+        let kept = form_to_entry(
+            form("cisco-core", "172.25.254.1", "alex"),
+            Some(&DeviceEntry {
+                secret_ref: Some("alphan-cisco-core".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(kept.secret_ref.as_deref(), Some("alphan-cisco-core"));
+        // Flag/shell injection in host or user, an unknown vendor, no name.
+        assert!(form_to_entry(form("x", "-oProxyCommand=calc", "a"), None).is_err());
+        assert!(form_to_entry(form("x", "10.0.0.1", "a;rm -rf"), None).is_err());
+        let mut bad = form("x", "10.0.0.1", "a");
+        bad.vendor = "nokia_magic".into();
+        assert!(form_to_entry(bad, None).is_err());
+        assert!(form_to_entry(form(" ", "10.0.0.1", "a"), None).is_err());
     }
 }

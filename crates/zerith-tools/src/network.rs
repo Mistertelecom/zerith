@@ -2687,6 +2687,22 @@ fn build_tx_plan(
     }
 }
 
+/// A ping (any vendor's wording) whose output says no reply came back.
+fn ping_got_nothing(cmd: &str, out: &str) -> bool {
+    let c = cmd.trim_start().to_ascii_lowercase();
+    if !(c.starts_with("ping") || c.starts_with("do ping") || c.starts_with("/ping")) {
+        return false;
+    }
+    let o = out.to_ascii_lowercase();
+    // Linux/DmOS/RouterOS "100% packet loss", Cisco "Success rate is 0
+    // percent", Huawei "100.00% packet loss", "0 received" / "received=0".
+    o.contains("100% packet loss")
+        || o.contains("100.00% packet loss")
+        || o.contains("success rate is 0 percent")
+        || o.contains(" 0 received")
+        || o.contains("received=0")
+}
+
 fn evaluate_post_checks(
     outputs: &[(String, String)],
     expect: &[String],
@@ -2700,6 +2716,12 @@ fn evaluate_post_checks(
         }
         if out.contains(terminal::UNSYNCED_NOTE) {
             reasons.push(format!("sessão não sincronizou após `{cmd}`"));
+        }
+        // A ping post-check that got nothing back fails whatever pattern
+        // the caller chose: "10.20.10.1" is in the PING header of a 100%
+        // loss too, and that confirmed a change that cut management.
+        if ping_got_nothing(cmd, out) {
+            reasons.push(format!("`{cmd}` sem resposta (100% de perda)"));
         }
         combined.push_str(out);
         combined.push('\n');
@@ -10086,6 +10108,25 @@ add chain=forward action=drop comment=\"drop-all\"
         )
         .unwrap_err();
         assert_eq!(errs.len(), 2);
+
+        // A dead ping fails even when the chosen pattern sits in its header.
+        let dead = "PING 10.20.10.1 56(84) bytes of data.\n\n3 packets transmitted, 0 received, 100% packet loss";
+        let errs = evaluate_post_checks(
+            &[("ping 10.20.10.1 count 3".into(), dead.into())],
+            &["10.20.10.1".into()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("100% de perda")), "{errs:?}");
+        assert!(ping_got_nothing(
+            "ping 1.1.1.1",
+            "Success rate is 0 percent (0/5)"
+        ));
+        assert!(!ping_got_nothing(
+            "ping 1.1.1.1",
+            "3 packets transmitted, 3 received, 0% packet loss"
+        ));
+        assert!(!ping_got_nothing("show log", "100% packet loss"));
 
         let pol = zerith_security::Policy::new(
             zerith_security::preset("workspace-write").unwrap(),

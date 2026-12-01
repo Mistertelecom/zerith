@@ -84,7 +84,10 @@ impl Summarizer for ClientSummarizer<'_> {
                 ChatMessage::synthetic_user(transcript),
             ],
         )
-        .max_tokens(1500);
+        // Low effort: a summary needs no deep reasoning, and a thinking
+        // model at its default spent the 1500 tokens before writing a word.
+        .reasoning_effort("low")
+        .max_tokens(4000);
         self.client
             .complete(&req, cancel)
             .map(|c| c.text)
@@ -901,7 +904,10 @@ impl Summarizer for FailoverSummarizer<'_> {
         let mut errs = Vec::new();
         for (client, model) in &self.chain {
             match (ClientSummarizer { client, model }).summarize(transcript, cancel) {
-                Ok(t) => return Ok(t),
+                Ok(t) if !t.trim().is_empty() => return Ok(t),
+                // A thinking model can spend the whole cap reasoning and
+                // answer nothing: the next summarizer is tried, not "done".
+                Ok(_) => errs.push(format!("{model}: resumo vazio")),
                 Err(e) => errs.push(format!("{model}: {e}")),
             }
             if cancel.is_cancelled() {

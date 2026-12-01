@@ -851,10 +851,11 @@ pub(crate) fn system_prompt(
 /// A failed recall is not a failed turn: memory is an aid, and losing it must
 /// degrade the answer, not block it.
 pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &str) -> String {
-    // Instructions, preferences and decisions apply to every turn, whatever
-    // was asked. Entities (people, clients, hosts, IPs), general facts and
-    // project notes join only when FTS matches or when the user asks a
-    // profile/memory question: a router's IP in a "build a site" turn is noise.
+    // Instructions and decisions apply to every turn, whatever was asked.
+    // Preferences (a hobby, a printer, a side project), entities (people,
+    // clients, hosts, IPs), general facts and project notes join only when
+    // FTS matches or when the user asks a profile/memory question: a game
+    // project in a "check the switch" turn is noise.
     let recent = memory.list(scope, 50).unwrap_or_default();
     let q_low = query.to_lowercase();
     let asks_profile = [
@@ -881,9 +882,7 @@ pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &st
         asks_profile
             || matches!(
                 f.kind,
-                zerith_memory::FactKind::Instruction
-                    | zerith_memory::FactKind::Preference
-                    | zerith_memory::FactKind::Decision
+                zerith_memory::FactKind::Instruction | zerith_memory::FactKind::Decision
             )
     });
     let hits = memory.recall(scope, query, MEMORY_HITS).unwrap_or_default();
@@ -1616,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn preferences_reach_every_turn_even_when_the_prompt_does_not_match() {
+    fn preferences_join_when_the_prompt_matches_and_rules_always() {
         let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
         let s = Scope::user("t");
         let c = zerith_memory::Confidence::Confirmed;
@@ -1638,10 +1637,33 @@ mod tests {
             None,
         )
         .unwrap();
-        let block = recall_block(&mem, &s, "qual meu editor favorito?");
-        assert!(block.contains("prefere respostas curtas"), "{block}");
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "Impressora 3D: Elegoo Centauri Carbon",
+            c,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Instruction,
+            "nunca execute em produção sem aprovação",
+            c,
+            None,
+        )
+        .unwrap();
+        let block = recall_block(&mem, &s, "acesse o switch cisco");
+        assert!(block.contains("nunca execute em produção"), "{block}");
+        assert!(!block.contains("Elegoo"), "{block}");
         assert!(!block.contains("Rex"), "{block}");
         assert!(!block.contains("VPS"), "{block}");
+        assert!(
+            recall_block(&mem, &s, "fatiar no orcaslicer para a impressora 3d").contains("Elegoo")
+        );
+        assert!(
+            recall_block(&mem, &s, "quero respostas curtas").contains("prefere respostas curtas")
+        );
         assert!(recall_block(&mem, &s, "gato").contains("Rex"));
         assert!(recall_block(&mem, &s, "reinicie o minecraft na vps").contains("1.2.7.234"));
     }

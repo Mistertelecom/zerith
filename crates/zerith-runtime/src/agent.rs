@@ -1127,6 +1127,23 @@ fn turn_body(
     for row in &rows {
         crate::device_skills_seen(&row.content, &mut device_skills);
     }
+    // Skills already loaded in the replayed history: a hint never suggests
+    // one of them again ("already loaded" was the model's reply, twice).
+    let mut loaded_skills: HashSet<String> = rows
+        .iter()
+        .filter_map(|r| r.raw.as_ref())
+        .flat_map(|raw| raw["tool_calls"].as_array().cloned().unwrap_or_default())
+        .filter(|tc| tc["name"] == "skill" || tc["function"]["name"] == "skill")
+        .filter_map(|tc| {
+            let args = tc["arguments"]
+                .as_str()
+                .or(tc["function"]["arguments"].as_str())
+                .unwrap_or("{}");
+            serde_json::from_str::<Value>(args).ok()?["name"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
     // Code files the turn edited since its last check, and whether it was
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
@@ -1793,11 +1810,15 @@ fn turn_body(
                 // "Read TASK.md and do it": the request names no subject, so
                 // the skill ranking at the start found nothing. The first
                 // file the model reads is the task: rank the skills on it.
+                if outcome.ok && call.name == "skill" {
+                    if let Some(n) = p_args(&call.arguments)["name"].as_str() {
+                        loaded_skills.insert(n.to_string());
+                    }
+                }
                 if !skill_hinted && outcome.ok && call.name == "read_file" && skill_tool {
-                    if let Some(hint) = ctx
-                        .skills
-                        .and_then(|lib| crate::skill_hint(lib, &outcome.output, prompt))
-                    {
+                    if let Some(hint) = ctx.skills.and_then(|lib| {
+                        crate::skill_hint(lib, &outcome.output, prompt, &loaded_skills)
+                    }) {
                         skill_hinted = true;
                         context.push(hint);
                     }

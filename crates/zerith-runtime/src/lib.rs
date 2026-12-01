@@ -1776,11 +1776,17 @@ pub fn pinned_note(settings: Option<&Settings>, workspace: &std::path::Path) -> 
 /// Requires at least 4 distinct matching tokens, a BM25 floor >= 4.0, and
 /// score >= 50% of the top hit so common English/config words never surface
 /// unrelated skills (e.g. `earnings-preview` on an OLT file).
-pub fn skill_hint(lib: &zerith_skills::Library, text: &str, prompt: &str) -> Option<String> {
+pub fn skill_hint(
+    lib: &zerith_skills::Library,
+    text: &str,
+    prompt: &str,
+    loaded: &std::collections::HashSet<String>,
+) -> Option<String> {
     let head: String = text.chars().take(6000).collect();
     let already: Vec<String> = zerith_skills::search::search(lib, prompt, 3)
         .into_iter()
         .map(|h| h.name)
+        .chain(loaded.iter().cloned())
         .collect();
     let hits = zerith_skills::search::search(lib, &head, 4);
     let best = hits.first()?.score;
@@ -3572,9 +3578,21 @@ mod gateway_tests {
         let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
         lib.install(&src, "t").unwrap();
         // Only 3 generic words overlapping should NOT trigger `earnings-preview`.
+        let none = std::collections::HashSet::new();
         assert!(
-            skill_hint(&lib, "check stock ticker config preview", "olt parks ont").is_none(),
+            skill_hint(
+                &lib,
+                "check stock ticker config preview",
+                "olt parks ont",
+                &none
+            )
+            .is_none(),
             "weak 3-word overlap must not trigger noisy skill hint"
         );
+        // A strong match is suggested, unless that skill is already loaded.
+        let task = "analyzing quarterly stock earnings consensus preview ticker EPS";
+        assert!(skill_hint(&lib, task, "olt parks ont", &none).is_some());
+        let loaded: std::collections::HashSet<String> = ["earnings-preview".to_string()].into();
+        assert!(skill_hint(&lib, task, "olt parks ont", &loaded).is_none());
     }
 }

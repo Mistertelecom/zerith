@@ -263,8 +263,45 @@ pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
 /// Our own system prompt follows as a second block.
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
+/// Anthropic's server-side fallback: a request its safety classifier
+/// declines is run again, in the same call, on the model Anthropic
+/// recommends for that category (Sonnet 5.5 `cyber` -> Sonnet 5).
+pub(crate) const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+
+/// Off for the rest of the process once the API rejected the field (an
+/// account or token that does not take the beta): sent again it would only
+/// cost a 400 per request.
+static FALLBACK_REJECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Models with safety classifiers and a server-side fallback. Haiku 5.5 has
+/// none; older models have no classifier refusals to fall back from.
+fn has_server_fallback(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model);
+    [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-fable-5",
+    ]
+    .iter()
+    .any(|p| m.starts_with(p))
+}
+
+pub(crate) fn wants_fallback(model: &str) -> bool {
+    has_server_fallback(model) && !FALLBACK_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A 400 that names the fallback field or its beta: turn it off and retry.
+fn fallback_refused(err: &ProviderError) -> bool {
+    matches!(err, ProviderError::Http { status: 400, body }
+        if body.contains("fallback") || body.contains(FALLBACK_BETA))
+}
+
 fn body_for(client: &Client, req: &ChatRequest, stream: bool) -> Value {
     let mut b = body(req, stream);
+    if wants_fallback(&req.model) {
+        b["fallbacks"] = json!("default");
+    }
     let cfg = client.config();
     let subscription = cfg.auth == crate::AuthMode::Oauth
         && cfg
@@ -287,8 +324,33 @@ fn body_for(client: &Client, req: &ChatRequest, stream: bool) -> Value {
     b
 }
 
+/// Sends the request; when the API refuses the fallback field, turns it off
+/// and sends once more without it.
+fn send(
+    client: &Client,
+    req: &ChatRequest,
+    stream: bool,
+    cancel: &Cancel,
+) -> Result<ureq::Response> {
+    let post = |b: &Value| {
+        let beta = b.get("fallbacks").is_some().then_some(FALLBACK_BETA);
+        client.post_beta("messages", b, stream, beta, cancel)
+    };
+    let b = body_for(client, req, stream);
+    match post(&b) {
+        Err(e) if b.get("fallbacks").is_some() && fallback_refused(&e) => {
+            FALLBACK_REJECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "zerith: a conta não aceita o fallback do servidor da Anthropic; seguindo sem ele"
+            );
+            post(&body_for(client, req, stream))
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn complete(client: &Client, req: &ChatRequest, cancel: &Cancel) -> Result<Completion> {
-    let resp = client.post("messages", &body_for(client, req, false), cancel)?;
+    let resp = send(client, req, false, cancel)?;
     let text = resp
         .into_string()
         .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -384,7 +446,7 @@ pub(crate) fn stream(
     cancel: &Cancel,
     on: &mut impl FnMut(StreamEvent),
 ) -> Result<()> {
-    let resp = client.post("messages", &body_for(client, req, true), cancel)?;
+    let resp = send(client, req, true, cancel)?;
     let mut state = AnthropicStream::default();
     crate::stream::for_each_data(resp, cancel, |data| state.feed(data, on))?;
     state.finish(on)
@@ -486,6 +548,10 @@ impl AnthropicStream {
                             },
                         ));
                     }
+                    // The requested model declined and Anthropic handed the
+                    // request to another: thinking blocks from before this
+                    // point are not replayed (the API rejects them there).
+                    Some("fallback") => self.thinking_blocks.clear(),
                     _ => {}
                 }
             }
@@ -773,6 +839,27 @@ mod tests {
             ev.last(),
             Some(StreamEvent::Done { stop_reason: Some(s), .. }) if crate::is_cut_off(s)
         ));
+    }
+
+    /// Sonnet 5.5 asks Anthropic for its server-side fallback; Haiku and
+    /// older models do not (none exists). A 400 naming the field turns it
+    /// off; any other 400 does not.
+    #[test]
+    fn server_side_fallback_is_asked_only_where_it_exists() {
+        assert!(has_server_fallback("claude-sonnet-5-5"));
+        assert!(has_server_fallback("anthropic/claude-opus-5-5"));
+        assert!(!has_server_fallback("claude-haiku-5-5"));
+        assert!(!has_server_fallback("claude-sonnet-4-6"));
+        let refused = ProviderError::Http {
+            status: 400,
+            body: r#"{"error":{"message":"fallbacks: unexpected field"}}"#.into(),
+        };
+        assert!(fallback_refused(&refused));
+        let other = ProviderError::Http {
+            status: 400,
+            body: "prompt is too long".into(),
+        };
+        assert!(!fallback_refused(&other));
     }
 
     #[test]

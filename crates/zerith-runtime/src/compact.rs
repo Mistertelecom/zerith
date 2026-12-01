@@ -1288,7 +1288,9 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
             } else {
                 PRole::System
             };
-            let mut msg = ChatMessage::new(role, m.content.clone());
+            // Replayed masked: a password typed in an older message (before
+            // masking reached the store) must not ride every request again.
+            let mut msg = ChatMessage::new(role, zerith_security::redact(&m.content));
             if m.role == Role::User && is_synthetic_raw(m.raw.as_ref()) {
                 msg.synthetic = true;
             }
@@ -1297,7 +1299,8 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
         Role::Assistant => {
             let calls: Vec<ToolCall> = m
                 .tool_calls
-                .clone()
+                .as_ref()
+                .map(zerith_security::redact_json)
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
             if m.content.trim().is_empty() && calls.is_empty() {
@@ -1311,7 +1314,7 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
             .tool_calls
             .as_ref()
             .and_then(|v| v["tool_call_id"].as_str())
-            .map(|id| ChatMessage::tool(id, m.content.clone())),
+            .map(|id| ChatMessage::tool(id, zerith_security::redact(&m.content))),
     }
 }
 
@@ -1370,6 +1373,45 @@ mod routing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A password stored before masking reached the store (an old user
+    /// message, a script's argument) is masked again on replay.
+    #[test]
+    fn an_old_stored_password_is_replayed_masked() {
+        let row = |id, role, content: &str, tool_calls| Message {
+            id,
+            session_id: "s".into(),
+            role,
+            content: content.into(),
+            tool_name: None,
+            tool_calls,
+            reasoning: None,
+            token_count: None,
+            created_at: 0,
+            raw: None,
+        };
+        let code = r#"c.connect("10.0.0.1", username="root", password="Zx9fake4471")"#;
+        let call = serde_json::json!([{"id": "c1", "name": "execute_code",
+            "arguments": serde_json::json!({"code": code}).to_string()}]);
+        let rows = vec![
+            row(
+                1,
+                Role::User,
+                "no proxmox login root senha Zx9fake4471",
+                None,
+            ),
+            row(2, Role::Assistant, "", Some(call)),
+            row(
+                3,
+                Role::Tool,
+                "senha: Zx9fake4471 ok",
+                Some(serde_json::json!({"tool_call_id": "c1"})),
+            ),
+        ];
+        let wire = serde_json::to_string(&replay(&rows)).unwrap();
+        assert!(!wire.contains("Zx9fake4471"), "{wire}");
+        assert!(wire.contains("10.0.0.1"), "{wire}");
+    }
     use zerith_sessions::{NewMessage, SessionSource};
 
     struct Canned;

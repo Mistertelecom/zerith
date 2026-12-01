@@ -1119,7 +1119,7 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         if let Some(why) = crate::network::has_cli_error(&text) {
             if let Some(before) = crate::network::refused_before(id, cmd) {
                 note.push_str(&format!(
-                    "[repetido: este equipamento já recusou este comando nesta sessão ({before}); \
+                    "[repetido: um equipamento deste fabricante já recusou este comando ({before}); \
                      consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
                 ));
             }

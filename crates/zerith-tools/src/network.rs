@@ -3831,22 +3831,32 @@ fn batch_items(args: &Value) -> Vec<(String, Option<u64>)> {
         .unwrap_or_default()
 }
 
-/// Commands a device refused, by session id: the next batch that sends one
-/// again gets a note saying so. A note, not a block (the device may have
-/// changed mode since).
+/// Commands a device refused, by vendor (or by session when the vendor is
+/// unknown): the next send of one, to that device or another of the same
+/// vendor, gets a note saying so. A note, not a block (the device may have
+/// changed mode since, or run another release).
 static REFUSED: Mutex<Option<HashMap<String, HashMap<String, &'static str>>>> = Mutex::new(None);
 
 fn refused_key(cmd: &str) -> String {
     cmd.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Why this session's device already refused `cmd`, if it did.
+/// Whose memory a session uses: its vendor's, shared by the sessions of
+/// that vendor, else its own.
+fn refused_scope(id: &str) -> String {
+    terminal::terminal_meta(id)
+        .and_then(|(v, _, _)| v)
+        .map(|v| format!("vendor:{v}"))
+        .unwrap_or_else(|| format!("session:{id}"))
+}
+
+/// Why a device of this session's vendor already refused `cmd`, if one did.
 pub(crate) fn refused_before(id: &str, cmd: &str) -> Option<&'static str> {
     REFUSED
         .lock()
         .ok()?
         .as_ref()?
-        .get(id)?
+        .get(&refused_scope(id))?
         .get(&refused_key(cmd))
         .copied()
 }
@@ -3854,7 +3864,7 @@ pub(crate) fn refused_before(id: &str, cmd: &str) -> Option<&'static str> {
 pub(crate) fn remember_refused(id: &str, cmd: &str, why: &'static str) {
     if let Ok(mut m) = REFUSED.lock() {
         m.get_or_insert_with(HashMap::new)
-            .entry(id.to_string())
+            .entry(refused_scope(id))
             .or_default()
             .insert(refused_key(cmd), why);
     }
@@ -3917,7 +3927,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
         if let Some(why) = refused {
             if let Some(before) = refused_before(id, &sent) {
                 note.push_str(&format!(
-                    "[repetido: este equipamento já recusou este comando nesta sessão ({before}); \
+                    "[repetido: um equipamento deste fabricante já recusou este comando ({before}); \
                      consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
                 ));
             }
@@ -10175,6 +10185,8 @@ add chain=forward action=drop comment=\"drop-all\"
             Some("comando inválido")
         );
         assert_eq!(refused_before("term-other", "show ip arp"), None);
+        // A session with no known vendor keeps its own memory.
+        assert_eq!(refused_scope("term-refused"), "session:term-refused");
 
         let pol = zerith_security::Policy::new(
             zerith_security::preset("workspace-write").unwrap(),

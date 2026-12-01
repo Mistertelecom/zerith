@@ -14,10 +14,21 @@ Uma tela nova (site, landing, app) só fica bonita com uma direção escolhida p
 - `claude-design`.
 
 O que esta skill acrescenta, valendo com qualquer uma delas:
+- **O site de um lugar ou negócio apresenta o lugar, não só a ferramenta.** Pedido de "site" de clube, casa, restaurante ou loja leva:
+  - topo com foto e a ação principal (reservar, comprar);
+  - o que o lugar oferece, com uma foto por item;
+  - como funciona (preços, regras);
+  - galeria;
+  - localização e horário;
+  - perguntas frequentes;
+  - a ferramenta (reserva, carrinho) numa seção própria, com link a partir do topo.
+  
+  Uma página só de ferramenta parece simples. Uma tela de app pedida como tela continua sendo uma tela.
 - **Fotos reais e fontes com personalidade.** Uma página de lugar ou produto sem foto parece app genérico.
-  - Baixe de 4 a 8 fotos reais do assunto (Unsplash `https://images.unsplash.com/photo-<id>?w=1600&q=80&auto=format&fit=crop`, Pexels ou Wikimedia) para `assets/img/`.
-  - Confira que o código HTTP é 200 e que cada arquivo tem mais de 20 KB.
-  - Olhe cada foto com `view_image` antes de usar.
+  - Ache as fotos com `web_search` e baixe pelo endereço direto da imagem para `assets/img/`: `images.unsplash.com/photo-<id>?w=1600&q=80&auto=format&fit=crop`, `images.pexels.com/photos/<id>/...` ou `upload.wikimedia.org/...`.
+  - Não abra a página do Unsplash ou do Pexels: ela responde 403 "Just a moment" para cliente automático. **Nunca disfarce o user agent nem tente passar por desafio anti-bot.** Se a fonte bloquear, troque de fonte.
+  - Confira que o código HTTP é 200 e que cada arquivo tem mais de 20 KB e pelo menos 1600 px de largura.
+  - Olhe cada foto com `view_image` antes de usar. Descarte foto amadora: luz fraca, gente de roupa comum, propaganda ao fundo, enquadramento torto. Uma foto amadora deixa o site inteiro amador. No Wikimedia, prefira as "Featured pictures" e "Quality images".
   - Use fontes web (Google Fonts) ou o `.woff2` baixado para `assets/fonts/`.
   - "Sem CDN" quer dizer baixar e servir local, não ficar sem foto e sem fonte.
 - **Paleta tirada do assunto e das fotos, com nomes do assunto** (`--sand`, `--clay`, `--deep`), nunca as cores padrão de framework. O azul do Tailwind (`#2563eb`, `#1d4ed8`, `#3b82f6`), o índigo (`#6366f1`) e os cinzas "slate" (`#f1f5f9`, `#0f172a`) na marca são o sinal mais forte de página feita por IA.

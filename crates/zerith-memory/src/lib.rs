@@ -11,7 +11,7 @@ pub mod extract;
 pub mod sqlite;
 
 pub use backend::{
-    default_scope, Confidence, Fact, FactKind, MemoryBackend, MemoryError, RecallHit, Scope,
+    default_scope, Confidence, Fact, FactKind, MemoryBackend, MemoryError, RecallHit, Scope, SEP,
 };
 pub use extract::{extract, extract_allowed, Extracted};
 pub use sqlite::SqliteMemory;

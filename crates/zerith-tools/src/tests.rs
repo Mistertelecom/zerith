@@ -494,6 +494,46 @@ fn the_model_cannot_touch_confirmed_or_foreign_facts() {
         assert!(matches!(r1, Err(ToolError::Denied(_))), "{id}: {r1:?}");
     }
     assert_eq!(mem.get(mine).unwrap().text, "responda em português");
+
+    // A project conversation reads its project plus the user: an inferred
+    // user fact (a device saved from another folder) is its to update.
+    let ws = dir.path().join("proj");
+    std::fs::create_dir_all(&ws).unwrap();
+    let project = Scope::workspace(&ws);
+    let device = mem
+        .remember(
+            &scope_user_local(&project),
+            FactKind::Entity,
+            "Cisco CORE-01 em 10.0.0.1",
+            Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+    let cp = CallCtx {
+        memory: Some(&mem),
+        scope: Some(&project),
+        ..ctx(&p)
+    };
+    let upd = r.call(
+        "memory",
+        &json!({"action": "update", "id": device, "text": "Cisco CORE-01 em 10.0.0.1, SSH 22022"}),
+        &cp,
+    );
+    assert!(upd.is_ok(), "{upd:?}");
+    // Another project's fact is still out of reach from here.
+    let r2 = r.call("memory", &json!({"action": "forget", "id": foreign}), &cp);
+    assert!(matches!(r2, Err(ToolError::Denied(_))), "{r2:?}");
+}
+
+/// The user part of a composite project scope (where entities are written).
+fn scope_user_local(s: &zerith_memory::Scope) -> zerith_memory::Scope {
+    zerith_memory::Scope::user(
+        s.as_str()
+            .rsplit(zerith_memory::SEP)
+            .next()
+            .unwrap()
+            .trim_start_matches("user:"),
+    )
 }
 
 /// `memory` com `action` e os nomes antigos levam ao mesmo lugar.

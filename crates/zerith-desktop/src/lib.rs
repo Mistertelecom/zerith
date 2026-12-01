@@ -283,6 +283,7 @@ pub fn run() {
             providers::usage_cost,
             providers::clear_cooldown,
             inventory::inventory_list,
+            inventory::inventory_set_password,
             memory::memory_facts,
             memory::memory_curate_plan,
             memory::memory_curate_apply,

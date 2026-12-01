@@ -796,3 +796,26 @@ button.pn-tile:hover .pn-tile-cta {
     justify-content: flex-start;
   }
 }
+.inv-device-wrap {
+  border-top: 1px solid var(--line-faint);
+}
+.inv-device-wrap:first-child {
+  border-top: 0;
+}
+.inv-device-wrap .inv-device {
+  border-top: 0;
+}
+.inv-pass {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 0 0 12px;
+}
+.inv-pass .input {
+  flex: 1;
+  min-width: 0;
+}
+.inv-pass-btn {
+  height: 20px;
+  padding: 0 8px;
+}

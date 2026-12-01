@@ -1055,6 +1055,8 @@ export function installMock(theme: string) {
           return state.memory_paused;
         case "memory_facts":
           return facts;
+        case "inventory_set_password":
+          return null;
         case "inventory_list": {
           const dev = (name: string, host: string, extra: Record<string, unknown> = {}) => ({
             name, site: null, host, port: 22, user: "noc", vendor: "cisco_iosxe", role: "core",

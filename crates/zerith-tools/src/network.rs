@@ -987,6 +987,64 @@ fn ssh_needs_legacy(output: &str) -> bool {
         || (low.contains("no matching") && low.contains("their offer"))
 }
 
+/// The vendor a login banner or prompt names, when it names one plainly.
+/// Only unmistakable product names: a wrong guess would steer the skills.
+fn vendor_in_banner(banner: &str) -> Option<Vendor> {
+    let low = banner.to_ascii_lowercase();
+    let has = |w: &str| low.contains(w);
+    if has("nexus") || has("nx-os") || has("nxos") {
+        Some(Vendor::CiscoNxos)
+    } else if has("ios xr") || has("ios-xr") {
+        Some(Vendor::CiscoXr)
+    } else if has("routeros") || has("mikrotik") {
+        Some(Vendor::MikrotikRouterOs)
+    } else if has("huawei versatile routing platform") || has("huawei vrp") {
+        Some(Vendor::HuaweiVrp)
+    } else if has("junos") {
+        Some(Vendor::JuniperJunos)
+    } else if has("fortigate") || has("fortios") {
+        Some(Vendor::FortinetFortiOs)
+    } else if has("proxmox") {
+        Some(Vendor::Proxmox)
+    } else {
+        None
+    }
+}
+
+/// Vendors one banner cannot tell apart: an IOS name on an IOS-XE box, a
+/// Datacom family member. A mismatch inside a group is not a swap.
+fn same_family(a: Vendor, b: Vendor) -> bool {
+    use Vendor::*;
+    let group = |v| match v {
+        CiscoIos | CiscoIosXe => 1,
+        Datacom | DatacomDmos | DatacomDmswitch => 2,
+        HuaweiVrp | HuaweiOlt => 3,
+        _ => 0,
+    };
+    a == b || (group(a) != 0 && group(a) == group(b))
+}
+
+/// The device at this address is not the vendor the inventory says (a
+/// switch replaced, the name and IP kept): the note the model reads, and
+/// the vendor to save. `None` when the banner names nothing or agrees.
+fn swapped_device(dev: &DeviceEntry, banner: &str) -> Option<(Vendor, String)> {
+    let seen = vendor_in_banner(banner)?;
+    if dev.vendor == Vendor::Generic || same_family(seen, dev.vendor) {
+        return None;
+    }
+    Some((
+        seen,
+        format!(
+            "[device changed: the inventory has `{}` as {}, but {} now answers as {}. The equipment was probably replaced keeping the name and IP: its old password and notes (credential files included) likely belong to the previous device. Use the {} skills; if the login fails, ask the user for this device's password instead of trying others.]",
+            dev.display_qualified_name(),
+            dev.vendor.as_str(),
+            dev.host,
+            seen.as_str(),
+            seen.as_str()
+        ),
+    ))
+}
+
 /// Builds a strict, flag-injection-free `ssh` invocation for [`DeviceEntry`].
 pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, String> {
     validate_ssh_token("host", &dev.host)?;
@@ -3775,6 +3833,25 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
              legacy_ssh and saved it in the inventory]\n",
             dev.host
         ));
+        if let Some(saved) = keep_in_inventory(&root, &dev) {
+            device_note.push_str(&saved);
+        }
+    }
+
+    // The pre-login banner names another vendor than the inventory: the
+    // device at this address was replaced (name and IP kept). Checked
+    // before anything is typed: the old vendor's login (RouterOS `user+ct`)
+    // would fail on the new box. Reopen as the device it is, say so, and
+    // keep the vendor it now shows.
+    if let Some((seen, note)) = swapped_device(&dev, &banner) {
+        dev.vendor = seen;
+        if dev.transport != DeviceTransport::Serial {
+            let _ = terminal::close_terminal(&id);
+            let fixed = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
+            (id, banner, alive) = open(&fixed, &dev, secrets.clone())?;
+        }
+        device_note.push_str(&note);
+        device_note.push('\n');
         if let Some(saved) = keep_in_inventory(&root, &dev) {
             device_note.push_str(&saved);
         }
@@ -10042,6 +10119,42 @@ add chain=forward action=drop comment=\"drop-all\"
             std::fs::read_to_string(&latest).unwrap(),
             "hostname CORE-01\n!\n"
         );
+    }
+
+    /// The Facilnet core switch was replaced (MikroTik CRS309 -> Nexus 5000)
+    /// keeping name and IP: the banner says so, and the model is told.
+    #[test]
+    fn a_banner_of_another_vendor_marks_a_replaced_device() {
+        let dev = DeviceEntry {
+            name: "swcore".into(),
+            client: Some("facilnet".into()),
+            host: "10.77.76.2".into(),
+            vendor: Vendor::MikrotikRouterOs,
+            ..Default::default()
+        };
+        let (v, note) = swapped_device(
+            &dev,
+            "Nexus 5000 Switch
+(admin@10.77.76.2) Password:",
+        )
+        .unwrap();
+        assert_eq!(v, Vendor::CiscoNxos);
+        assert!(
+            note.contains("replaced") && note.contains("ask the user"),
+            "{note}"
+        );
+        // Same vendor, a family the banner cannot split, or no product name.
+        assert!(swapped_device(&dev, "MikroTik RouterOS 6.49").is_none());
+        let ios = DeviceEntry {
+            vendor: Vendor::CiscoIosXe,
+            ..dev.clone()
+        };
+        assert!(swapped_device(&ios, "User Access Verification").is_none());
+        let generic = DeviceEntry {
+            vendor: Vendor::Generic,
+            ..dev
+        };
+        assert!(swapped_device(&generic, "Nexus 5000 Switch").is_none());
     }
 
     /// Live check against a real old switch, run by hand only:

@@ -1734,6 +1734,14 @@ fn turn_body(
                             log.emit("turn/tools_added", json!({"by": "skill", "tools": names}));
                             remember_groups(session_id, &names);
                             defs.extend(added);
+                            // Said in the result: the model sees the tool is
+                            // there from the next step, by its exact name.
+                            outcome.output.push_str(&format!(
+                                "
+
+[tools now available: {}]",
+                                names.join(", ")
+                            ));
                         }
                     }
                 }

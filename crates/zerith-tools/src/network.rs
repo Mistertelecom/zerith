@@ -1701,7 +1701,7 @@ pub fn prepare_network_command(
     Ok((cmd.to_string(), None))
 }
 
-fn has_cli_error(output: &str) -> Option<&'static str> {
+pub(crate) fn has_cli_error(output: &str) -> Option<&'static str> {
     let low = output.to_ascii_lowercase();
     for (pat, label) in [
         ("% invalid input", "comando inválido"),
@@ -3831,6 +3831,35 @@ fn batch_items(args: &Value) -> Vec<(String, Option<u64>)> {
         .unwrap_or_default()
 }
 
+/// Commands a device refused, by session id: the next batch that sends one
+/// again gets a note saying so. A note, not a block (the device may have
+/// changed mode since).
+static REFUSED: Mutex<Option<HashMap<String, HashMap<String, &'static str>>>> = Mutex::new(None);
+
+fn refused_key(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Why this session's device already refused `cmd`, if it did.
+pub(crate) fn refused_before(id: &str, cmd: &str) -> Option<&'static str> {
+    REFUSED
+        .lock()
+        .ok()?
+        .as_ref()?
+        .get(id)?
+        .get(&refused_key(cmd))
+        .copied()
+}
+
+pub(crate) fn remember_refused(id: &str, cmd: &str, why: &'static str) {
+    if let Ok(mut m) = REFUSED.lock() {
+        m.get_or_insert_with(HashMap::new)
+            .entry(id.to_string())
+            .or_default()
+            .insert(refused_key(cmd), why);
+    }
+}
+
 fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let id = str_arg(args, "id")?;
     let items = batch_items(args);
@@ -3883,7 +3912,17 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
             true,
             exec,
         )?;
-        let note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
+        let mut note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
+        let refused = has_cli_error(&out);
+        if let Some(why) = refused {
+            if let Some(before) = refused_before(id, &sent) {
+                note.push_str(&format!(
+                    "[repetido: este equipamento já recusou este comando nesta sessão ({before}); \
+                     consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
+                ));
+            }
+            remember_refused(id, &sent, why);
+        }
         sections.push(format!("### {sent}\n{note}{out}"));
         if !alive {
             sections.push("[sessão encerrou durante o lote]".into());
@@ -3918,7 +3957,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
                 sections.push(format!("[paginação desativada pelo Zerith: {pg}]"));
             }
         }
-        if let Some(err_kind) = has_cli_error(&out) {
+        if let Some(err_kind) = refused {
             if stop_on_error {
                 sections.push(format!(
                     "[lote interrompido no comando {}/{}: {err_kind}]",
@@ -10127,6 +10166,15 @@ add chain=forward action=drop comment=\"drop-all\"
             "3 packets transmitted, 3 received, 0% packet loss"
         ));
         assert!(!ping_got_nothing("show log", "100% packet loss"));
+
+        // A refused command is remembered per session, whitespace aside.
+        assert_eq!(refused_before("term-refused", "show ip arp"), None);
+        remember_refused("term-refused", "show  ip arp", "comando inválido");
+        assert_eq!(
+            refused_before("term-refused", "show ip arp"),
+            Some("comando inválido")
+        );
+        assert_eq!(refused_before("term-other", "show ip arp"), None);
 
         let pol = zerith_security::Policy::new(
             zerith_security::preset("workspace-write").unwrap(),

@@ -1113,14 +1113,26 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         auto_page,
         exec,
     )?;
+    let mut note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
+    // A device session: remember what it refused, and say so on a repeat.
+    if let (Some(cmd), Some(_)) = (input.as_deref(), vendor) {
+        if let Some(why) = crate::network::has_cli_error(&text) {
+            if let Some(before) = crate::network::refused_before(id, cmd) {
+                note.push_str(&format!(
+                    "[repetido: este equipamento já recusou este comando nesta sessão ({before}); \
+                     consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
+                ));
+            }
+            crate::network::remember_refused(id, cmd, why);
+        }
+    }
     Ok(format!(
-        "{reopened}{id}{}\n{}{text}",
+        "{reopened}{id}{}\n{note}{text}",
         if alive {
             ""
         } else {
             " — o programa encerrou; sessão fechada"
-        },
-        adjusted.map(|n| format!("{n}\n")).unwrap_or_default()
+        }
     ))
 }
 

@@ -34,7 +34,9 @@ pub const MIN_TOOL_CALLS: usize = 5;
 /// Model requests in one turn that count as a long multi-step run.
 pub const MIN_STEPS: usize = 6;
 /// Characters of the turn sent to the reviewer, at most.
-pub const DIGEST_CHARS: usize = 6000;
+pub const DIGEST_CHARS: usize = 9000;
+/// How much of each successful tool output the reviewer sees.
+const OUTPUT_CHARS: usize = 220;
 /// Memory writes one review may make.
 pub const MAX_MEMORY_OPS: usize = 5;
 /// Longest fact the reviewer may store.
@@ -101,6 +103,9 @@ pub struct ToolTrace {
     pub ok: bool,
     /// Start of the output, for failures only (already redacted).
     pub error: String,
+    /// Start of a successful output (already redacted): what the device,
+    /// file or command showed, which is where an environment fact comes from.
+    pub output: String,
 }
 
 impl ToolTrace {
@@ -158,6 +163,11 @@ impl TurnDigest {
                     String::new()
                 } else {
                     clip(&zerith_security::redact(output_preview), 200)
+                },
+                output: if *ok {
+                    clip(&zerith_security::redact(output_preview), OUTPUT_CHARS)
+                } else {
+                    String::new()
                 },
             }),
             RunEvent::Steered { text } if !text.trim().is_empty() => {
@@ -312,17 +322,22 @@ pub fn route_with_store(
 }
 
 /// The fixed instruction of the review call.
-pub const REVIEW_PROMPT: &str = r#"Você revisa um turno JÁ CONCLUÍDO entre um usuário e um agente e decide se há algo que valha guardar para conversas futuras. Responda SÓ com um objeto JSON, sem texto fora dele:
-{"memory":[{"op":"add|update|none","id":123,"kind":"instruction|preference|fact","text":"..."}],"skill":{"op":"none|create|patch","name":"nome-em-kebab","description":"Use when ... (até 160 caracteres)","instructions":"markdown"}}
+pub const REVIEW_PROMPT: &str = r#"You review a FINISHED turn between a user and an agent and decide what is worth keeping for future conversations. Reply ONLY with a JSON object, no text outside it:
+{"memory":[{"op":"add|update","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"skill":{"op":"none|create|patch","name":"kebab-name","description":"Use when ... (up to 160 characters)","instructions":"markdown"}}
 
-Regras:
-- Não guardar nada é normal e é a resposta mais comum: {"memory":[],"skill":{"op":"none"}}. Na dúvida, não guarde.
-- memory: só o que o USUÁRIO disse sobre si, como quer ser atendido, ou regras que deu. instruction = regra que o agente deve seguir; preference = gosto ou estilo; fact = fato pessoal duradouro. Uma frase curta e autônoma por item, na língua do usuário, em terceira pessoa ("O usuário prefere ...").
-- Nunca guarde: estado ou progresso da tarefa, listas de arquivos, valores de uso único (ids, caminhos, versões, números), o conteúdo da resposta do agente, segredos, senhas, tokens, chaves.
-- Sem duplicatas: se um item de "Memória existente" (#id) já diz o mesmo, não repita. Se o usuário corrigiu ou detalhou um item existente, use "update" com o id dele e o texto completo novo.
-- skill: só para um procedimento reutilizável, armadilha ou correção descoberto PELO TRABALHO deste turno (por exemplo: um comando falhou e outro funcionou). Chamada "negada pela política desta sessão" não é lição: as permissões mudam de uma sessão para outra; nunca crie nem altere skill sobre o que foi negado ou permitido. Nome de classe do problema ("windows-path-quoting"), nunca número de PR, mensagem de erro literal ou nome de arquivo do usuário. A descrição começa com "Use when".
-- Prefira "patch" numa skill de "Skills da IA" quando o assunto for o mesmo. Em patch, "instructions" traz SÓ as lições novas (tópicos curtos) que serão acrescentadas ao fim; não reescreva a skill.
-- Em create, "instructions" é o corpo completo em markdown: quando usar, passos, armadilhas. Sem caminhos da pasta pessoal e sem segredos."#;
+What to keep in memory (one short, self-contained sentence per item, written in the language of the user's message, not of these instructions: a Portuguese request gets Portuguese facts):
+- instruction / preference: a rule the user gave or how they want to be served ("The user wants ..."). Only when the user said it or marked it general ("always", "from now on", "stop doing X"); never turn a one-off request into a standing rule.
+- entity: a durable fact about the ENVIRONMENT the agent works in, grounded in a tool result or user message of this turn: a device and what it is (model, role, OS version), how to reach it (management IP, port, jump host, user name), where it sits (client, site, upstream), a quirk that cost time ("needs MACs=+hmac-sha1", "show run interface is refused"). Name the device in the sentence.
+- project: where a project lives and what it is (folder, stack, how to run it).
+- fact: another durable fact the user stated about themselves or their setup.
+
+Never keep: passwords, tokens, API keys, private keys or any secret value (say "credential in the vault" instead); the progress or step-by-step of this task; the agent's answer text; a value that will not hold next week (a temporary file, a PID, today's counter).
+
+No duplicates: if an item under "Existing memory" (#id) already says it, do not repeat it. If this turn corrected or extended one, use "update" with its id and the full new text.
+
+skill: a reusable procedure, pitfall or fix discovered BY THE WORK of this turn (a command failed and another worked, a vendor needed a different syntax). Prefer "patch" on a skill the turn loaded or one under "AI skills" on the same subject; in a patch, "instructions" carries ONLY the new short bullets appended at the end. In "create", "instructions" is the full markdown body: when to use, steps, pitfalls. Name the class of problem ("dmos-confirmed-commit"), never a ticket, a literal error message or a user file name. The description starts with "Use when". A call "denied by this session's policy" is not a lesson: permissions change between sessions.
+
+A turn that touched devices, servers or a project usually leaves at least one entity or project fact. An empty answer, {"memory":[],"skill":{"op":"none"}}, is right only when nothing durable came up."#;
 
 /// Where the review may write. `None` fields turn that half off.
 pub struct Pass<'a> {
@@ -434,11 +449,7 @@ pub fn parse_review(text: &str) -> Option<Review> {
     let mut r = Review::default();
     for m in v["memory"].as_array().into_iter().flatten() {
         let text = s(&m["text"]);
-        let kind = match m["kind"].as_str().unwrap_or("fact") {
-            "instruction" => FactKind::Instruction,
-            "preference" => FactKind::Preference,
-            _ => FactKind::Fact,
-        };
+        let kind = FactKind::parse(m["kind"].as_str().unwrap_or("fact"));
         match m["op"].as_str().unwrap_or("") {
             "add" if !text.is_empty() => r.memory.push(MemOp::Add { kind, text }),
             "update" if !text.is_empty() => match m["id"].as_i64() {
@@ -468,33 +479,33 @@ pub fn parse_review(text: &str) -> Option<Review> {
 /// may only target one of those).
 fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64>) {
     let mut turn = format!(
-        "# Turno\n## Mensagem do usuário\n{}\n\n## Resposta final do agente\n{}\n",
+        "# Turn\n## User message\n{}\n\n## Agent final answer\n{}\n",
         clip(&d.user, 1500),
         clip(&d.answer, 1500)
     );
     if !d.tools.is_empty() {
-        turn.push_str(&format!("\n## Ferramentas ({} chamadas)\n", d.tools.len()));
+        turn.push_str(&format!("\n## Tools ({} calls)\n", d.tools.len()));
         for t in d.tools.iter().take(40) {
-            if t.ok {
+            if t.ok && t.output.trim().is_empty() {
                 turn.push_str(&format!("- {}: ok\n", t.name));
-            } else if t.denied() {
+            } else if t.ok {
                 turn.push_str(&format!(
-                    "- {}: negado pela política desta sessão\n",
-                    t.name
+                    "- {}: ok: {}\n",
+                    t.name,
+                    t.output.replace('\n', " ")
                 ));
+            } else if t.denied() {
+                turn.push_str(&format!("- {}: denied by this session's policy\n", t.name));
             } else {
                 turn.push_str(&format!(
-                    "- {}: ERRO: {}\n",
+                    "- {}: ERROR: {}\n",
                     t.name,
                     t.error.replace('\n', " ")
                 ));
             }
         }
     }
-    turn.push_str(&format!(
-        "\n## Por que revisar\n- {}\n",
-        signals.join("\n- ")
-    ));
+    turn.push_str(&format!("\n## Why review\n- {}\n", signals.join("\n- ")));
     let mut out = clip(&turn, DIGEST_CHARS);
 
     let mut shown = HashSet::new();
@@ -505,13 +516,18 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             .into_iter()
             .filter(|f| matches!(f.kind, FactKind::Instruction | FactKind::Preference))
             .collect();
-        facts.extend(
-            mem.recall(scope, &d.user, 10)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|h| h.fact),
-        );
-        out.push_str("\n# Memória existente\n");
+        // The facts about what the turn touched: the request and the answer
+        // name the devices and projects, so an entity fact already stored
+        // shows up here and is updated instead of added twice.
+        for query in [d.user.as_str(), d.answer.as_str()] {
+            facts.extend(
+                mem.recall(scope, &clip(query, 600), 10)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| h.fact),
+            );
+        }
+        out.push_str("\n# Existing memory\n");
         let mut any = false;
         for f in facts
             .into_iter()
@@ -529,7 +545,7 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             }
         }
         if !any {
-            out.push_str("(vazia)\n");
+            out.push_str("(empty)\n");
         }
     }
     if let Some(lib) = pass.skills {
@@ -539,7 +555,7 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             .filter(|s| d.skills_used.contains(&s.name))
             .collect();
         if !used.is_empty() {
-            out.push_str("\n# Skills usadas neste turno\n");
+            out.push_str("\n# Skills loaded this turn\n");
             for s in &used {
                 out.push_str(&format!("- {}: {}\n", s.name, clip(&s.description, 160)));
             }
@@ -549,9 +565,9 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             .filter(|s| s.source.starts_with(zerith_skills::author::AI_SOURCE))
             .take(20)
             .collect();
-        out.push_str("\n# Skills da IA (podem receber patch)\n");
+        out.push_str("\n# AI skills (can take a patch)\n");
         if ai.is_empty() {
-            out.push_str("(nenhuma)\n");
+            out.push_str("(none)\n");
         }
         for s in ai {
             out.push_str(&format!("- {}: {}\n", s.name, clip(&s.description, 160)));
@@ -587,6 +603,42 @@ pub fn apply(review: &Review, pass: &Pass, shown: &HashSet<i64>, out: &mut Outco
     }
 }
 
+/// A fact that writes a secret's value next to its name, in the words
+/// `redact` does not know: "senha Zx9fake4471", "senha: x", "token=abc".
+/// Saying where it is ("credential in the vault", "senha no cofre") is fine.
+fn names_a_secret_value(text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "senha", "password", "passwd", "token", "chave", "secret", "segredo",
+    ];
+    const SAFE: &[&str] = &[
+        "cofre", "vault", "rotacion", "rotate", "trocar", "ausente", "missing", "keyring",
+    ];
+    let words: Vec<String> = text
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(|w| {
+            w.trim_matches(|c: char| ".()[]\"'`".contains(c))
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let (key, inline) = match w.split_once(['=', ':']) {
+            Some((k, v)) => (k, Some(v)),
+            None => (w.as_str(), None),
+        };
+        if !KEYS.contains(&key) {
+            return false;
+        }
+        let value = inline.filter(|v| !v.is_empty()).or_else(|| {
+            let mut rest = words[i + 1..].iter().map(String::as_str);
+            rest.find(|v| !matches!(*v, "é" | "e" | "is" | "da" | "do" | "de" | ":" | "="))
+        });
+        value.is_some_and(|v| {
+            v.chars().any(|c| c.is_ascii_digit()) && !SAFE.iter().any(|s| v.contains(s))
+        })
+    })
+}
+
 fn apply_memory(
     op: &MemOp,
     mem: &dyn MemoryBackend,
@@ -603,8 +655,12 @@ fn apply_memory(
             .push(format!("fato curto ou longo demais: {}", clip(text, 60)));
         return;
     }
-    if let Some(why) = leaks_private_data(text) {
-        out.refused.push(format!("fato {why}"));
+    // Memory stays on this machine: a project's folder is the fact worth
+    // keeping. Only a secret is refused (skills, which can be shared, also
+    // refuse home-folder paths).
+    if zerith_security::redact(text) != text || names_a_secret_value(text) {
+        out.refused
+            .push("fato parece conter uma chave ou segredo".into());
         return;
     }
     let existing: Vec<_> = mem
@@ -884,6 +940,7 @@ mod tests {
             name: name.into(),
             ok,
             error: if ok { String::new() } else { "exit 1".into() },
+            output: String::new(),
         }
     }
 
@@ -931,6 +988,7 @@ mod tests {
             name: "shell".into(),
             ok: false,
             error: "negado: precisa de aprovação (shell: x > f) e não há quem aprove".into(),
+            output: String::new(),
         };
         work.tools = vec![denied.clone(), tool("shell", true)];
         assert!(
@@ -1206,5 +1264,35 @@ mod tests {
         assert_eq!(model, "gpt-4o");
         assert_eq!(client.config().account_id.as_deref(), Some("acc-2"));
         assert_eq!(client.config().base_url, "https://acc2.example/v1");
+    }
+
+    #[test]
+    fn an_environment_fact_is_kept_and_a_secret_value_is_not() {
+        // Device facts carry IPs, ports and versions: that is the point.
+        assert!(!names_a_secret_value(
+            "MikroTik RB3011 da Alphan em 179.108.156.251, ssh 2222, RouterOS 6.49"
+        ));
+        assert!(!names_a_secret_value(
+            "Proxmox pve: login root, senha no cofre (zerith secret)"
+        ));
+        assert!(!names_a_secret_value(
+            "A senha do OLT foi rotacionada em 11-30"
+        ));
+        // A password written out, in Portuguese or with = / :, is refused.
+        assert!(names_a_secret_value("Proxmox login root senha Zx9fake4471"));
+        assert!(names_a_secret_value("acesso: user noc, senha: Lab2026x"));
+        assert!(names_a_secret_value("token=abc123def"));
+        // Kinds beyond fact/instruction/preference are parsed.
+        let r = parse_review(
+            r#"{"memory":[{"op":"add","kind":"entity","text":"Cisco CORE-01 gerencia em 10.0.0.1"}],"skill":{"op":"none"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            r.memory[0],
+            MemOp::Add {
+                kind: FactKind::Entity,
+                ..
+            }
+        ));
     }
 }

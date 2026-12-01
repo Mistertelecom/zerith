@@ -202,6 +202,9 @@ fn bad_action(a: &str) -> ToolError {
 }
 
 static SESSION: Mutex<Option<Cdp>> = Mutex::new(None);
+/// Whether this process launched the browser it talks to (not one a
+/// previous run or the desktop app left open).
+static LAUNCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BackendKind {
@@ -1088,6 +1091,7 @@ fn attach_chromium<'a>(
         Some(x) => x,
         None => {
             let p = launch(profile, headless, exec)?;
+            LAUNCHED.store(true, std::sync::atomic::Ordering::Relaxed);
             (p, pages(p).map_err(|e| fail(exec, e))?)
         }
     };
@@ -1145,6 +1149,29 @@ fn close(profile: &Path, exec: &Exec<'_>) -> Result<String> {
         std::thread::sleep(POLL);
     }
     Ok("Navegador fechado.".into())
+}
+
+/// Closes the browser this process launched, if any. A one-shot run
+/// (`zerith -p`) calls it on the way out: left open, each run's browser
+/// stays in memory, and a bench of runs ran the machine out of it. A
+/// browser this process only attached to is left alone.
+pub fn close_if_launched() {
+    if !LAUNCHED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let profile = Paths::resolve().root.join("browser-profile");
+    let Some(port) = live_port(&profile) else {
+        return;
+    };
+    let path = http(port, "GET", "/json/version").ok().and_then(|v| {
+        v["webSocketDebuggerUrl"]
+            .as_str()
+            .and_then(|u| u.find("/devtools/").map(|i| u[i..].to_string()))
+    });
+    if let Some(mut ws) = path.and_then(|p| Ws::connect(port, &p).ok()) {
+        let _ = ws.send(&json!({"id": 1, "method": "Browser.close"}).to_string());
+    }
 }
 
 fn fail(exec: &Exec<'_>, e: io::Error) -> ToolError {

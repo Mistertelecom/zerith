@@ -1021,6 +1021,11 @@ fn old_spill_files_are_deleted_when_a_turn_opens() {
         |_| {},
     )
     .unwrap();
+    // The prune runs on its own thread so the turn does not wait for it.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while old_dir.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(!old.exists());
     assert!(!old_dir.exists(), "the emptied directory goes too");
     assert!(fresh_dir.join("y.txt").exists());

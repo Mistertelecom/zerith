@@ -1360,7 +1360,14 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
 fn own_fact(mem: &dyn zerith_memory::MemoryBackend, ctx: &CallCtx<'_>, id: i64) -> Result<()> {
     let fact = mem.get(id).map_err(|e| ToolError::Failed(e.to_string()))?;
     if let Some(scope) = ctx.scope {
-        if fact.scope != scope.as_str() {
+        // A conversation reads (and writes) a composite scope, its project
+        // plus the user: a fact in either part is this conversation's. A
+        // whole-string compare refused every user fact from a project chat.
+        if !scope
+            .as_str()
+            .split(zerith_memory::SEP)
+            .any(|s| s == fact.scope)
+        {
             return Err(ToolError::Denied(format!(
                 "o fato [#{id}] é de outro escopo; altere-o na tela de Memória"
             )));

@@ -970,6 +970,10 @@ fn legacy_ssh_options() -> Vec<String> {
         "PubkeyAcceptedAlgorithms=+ssh-rsa".to_string(),
         "-o".to_string(),
         "Ciphers=+aes128-cbc,aes256-cbc,3des-cbc".to_string(),
+        // RouterOS 6 and old IOS offer only these MACs ("no matching MAC
+        // found. Their offer: hmac-sha1").
+        "-o".to_string(),
+        "MACs=+hmac-sha1,hmac-sha1-96".to_string(),
     ]
 }
 
@@ -1011,6 +1015,10 @@ pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, Strin
         } else {
             parts.push(validated);
         }
+        // Only this key, not every key the agent holds: five offered keys
+        // trip "Too many authentication failures" before the password.
+        parts.push("-o".to_string());
+        parts.push("IdentitiesOnly=yes".to_string());
     }
     if let Some(jump) = dev
         .jump_host
@@ -7490,7 +7498,13 @@ tags = ["bgp"]
         let ssh = build_ssh_command(&list[0]).unwrap();
         assert!(ssh.contains("-J bastion@192.0.2.5"), "{ssh}");
         assert!(ssh.contains("diffie-hellman-group14-sha1"), "{ssh}");
+        assert!(ssh.contains("MACs=+hmac-sha1"), "{ssh}");
         assert!(ssh.contains("netops@10.0.0.99"), "{ssh}");
+        // With a key file, only that key is offered.
+        let mut keyed = list[0].clone();
+        keyed.identity_file = Some("~/.ssh/id_ed25519".into());
+        let ssh = build_ssh_command(&keyed).unwrap();
+        assert!(ssh.contains("IdentitiesOnly=yes"), "{ssh}");
     }
 
     #[test]

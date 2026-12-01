@@ -284,6 +284,8 @@ pub fn run() {
             providers::clear_cooldown,
             inventory::inventory_list,
             inventory::inventory_set_password,
+            inventory::inventory_save,
+            inventory::inventory_remove,
             memory::memory_facts,
             memory::memory_curate_plan,
             memory::memory_curate_apply,

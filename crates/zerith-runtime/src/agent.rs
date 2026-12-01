@@ -1013,13 +1013,30 @@ fn turn_body(
     // over it, and OpenAI's 400k counts its 128k of output. Reserve the
     // output before taking 80% of what is left for history.
     let input_window = window.saturating_sub(OUTPUT_RESERVE.min(window / 4));
-    let budget = Some(
-        (input_window * 8 / 10)
-            .saturating_sub(schema_tokens)
-            .max(window / 4),
-    );
+    let window_budget = (input_window * 8 / 10)
+        .saturating_sub(schema_tokens)
+        .max(window / 4);
+    // A 1M window put the line at ~640k tokens: a long chat re-sent 300k a
+    // step and slowed to 15-20 s a step long before. The comfort cap
+    // (`[context] comfort_tokens`, 0 = off) keeps every step small; the
+    // summary is cheap and runs on the compact/subagent model.
+    let comfort = ctx.settings.map_or(0, |st| st.context.comfort_tokens);
+    let budget = Some(if comfort > 0 {
+        window_budget.min(comfort.max(MIN_COMFORT))
+    } else {
+        window_budget
+    });
     let default_summarizer = ClientSummarizer { client, model };
-    let summarizer: &dyn Summarizer = agent.summarizer.unwrap_or(&default_summarizer);
+    // With settings, the compact/subagent accounts summarize first and the
+    // turn's own account is the last resort (it is the one rate-limited).
+    let failover_summarizer = ctx
+        .settings
+        .map(|st| crate::compact::summarizer_for(st, model, client, model));
+    let summarizer: &dyn Summarizer = match (agent.summarizer, failover_summarizer.as_ref()) {
+        (Some(s), _) => s,
+        (None, Some(f)) => f,
+        (None, None) => &default_summarizer,
+    };
     let mut summary_failed = false;
     let offered: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     if !is_root_orchestrator {
@@ -2116,6 +2133,9 @@ pub(crate) fn stop_message(out: &HookOutcome) -> String {
 /// Room kept in the window for the model's answer (the 32k max_tokens the
 /// Claude 4+ requests carry; GPT-5's 128k output is mostly unused).
 const OUTPUT_RESERVE: usize = 32_000;
+/// The comfort cap's floor: below this a turn summarizes its own tool output
+/// before it can use it.
+const MIN_COMFORT: usize = 60_000;
 
 /// The output budget a 402 says the credit still covers (OpenRouter: "You
 /// requested up to 32768 tokens, but can only afford 3391"), kept a little

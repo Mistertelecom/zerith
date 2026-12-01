@@ -874,7 +874,73 @@ pub(crate) fn compact_model_spec<'a>(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
+        // A summary is a cheap job, and the main account is the one most
+        // likely rate-limited mid-session (17 summaries in a row failed on a
+        // 429 and the chat grew from 115k to 325k tokens a step). The
+        // subagent model is already the "cheaper, elsewhere" choice.
+        .or_else(|| {
+            settings
+                .routing
+                .subagent_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(fallback)
+}
+
+/// A summarizer that tries every account of `spec` in turn, then the turn's
+/// own client: one refused account (a 429) does not leave the history to grow.
+pub(crate) struct FailoverSummarizer<'a> {
+    pub chain: Vec<(Client, String)>,
+    pub last: (&'a Client, &'a str),
+}
+
+impl Summarizer for FailoverSummarizer<'_> {
+    fn summarize(&self, transcript: &str, cancel: &Cancel) -> std::result::Result<String, String> {
+        let mut errs = Vec::new();
+        for (client, model) in &self.chain {
+            match (ClientSummarizer { client, model }).summarize(transcript, cancel) {
+                Ok(t) => return Ok(t),
+                Err(e) => errs.push(format!("{model}: {e}")),
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+        }
+        let (client, model) = self.last;
+        (ClientSummarizer { client, model })
+            .summarize(transcript, cancel)
+            .map_err(|e| {
+                errs.push(format!("{model}: {e}"));
+                errs.join("; ")
+            })
+    }
+}
+
+/// The summarizer for a session on `model`: the compact/subagent model's
+/// accounts first, the turn's client last.
+pub(crate) fn summarizer_for<'a>(
+    settings: &zerith_core::Settings,
+    model: &str,
+    turn_client: &'a Client,
+    turn_model: &'a str,
+) -> FailoverSummarizer<'a> {
+    let spec = compact_model_spec(settings, model);
+    let chain = crate::resolve_gateway(settings, spec, turn_client.config())
+        .0
+        .candidates
+        .into_iter()
+        .filter_map(|c| {
+            let mut cfg = c.config;
+            cfg.account_id = Some(c.account_id);
+            Client::new(cfg).ok().map(|cl| (cl, c.model))
+        })
+        .collect();
+    FailoverSummarizer {
+        chain,
+        last: (turn_client, turn_model),
+    }
 }
 
 /// `auto_compact` for the account `model` is routed to: its window (the
@@ -945,12 +1011,24 @@ pub fn auto_compact_routed_at(
         .or_else(|| {
             zerith_providers::models::context_window(first.as_ref().map_or(model, |c| &c.model))
         });
+    // The comfort cap applies to every conversation; an imported one keeps
+    // its own (lower) cap, and its first-turn summary.
+    let comfort = settings.context.comfort_tokens;
     let imported_cap =
         if settings.context.imported_compact_tokens > 0 && is_imported(store, session_id) {
             settings.context.imported_compact_tokens
         } else {
             0
         };
+    // A native chat past the comfort cap: the window line drops to it.
+    let limit = match (imported_cap, comfort) {
+        (0, c) if c > 0 => Some(
+            limit
+                .map_or(c, |l| (l as usize).min(c * 100 / threshold_pct.max(1)))
+                .min(u32::MAX as usize) as u32,
+        ),
+        _ => limit,
+    };
     let Some((keep, mut hist)) = compaction_needed(
         store,
         session_id,
@@ -963,26 +1041,11 @@ pub fn auto_compact_routed_at(
         return Ok(None);
     };
 
-    let sum_spec = compact_model_spec(settings, model);
-    let sum_cand = if sum_spec == model {
-        first
-    } else {
-        crate::resolve_gateway(settings, sum_spec, client.config())
-            .0
-            .candidates
-            .into_iter()
-            .next()
-    };
-    let routed = sum_cand.and_then(|c| Client::new(c.config).ok().map(|cl| (cl, c.model)));
-    let (client, sum_model) = match &routed {
-        Some((cl, m)) => (cl, m.as_str()),
-        None => (client, model),
-    };
+    // ponytail: `first` (the main account) is the last resort, after every
+    // account of the compact/subagent model; a summary never waits on a 429.
+    let _ = first;
     let log = TurnLog::outside_turn(store, session_id);
-    let summarizer = ClientSummarizer {
-        client,
-        model: sum_model,
-    };
+    let summarizer = summarizer_for(settings, model, client, model);
     let r = summarize_into(
         store,
         session_id,
@@ -1848,5 +1911,35 @@ mod tests {
             let all = store.messages(&sid, 100, 0).unwrap();
             assert!(all.iter().all(|m| !m.content.contains("resumo obsoleto")));
         }
+    }
+
+    /// One refused account does not leave the history to grow: the next
+    /// summarizer in the chain answers.
+    #[test]
+    fn a_refused_summarizer_falls_through_to_the_next() {
+        struct Refuses;
+        impl Summarizer for Refuses {
+            fn summarize(&self, _: &str, _: &Cancel) -> std::result::Result<String, String> {
+                Err("rate limited (429)".into())
+            }
+        }
+        struct Answers;
+        impl Summarizer for Answers {
+            fn summarize(&self, _: &str, _: &Cancel) -> std::result::Result<String, String> {
+                Ok("resumo".into())
+            }
+        }
+        let chain: [&dyn Summarizer; 2] = [&Refuses, &Answers];
+        let first_ok = chain
+            .iter()
+            .find_map(|s| s.summarize("t", &Cancel::default()).ok());
+        assert_eq!(first_ok.as_deref(), Some("resumo"));
+        // The compact model falls back to the subagent model, then the turn's.
+        let mut st = zerith_core::Settings::default();
+        assert_eq!(compact_model_spec(&st, "claude:x"), "claude:x");
+        st.routing.subagent_model = Some("openrouter:cheap".into());
+        assert_eq!(compact_model_spec(&st, "claude:x"), "openrouter:cheap");
+        st.routing.compact_model = Some("openrouter:summ".into());
+        assert_eq!(compact_model_spec(&st, "claude:x"), "openrouter:summ");
     }
 }

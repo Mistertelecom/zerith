@@ -25,6 +25,8 @@
     const cs = getComputedStyle(el);
     if (cs.display === "none" || cs.visibility === "hidden" || +cs.opacity === 0) return false;
     const r = el.getBoundingClientRect();
+    // Screen-reader-only text (1x1 px, clipped) is hidden on purpose.
+    if (r.width <= 1 && r.height <= 1) return false;
     return r.width > 0 && r.height > 0;
   };
 

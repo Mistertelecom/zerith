@@ -30,6 +30,7 @@ Antes de alterar o caminho da gerência, confirme que existe **outro jeito de en
   - **Juniper Junos:** `commit confirmed 5`, depois `commit` definitivo.
   - **Cisco IOS-XR:** `commit confirmed 300`.
   - **Cisco IOS-XE:** `configure terminal revert timer 5` (com `archive` habilitado) e `configure confirm`.
+  - **Datacom DmOS:** `commit confirmed 3` (o tempo é em **minutos**), conferir, depois `commit` dentro do `config`. Para desfazer antes do tempo, `commit abort`.
   - **MikroTik RouterOS:** Safe Mode (`Ctrl+X`) antes da mudança.
   - **Huawei VRP, OLTs e Linux sem rollback nativo:** agende a reversão antes de aplicar (por exemplo `echo "cp /root/interfaces.pre-mudanca /etc/network/interfaces && ifreload -a" | at now + 5 minutes` no Linux) e cancele (`atrm`) só depois de confirmar o acesso.
 
@@ -39,6 +40,7 @@ Antes de alterar o caminho da gerência, confirme que existe **outro jeito de en
 - Depois de cada passo de risco, confirme que a sessão ainda responde.
 
 ## 5. Pós-check e backup depois
+- **O pós-check mede o efeito, não o texto que você digitou.** Ver a linha nova na `running-config` só prova que o comando entrou. Prove que o serviço continua de pé: ping no gateway de gerência, vizinho OSPF/BGP, ONU online, tráfego do cliente. Em `net_change`, ponha esse teste em `post_checks` (um ping sem resposta já reprova a mudança) para o rollback ser automático, antes do `commit` definitivo.
 - Compare com o estado do passo 1: prefixos, vizinhos, ONUs online, tráfego, CPU e logs.
 - Se o critério de sucesso falhar, aplique o rollback imediatamente.
 - Salve a configuração (`write memory`, `save`, `commit`), rode `net_backup` de novo e `net_diff` contra o backup anterior. Mostre o diff ao usuário como registro da mudança.

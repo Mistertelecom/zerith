@@ -1078,6 +1078,10 @@ pub fn redact(text: &str) -> String {
             if is_routeros_verb(&lower, &prev) {
                 hide_next = false;
             }
+        } else if hide_next && !body.chars().any(char::is_alphanumeric) {
+            // `pw = 'x'`, `senha : x`: the `=` or `:` alone is not the
+            // password, the next word is.
+            out.push_str(body);
         } else if hide_next && is_prose_word(&lower) {
             // "a senha do OLT", "senha no cofre": the next word is prose,
             // not the password; keep waiting only across a linking word.
@@ -2104,6 +2108,17 @@ mod tests {
             ("usuário noc, Senha: Lab2026x", "Lab2026x"),
             ("a senha é Abc12345", "Abc12345"),
             ("contraseña: Hola1234", "Hola1234"),
+            // Inside code the model writes: a quoted argument or assignment.
+            (
+                r#"c.connect("10.0.0.1", username="root", password="Zx9fake4471", timeout=20)"#,
+                "Zx9fake4471",
+            ),
+            ("pw = 'Zx9fake4471'", "Zx9fake4471"),
+            (r#"{"password": "Zx9fake4471"}"#, "Zx9fake4471"),
+            (
+                r#"c.connect(\"10.0.0.1\", password=\"Zx9fake4471\", timeout=20)"#,
+                "Zx9fake4471",
+            ),
         ] {
             let out = redact(line);
             assert!(!out.contains(hidden), "{line} -> {out}");

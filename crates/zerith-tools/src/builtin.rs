@@ -737,6 +737,66 @@ pub(crate) fn shell_without_snapshot(
     shell_exec(args, ctx, exec, false)
 }
 
+/// The inventory devices a hand-made `ssh`/`plink` in `cmd` points at (the
+/// target or a `-J` jump, by host or name). A note, not a block: net_connect
+/// already builds the jump, the legacy options and sends the vault password,
+/// where a hand-made one took 66-78 s a call and a fresh tunnel each time.
+fn inventory_ssh_hint(cmd: &str, workspace: &std::path::Path) -> Option<String> {
+    inventory_ssh_hint_at(cmd, workspace, &zerith_core::Paths::resolve().root)
+}
+
+fn inventory_ssh_hint_at(
+    cmd: &str,
+    workspace: &std::path::Path,
+    root: &std::path::Path,
+) -> Option<String> {
+    let low = cmd.to_ascii_lowercase();
+    if !(low.contains("ssh ") || low.contains("plink ")) {
+        return None;
+    }
+    let devices = crate::network::load_inventory(workspace, Some(root)).ok()?;
+    let hit_word = |w: &str| {
+        // `user@host`, `host`, `-J user@host`, `host:port`.
+        let host = w.rsplit('@').next().unwrap_or(w);
+        let host = host
+            .split(':')
+            .next()
+            .unwrap_or(host)
+            .trim_matches(['"', '\'']);
+        devices
+            .iter()
+            .find(|d| !d.host.is_empty() && (d.host == host || d.name.eq_ignore_ascii_case(host)))
+    };
+    let hits: Vec<String> = cmd
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(hit_word)
+        .filter(|d| !matches!(d.vendor, crate::network::Vendor::Generic) || d.jump_host.is_some())
+        .map(|d| match &d.client {
+            Some(c) => format!("{c}/{}", d.name),
+            None => d.name.clone(),
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    (!hits.is_empty()).then(|| {
+        format!(
+            "[nota: {} está no inventário. `net_connect` + `terminal_batch` já montam o salto, as opções de SSH legado e enviam a senha do cofre, sem túnel nem script à mão.]",
+            hits.join(", ")
+        )
+    })
+}
+
+/// A shell that waits in a loop (`for i in $(seq ..); do ...; sleep`,
+/// `while ...; sleep`): the turn sits on it. A background job and its
+/// completion notice do the waiting instead.
+fn wait_loop_hint(cmd: &str) -> Option<&'static str> {
+    let low = cmd.to_ascii_lowercase();
+    let looped = low.contains("for ") && low.contains("seq") || low.contains("while ");
+    (looped && low.contains("sleep ")).then_some(
+        "[nota: espera em loop prende o turno. Para aguardar um processo, rode-o com `run_in_background: true` e siga trabalhando: o aviso de término chega sozinho.]",
+    )
+}
+
 fn looks_like_detached_launch(cmd: &str) -> bool {
     cmd.split("&&")
         .flat_map(|s| s.split("||"))
@@ -1002,6 +1062,14 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
     }
     if status.success() && (killed_descendant || looks_like_detached_launch(cmd)) {
         text.push_str("\n[AVISO] O comando deixou ou tentou abrir um processo filho/janela em segundo plano, que foi ENCERRADO automaticamente ao fim do shell em primeiro plano. Para abrir janelas GUI ou servidores contínuos, execute o comando direto (sem `start`/`nohup`) UMA ÚNICA VEZ com `run_in_background: true`.");
+    }
+    if let Some(hint) = inventory_ssh_hint(cmd, ctx.workspace) {
+        text.push('\n');
+        text.push_str(&hint);
+    }
+    if let Some(hint) = wait_loop_hint(cmd) {
+        text.push('\n');
+        text.push_str(hint);
     }
     if ok {
         Ok(text)
@@ -1422,7 +1490,53 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 
 #[cfg(test)]
 mod root_hint_tests {
-    use super::{error_lines, memory_hint, missing_tool_hint, root_hint, Capture, CAPTURE_HALF};
+    use super::{
+        error_lines, inventory_ssh_hint_at, memory_hint, missing_tool_hint, root_hint,
+        wait_loop_hint, Capture, CAPTURE_HALF,
+    };
+
+    #[test]
+    fn a_hand_made_ssh_to_an_inventory_device_gets_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("inventory.toml"),
+            r#"
+[[devices]]
+name = "cisco-core"
+client = "AcmeNet"
+host = "172.25.254.1"
+user = "admin"
+vendor = "cisco_iosxe"
+jump_host = "198.18.251.1"
+"#,
+        )
+        .unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let hit = inventory_ssh_hint_at(
+            "ssh -J joao@198.18.251.1 -o BatchMode=yes admin@172.25.254.1 'show clock'",
+            &ws,
+            &root,
+        )
+        .unwrap();
+        assert!(hit.contains("AcmeNet/cisco-core"), "{hit}");
+        assert!(hit.contains("net_connect"), "{hit}");
+        // Not a device of the inventory, or not ssh at all: no note.
+        assert!(inventory_ssh_hint_at("ssh root@10.9.9.9 true", &ws, &root).is_none());
+        assert!(inventory_ssh_hint_at("ping 172.25.254.1", &ws, &root).is_none());
+    }
+
+    #[test]
+    fn a_sleep_loop_gets_the_background_note() {
+        assert!(
+            wait_loop_hint("for i in $(seq 1 20); do test -e f && break; sleep 5; done").is_some()
+        );
+        assert!(wait_loop_hint("while ! nc -z h 22; do sleep 2; done").is_some());
+        assert!(wait_loop_hint("sleep 3; ls").is_none());
+        assert!(wait_loop_hint("for f in *.txt; do wc -l $f; done").is_none());
+    }
 
     #[test]
     fn a_missing_module_or_program_says_so_once() {

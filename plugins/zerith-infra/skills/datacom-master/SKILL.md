@@ -11,8 +11,9 @@ O erro operacional mais comum em Datacom é misturar sintaxe de **DmOS** (sistem
 - **DmOS (`DM4050`, `DM4170`, `DM4360`, `DM4370`, `DM4610`):**
   - Paginação: `paginate false`
   - VLAN / L2: `dot1q vlan <id>`, `switchport`, `service-instance` / `l2vpn`
-  - Mudança em duas fases: `commit check` → `commit confirmed 120` → validar → `commit`
-  - Rollback: `rollback <id>`
+  - Mudança em duas fases: `commit check` → `commit confirmed 3` → validar → `commit`. **O tempo é em minutos** (padrão 10): `commit confirmed 120` deixaria a mudança 2 horas sem confirmar.
+  - Desfazer o commit confirmado que ainda espera: `commit abort` (ou deixe o tempo acabar). Não existe `rollback` sozinho.
+  - Voltar a um commit anterior já confirmado: `show configuration commit list`, depois `rollback configuration <n>` **e `commit`**, porque o rollback só carrega a config no candidato.
 - **DmSwitch (`DM2104G2`, `DM3000`, `DM4000`, `DM4100`):**
   - Paginação: `paginate false`
   - VLAN: `vlan <id>` + `set-member untagged ...` / `set-member tagged ...`

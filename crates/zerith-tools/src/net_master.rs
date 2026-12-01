@@ -1255,7 +1255,7 @@ fn datacom_commands(model: &str) -> Value {
         "commands": commands,
         "notes": [
             "Em DmSwitch, NÃO envie `?` para autocomplete dentro do lote — ele interpreta ou polui o prompt.",
-            "Em DmOS use `commit confirmed 120`; em DmSwitch alterações entram direto na running-config e exigem `copy running-config startup-config`."
+            "Em DmOS use `commit confirmed 3` (minutos; desfaz com `commit abort`); em DmSwitch alterações entram direto na running-config e exigem `copy running-config startup-config`."
         ]
     })
 }

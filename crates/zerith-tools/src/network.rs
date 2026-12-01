@@ -2623,11 +2623,22 @@ fn build_tx_plan(
                     // commit", default 10). Seconds here meant 180 = 3 hours.
                     seq.push(format!("commit confirmed {revert_mins}"));
                     seq.push("exit".into());
-                    let mut rb = vec!["rollback".to_string()];
+                    // The pending confirmed commit is undone with `commit
+                    // abort` ("Aborts a pending confirmed commit", Command
+                    // Reference); a bare `rollback` is not a DmOS command,
+                    // and `rollback configuration` needs its own commit.
+                    let mut rb = vec!["commit abort".to_string()];
                     rb.extend(explicit_rollback);
                     commit_step = Some(seq.len() - 2);
                     abandon = vec!["abort".into()];
-                    ("dmos_commit_confirmed", seq, vec!["commit".to_string()], rb)
+                    // The apply ends with `exit`; a plain `commit` confirms
+                    // only in config mode (exec answers "Invalid input").
+                    (
+                        "dmos_commit_confirmed",
+                        seq,
+                        vec!["config".into(), "commit".into(), "exit".into()],
+                        rb,
+                    )
                 }
                 Vendor::JuniperJunos => {
                     let mut seq = Vec::with_capacity(config_commands.len() + 3);
@@ -10014,8 +10025,8 @@ add chain=forward action=drop comment=\"drop-all\"
         );
         assert_eq!(dmos.rollback_mode, "dmos_commit_confirmed");
         assert!(dmos.apply_sequence.contains(&"commit confirmed 2".into()));
-        assert_eq!(dmos.confirm_sequence, vec!["commit"]);
-        assert_eq!(dmos.rollback_sequence, vec!["rollback"]);
+        assert_eq!(dmos.confirm_sequence, vec!["config", "commit", "exit"]);
+        assert_eq!(dmos.rollback_sequence, vec!["commit abort"]);
 
         // MikroTik has no native rollback here: without rollback_commands the
         // plan reverts nothing, and net_change refuses it before applying.

@@ -38,6 +38,11 @@ Nos Cisco ASR 1000 (1001, 1001-X, 1001-HX, 1002-X, 1006) o plano de controle (**
 - **BGP/OSPF oscilando com ping normal:** verifique `CoPP violated/dropped`, `PuntLimit` no QFP e `InQ`/`OutQ`.
 - **Assinante PPPoE não conecta:** `show pppoe summary` + `show aaa servers` + `NatNoPort` se for falta de IP/porta pós-autenticação.
 
+## 5b. Duas operadoras com blocos próprios: failover de verdade
+- A resposta volta pelo **dono do bloco**: trocar só a rota default deixa os clientes NATeados no pool da operadora que caiu sem volta. O failover troca rota **e** pool de NAT juntos (NAT por `route-map` com ACL + interface de saída; confira na CLI se o `ip nat settings mode cgn` aceita a combinação).
+- Rota flutuante (`ip route 0.0.0.0 0.0.0.0 <B> 2`) sem `track` + `ip sla` só assume quando a interface cai; numa sub-interface da mesma porta física isso quase nunca acontece. Use `ip sla` (ping para um alvo além da operadora) + `track` na rota principal.
+- Teste o que a operadora B aceita com uma rota `/32` temporária para um IP **seu** (não um DNS público de clientes), ping com `source` em cada bloco e captura na ponta; aplique e remova no mesmo lote, sem `write memory`.
+
 ## 6. Mudança segura e rollback automático (`archive` + `revert timer`)
 - Antes de mudar: `net_backup` e confirme `show archive`.
 - Gere a receita exata: `net_audit(action="cisco_asr_audit", model="asr1001x", mode="plan_change", revert_minutes=5)`.

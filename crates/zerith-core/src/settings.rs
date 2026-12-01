@@ -1072,6 +1072,30 @@ impl Settings {
         Ok(())
     }
 
+    /// A key's built-in default (`context.comfort_tokens` -> `120000`), read
+    /// off the serialized default Settings. `None`: no such key, or it has no
+    /// default value (an optional field left unset).
+    pub fn default_value(key: &str) -> Option<String> {
+        let d = Settings::default();
+        let mut doc: toml::Table = toml::from_str(&toml::to_string_pretty(&d).ok()?).ok()?;
+        // Settings skips a section at its default when serialized: put each
+        // one back whole so its keys answer too.
+        for (name, value) in [
+            ("context", toml::Value::try_from(&d.context)),
+            ("memory", toml::Value::try_from(&d.memory)),
+            ("learning", toml::Value::try_from(&d.learning)),
+            ("routing", toml::Value::try_from(&d.routing)),
+            ("token_saver", toml::Value::try_from(&d.token_saver)),
+            ("browser", toml::Value::try_from(&d.browser)),
+            ("permissions", toml::Value::try_from(&d.permissions)),
+        ] {
+            if let Ok(v) = value {
+                doc.insert(name.to_string(), v);
+            }
+        }
+        get_path(&doc, &split_key(key).ok()?).map(|v| v.to_string())
+    }
+
     /// Sets (or, with `None`, removes) one dotted key of the user file:
     /// `context.comfort_tokens`, `routing.main_model`, `accounts[2].enabled`.
     /// The value is parsed as TOML (`120000`, `true`, `"x"`, `["a","b"]`),
@@ -2247,5 +2271,11 @@ enabled = true
             Settings::load(&paths, None).settings.context.comfort_tokens,
             120_000
         );
+        // A key at its default still answers; a typo does not.
+        assert_eq!(
+            Settings::default_value("context.comfort_tokens").as_deref(),
+            Some("120000")
+        );
+        assert_eq!(Settings::default_value("contex.comfort_tokens"), None);
     }
 }

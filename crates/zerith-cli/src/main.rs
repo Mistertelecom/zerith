@@ -731,9 +731,17 @@ fn config_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::
             let hit = loaded.entries().into_iter().find(|(k, _, _)| k == key);
             match hit {
                 Some((_, v, src)) => println!("{v}  [{src}]"),
-                None => {
-                    return Err(format!("{key}: não definido (veja `zerith config show`)").into())
-                }
+                // Not written in any file: the built-in default, read off the
+                // serialized default Settings.
+                None => match Settings::default_value(key) {
+                    Some(v) => println!("{v}  [default]"),
+                    None => {
+                        return Err(format!(
+                            "{key}: chave desconhecida (veja `zerith config show`)"
+                        )
+                        .into())
+                    }
+                },
             }
         }
         // `set`/`unset`: the user file only, validated before it is written.

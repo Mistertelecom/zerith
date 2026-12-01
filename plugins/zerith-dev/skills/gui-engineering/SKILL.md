@@ -63,6 +63,7 @@ Toda tela funcional deve cobrir os 4 estados:
    - **A interface só está pronta com `ok: true` nas duas larguras.** Para cada item de `errors`, corrija a causa (deixe o texto quebrar linha com `white-space: normal`, dê `min-width: 0` ao item flex/grid, reduza o conteúdo, ou mude o layout em telas estreitas) em vez de esconder o corte.
    - Rode a auditoria de novo depois de corrigir e cite o resultado (`ok: true` em 390 e 1440) no relatório final.
 4. Corrija também qualquer sobreposição, contraste fraco ou desalinhamento visível nos prints e faça uma nova verificação em lote confirmando a correção.
+4b. **Confira que cada estado que a API devolve aparece na tela.** Para cada campo de estado do JSON (ocupado, passado, esgotado, desativado), conte com `browser{action: "eval"}` quantos elementos o mostram e compare com quantos a API marcou. Exemplo: `[...document.querySelectorAll('.slot')].filter(b => getComputedStyle(b).opacity < 1).length` contra os blocos com `past: true`. Um atributo booleano gravado vazio (`data-past=""`) não casa com `[data-past=true]` no CSS, e o estado some sem erro nenhum. Deixe um teste disso no projeto quando houver suíte de testes.
 5. **Rodada de crítica visual (obrigatória numa tela nova).** Olhe os prints de desktop e celular como um diretor de arte que recusa template. Se a `impeccable` estiver carregada, use o `critique` dela:
    - O que nesta página só existe porque o assunto é este?
    - Os botões parecem de um kit de componentes, ou da marca deste lugar?

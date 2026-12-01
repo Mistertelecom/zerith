@@ -9,6 +9,7 @@ pub mod changes;
 pub mod chat;
 pub mod commands;
 pub mod history;
+pub mod inventory;
 pub mod learn;
 pub mod mcp;
 pub mod media;
@@ -281,6 +282,7 @@ pub fn run() {
             providers::usage,
             providers::usage_cost,
             providers::clear_cooldown,
+            inventory::inventory_list,
             memory::memory_facts,
             memory::memory_curate_plan,
             memory::memory_curate_apply,

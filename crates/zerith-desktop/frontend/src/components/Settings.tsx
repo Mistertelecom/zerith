@@ -27,6 +27,7 @@ import {
   Image,
   KeyRound,
   LogIn,
+  Network,
   Pencil,
   Plug,
   Plus,
@@ -49,6 +50,7 @@ const AgentsTab = lazy(() => import("./Agents").then((m) => ({ default: m.Agents
 const HistoryTab = lazy(() => import("./History").then((m) => ({ default: m.HistoryTab })));
 const MediaTab = lazy(() => import("./Media").then((m) => ({ default: m.MediaTab })));
 const MemoryTab = lazy(() => import("./Memory").then((m) => ({ default: m.MemoryTab })));
+const InventoryTab = lazy(() => import("./Inventory").then((m) => ({ default: m.InventoryTab })));
 const SkillsTab = lazy(() => import("./Skills").then((m) => ({ default: m.SkillsTab })));
 const McpTab = lazy(() => import("./Mcp").then((m) => ({ default: m.McpTab })));
 const RoutingTab = lazy(() => import("./Routing").then((m) => ({ default: m.RoutingTab })));
@@ -63,6 +65,7 @@ const TABS = [
   "Cotas",
   "Delegação",
   "Memória",
+  "Inventário",
   "Skills",
   "MCP",
   "Mídia",
@@ -120,6 +123,11 @@ const NAV: {
         tab: "Memória",
         icon: Brain,
         hint: "O que ele lembra de você entre conversas.",
+      },
+      {
+        tab: "Inventário",
+        icon: Network,
+        hint: "Equipamentos por cliente, com acesso e senha no cofre.",
       },
       {
         tab: "Skills",
@@ -611,6 +619,7 @@ export function Settings({
               {tab === "Memória" ? (
                 <MemoryTab paused={general.memoryPaused} onPause={general.onMemory} />
               ) : null}
+              {tab === "Inventário" ? <InventoryTab /> : null}
               {tab === "Skills" ? <SkillsTab /> : null}
               {tab === "MCP" ? <McpTab /> : null}
               {tab === "Mídia" ? <MediaTab /> : null}

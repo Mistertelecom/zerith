@@ -740,3 +740,59 @@ button.pn-tile:hover .pn-tile-cta {
     max-width: 100%;
   }
 }
+
+/* Ajustes > Inventário: uma linha por equipamento dentro do cartão do cliente. */
+.inv-device {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-top: 1px solid var(--line-faint);
+}
+.inv-device:first-child {
+  border-top: 0;
+}
+.inv-device-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.inv-meta {
+  font-size: var(--fs-small);
+  color: var(--label-secondary);
+}
+.inv-device-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.inv-access {
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  color: var(--label-secondary);
+  background: var(--code-bg);
+  border-radius: var(--r-sm);
+  padding: 2px 6px;
+  user-select: all;
+}
+.inv-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+@media (max-width: 720px) {
+  .inv-device {
+    flex-direction: column;
+  }
+  .inv-device-side {
+    align-items: flex-start;
+  }
+  .inv-badges {
+    justify-content: flex-start;
+  }
+}

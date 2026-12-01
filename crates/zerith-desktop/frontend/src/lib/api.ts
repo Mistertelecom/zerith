@@ -290,6 +290,30 @@ export interface UsageSummary {
 export type FactKind =
   "preference" | "fact" | "decision" | "project" | "instruction" | "entity";
 
+/** Ajustes > Inventário: um equipamento, sem segredo (só o nome da entrada do cofre). */
+export interface DeviceRow {
+  name: string;
+  site: string | null;
+  host: string;
+  port: number;
+  user: string;
+  vendor: string;
+  role: string;
+  transport: string;
+  jump_host: string | null;
+  vpn: string | null;
+  tags: string[];
+  description: string | null;
+  secret_ref: string | null;
+  /** null: nenhuma entrada do cofre nomeada. */
+  secret_set: boolean | null;
+}
+
+export interface ClientGroup {
+  client: string | null;
+  devices: DeviceRow[];
+}
+
 export interface Fact {
   id: number;
   scope: string;
@@ -719,6 +743,7 @@ export const api = {
     invoke<CostView>("usage_cost", { sessionId, hours }),
   clearCooldown: (accountId: string) =>
     invoke<void>("clear_cooldown", { accountId }),
+  inventoryList: () => invoke<ClientGroup[]>("inventory_list"),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>

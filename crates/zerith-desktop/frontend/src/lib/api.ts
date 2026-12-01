@@ -700,6 +700,9 @@ export const api = {
   revealWorkspace: (path: string) => invoke<void>("reveal_workspace", { path }),
   sessionMessages: (id: string, limit = 400) =>
     invoke<ChatMessage[]>("session_messages", { id, limit }),
+  /** Resume em segundo plano uma conversa importada ao abri-la. */
+  sessionWarm: (sessionId: string, model: string) =>
+    void invoke<void>("session_warm", { sessionId, model }).catch(() => undefined),
   sessionUsage: (sessionId: string) =>
     invoke<SessionUsageTotals>("session_usage", { sessionId }),
   /** A copy up to `uptoMessageId` (all when null), same folder. */

@@ -262,6 +262,39 @@ fn shape(ev: RunEvent) -> Option<TurnEvent> {
     })
 }
 
+/// Summarizes a conversation in the background before its next turn, the
+/// way the turn itself would (same settings, account and comfort cap).
+/// For an imported chat opened in the window: its first turn in Zerith no
+/// longer waits for the summary of months of history. Returns whether a
+/// summary was written. Never fails loudly: the turn still compacts.
+pub fn warm(root: &Path, db: &Path, session_id: &str, model: &str, cancel: &Cancel) -> bool {
+    let Ok(store) = Store::open(db) else {
+        return false;
+    };
+    if !zerith_runtime::compact::is_imported(&store, session_id) {
+        return false;
+    }
+    let paths = zerith_core::Paths::with_root(root);
+    let workspace = session_workspace(db, session_id);
+    let cfg = zerith_core::Settings::load(&paths, Some(&workspace)).settings;
+    let Some(provider) = crate::wire::configured_providers_from(&cfg, root)
+        .into_iter()
+        .next()
+    else {
+        return false;
+    };
+    let Ok(client) = Client::new(provider) else {
+        return false;
+    };
+    let history = cfg.profile.limits().history_window;
+    matches!(
+        zerith_runtime::compact::auto_compact_routed(
+            &store, &cfg, &client, session_id, model, history, cancel,
+        ),
+        Ok(Some(_))
+    )
+}
+
 /// Runs the turn to completion. Blocking: call it on a worker thread.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -508,7 +541,12 @@ fn run_with_loaded(
                 // The last request's prompt is the window's fill; the
                 // turn's sum counts the same history once per step.
                 let pct = r.last_prompt_tokens.saturating_mul(100) / u64::from(win);
-                if (70..85).contains(&pct) {
+                // Past the comfort cap too: on a 1M window 70% is never met,
+                // and the next turn paid the summary before it could start.
+                // Done here, between turns, the next one starts small.
+                let comfort = settings.context.comfort_tokens as u64;
+                let over_comfort = comfort > 0 && r.last_prompt_tokens > comfort;
+                if (70..85).contains(&pct) || over_comfort {
                     let db_bg = setup.db.clone();
                     let settings_bg = settings.clone();
                     let cfg_bg = client.config().clone();

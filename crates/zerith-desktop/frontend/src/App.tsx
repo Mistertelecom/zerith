@@ -542,6 +542,9 @@ export default function App() {
     // Never show the previous chat's rows under this one while it loads.
     setMessages([]);
     loadHistory(selected, HISTORY_PAGE);
+    // An imported conversation summarizes in the background while it is
+    // read, so its first turn does not wait for months of history.
+    api.sessionWarm(selected, model);
   }, [selected, setTurn, loadHistory]);
 
   useEffect(() => {

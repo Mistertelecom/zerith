@@ -233,6 +233,7 @@ pub fn run() {
             providers::account_models,
             chat::cancel_turn,
             chat::steer_turn,
+            chat::session_warm,
             chat::btw_ask,
             chat::review_run,
             chat::answer_approval,

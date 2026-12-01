@@ -11,6 +11,17 @@ PBR, um `distance` alterado ou uma ACL numa interface mudam tudo, e ficam em
 outra parte da configuração. Antes de qualquer conclusão ou mudança, **leia a
 configuração inteira** e monte o mapa.
 
+## 0. Chegar ao equipamento pelo caminho já conhecido
+
+Antes de concluir "não alcanço", procure o caminho que já funcionou:
+- `net_inventory` do cliente: `jump_host`, `vpn`, porta e se a senha está no cofre.
+- A memória: um fato do tipo "acesso pelo salto X", "túnel Y alcança a rede Z".
+- `net_path` / `net_vpn` para testar o túnel antes de montar SSH à mão.
+
+Use `net_connect` com o equipamento do inventário. Ele já monta o salto (`-J`), as opções de SSH legado (kex, cifras e MACs antigos) e oferece só a chave cadastrada. Montar `ssh -J ... -o ...` em `shell` a cada passo gasta passos e erra opção ("Too many authentication failures", "no matching MAC").
+
+Se o equipamento não está no inventário, ou o caminho mudou, cadastre ou atualize (`net_inventory` action `upsert`, senha no cofre) assim que achar o caminho que funciona. A próxima conversa já começa sabendo.
+
 ## 1. Coletar a configuração inteira
 
 Conecte (`net_connect`) e capture a configuração completa, sem filtro:

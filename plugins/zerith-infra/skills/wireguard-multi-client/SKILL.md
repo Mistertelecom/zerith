@@ -45,3 +45,9 @@ Use esta skill sempre que o usuário mencionar um **cliente**, **VPN WireGuard**
 
 - Para rodar o mesmo diagnóstico em vários roteadores ou VMs Linux de um cliente simultaneamente, use **`net_broadcast(command="...", client="NomeCliente")`**.
 - Antes e depois de qualquer janela de manutenção, rode **`net_backup(client="NomeCliente")`** para salvar a configuração em `backups/<cliente>/<equipamento>/latest.cfg` e gerar automaticamente o `net_diff` + script de rollback contra o backup anterior.
+
+## 4. "Não alcanço a rede X pela VPN": diagnóstico antes de mudar o túnel
+1. **Veja qual túnel roteia o destino** antes de culpar o WireGuard: no Windows, `route print -4` e `Find-NetRoute -RemoteIPAddress <ip>`; no Linux, `ip route get <ip>`. Com dois túneis ativos (ex.: o do cliente e o do seu servidor), o destino pode estar no `AllowedIPs` do **outro**.
+2. **`AllowedIPs` do lado do PC decide o que entra no túnel;** o lado do servidor decide o que ele aceita e roteia. Ler o do PC (`wg show <if> allowed-ips`) exige admin no Windows ("Unable to access interface: Permission denied"): leia o `.conf` do túnel em vez disso, sem copiar a `PrivateKey`.
+3. **Já existe um caminho?** Um host do outro túnel (ex.: uma VM na mesma rede do destino) serve de salto (`jump_host` no inventário) sem mexer em nenhum `AllowedIPs`. Prefira isso a alterar o túnel do cliente, que exige mexer nas duas pontas.
+4. Só então proponha mudar `AllowedIPs`, nas duas pontas, com a rota de volta no servidor e sem sobrepor a faixa de outro cliente.

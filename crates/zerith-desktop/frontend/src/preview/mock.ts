@@ -1055,6 +1055,24 @@ export function installMock(theme: string) {
           return state.memory_paused;
         case "memory_facts":
           return facts;
+        case "inventory_list": {
+          const dev = (name: string, host: string, extra: Record<string, unknown> = {}) => ({
+            name, site: null, host, port: 22, user: "noc", vendor: "cisco_iosxe", role: "core",
+            transport: "ssh", jump_host: null, vpn: null, tags: [], description: null,
+            secret_ref: `${name}_ssh`, secret_set: true, ...extra,
+          });
+          return [
+            { client: "ISP Exemplo", devices: [
+              dev("core-01", "10.0.0.1", { description: "Core BNG ASR1001-X", jump_host: "gw-01" }),
+              dev("borda-mk", "203.0.113.10", { vendor: "mikrotik_router_os", role: "border", port: 2222, secret_set: false }),
+              dev("olt-norte", "10.0.20.5", { vendor: "huawei_smartax", role: "olt", transport: "telnet", port: 23, site: "POP Norte" }),
+            ] },
+            { client: "Provedor Sul", devices: [
+              dev("sw-acesso-01", "10.20.10.30", { vendor: "datacom_dmos", role: "access", site: "POP Sul" }),
+            ] },
+            { client: null, devices: [dev("lab-pve", "192.168.1.50", { vendor: "proxmox", role: "lab", secret_ref: null, secret_set: null })] },
+          ];
+        }
         case "memory_search":
           return [1, 3];
         case "skills_list":

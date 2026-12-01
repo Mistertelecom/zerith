@@ -1078,6 +1078,14 @@ pub fn redact(text: &str) -> String {
             if is_routeros_verb(&lower, &prev) {
                 hide_next = false;
             }
+        } else if hide_next && is_prose_word(&lower) {
+            // "a senha do OLT", "senha no cofre": the next word is prose,
+            // not the password; keep waiting only across a linking word.
+            out.push_str(body);
+            hide_next = matches!(
+                lower.as_str(),
+                "é" | "e" | "eh" | "is" | "era" | "foi" | "=" | ":"
+            );
         } else if hide_next {
             out.push_str("[redacted]");
             hide_next = false;
@@ -1114,7 +1122,85 @@ pub fn redact(text: &str) -> String {
 
 /// A word whose next word (or `=value`) is a password. `-p` only after
 /// `sshpass`: elsewhere it is a port (`ssh -p 22`) or `mkdir -p`.
+/// A word after a password keyword that is prose, not the password: "a
+/// senha **do** OLT", "senha **no** cofre", "the password **is** set". A
+/// password has a digit or a symbol, or is not one of these words.
+fn is_prose_word(w: &str) -> bool {
+    let bare = w.trim_matches(|c: char| !c.is_alphanumeric());
+    !bare.is_empty()
+        && bare.chars().all(char::is_alphabetic)
+        && matches!(
+            bare,
+            "do" | "da"
+                | "de"
+                | "dos"
+                | "das"
+                | "no"
+                | "na"
+                | "nos"
+                | "nas"
+                | "foi"
+                | "é"
+                | "e"
+                | "eh"
+                | "era"
+                | "está"
+                | "esta"
+                | "fica"
+                | "ficou"
+                | "vai"
+                | "pelo"
+                | "pela"
+                | "para"
+                | "pra"
+                | "com"
+                | "sem"
+                | "em"
+                | "um"
+                | "uma"
+                | "o"
+                | "a"
+                | "os"
+                | "as"
+                | "que"
+                | "atual"
+                | "nova"
+                | "antiga"
+                | "trocada"
+                | "rotacionada"
+                | "salva"
+                | "gravada"
+                | "the"
+                | "is"
+                | "was"
+                | "for"
+                | "of"
+                | "in"
+                | "to"
+                | "set"
+                | "not"
+                | "and"
+                | "or"
+                | "with"
+                | "from"
+                | "via"
+                | "cofre"
+                | "vault"
+        )
+}
+
 fn is_password_key(w: &str, prev: &str) -> bool {
+    // `trim_matches` on ASCII would cut the accented letters of a word.
+    let w_full = w
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+        .to_lowercase();
+    // Portuguese and Spanish: "senha x", "senha: x", "contraseña x".
+    if matches!(
+        w_full.as_str(),
+        "senha" | "contraseña" | "contrasena" | "segredo"
+    ) {
+        return true;
+    }
     let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     let prev = prev.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     matches!(
@@ -1182,6 +1268,9 @@ fn is_secret_name(k: &str) -> bool {
         "passwd",
         "apikey",
         "privatekey",
+        "senha",
+        "segredo",
+        "contrasena",
     ]
     .iter()
     .any(|w| k.contains(w))
@@ -2002,5 +2091,30 @@ mod tests {
             p.check_call("multi_edit", &args),
             Some(Verdict::Deny(_))
         ));
+    }
+
+    /// A Portuguese password is masked like an English one; the same word in
+    /// a sentence about the password is not.
+    #[test]
+    fn a_portuguese_password_is_masked_and_prose_about_it_is_kept() {
+        for (line, hidden) in [
+            ("login root senha Zx9fake4471", "Zx9fake4471"),
+            ("senha: Abc12345", "Abc12345"),
+            ("senha=Abc12345", "Abc12345"),
+            ("usuário noc, Senha: Lab2026x", "Lab2026x"),
+            ("a senha é Abc12345", "Abc12345"),
+            ("contraseña: Hola1234", "Hola1234"),
+        ] {
+            let out = redact(line);
+            assert!(!out.contains(hidden), "{line} -> {out}");
+            assert!(out.contains("[redacted]"), "{line} -> {out}");
+        }
+        for line in [
+            "a senha do OLT foi rotacionada",
+            "senha no cofre (alphan-pve)",
+            "the password is set in the vault",
+        ] {
+            assert_eq!(redact(line), line);
+        }
     }
 }

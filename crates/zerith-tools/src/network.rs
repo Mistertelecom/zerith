@@ -978,6 +978,15 @@ fn legacy_ssh_options() -> Vec<String> {
     ]
 }
 
+/// OpenSSH refused an old device's algorithms ("Unable to negotiate ...
+/// no matching host key type found. Their offer: ssh-rsa"): the session
+/// never opened, and the legacy options would let it.
+fn ssh_needs_legacy(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("unable to negotiate")
+        || (low.contains("no matching") && low.contains("their offer"))
+}
+
 /// Builds a strict, flag-injection-free `ssh` invocation for [`DeviceEntry`].
 pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, String> {
     validate_ssh_token("host", &dev.host)?;
@@ -3727,24 +3736,49 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         Duration::from_secs(secs)
     };
 
-    let (id, mut banner, mut alive) = terminal::open_with_meta(
-        OpenSpec {
-            command: &cmd,
-            cwd: ctx.workspace,
-            expect: re.as_ref(),
-            timeout_dur: open_timeout,
-            auto_page: true,
-            secrets,
-            vendor: Some(dev.vendor.as_str().into()),
-            device: Some(dev.display_qualified_name()),
-            host: Some(dev.serial_port.clone().unwrap_or_else(|| dev.host.clone())),
-            role: Some(dev.role.as_str().into()),
-            client: dev.client.clone(),
-            vpn: dev.vpn.clone(),
-            transport: Some(dev.transport.as_str().into()),
-        },
-        exec,
-    )?;
+    let open = |cmd: &str, dev: &DeviceEntry, secrets: Vec<String>| {
+        terminal::open_with_meta(
+            OpenSpec {
+                command: cmd,
+                cwd: ctx.workspace,
+                expect: re.as_ref(),
+                timeout_dur: open_timeout,
+                auto_page: true,
+                secrets,
+                vendor: Some(dev.vendor.as_str().into()),
+                device: Some(dev.display_qualified_name()),
+                host: Some(dev.serial_port.clone().unwrap_or_else(|| dev.host.clone())),
+                role: Some(dev.role.as_str().into()),
+                client: dev.client.clone(),
+                vpn: dev.vpn.clone(),
+                transport: Some(dev.transport.as_str().into()),
+            },
+            exec,
+        )
+    };
+    let (mut id, mut banner, mut alive) = open(&cmd, &dev, secrets.clone())?;
+    // An old device that offers only ssh-rsa / sha1 / cbc: OpenSSH refused
+    // before any login. Reopen once with the legacy options and keep the
+    // flag, instead of leaving the model to rebuild SSH by hand.
+    let mut device_note = String::new();
+    if !alive
+        && dev.transport == DeviceTransport::Ssh
+        && !dev.legacy_ssh
+        && ssh_needs_legacy(&banner)
+    {
+        let _ = terminal::close_terminal(&id);
+        dev.legacy_ssh = true;
+        let legacy_cmd = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
+        (id, banner, alive) = open(&legacy_cmd, &dev, secrets.clone())?;
+        device_note.push_str(&format!(
+            "[legacy ssh: {} offers only old algorithms (ssh-rsa/sha1); reconnected with \
+             legacy_ssh and saved it in the inventory]\n",
+            dev.host
+        ));
+        if let Some(saved) = keep_in_inventory(&root, &dev) {
+            device_note.push_str(&saved);
+        }
+    }
 
     // 1. On Serial Console, an already-booted router often stays silent until an initial Enter (\r) is sent.
     if alive
@@ -3977,8 +4011,15 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
+    // "conectado" only when the session is still up: a session that died
+    // before a prompt read as a success and sent the model chasing routes.
+    let state = match (alive, logged_in) {
+        (true, _) => "conectado",
+        (false, true) => "conectou e a sessão caiu",
+        (false, false) => "NÃO conectou",
+    };
     Ok(format!(
-        "{vpn_status_note}{id} conectado via {} a {} ({}, vendor={}, role={}{}{}){}\n{banner}",
+        "{vpn_status_note}{device_note}{id} {state} via {} a {} ({}, vendor={}, role={}{}{}){}\n{banner}",
         dev.transport.as_str(),
         dev.display_qualified_name(),
         dev.serial_port.as_deref().unwrap_or(&dev.host),
@@ -3994,6 +4035,27 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             .unwrap_or_default(),
         if alive { "" } else { " — sessão encerrou" }
     ))
+}
+
+/// Saves a correction `net_connect` learned (legacy ssh, the vendor of a
+/// replaced device) on an inventory device. Only a device that is already
+/// in the inventory: an ad-hoc connection is saved by `remember`.
+fn keep_in_inventory(root: &Path, dev: &DeviceEntry) -> Option<String> {
+    let path = root.join("inventory.toml");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let known = parse_inventory(&raw).ok()?;
+    if !known
+        .iter()
+        .any(|d| d.composite_key() == dev.composite_key())
+    {
+        return None;
+    }
+    upsert_inventory_device(&path, dev.clone()).ok().map(|_| {
+        format!(
+            "[inventário atualizado: `{}`]\n",
+            dev.display_qualified_name()
+        )
+    })
 }
 
 /// Before typing into terminal `id`: a `net_connect` session of this
@@ -9095,7 +9157,13 @@ router bgp 65001
         .unwrap();
         let elapsed = started.elapsed();
 
-        assert!(res.contains("conectado via telnet"), "{res}");
+        // The fake closes once it answered: logged in either way.
+        assert!(
+            res.contains("conectado via telnet")
+                || res.contains("conectou e a sessão caiu via telnet"),
+            "{res}"
+        );
+        assert!(!res.contains("NÃO conectou"), "{res}");
         assert!(res.contains("CORE-RTR-01#"), "{res}");
         assert!(res.contains("[session prompt: CORE-RTR-01#]"), "{res}");
         assert!(
@@ -9974,6 +10042,59 @@ add chain=forward action=drop comment=\"drop-all\"
             std::fs::read_to_string(&latest).unwrap(),
             "hostname CORE-01\n!\n"
         );
+    }
+
+    /// Live check against a real old switch, run by hand only:
+    /// `ZERITH_HOME=<isolated home with the device> ZB_LIVE_DEVICE=client/name
+    /// cargo test -p zerith-tools live_old_switch -- --ignored --nocapture`.
+    /// No password is sent: it stops at the device's password prompt.
+    #[test]
+    #[ignore]
+    fn live_old_switch_reconnects_with_legacy_ssh() {
+        let target = std::env::var("ZB_LIVE_DEVICE").expect("ZB_LIVE_DEVICE=client/name");
+        let (client, name) = target.split_once('/').unwrap();
+        let ws = std::env::current_dir().unwrap();
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::Bypass,
+            &ws,
+        );
+        let ctx = CallCtx {
+            workspace: &ws,
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let cancel = zerith_providers::Cancel::default();
+        let host = crate::Host::default();
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: std::time::Instant::now() + Duration::from_secs(40),
+            timeout: Duration::from_secs(40),
+            host: &host,
+        };
+        let res = net_connect(
+            &json!({"device": name, "client": client, "auto_vpn": false,
+                    "timeout_secs": 12, "remember": false}),
+            &ctx,
+            &exec,
+        )
+        .unwrap();
+        println!("{res}");
+        if let Some(id) = res.split_whitespace().find(|w| w.starts_with("term-")) {
+            let _ = terminal::close_terminal(id);
+        }
+    }
+
+    #[test]
+    fn an_old_device_offer_asks_for_legacy_ssh() {
+        assert!(ssh_needs_legacy(
+            "Unable to negotiate with 10.77.76.2 port 22: no matching host key type found. Their offer: ssh-rsa"
+        ));
+        assert!(ssh_needs_legacy(
+            "no matching MAC found. Their offer: hmac-sha1"
+        ));
+        assert!(!ssh_needs_legacy("Permission denied, please try again."));
     }
 
     #[test]

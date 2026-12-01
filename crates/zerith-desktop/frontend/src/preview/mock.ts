@@ -1059,6 +1059,8 @@ export function installMock(theme: string) {
           return null;
         case "inventory_save":
           return null;
+        case "session_warm":
+          return null;
         case "inventory_remove":
           return true;
         case "inventory_list": {

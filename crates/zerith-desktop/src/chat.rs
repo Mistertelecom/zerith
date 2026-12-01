@@ -415,6 +415,31 @@ pub fn steer_turn(
         .ok_or_else(|| "Nenhum turno rodando nesta conversa".to_string())
 }
 
+/// Opening an imported conversation: summarize it in the background now, so
+/// its first turn in Zerith starts small instead of paying for months of
+/// history. Registered like the between-turns pre-compaction: a turn that
+/// starts meanwhile cancels it. Returns at once.
+#[tauri::command]
+pub fn session_warm(
+    state: tauri::State<'_, AppState>,
+    turns: tauri::State<'_, Turns>,
+    session_id: String,
+    model: String,
+) {
+    if turns.with(&session_id, |_| ()).is_some() {
+        return; // a turn is running: it compacts on its own
+    }
+    let cancel = turns.start_precompact(&session_id);
+    let (root, db) = (state.root().to_path_buf(), state.db());
+    let _ = std::thread::Builder::new()
+        .name("session-warm".into())
+        .spawn(move || {
+            if !cancel.is_cancelled() {
+                let _ = turn::warm(&root, &db, &session_id, &model, &cancel);
+            }
+        });
+}
+
 /// A resposta de `/btw`, para o cartão "pergunta paralela".
 #[derive(serde::Serialize)]
 pub struct BtwAnswer {

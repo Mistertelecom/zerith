@@ -295,6 +295,16 @@ pub(crate) fn complete(client: &Client, req: &ChatRequest, cancel: &Cancel) -> R
     parse_completion(&text)
 }
 
+/// A safety-classifier decline is `refusal` plus `stop_details.category`
+/// (`cyber`, `bio`, `general_harms`, ...): kept as `refusal:cyber` so the
+/// log and the person see why. Every check matches `contains("refusal")`.
+fn stop_with_category(reason: &str, details: &Value) -> String {
+    match details["category"].as_str() {
+        Some(c) if reason == "refusal" => format!("refusal:{c}"),
+        _ => reason.to_string(),
+    }
+}
+
 fn parse_completion(text: &str) -> Result<Completion> {
     let v: Value = serde_json::from_str(text)?;
     if let Some(e) = v.get("error") {
@@ -307,7 +317,9 @@ fn parse_completion(text: &str) -> Result<Completion> {
         text: String::new(),
         reasoning: None,
         usage: usage(&v["usage"]),
-        finish_reason: v["stop_reason"].as_str().map(str::to_string),
+        finish_reason: v["stop_reason"]
+            .as_str()
+            .map(|r| stop_with_category(r, &v["stop_details"])),
         tool_calls: Vec::new(),
         thinking_blocks: Vec::new(),
     };
@@ -510,7 +522,12 @@ impl AnthropicStream {
             Some("message_delta") => {
                 self.update_usage(&v["usage"]);
                 if let Some(r) = v["delta"]["stop_reason"].as_str() {
-                    self.stop_reason = Some(r.to_string());
+                    let details = if v["delta"]["stop_details"].is_object() {
+                        &v["delta"]["stop_details"]
+                    } else {
+                        &v["stop_details"]
+                    };
+                    self.stop_reason = Some(stop_with_category(r, details));
                 }
             }
             Some("message_stop") => {
@@ -756,6 +773,25 @@ mod tests {
             ev.last(),
             Some(StreamEvent::Done { stop_reason: Some(s), .. }) if crate::is_cut_off(s)
         ));
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_policy_category() {
+        let (r, ev) = replay(&[
+            START,
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"}},"usage":{"output_tokens":0}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        r.unwrap();
+        assert!(matches!(
+            ev.last(),
+            Some(StreamEvent::Done { stop_reason: Some(s), .. }) if s == "refusal:cyber"
+        ));
+        let c = parse_completion(
+            r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":null},"usage":{"input_tokens":4,"output_tokens":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.finish_reason.as_deref(), Some("refusal"));
     }
 
     #[test]

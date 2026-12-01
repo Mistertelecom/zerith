@@ -253,10 +253,21 @@ pub struct ContextSettings {
     /// ao modelo) e detalhe antigo só no resumo. `0` desliga as duas coisas.
     #[serde(default = "default_imported_compact_tokens")]
     pub imported_compact_tokens: usize,
+    /// Comfort cap for ANY conversation (tokens of history re-sent each
+    /// step): past it, old tool output is pruned and, if still over, the
+    /// oldest part is summarized, so a long chat stays fast without starting
+    /// a new one. Below the model window's own line. `0` turns it off (only
+    /// the window line then).
+    #[serde(default = "default_comfort_tokens")]
+    pub comfort_tokens: usize,
 }
 
 fn default_imported_compact_tokens() -> usize {
     40_000
+}
+
+fn default_comfort_tokens() -> usize {
+    120_000
 }
 
 impl Default for ContextSettings {
@@ -267,6 +278,7 @@ impl Default for ContextSettings {
             post_write_check: true,
             pinned_instructions: None,
             imported_compact_tokens: default_imported_compact_tokens(),
+            comfort_tokens: default_comfort_tokens(),
         }
     }
 }

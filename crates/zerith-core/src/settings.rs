@@ -1071,6 +1071,178 @@ impl Settings {
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
+
+    /// Sets (or, with `None`, removes) one dotted key of the user file:
+    /// `context.comfort_tokens`, `routing.main_model`, `accounts[2].enabled`.
+    /// The value is parsed as TOML (`120000`, `true`, `"x"`, `["a","b"]`),
+    /// else taken as a string. The result must still load as [`Settings`]
+    /// or nothing is written: an unknown key, a wrong type or a typo in a
+    /// section name is an error, never a silently ignored line. Returns the
+    /// old value, for the report.
+    pub fn set_user_key(
+        paths: &Paths,
+        key: &str,
+        value: Option<&str>,
+    ) -> crate::Result<Option<toml::Value>> {
+        let path = paths.settings();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut doc: toml::Table =
+            toml::from_str(&text).map_err(|e| crate::Error::Other(describe(&path, &text, &e)))?;
+        let parts = split_key(key)?;
+        let old = set_path(&mut doc, &parts, value.map(parse_value))?;
+        // The edited document must still be a valid Settings: this is what
+        // catches `contex.x` (unknown section) and `context.comfort_tokens = "a"`.
+        let new_text = toml::to_string_pretty(&doc)
+            .map_err(|e| crate::Error::Other(format!("falha ao serializar: {e}")))?;
+        let parsed = toml::from_str::<Settings>(&new_text)
+            .map_err(|e| crate::Error::Other(format!("{key}: {e}")))?;
+        // A key Settings does not know is dropped by serde silently; compare
+        // the round trip so a typo is reported instead of kept as dead text.
+        if value.is_some() {
+            let round: toml::Table = toml::from_str(
+                &toml::to_string_pretty(&parsed)
+                    .map_err(|e| crate::Error::Other(format!("falha ao serializar: {e}")))?,
+            )
+            .map_err(|e| crate::Error::Other(e.to_string()))?;
+            if get_path(&round, &parts).is_none() {
+                return Err(crate::Error::Other(format!(
+                    "{key}: chave desconhecida (veja `zerith config show`)"
+                )));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, new_text)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(old)
+    }
+}
+
+/// One segment of a dotted key: a table field or an array index.
+#[derive(Debug, Clone, PartialEq)]
+enum KeyPart {
+    Field(String),
+    Index(usize),
+}
+
+/// `accounts[2].enabled` -> [Field(accounts), Index(2), Field(enabled)].
+fn split_key(key: &str) -> crate::Result<Vec<KeyPart>> {
+    let mut out = Vec::new();
+    for seg in key.split('.') {
+        let (name, idx) = match seg.split_once('[') {
+            Some((n, rest)) => {
+                let i = rest
+                    .strip_suffix(']')
+                    .and_then(|r| r.parse::<usize>().ok())
+                    .ok_or_else(|| crate::Error::Other(format!("{key}: índice inválido")))?;
+                (n, Some(i))
+            }
+            None => (seg, None),
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(crate::Error::Other(format!("{key}: chave inválida")));
+        }
+        out.push(KeyPart::Field(name.to_string()));
+        if let Some(i) = idx {
+            out.push(KeyPart::Index(i));
+        }
+    }
+    Ok(out)
+}
+
+/// `120000`, `true`, `"x"`, `["a"]` as TOML; anything else as a string.
+fn parse_value(raw: &str) -> toml::Value {
+    toml::from_str::<toml::Table>(&format!("v = {raw}"))
+        .ok()
+        .and_then(|mut t| t.remove("v"))
+        .unwrap_or_else(|| toml::Value::String(raw.to_string()))
+}
+
+fn get_path<'a>(doc: &'a toml::Table, parts: &[KeyPart]) -> Option<&'a toml::Value> {
+    let (KeyPart::Field(first), rest) = parts.split_first()? else {
+        return None;
+    };
+    let mut cur = doc.get(first)?;
+    for p in rest {
+        cur = match (p, cur) {
+            (KeyPart::Field(f), toml::Value::Table(t)) => t.get(f)?,
+            (KeyPart::Index(i), toml::Value::Array(a)) => a.get(*i)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Writes `value` at `parts`, creating missing tables; `None` removes the
+/// key. An index must already exist (adding an account is `zerith
+/// accounts add`, which fills its required fields).
+fn set_path(
+    doc: &mut toml::Table,
+    parts: &[KeyPart],
+    value: Option<toml::Value>,
+) -> crate::Result<Option<toml::Value>> {
+    let Some((KeyPart::Field(first), rest)) = parts.split_first() else {
+        return Err(crate::Error::Other("chave vazia".into()));
+    };
+    if rest.is_empty() {
+        return Ok(match value {
+            Some(v) => doc.insert(first.clone(), v),
+            None => doc.remove(first),
+        });
+    }
+    let child = doc
+        .entry(first.clone())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    set_in(child, rest, value)
+}
+
+fn set_in(
+    cur: &mut toml::Value,
+    parts: &[KeyPart],
+    value: Option<toml::Value>,
+) -> crate::Result<Option<toml::Value>> {
+    let bad = |m: String| crate::Error::Other(m);
+    let (head, rest) = parts
+        .split_first()
+        .ok_or_else(|| bad("chave vazia".into()))?;
+    match (head, cur) {
+        (KeyPart::Field(f), toml::Value::Table(t)) if rest.is_empty() => Ok(match value {
+            Some(v) => t.insert(f.clone(), v),
+            None => t.remove(f),
+        }),
+        (KeyPart::Field(f), toml::Value::Table(t)) => {
+            let child = t
+                .entry(f.clone())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            set_in(child, rest, value)
+        }
+        (KeyPart::Index(i), toml::Value::Array(a)) => {
+            let n = a.len();
+            if *i >= n {
+                return Err(bad(format!("índice {i} fora da lista ({n} itens)")));
+            }
+            if rest.is_empty() {
+                return Ok(match value {
+                    Some(v) => Some(std::mem::replace(&mut a[*i], v)),
+                    None => Some(a.remove(*i)),
+                });
+            }
+            set_in(&mut a[*i], rest, value)
+        }
+        _ => Err(bad(
+            "o caminho passa por um valor que não é tabela nem lista".into(),
+        )),
+    }
 }
 
 /// How a project folder is named in `project-permissions.json`: canonical,
@@ -2030,5 +2202,50 @@ provider = "openai"
             .find(|e| e.0 == "routing.decision_model")
             .map(|e| e.2.as_str());
         assert_eq!(src, Some("env"));
+    }
+
+    #[test]
+    fn config_set_changes_one_key_and_refuses_what_settings_would_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_root(dir.path());
+        std::fs::write(
+            paths.settings(),
+            "[routing]
+main_model = \"claude:x\"
+
+[[accounts]]
+id = \"a\"
+provider = \"anthropic\"
+enabled = true
+",
+        )
+        .unwrap();
+        // A number, a nested table created on the way, an array item.
+        Settings::set_user_key(&paths, "context.comfort_tokens", Some("90000")).unwrap();
+        let old =
+            Settings::set_user_key(&paths, "routing.main_model", Some("openrouter:y")).unwrap();
+        assert_eq!(
+            old.and_then(|v| v.as_str().map(String::from)).as_deref(),
+            Some("claude:x")
+        );
+        Settings::set_user_key(&paths, "accounts[0].enabled", Some("false")).unwrap();
+        let st = Settings::load(&paths, None).settings;
+        assert_eq!(st.context.comfort_tokens, 90_000);
+        assert_eq!(st.routing.main_model.as_deref(), Some("openrouter:y"));
+        assert!(!st.accounts[0].enabled);
+        // A typo, a wrong type, an index out of range: nothing is written.
+        let before = std::fs::read_to_string(paths.settings()).unwrap();
+        assert!(Settings::set_user_key(&paths, "contex.comfort_tokens", Some("1")).is_err());
+        assert!(
+            Settings::set_user_key(&paths, "context.comfort_tokens", Some("\"muito\"")).is_err()
+        );
+        assert!(Settings::set_user_key(&paths, "accounts[5].enabled", Some("true")).is_err());
+        assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), before);
+        // Unset goes back to the default.
+        Settings::set_user_key(&paths, "context.comfort_tokens", None).unwrap();
+        assert_eq!(
+            Settings::load(&paths, None).settings.context.comfort_tokens,
+            120_000
+        );
     }
 }

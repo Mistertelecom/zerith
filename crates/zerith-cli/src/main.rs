@@ -117,7 +117,7 @@ usage:
   zerith gateway telegram run [--poll-secs N]
   zerith remote list|add <alias> <ssh://...|docker://...>|exec <alvo> [--] <cmd...>
   zerith media show|models|set|key|generate   (imagem e vídeo; veja `zerith media`)
-  zerith config show
+  zerith config show | get <chave> | set <chave> <valor> | unset <chave>
   zerith secret set <name> [value] [--multiline] | get <name> | delete <name> | list | backend
   zerith login <claude-code|codex|antigravity> [--account <id>] [--import] [--no-browser]
   zerith import hermes [--profile <name>] [--jsonl <file>]
@@ -721,6 +721,45 @@ fn config_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::
             }
             for e in &loaded.errors {
                 eprintln!("zerith: {e}");
+            }
+        }
+        // `get`: one key of the merged view, with the layer it came from.
+        Some("get") => {
+            let key = args.get(2).ok_or("uso: zerith config get <chave>")?;
+            let cwd = std::env::current_dir().ok();
+            let loaded = Settings::load(paths, cwd.as_deref());
+            let hit = loaded.entries().into_iter().find(|(k, _, _)| k == key);
+            match hit {
+                Some((_, v, src)) => println!("{v}  [{src}]"),
+                None => {
+                    return Err(format!("{key}: não definido (veja `zerith config show`)").into())
+                }
+            }
+        }
+        // `set`/`unset`: the user file only, validated before it is written.
+        Some(sub @ ("set" | "unset")) => {
+            let key = args
+                .get(2)
+                .ok_or("uso: zerith config set <chave> <valor> | unset <chave>")?;
+            let value = if sub == "set" {
+                Some(
+                    args.get(3)
+                        .map(String::as_str)
+                        .ok_or("uso: zerith config set <chave> <valor>")?,
+                )
+            } else {
+                None
+            };
+            if key.to_ascii_lowercase().contains("key") && !key.ends_with("_ref") {
+                return Err(
+                    "chaves de API ficam no cofre: zerith secret set <nome> (o settings guarda só o nome, em api_key_ref)".into(),
+                );
+            }
+            let old = Settings::set_user_key(paths, key, value)?;
+            let was = old.map_or("(padrão)".to_string(), |v| v.to_string());
+            match value {
+                Some(v) => println!("{key}: {was} -> {v}  [{}]", paths.settings().display()),
+                None => println!("{key}: {was} -> (padrão)  [{}]", paths.settings().display()),
             }
         }
         Some(other) => return Err(format!("unknown config command: {other}").into()),

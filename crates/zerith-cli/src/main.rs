@@ -148,7 +148,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let paths = Paths::resolve();
     if args::is_headless(args) {
-        return headless::run(&paths, args);
+        let r = headless::run(&paths, args);
+        zerith_tools::close_browser_if_launched();
+        return r;
     }
 
     match (cmd, args.get(1).map(String::as_str)) {

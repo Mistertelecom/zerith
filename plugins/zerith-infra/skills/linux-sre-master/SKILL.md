@@ -37,3 +37,12 @@ Evite dezenas de idas e voltas no SSH: colete o estado completo do servidor em *
   `net_audit(action="linux_sre_audit", mode="plan_change", revert_seconds=90)`
 - O comando usa `systemd-run --unit=zerith-rollback --on-active=90s ...`: se você perder o SSH, o systemd restaura a configuração anterior automaticamente; se validar o acesso, desarme com `systemctl stop zerith-rollback.timer zerith-rollback.service`.
 - Backup/Diff: registre arquivos críticos antes e depois com `net_backup` / `net_diff` ou cópia versionada.
+
+## 6. Comando remoto com aspas aninhadas (`ssh` → `docker exec` → `awk`)
+Três níveis de aspas (`ssh '... sh -c "awk \"...\$1...\""'`) quase sempre quebram (`awk: Unexpected token`). Mande o script pela entrada padrão, sem escapar nada:
+```bash
+ssh host 'docker exec -i CONTAINER sh -s' <<'EOS'
+awk '!/^#/ && NF {print $1, $2}' /etc/ppp/chap-secrets
+EOS
+```
+O heredoc com `'EOS'` entre aspas não expande nada no seu lado; `sh -s` lê o script do stdin. Para vários comandos, ponha todos dentro do mesmo heredoc.

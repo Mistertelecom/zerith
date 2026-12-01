@@ -83,6 +83,44 @@ pub(crate) struct Stuck {
     poll_streak: u8,
     last_text: String,
     text_repeats: u8,
+    /// Logins a device refused this turn (wrong user or password).
+    auth_fails: u8,
+}
+
+/// Tools that log into devices, whose output can carry a login refusal.
+/// Readers (`read_file`, `grep`, `session_search`) only echo old text.
+fn logs_in(name: &str) -> bool {
+    matches!(
+        name,
+        "shell"
+            | "execute_code"
+            | "net_connect"
+            | "terminal_open"
+            | "terminal_send"
+            | "terminal_batch"
+            | "net_broadcast"
+    )
+}
+
+/// What ssh, plink, paramiko, telnet and the device CLIs print when the
+/// user or password is wrong.
+fn login_refused(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    [
+        "permission denied, please try again",
+        "permission denied (publickey",
+        "permission denied (password",
+        "permission denied (keyboard-interactive",
+        "access denied",
+        "authentication failed",
+        "login incorrect",
+        "login invalid",
+        "login failed",
+        "incorrect username or password",
+        "bad password",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
 }
 
 impl Stuck {
@@ -185,6 +223,26 @@ impl Stuck {
             }
         }
         out
+    }
+
+    /// A device refused the login: say so on every refusal, so the model
+    /// asks the person instead of guessing other credentials (a production
+    /// device can lock the account or raise an intrusion alarm). A warning,
+    /// never a block.
+    pub fn observe_login(&mut self, name: &str, output: &str) -> Option<String> {
+        if !logs_in(name) || !login_refused(output) {
+            return None;
+        }
+        self.auth_fails = self.auth_fails.saturating_add(1);
+        Some(if self.auth_fails == 1 {
+            "[login refused: the device rejected this user/password. Do not try other passwords,              users or credential files: guessing on a production device can lock the account              and trigger intrusion alarms. Tell the user which device and user failed and ask              for the right password (they can store it in Inventário > Definir senha).]"
+                .to_string()
+        } else {
+            format!(
+                "[login refused again ({}x this turn). Stop trying credentials and ask the user now.]",
+                self.auth_fails
+            )
+        })
     }
 
     /// Registra o texto de um passo; avisa quando repete o do passo anterior.
@@ -409,6 +467,25 @@ mod tests {
         let mut u = Stuck::default();
         u.observe_text("Vou ler.");
         assert!(u.observe_text("Vou ler.").is_none());
+    }
+
+    #[test]
+    fn a_refused_login_says_ask_the_user_and_only_for_tools_that_log_in() {
+        let mut s = Stuck::default();
+        let denied = "joao@10.77.76.2's password:
+Permission denied, please try again.";
+        let w = s.observe_login("terminal_send", denied).unwrap();
+        assert!(w.contains("ask") && w.contains("Do not try"), "{w}");
+        let w = s
+            .observe_login("execute_code", "plink: Access denied")
+            .unwrap();
+        assert!(w.contains("2x"), "{w}");
+        // Reading an old log that says it is not a new refusal.
+        assert!(s.observe_login("read_file", denied).is_none());
+        // A file permission error is not a login.
+        assert!(s
+            .observe_login("shell", "ls: /root: Permission denied")
+            .is_none());
     }
 
     #[test]

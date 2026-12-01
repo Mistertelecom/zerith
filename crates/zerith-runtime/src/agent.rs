@@ -1826,6 +1826,7 @@ fn turn_body(
                 // Edit, then rerun the same test: that is the fix loop, not a
                 // stuck one (the detector resets on a successful edit).
                 context.extend(stuck.observe(&call.name, &call.arguments, outcome.ok));
+                context.extend(stuck.observe_login(&call.name, &outcome.output));
                 let preview: String = outcome.output.chars().take(PREVIEW_CHARS).collect();
                 log.emit(
                     "tool/result",

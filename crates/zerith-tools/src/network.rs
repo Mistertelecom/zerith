@@ -4056,6 +4056,72 @@ fn batch_items(args: &Value) -> Vec<(String, Option<u64>)> {
 /// changed mode since, or run another release).
 static REFUSED: Mutex<Option<HashMap<String, HashMap<String, &'static str>>>> = Mutex::new(None);
 
+/// Where the vendor-scoped refusals survive a restart: one small JSON in
+/// the data root (`refused-commands.json`). Session-scoped ones stay in
+/// memory: a session id means nothing after a restart.
+fn refused_file() -> std::path::PathBuf {
+    zerith_core::Paths::resolve()
+        .root
+        .join("refused-commands.json")
+}
+
+/// The fixed label for a stored reason (the map holds `&'static str`).
+fn refused_label(saved: &str) -> &'static str {
+    const KNOWN: &[&str] = &[
+        "comando inválido",
+        "comando incompleto",
+        "comando ambíguo",
+        "comando desconhecido",
+        "parâmetros em excesso (OLT)",
+        "erro de parâmetro (OLT)",
+        "comando não reconhecido",
+        "comando não reconhecido (VRP)",
+        "comando incompleto (VRP)",
+        "parâmetro inválido (VRP)",
+        "erro de sintaxe",
+        "comando inválido (RouterOS)",
+        "erro de sintaxe (FortiOS)",
+        "comando não encontrado (shell)",
+    ];
+    KNOWN
+        .iter()
+        .copied()
+        .find(|k| *k == saved)
+        .unwrap_or("recusado antes")
+}
+
+/// Loads the saved vendor refusals into the map, once per process.
+fn refused_load(map: &mut HashMap<String, HashMap<String, &'static str>>) {
+    let Ok(text) = std::fs::read_to_string(refused_file()) else {
+        return;
+    };
+    let Ok(saved) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&text) else {
+        return;
+    };
+    for (scope, cmds) in saved.into_iter().filter(|(s, _)| s.starts_with("vendor:")) {
+        let slot = map.entry(scope).or_default();
+        for (cmd, why) in cmds {
+            slot.entry(cmd).or_insert_with(|| refused_label(&why));
+        }
+    }
+}
+
+/// Writes the vendor scopes back. Best effort: a failed write only means
+/// the note starts over after a restart.
+fn refused_save(map: &HashMap<String, HashMap<String, &'static str>>) {
+    let vendors: HashMap<&String, &HashMap<String, &'static str>> = map
+        .iter()
+        .filter(|(s, _)| s.starts_with("vendor:"))
+        .collect();
+    if let Ok(text) = serde_json::to_string_pretty(&vendors) {
+        let path = refused_file();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 fn refused_key(cmd: &str) -> String {
     cmd.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -4071,21 +4137,31 @@ fn refused_scope(id: &str) -> String {
 
 /// Why a device of this session's vendor already refused `cmd`, if one did.
 pub(crate) fn refused_before(id: &str, cmd: &str) -> Option<&'static str> {
-    REFUSED
-        .lock()
-        .ok()?
-        .as_ref()?
-        .get(&refused_scope(id))?
-        .get(&refused_key(cmd))
-        .copied()
+    let mut guard = REFUSED.lock().ok()?;
+    let map = guard.get_or_insert_with(|| {
+        let mut m = HashMap::new();
+        refused_load(&mut m);
+        m
+    });
+    map.get(&refused_scope(id))?.get(&refused_key(cmd)).copied()
 }
 
 pub(crate) fn remember_refused(id: &str, cmd: &str, why: &'static str) {
-    if let Ok(mut m) = REFUSED.lock() {
-        m.get_or_insert_with(HashMap::new)
-            .entry(refused_scope(id))
+    if let Ok(mut guard) = REFUSED.lock() {
+        let map = guard.get_or_insert_with(|| {
+            let mut m = HashMap::new();
+            refused_load(&mut m);
+            m
+        });
+        let scope = refused_scope(id);
+        let fresh = map
+            .entry(scope.clone())
             .or_default()
-            .insert(refused_key(cmd), why);
+            .insert(refused_key(cmd), why)
+            .is_none();
+        if fresh && scope.starts_with("vendor:") {
+            refused_save(map);
+        }
     }
 }
 
@@ -10437,6 +10513,24 @@ add chain=forward action=drop comment=\"drop-all\"
         assert_eq!(refused_before("term-other", "show ip arp"), None);
         // A session with no known vendor keeps its own memory.
         assert_eq!(refused_scope("term-refused"), "session:term-refused");
+        // What survives a restart: vendor scopes only, with their labels.
+        let mut m: HashMap<String, HashMap<String, &'static str>> = HashMap::new();
+        m.entry("vendor:cisco_iosxe".into())
+            .or_default()
+            .insert("show ip arp".into(), "comando inválido");
+        m.entry("session:term-9".into())
+            .or_default()
+            .insert("x".into(), "erro de sintaxe");
+        let vendors: HashMap<&String, &HashMap<String, &'static str>> =
+            m.iter().filter(|(s, _)| s.starts_with("vendor:")).collect();
+        let text = serde_json::to_string(&vendors).unwrap();
+        assert!(!text.contains("session:"), "{text}");
+        let back: HashMap<String, HashMap<String, String>> = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            refused_label(&back["vendor:cisco_iosxe"]["show ip arp"]),
+            "comando inválido"
+        );
+        assert_eq!(refused_label("texto estranho"), "recusado antes");
 
         let pol = zerith_security::Policy::new(
             zerith_security::preset("workspace-write").unwrap(),

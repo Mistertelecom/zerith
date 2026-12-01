@@ -7,6 +7,7 @@ pub mod agents;
 pub mod attachments;
 pub mod changes;
 pub mod chat;
+pub mod cli_sync;
 pub mod commands;
 pub mod history;
 pub mod inventory;
@@ -173,6 +174,7 @@ pub fn run() {
             learn::bind(app.handle());
             zerith_providers::models::warm_catalog(scheduler_root.join("cache"));
             chat::spawn_monitor_waker(app.handle().clone());
+            cli_sync::spawn();
             servers::spawn_monitor(app.handle().clone(), scheduler_root.clone());
             workflows::spawn_scheduler(app.handle().clone(), scheduler_root);
             let term_handle = app.handle().clone();

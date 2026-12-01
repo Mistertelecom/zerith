@@ -1202,3 +1202,69 @@ fn dynamic_reminder_persists_and_pinned_note_is_not_duplicated_across_turns() {
         .collect();
     assert_eq!(dyn_rows.len(), 2);
 }
+
+/// Claude's safety classifier declined before writing anything: the step
+/// goes once to Claude Opus 5.5 on the same account instead of ending empty.
+#[test]
+fn a_classifier_refusal_is_answered_by_claude_opus() {
+    use zerith_core::settings::{AccountEntry, WireProtocol};
+    let claude = serve(vec![
+        anthropic_sse(&[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"}},"usage":{"output_tokens":0}}),
+            json!({"type":"message_stop"}),
+        ]),
+        anthropic_sse(&[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"porta Eth1/3 down"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+            json!({"type":"message_stop"}),
+        ]),
+    ]);
+    let settings = zerith_core::Settings {
+        accounts: vec![AccountEntry {
+            id: "claude".into(),
+            provider: "ollama".into(),
+            base_url: Some(claude.url.clone()),
+            protocol: Some(WireProtocol::Anthropic),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let mut notices = Vec::new();
+    let report = run_agent_turn(
+        &store,
+        &client(&claude.url, Protocol::Anthropic),
+        TurnContext {
+            settings: Some(&settings),
+            ..TurnContext::default()
+        },
+        AgentOptions::default(),
+        &sid,
+        "claude:claude-sonnet-5-5",
+        "olhe a porta do switch",
+        &Cancel::default(),
+        |e| {
+            if let RunEvent::Notice { text } = e {
+                notices.push(text);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(report.text, "porta Eth1/3 down");
+    assert_ne!(report.stop_reason, "refused");
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("refusal:cyber") && n.contains("claude-opus-5-5")),
+        "{notices:?}"
+    );
+    let seen = claude.seen.lock().unwrap();
+    // Anthropic's own fallback is asked for first, on the same request.
+    assert_eq!(seen[0].1["fallbacks"], "default");
+    assert_eq!(seen[1].1["model"], "claude-opus-5-5");
+}

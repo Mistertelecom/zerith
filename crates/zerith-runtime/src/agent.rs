@@ -1280,13 +1280,67 @@ fn turn_body(
         for f in failed {
             log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
         }
-        let (mut out, gw_outcome, ttft_ms, step_savings) = match out {
+        let (mut out, mut gw_outcome, mut ttft_ms, mut step_savings) = match out {
             Ok(o) => o,
             Err(e) => {
                 keep_partial(store, session_id, &painted, &e, log)?;
                 return Err(e);
             }
         };
+        // A provider's safety classifier declined before saying anything
+        // (Claude's `refusal`, often a false positive on network work). The
+        // same request goes once to the fallback model, as Anthropic's own
+        // `fallbacks` does, instead of ending the turn on an empty answer.
+        if out.calls.is_empty()
+            && out.text.trim().is_empty()
+            && is_refusal(
+                &out.stop_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+            )
+        {
+            if let Some((fb_gateway, fb_spec)) = ctx
+                .settings
+                .and_then(|st| refusal_fallback(st, &gw_outcome, client))
+            {
+                let why = out.stop_reason.clone().unwrap_or_default();
+                log.emit(
+                    "assistant/refusal_fallback",
+                    json!({"step": step, "stop": why, "model": fb_spec}),
+                );
+                on_event(RunEvent::Notice {
+                    text: format!(
+                        "{} recusou pelo filtro do provedor ({why}); refazendo em {fb_spec}",
+                        gw_outcome.model
+                    ),
+                });
+                let mut fb_req = req.clone();
+                for m in &mut fb_req.messages {
+                    m.thinking_blocks.clear();
+                }
+                let mut fb_failed = Vec::new();
+                if let Ok(o) = request(
+                    store,
+                    &fb_gateway,
+                    ctx,
+                    agent,
+                    session_id,
+                    step,
+                    &fb_req,
+                    cancel,
+                    on_event,
+                    log,
+                    &mut fb_failed,
+                    &mut pending_rtk_tokens,
+                ) {
+                    (out, gw_outcome, ttft_ms, step_savings) = o;
+                }
+                for f in fb_failed {
+                    log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
+                }
+            }
+        }
         // The output cap cut the answer: a call's JSON is incomplete and must
         // not run (half a file); a text answer is kept and says so.
         let cut = out
@@ -1309,16 +1363,7 @@ fn turn_body(
             .to_ascii_lowercase();
         // A refusal or a content filter is not a finished task: say so
         // instead of ending as "done" with an empty answer.
-        let refused = out.calls.is_empty()
-            && [
-                "refusal",
-                "content_filter",
-                "safety",
-                "recitation",
-                "blocklist",
-            ]
-            .iter()
-            .any(|r| stop.contains(r));
+        let refused = out.calls.is_empty() && is_refusal(&stop);
         // Nothing said and nothing called: read before the text moves on.
         let out_empty = out.calls.is_empty() && out.text.trim().is_empty();
         if refused && out_empty {
@@ -2582,6 +2627,55 @@ chamada; nada foi executado. Divida o conteúdo: escreva o arquivo em partes men
 (um arquivo curto e depois edições) e chame de novo.";
 /// Appended to a text answer the output cap cut short.
 const CUT_TEXT: &str = "\n\n_[resposta cortada pelo limite de saída do modelo]_";
+
+/// A stop reason (lowercase) that is a refusal or a content filter, from any
+/// provider: Claude `refusal[:category]`, OpenAI `content_filter`, Gemini
+/// `SAFETY`/`RECITATION`/`BLOCKLIST`.
+fn is_refusal(stop: &str) -> bool {
+    [
+        "refusal",
+        "content_filter",
+        "safety",
+        "recitation",
+        "blocklist",
+    ]
+    .iter()
+    .any(|r| stop.contains(r))
+}
+
+/// Where a step Claude's safety filter refused is sent again: Claude Opus
+/// 5.5 on the same account (same subscription, same provider path), or the
+/// model in `routing.role_models.refusal`. Anthropic's own server-side
+/// fallback ran first; this is the second chance. Other providers' content
+/// filters get no retry unless `refusal` names a model.
+// ponytail: one model for every category; a per-category table when a
+// category keeps failing on Opus too.
+fn refusal_fallback(
+    settings: &zerith_core::Settings,
+    refused: &GatewayOutcome<()>,
+    client: &Client,
+) -> Option<(Gateway, String)> {
+    let spec = match settings.routing.role_models.get("refusal") {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => {
+            if !refused.model.contains("claude") {
+                return None;
+            }
+            // `anthropic/claude-sonnet-5-5` on OpenRouter keeps its prefix.
+            let prefix = refused
+                .model
+                .rfind('/')
+                .map_or("", |i| &refused.model[..=i]);
+            format!("{}:{prefix}claude-opus-5-5", refused.account_id)
+        }
+    };
+    let bare = |m: &str| m.rsplit([':', '/']).next().unwrap_or(m).to_string();
+    if bare(&spec) == bare(&refused.model) {
+        return None;
+    }
+    let (gw, _) = crate::resolve_gateway(settings, &spec, client.config());
+    (!gw.candidates.is_empty()).then_some((gw, spec))
+}
 
 pub(crate) fn default_gateway(client: &Client, model: &str) -> Gateway {
     let cfg = client.config();

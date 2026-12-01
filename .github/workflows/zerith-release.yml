@@ -141,6 +141,13 @@ jobs:
         working-directory: crates/zerith-desktop/frontend
         run: |
           if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+      # The CLI ships beside the app in bundled-tools, which the agent's shell
+      # puts on PATH: `zerith config set` / `zerith secret` from a chat run
+      # the same version as the app, not an old one somewhere on PATH.
+      - name: Put the release CLI in bundled-tools
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cp target/release/zerith.exe bundled-tools/zerith.exe
       - name: Build the desktop installer (NSIS)
         if: runner.os == 'Windows'
         shell: bash

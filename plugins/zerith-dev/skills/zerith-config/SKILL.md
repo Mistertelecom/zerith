@@ -7,6 +7,8 @@ tags: zerith config settings routing model accounts memory skills mcp plugins in
 
 # Configuring Zerith from a conversation
 
+**Which `zerith` to call:** inside a Zerith chat, run the CLI as `"$ZERITH_CLI"` (Git Bash) or `& $env:ZERITH_CLI` (PowerShell): it is the CLI of the running install. A plain `zerith` on PATH may be an older copy without `config set`. Below, `zerith` means that one.
+
 Zerith is configured by `settings.toml` (user layer: `%APPDATA%\Zerith\settings.toml` on Windows, `~/.config/zerith/` on Linux/macOS; a project can override in `<project>/.zerith/settings.toml`), the OS vault for secrets, and a few stores with their own commands. Change them **through the `zerith` CLI in `shell`**, never by editing the files by hand: the CLI validates the change and keeps secrets out of plain text.
 
 ## 1. Read before changing

@@ -699,6 +699,12 @@ pub fn shell_command(cmd: &str) -> Command {
     if let Some(dir) = zerith_core::Paths::resolve().bundled_tools() {
         c.env("PATH", path_with(std::env::var_os("PATH"), &dir));
     }
+    // `$ZERITH_CLI`: the CLI of this very install (bundled-tools, or the
+    // running binary when it is the CLI). An older `zerith` elsewhere on
+    // PATH would lack `config set` and friends; a skill calls this one.
+    if let Some(cli) = own_cli() {
+        c.env("ZERITH_CLI", cli);
+    }
     // Output goes to a model and a <pre>, not a terminal: color codes are noise.
     // Unbuffered UTF-8 Python + non-interactive git/pip prevent silent 8 KB
     // pipe buffering, CP1252 crashes on Windows, and hidden terminal prompts.
@@ -710,6 +716,26 @@ pub fn shell_command(cmd: &str) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("PIP_NO_INPUT", "1");
     c
+}
+
+/// The `zerith` CLI that belongs to this process: the running binary when
+/// it is the CLI itself, else `zerith(.exe)` in `bundled-tools` beside the
+/// app. `None` when neither exists (a dev run of the desktop).
+fn own_cli() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    if name == "zerith" {
+        return Some(exe);
+    }
+    let file = if cfg!(windows) {
+        "zerith.exe"
+    } else {
+        "zerith"
+    };
+    zerith_core::Paths::resolve()
+        .bundled_tools()
+        .map(|d| d.join(file))
+        .filter(|p| p.is_file())
 }
 
 /// `existing` with `dir` appended (the platform separator), unless present.

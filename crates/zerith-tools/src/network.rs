@@ -4,6 +4,7 @@
 //! (`terminal_batch`).
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1831,12 +1832,15 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             "net_vpn",
             "Túneis WireGuard por cliente: `status` (padrão), `list`, `switch`, `up`, `down`. \
              `switch`/`up` derruba o túnel do cliente anterior (faixas privadas podem colidir), fecha os terminais dele \
-             e sobe o do cliente pedido.",
+             e sobe o do cliente pedido. `status` lista também os túneis que o sistema tem no ar (o app do WireGuard \
+             incluído) com as redes que cada um roteia; com `host`, diz por qual túnel aquele IP sai. Use antes de \
+             concluir que um equipamento está fora de alcance.",
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "description": "status (padrão) | list | switch | up | down"},
                 "vpn": {"type": "string", "description": "nome do perfil WireGuard (ex.: wg-telecomsul)"},
                 "client": {"type": "string", "description": "cliente (o túnel vem do inventário)"},
-                "vpn_config": {"type": "string", "description": "opcional: texto ou caminho do .conf para salvar antes de subir"}
+                "vpn_config": {"type": "string", "description": "opcional: texto ou caminho do .conf para salvar antes de subir"},
+                "host": {"type": "string", "description": "status: IPv4 to look up; says which active tunnel (WireGuard app included) routes it"}
             }}),
             "túneis ativos com AllowedIPs, ou confirmação da troca",
             Permission::Shell,
@@ -2111,6 +2115,169 @@ fn active_vpn_slot() -> &'static std::sync::Mutex<Option<String>> {
 
 /// Queries the OS (`wg show interfaces`) and Zerith's tracked WireGuard state
 /// to list currently active WireGuard tunnel names.
+/// A WireGuard tunnel up on this machine, as the OS sees it: its address and
+/// the networks routed into it. Found whether or not Zerith started it (the
+/// WireGuard app, `wg-quick`), without reading any key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTunnel {
+    pub name: String,
+    pub address: Option<String>,
+    /// IPv4 prefixes routed through the tunnel (`10.0.0.0/24`), host routes
+    /// and broadcast entries left out.
+    pub routes: Vec<String>,
+}
+
+/// The WireGuard tunnels up on this machine. Windows: the adapters named
+/// "WireGuard Tunnel" and their IPv4 routes. Linux/macOS: `wg show
+/// interfaces` and `ip -4 route show dev <if>`.
+pub fn system_wireguard_tunnels() -> Vec<SystemTunnel> {
+    let raw = if cfg!(windows) {
+        let ps = "foreach ($a in Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -match 'WireGuard' -and $_.Status -eq 'Up' }) { \
+                  $ip = (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; \
+                  $r = (Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.DestinationPrefix }) -join ','; \
+                  '{0}|{1}|{2}' -f $a.Name, $ip, $r }";
+        std::process::Command::new("powershell")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    } else {
+        let names = std::process::Command::new("wg")
+            .args(["show", "interfaces"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        names
+            .split_whitespace()
+            .map(|n| {
+                let run = |args: &[&str]| {
+                    std::process::Command::new("ip")
+                        .args(args)
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default()
+                };
+                let addr = run(&["-4", "-o", "addr", "show", "dev", n]);
+                let ip = addr
+                    .split_whitespace()
+                    .skip_while(|w| *w != "inet")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let routes: Vec<String> = run(&["-4", "route", "show", "dev", n])
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+                    .collect();
+                format!("{n}|{ip}|{}", routes.join(","))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    parse_system_tunnels(&raw)
+}
+
+/// `name|address|prefix,prefix,...` per line into [`SystemTunnel`]s.
+fn parse_system_tunnels(raw: &str) -> Vec<SystemTunnel> {
+    raw.lines()
+        .filter_map(|l| {
+            let mut it = l.trim().splitn(3, '|');
+            let name = it.next()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let address = it
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let routes = it
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                // Keep networks; drop host (/32) and multicast/broadcast rows.
+                .filter(|p| {
+                    !p.is_empty()
+                        && !p.ends_with("/32")
+                        && !p.starts_with("224.")
+                        && !p.starts_with("255.")
+                })
+                .map(|p| {
+                    if p.contains('/') {
+                        p.to_string()
+                    } else {
+                        format!("{p}/32")
+                    }
+                })
+                .collect();
+            Some(SystemTunnel {
+                name,
+                address,
+                routes,
+            })
+        })
+        .collect()
+}
+
+/// Whether IPv4 `ip` falls in `prefix` (`10.0.0.0/24`).
+fn ipv4_in(ip: Ipv4Addr, prefix: &str) -> bool {
+    let Some((net, len)) = prefix.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(len)) = (net.parse::<Ipv4Addr>(), len.parse::<u32>()) else {
+        return false;
+    };
+    if len > 32 {
+        return false;
+    }
+    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+    (u32::from(ip) & mask) == (u32::from(net) & mask)
+}
+
+/// The system tunnel whose most specific route covers `host`, with that
+/// route. `None` when no tunnel routes it (the default route takes it).
+pub fn tunnel_for(tunnels: &[SystemTunnel], host: &str) -> Option<(String, String)> {
+    let ip: Ipv4Addr = host.trim().parse().ok()?;
+    tunnels
+        .iter()
+        .flat_map(|t| t.routes.iter().map(move |r| (t, r)))
+        .filter(|(_, r)| ipv4_in(ip, r) && !r.ends_with("/0"))
+        .max_by_key(|(_, r)| r.rsplit('/').next().and_then(|l| l.parse::<u32>().ok()))
+        .map(|(t, r)| (t.name.clone(), r.clone()))
+}
+
+/// After a failed connect: which active tunnel routes the first hop (the
+/// jump host, else the device), or that none does.
+fn reach_note(dev: &DeviceEntry) -> Option<String> {
+    let first_hop = dev
+        .jump_host
+        .as_deref()
+        .map(|j| j.rsplit('@').next().unwrap_or(j).to_string())
+        .unwrap_or_else(|| dev.host.clone());
+    first_hop.parse::<Ipv4Addr>().ok()?;
+    let tunnels = system_wireguard_tunnels();
+    Some(match tunnel_for(&tunnels, &first_hop) {
+        Some((name, route)) => format!(
+            "[rota: {first_hop} sai pelo túnel WireGuard {name} ({route}); confira se ele está de pé e se o outro lado responde]"
+        ),
+        None if tunnels.is_empty() => format!(
+            "[rota: nenhum túnel WireGuard ativo; {first_hop} sai pela rota padrão. Se ele fica atrás de uma VPN, suba-a (`net_vpn`)]"
+        ),
+        None => format!(
+            "[rota: {first_hop} não está em nenhum dos túneis ativos ({}). Rode `net_vpn` status: um host de outro túnel pode servir de `jump_host`]",
+            tunnels.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    })
+}
+
 pub fn detect_active_wireguard_tunnels() -> Vec<String> {
     let mut active = Vec::new();
     if let Ok(out) = std::process::Command::new("wg")
@@ -3390,7 +3557,13 @@ fn net_vpn(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
             Ok(msgs.join(" · "))
         }
         _ => {
-            let active = detect_active_wireguard_tunnels();
+            let system = system_wireguard_tunnels();
+            let mut active = detect_active_wireguard_tunnels();
+            for t in &system {
+                if !active.iter().any(|a| a.eq_ignore_ascii_case(&t.name)) {
+                    active.push(t.name.clone());
+                }
+            }
             let profiles = list_wireguard_profiles(ctx.workspace, Some(&root));
             let mut lines = Vec::new();
             lines.push(format!(
@@ -3401,6 +3574,33 @@ fn net_vpn(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
                     active.join(", ")
                 }
             ));
+            // Tunnels the OS has up (the WireGuard app included), with what
+            // they route: the answer to "which tunnel reaches X".
+            if !system.is_empty() {
+                lines.push("- **Túneis no sistema (rotas que levam):**".into());
+                for t in &system {
+                    lines.push(format!(
+                        "  - **{}** ({}) → {}",
+                        t.name,
+                        t.address.as_deref().unwrap_or("-"),
+                        if t.routes.is_empty() {
+                            "nenhuma rota".to_string()
+                        } else {
+                            t.routes.join(", ")
+                        }
+                    ));
+                }
+            }
+            if let Some(host) = opt_str(args, "host") {
+                lines.push(match tunnel_for(&system, host) {
+                    Some((name, route)) => {
+                        format!("- **{host}** sai pelo túnel **{name}** (rota `{route}`).")
+                    }
+                    None => format!(
+                        "- **{host}** não está em nenhuma rota de túnel WireGuard ativo: sai pela rota padrão. Um host de outro túnel que alcance essa rede serve de `jump_host` no inventário."
+                    ),
+                });
+            }
             if profiles.is_empty() {
                 lines.push("- **Perfis salvos:** nenhum (use `net_inventory(action=\"save_vpn\", vpn=\"wg-cliente\", vpn_config=\"...\")` para salvar)".into());
             } else {
@@ -3764,6 +3964,17 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
     if let Some(note) = host_key_changed_note(&banner, &dev.host, dev.port) {
         banner.push('\n');
         banner.push_str(&note);
+    }
+    // The session died before a prompt: say which tunnel the target (or its
+    // jump) sits behind, so "cannot reach" starts from the routing, not from
+    // rebuilding SSH by hand.
+    // Only when the login never reached a prompt: a session that logged in
+    // and closed later had no routing problem.
+    if !logged_in && !alive && dev.transport != DeviceTransport::Serial {
+        if let Some(note) = reach_note(&dev) {
+            banner.push('\n');
+            banner.push_str(&note);
+        }
     }
 
     Ok(format!(
@@ -10064,6 +10275,31 @@ add chain=forward action=drop comment=\"drop-all\"
                 .0,
             "ping -c 4 10.0.0.1"
         );
+    }
+
+    /// The tunnel that routes an IP is the one with the most specific route;
+    /// host and broadcast rows are not networks.
+    #[test]
+    fn system_tunnels_parse_and_the_most_specific_route_wins() {
+        let raw = "YDESK-YSERVICE|198.18.251.2|198.18.251.255/32,198.18.251.2/32,198.18.251.0/24\n\
+                   ALEXREDE|10.200.200.3|172.18.0.0/16,10.200.200.0/24,172.31.0.0/16,100.64.0.0/13,224.0.0.0/4\n\
+                   |\n";
+        let t = parse_system_tunnels(raw);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].routes, ["198.18.251.0/24"]);
+        assert_eq!(t[1].address.as_deref(), Some("10.200.200.3"));
+        assert!(!t[1].routes.iter().any(|r| r.starts_with("224.")));
+        assert_eq!(
+            tunnel_for(&t, "198.18.251.1"),
+            Some(("YDESK-YSERVICE".into(), "198.18.251.0/24".into()))
+        );
+        assert_eq!(
+            tunnel_for(&t, "100.70.1.2").map(|x| x.0).as_deref(),
+            Some("ALEXREDE")
+        );
+        // Not routed by any tunnel: the default route takes it.
+        assert_eq!(tunnel_for(&t, "172.25.254.1"), None);
+        assert_eq!(tunnel_for(&t, "não-é-ip"), None);
     }
 
     #[test]

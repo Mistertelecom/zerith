@@ -200,6 +200,43 @@ impl Client {
         })
     }
 
+    /// `post` or `post_stream`, adding one more `anthropic-beta` flag to the
+    /// ones auth sets (comma-joined, as the API takes them).
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn post_beta(
+        &self,
+        path: &str,
+        body: &Value,
+        stream: bool,
+        beta: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<ureq::Response> {
+        let Some(extra) = beta else {
+            return if stream {
+                self.post_stream(path, body, cancel)
+            } else {
+                self.post(path, body, cancel)
+            };
+        };
+        let flags = match self.headers().get("anthropic-beta") {
+            Some(own) => format!("{own},{extra}"),
+            None => extra.to_string(),
+        };
+        let url = crate::bili::url(&self.cfg, self.endpoint(path));
+        retry::send(&self.retry, cancel, || {
+            let req = self
+                .routed(self.authored(self.agent.post(&url)))
+                .set("Content-Type", "application/json")
+                .set("anthropic-beta", &flags);
+            let req = if stream {
+                req.set("Accept", "text/event-stream")
+            } else {
+                req
+            };
+            req.send_json(body)
+        })
+    }
+
     /// The conversation id, when the request goes through billion-context.
     fn routed(&self, req: ureq::Request) -> ureq::Request {
         match crate::bili::session_header(&self.cfg) {

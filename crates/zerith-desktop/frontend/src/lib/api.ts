@@ -744,6 +744,9 @@ export const api = {
   clearCooldown: (accountId: string) =>
     invoke<void>("clear_cooldown", { accountId }),
   inventoryList: () => invoke<ClientGroup[]>("inventory_list"),
+  /** Grava a senha na entrada do cofre que o próprio equipamento indica; "" apaga. */
+  inventorySetPassword: (client: string | null, name: string, password: string) =>
+    invoke<void>("inventory_set_password", { client, name, password }),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>

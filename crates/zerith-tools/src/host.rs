@@ -339,6 +339,13 @@ impl Host {
         self.with_reads(|r| r.insert(key, mtime));
     }
 
+    /// Files this session has read or written (canonical paths; empty on an
+    /// unbound host). Seeds the `repo_map` ranking.
+    pub fn seen_paths(&self) -> Vec<PathBuf> {
+        self.with_reads(|r| r.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Registers the hook run before `write_file` / `edit_file` mutate a
     /// file. An `Err` aborts the edit and is shown to the model.
     pub fn on_before_write(

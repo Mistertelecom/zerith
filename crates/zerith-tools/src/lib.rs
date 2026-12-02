@@ -35,6 +35,7 @@ mod patch;
 mod postcheck;
 pub mod remote;
 mod skill_tool;
+mod syntax;
 mod tasks;
 mod terminal;
 mod web;

@@ -514,30 +514,12 @@ fn wait(mut child: Child, deadline: Instant) -> Option<ExitStatus> {
 
 /// Erros de `bytes` como se fossem o arquivo `name`. `None`: nenhum
 /// verificador rodou até o fim (ausente ou tempo esgotado).
-/// Gramática tree-sitter da extensão: as linguagens do cliente LSP.
-fn grammar(path: &Path) -> Option<tree_sitter::Language> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let lang = match ext.as_str() {
-        "rs" => tree_sitter_rust::LANGUAGE,
-        "py" | "pyi" => tree_sitter_python::LANGUAGE,
-        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE,
-        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
-        "go" => tree_sitter_go::LANGUAGE,
-        "c" => tree_sitter_c::LANGUAGE,
-        // `.h` pela de C++: aceita quase todo C, e a de C recusaria `class`.
-        "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx" => tree_sitter_cpp::LANGUAGE,
-        _ => return None,
-    };
-    Some(lang.into())
-}
-
 /// Nós `ERROR` e ausentes da árvore (Aider `linter.py` `basic_lint`,
 /// Apache-2.0), só o mais externo de cada erro. Pilha em vez de recursão:
 /// o Aider caía em `RecursionError` em arquivo grande.
 fn syntax_errors(name: &Path, bytes: &[u8]) -> Option<Vec<Diag>> {
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&grammar(name)?).ok()?;
+    parser.set_language(&crate::syntax::language(name)?).ok()?;
     let tree = parser.parse(bytes, None)?;
     let mut out = Vec::new();
     let mut stack = vec![tree.root_node()];
@@ -699,7 +681,7 @@ fn post_write_check_enabled(workspace: &Path) -> bool {
 /// Chamar antes de gravar. `None` quando não há verificador para a
 /// extensão ou `[context] post_write_check = false`.
 pub(crate) fn before(workspace: &Path, path: &Path) -> Option<Before> {
-    if checkers(path).is_empty() && grammar(path).is_none() {
+    if checkers(path).is_empty() && crate::syntax::language(path).is_none() {
         return None;
     }
     if !post_write_check_enabled(workspace) {

@@ -12,4 +12,4 @@ O Zerith é um projeto próprio. Os projetos abaixo foram estudados; a coluna
 | Hermes Agent | MIT | Importador read-only do banco `~/.hermes/state.db` (schema lido, não código) | schema verificado na rev `4162ecf1` |
 | 9Router | MIT | **Só conceitos** (gateway multi-conta por prioridade, combos, cooldown e failover) e importador opcional de credenciais OAuth. A dependência de runtime externa (`localhost:20128/v1`) foi removida e substituída pelo gateway nativo em Rust | — |
 | Agent Skills (spec) | Apache-2.0 | Formato `SKILL.md` adotado | — |
-| Aider | Apache-2.0 | **Só ideia** (`linter.py` `basic_lint`): erro de sintaxe pelos nós `ERROR`/ausentes da árvore tree-sitter, no diagnóstico após gravar (`postcheck.rs`). Nenhum código copiado | `main` em 2026-12-02 |
+| Aider | Apache-2.0 | **Só ideias**: `linter.py` `basic_lint` (erro de sintaxe pelos nós `ERROR`/ausentes da árvore tree-sitter, no diagnóstico após gravar, `postcheck.rs`) e `repomap.py` `get_ranked_tags` (grafo de quem referencia quem define, pesos e PageRank personalizado do `repo_map`, `builtin/search.rs`). Nenhum código copiado | `main` em 2026-12-02 |

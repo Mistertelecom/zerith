@@ -4,27 +4,27 @@ Gerado por `python scripts/dependency-licenses.py` a partir de
 `cargo metadata --format-version 1` (grafo resolvido, todos os alvos).
 Não edite à mão: rode o script de novo depois de mudar `Cargo.lock`.
 
-Total: 530 pacotes de terceiros.
+Total: 540 pacotes de terceiros.
 
 ## Resumo por licença
 
 | Licença | Pacotes |
 | --- | --- |
-| `MIT OR Apache-2.0` | 247 |
-| `MIT` | 124 |
+| `MIT OR Apache-2.0` | 251 |
+| `MIT` | 127 |
 | `Apache-2.0 OR MIT` | 37 |
 | `MIT/Apache-2.0` | 19 |
 | `Unicode-3.0` | 18 |
 | `Zlib OR Apache-2.0 OR MIT` | 17 |
-| `Unlicense OR MIT` | 10 |
+| `Unlicense OR MIT` | 12 |
 | `MPL-2.0` | 7 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 5 |
 | `Apache-2.0/MIT` | 4 |
 | `MIT OR Apache-2.0 OR Zlib` | 4 |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 3 |
+| `Apache-2.0` | 3 |
 | `BSD-3-Clause` | 3 |
 | `ISC` | 3 |
-| `Apache-2.0` | 2 |
 | `BSD-2-Clause OR Apache-2.0 OR MIT` | 2 |
 | `BSD-3-Clause OR Apache-2.0` | 2 |
 | `BSD-3-Clause OR MIT OR Apache-2.0` | 2 |
@@ -58,6 +58,8 @@ Total: 530 pacotes de terceiros.
 | alloc-stdlib | 0.3.0 | `BSD-3-Clause` |
 | android_system_properties | 0.1.6 | `MIT OR Apache-2.0` |
 | anyhow | 1.0.104 | `MIT OR Apache-2.0` |
+| ast-grep-core | 0.51.3 | `MIT` |
+| ast-grep-language | 0.51.3 | `MIT` |
 | atk | 0.18.2 | `MIT` |
 | atk-sys | 0.18.2 | `MIT` |
 | atomic-waker | 1.1.2 | `Apache-2.0 OR MIT` |
@@ -75,9 +77,12 @@ Total: 530 pacotes de terceiros.
 | block-buffer | 0.12.1 | `MIT OR Apache-2.0` |
 | block-padding | 0.3.3 | `MIT OR Apache-2.0` |
 | block2 | 0.6.2 | `MIT` |
+| borsh | 1.8.1 | `MIT OR Apache-2.0` |
+| borsh-derive | 1.8.1 | `Apache-2.0` |
 | brotli | 9.1.3 | `BSD-3-Clause AND MIT` |
 | brotli-decompressor | 6.3.2 | `BSD-3-Clause/MIT` |
 | bs58 | 0.5.1 | `MIT/Apache-2.0` |
+| bstr | 1.14.0 | `MIT OR Apache-2.0` |
 | bumpalo | 3.20.4 | `MIT OR Apache-2.0` |
 | bytemuck | 1.25.2 | `Zlib OR Apache-2.0 OR MIT` |
 | byteorder | 1.5.0 | `Unlicense OR MIT` |
@@ -96,6 +101,7 @@ Total: 530 pacotes de terceiros.
 | cff-parser | 0.2.0 | `MIT OR Apache-2.0` |
 | cfg-expr | 0.15.8 | `MIT OR Apache-2.0` |
 | cfg-if | 1.0.5 | `MIT OR Apache-2.0` |
+| cfg_aliases | 0.2.2 | `MIT` |
 | chacha20 | 0.10.2 | `MIT OR Apache-2.0` |
 | chrono | 0.4.45 | `MIT OR Apache-2.0` |
 | cipher | 0.4.4 | `MIT OR Apache-2.0` |
@@ -113,6 +119,8 @@ Total: 530 pacotes de terceiros.
 | cpufeatures | 0.3.1 | `MIT OR Apache-2.0` |
 | crc32fast | 1.5.5 | `MIT OR Apache-2.0` |
 | crossbeam-channel | 0.5.17 | `MIT OR Apache-2.0` |
+| crossbeam-deque | 0.8.8 | `MIT OR Apache-2.0` |
+| crossbeam-epoch | 0.9.21 | `MIT OR Apache-2.0` |
 | crossbeam-utils | 0.8.23 | `MIT OR Apache-2.0` |
 | crypto-common | 0.1.7 | `MIT OR Apache-2.0` |
 | crypto-common | 0.2.2 | `MIT OR Apache-2.0` |
@@ -189,6 +197,7 @@ Total: 530 pacotes de terceiros.
 | glib-macros | 0.18.5 | `MIT` |
 | glib-sys | 0.18.1 | `MIT` |
 | glob | 0.3.4 | `MIT OR Apache-2.0` |
+| globset | 0.4.22 | `Unlicense OR MIT` |
 | gobject-sys | 0.18.0 | `MIT` |
 | gtk | 0.18.2 | `MIT` |
 | gtk-sys | 0.18.2 | `MIT` |
@@ -222,6 +231,7 @@ Total: 530 pacotes de terceiros.
 | ident_case | 1.0.1 | `MIT/Apache-2.0` |
 | idna | 1.1.0 | `MIT OR Apache-2.0` |
 | idna_adapter | 1.2.2 | `Apache-2.0 OR MIT` |
+| ignore | 0.4.35 | `Unlicense OR MIT` |
 | image | 0.25.10 | `MIT OR Apache-2.0` |
 | image-webp | 0.2.4 | `MIT OR Apache-2.0` |
 | indexmap | 1.9.3 | `Apache-2.0 OR MIT` |

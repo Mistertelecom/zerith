@@ -39,7 +39,6 @@ mod skill_tool;
 mod syntax;
 mod tasks;
 mod terminal;
-#[allow(dead_code)] // the tools call it from the next commit
 mod textfsm;
 mod web;
 mod workflows;

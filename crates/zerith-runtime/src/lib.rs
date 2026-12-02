@@ -118,6 +118,9 @@ pub enum RunEvent {
         cache_read: u64,
         cache_write: u64,
         ttft_ms: u64,
+        /// The context window the turn works against (account
+        /// `context_limit`, else the model catalog), for the window gauge.
+        window: u64,
     },
     /// Tokens subagents spent since the last such event: for budget caps,
     /// not the window gauge (their windows are not this one).

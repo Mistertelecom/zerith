@@ -152,6 +152,42 @@ fn rows(store: &Store, sid: &str) -> Vec<(Role, String)> {
         .collect()
 }
 
+/// The gauge reads the window from the usage event: the account's
+/// `context_limit` when set, else the model catalog, never a name guess.
+#[test]
+fn the_usage_event_carries_the_turns_context_window() {
+    let window_of = |model: &str, limit: Option<u32>| {
+        let fake = serve(vec![text("ok")]);
+        let store = Store::open_in_memory().unwrap();
+        let sid = session(&store);
+        let mut c = client(&fake.url, Protocol::OpenAi);
+        if let Some(l) = limit {
+            let mut cfg = c.config().clone();
+            cfg.context_limit = Some(l);
+            c = Client::new(cfg).unwrap();
+        }
+        let mut events = Vec::new();
+        run_turn_cancellable(
+            &store,
+            &c,
+            None,
+            None,
+            &sid,
+            model,
+            "oi",
+            &Cancel::default(),
+            |e| events.push(e),
+        )
+        .unwrap();
+        events.iter().find_map(|e| match e {
+            RunEvent::Usage { window, .. } => Some(*window),
+            _ => None,
+        })
+    };
+    assert_eq!(window_of("deepseek-v4.1-flash", None), Some(1_048_576));
+    assert_eq!(window_of("m", Some(64_000)), Some(64_000));
+}
+
 #[test]
 fn a_plain_answer_streams_and_is_stored_once() {
     let fake = serve(vec![text("olá")]);

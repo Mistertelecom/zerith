@@ -911,6 +911,7 @@ fn stream_event_json(e: RunEvent) -> Option<serde_json::Value> {
             cache_read,
             cache_write,
             ttft_ms,
+            window,
         } => {
             serde_json::json!({
                 "type": "usage",
@@ -919,6 +920,7 @@ fn stream_event_json(e: RunEvent) -> Option<serde_json::Value> {
                 "cache_read": cache_read,
                 "cache_write": cache_write,
                 "ttft_ms": ttft_ms,
+                "window": window,
             })
         }
         RunEvent::ToolCall { id, name, args } => {

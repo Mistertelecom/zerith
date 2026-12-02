@@ -1415,6 +1415,7 @@ fn turn_body(
                 cache_read: u.cache_read_tokens,
                 cache_write: u.cache_write_tokens,
                 ttft_ms,
+                window: window as u64,
             });
         }
 

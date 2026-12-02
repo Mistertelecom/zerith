@@ -107,6 +107,8 @@ export type TurnEvent =
       cacheRead?: number;
       cacheWrite?: number;
       ttftMs?: number;
+      /** The turn's context window (account limit, else the model catalog). */
+      window?: number;
     }
   | { type: "compacted"; before: number; after: number }
   | { type: "autoCompacted"; before: number; after: number }

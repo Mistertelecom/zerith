@@ -88,6 +88,7 @@ pub enum TurnEvent {
         cache_read: u64,
         cache_write: u64,
         ttft_ms: u64,
+        window: u64,
     },
     Compacted {
         before: usize,
@@ -201,12 +202,14 @@ fn shape(ev: RunEvent) -> Option<TurnEvent> {
             cache_read,
             cache_write,
             ttft_ms,
+            window,
         } => TurnEvent::Usage {
             input,
             output,
             cache_read,
             cache_write,
             ttft_ms,
+            window,
         },
         RunEvent::Compacted { before, after } => TurnEvent::Compacted { before, after },
         RunEvent::Tasks { items } => TurnEvent::Tasks { items },

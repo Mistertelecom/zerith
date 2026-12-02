@@ -97,9 +97,10 @@ const confirmBypass = (lang: Parameters<typeof tr>[0]) =>
     ),
   );
 
+// Only for a core older than the `window` field on usage events.
 function estimateContextWindow(model: string): number {
   const m = model.toLowerCase();
-  if (/gemini|hydrogen|argon/.test(m)) return 1_000_000;
+  if (/gemini|hydrogen|argon|deepseek-v4|claude-(opus|sonnet)-(4-[6-9]|5)/.test(m)) return 1_000_000;
   if (/claude|opus|sonnet|haiku|gpt-5|o3|o4/.test(m)) return 200_000;
   return 128_000;
 }
@@ -1384,7 +1385,9 @@ export default function App() {
   const contextGauge = useMemo(() => {
     const used = turn.usage?.input ?? 0;
     if (!used) return null;
-    const limit = estimateContextWindow(turn.route?.model || model);
+    // The core's window (account limit or catalog); the name guess only for
+    // an older core that does not send it.
+    const limit = turn.usage?.window || estimateContextWindow(turn.route?.model || model);
     const cacheRead = turn.usage?.cacheRead ?? 0;
     const cacheHitPct = cacheRead > 0 ? Math.round((100 * cacheRead) / used) : undefined;
     return { used, limit, cacheHitPct };

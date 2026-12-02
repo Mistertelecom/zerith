@@ -112,7 +112,7 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "write_file",
-            "Cria ou sobrescreve um arquivo com o conteúdo dado.",
+            "Creates or overwrites a file with the given content; for a partial change to an existing file use edit_file. A long new file (several hundred lines) is one long wait with nothing on screen and is lost whole if the reply is cut: write a working skeleton first (imports, types, function signatures, entry point) and fill it in with edit_file or multi_edit, a few functions per call.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"}, "content": {"type": "string"}
             }, "required": ["path", "content"]}),

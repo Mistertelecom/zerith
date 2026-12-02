@@ -10,6 +10,14 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
     let path = ctx.resolve(str_arg(args, "path")?);
     let held = crate::Host::lock_path(&path);
     exec.host.check_editable(&path)?;
+    if let Some(sym) = args["symbol"].as_str().filter(|s| !s.trim().is_empty()) {
+        if args["old_string"].is_string() {
+            return Err(ToolError::BadArguments(
+                "send symbol or old_string, not both".into(),
+            ));
+        }
+        return replace_symbol(&path, sym, str_arg(args, "new_string")?, ctx, exec);
+    }
     let old = str_arg(args, "old_string")?;
     let new = str_arg(args, "new_string")?;
     let all = args["replace_all"].as_bool().unwrap_or(false);
@@ -117,6 +125,69 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
             commit(&path, out.as_bytes(), msg, ctx, exec)
         }
     }
+}
+
+/// Troca as linhas inteiras da definição `sym` por `new` (ideia do
+/// `replace_symbol_body` do Serena, só conceito). A primeira linha de `new`
+/// assume o recuo da definição e as outras andam junto; quebras de linha e
+/// a linha seguinte ficam como estavam.
+fn replace_symbol(
+    path: &std::path::Path,
+    sym: &str,
+    new: &str,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+) -> Result<String> {
+    let text = String::from_utf8(std::fs::read(path)?).map_err(|_| {
+        ToolError::Failed(format!(
+            "{} is not UTF-8; use old_string instead of symbol",
+            path.display()
+        ))
+    })?;
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(b) => ("\u{feff}", b),
+        None => ("", text.as_str()),
+    };
+    let (first, last) = crate::syntax::find_symbol(path, body, sym).map_err(ToolError::Failed)?;
+    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    // Faixa em bytes das linhas first..=last, sem a quebra da última.
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(body.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let start = starts[first - 1];
+    let mut end = starts.get(last).map_or(body.len(), |&s| s - 1);
+    if body[..end].ends_with('\r') {
+        end -= 1;
+    }
+    let old_block = &body[start..end];
+    let want = leading_ws(old_block);
+    let new = new.replace("\r\n", "\n");
+    let new = new.trim_end_matches('\n');
+    let have = leading_ws(new.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
+    let rep: Vec<String> = new
+        .lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else if let Some(rest) = l.strip_prefix(have) {
+                format!("{want}{rest}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    let rep = rep.join(nl);
+    if rep == old_block {
+        return Err(ToolError::BadArguments(
+            "new_string equals the current definition".into(),
+        ));
+    }
+    let out = format!("{bom}{}{rep}{}", &body[..start], &body[end..]);
+    let msg = format!(
+        "{sym} (linhas {first}-{last}) substituído em {}",
+        path.display()
+    );
+    commit(path, out.as_bytes(), msg, ctx, exec)
 }
 
 /// O fim comum das edições: lint, checkpoint, gravação atômica, formatador,

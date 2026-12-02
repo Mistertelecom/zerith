@@ -1013,6 +1013,8 @@ fn is_call_concurrency_safe(tools: &Registry, name: &str, args: &Value) -> bool 
         "net_snmp" => is_net_snmp_read_only(args),
         "net_api" => is_net_api_read_only(args),
         "net_zabbix" => !is_net_zabbix_mutating(args),
+        // Search and preview only read; an applied rewrite writes files.
+        "ast_grep" => !(args["rewrite"].is_string() && args["dry_run"] == false),
         _ => tools.concurrency_safe(name, args),
     }
 }
@@ -3715,6 +3717,19 @@ mod external_tests {
             call("net_connect", json!({"device": "core-01"})),
         ];
         assert_eq!(pipe.plan_batch(&net_disjoint), 2);
+    }
+
+    #[test]
+    fn ast_grep_runs_beside_reads_unless_it_writes() {
+        let tools = Registry::new();
+        let safe = |a: Value| is_call_concurrency_safe(&tools, "ast_grep", &a);
+        assert!(safe(json!({"pattern": "$X", "language": "rust"})));
+        assert!(safe(
+            json!({"pattern": "$X", "language": "rust", "rewrite": "y"})
+        ));
+        assert!(!safe(
+            json!({"pattern": "$X", "language": "rust", "rewrite": "y", "dry_run": false})
+        ));
     }
 
     #[test]

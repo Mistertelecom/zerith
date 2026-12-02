@@ -480,7 +480,7 @@ pub struct AgentOptions<'a> {
 }
 
 pub const DEFAULT_MAX_STEPS: usize = 80;
-pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 4;
+pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 
 impl Default for AgentOptions<'_> {
     fn default() -> Self {

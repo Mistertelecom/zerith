@@ -1268,3 +1268,59 @@ fn a_classifier_refusal_is_answered_by_claude_opus() {
     assert_eq!(seen[0].1["fallbacks"], "default");
     assert_eq!(seen[1].1["model"], "claude-opus-5-5");
 }
+
+/// The provider said the prompt does not fit (a failover to a smaller
+/// window): the request is shrunk without a model call and sent again,
+/// instead of ending the turn, and the same body is not retried blocking.
+#[test]
+fn a_context_overflow_shrinks_the_request_and_tries_again() {
+    let big = "linha de log antiga ".repeat(400);
+    let fake = serve(vec![
+        status(
+            400,
+            "Content-Type: application/json\r\n",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        ),
+        text("resumi e segui"),
+    ]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    for i in 0..6 {
+        store
+            .append(
+                &sid,
+                &NewMessage::new(Role::User, format!("pedido antigo {i}: {big}")),
+            )
+            .unwrap();
+        store
+            .append(
+                &sid,
+                &NewMessage::new(Role::Assistant, format!("resposta {i}: {big}")),
+            )
+            .unwrap();
+    }
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        TurnContext::default(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "continue",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.text, "resumi e segui");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "no blocking retry of the same body");
+    let size = |i: usize| seen[i].1["messages"].to_string().len();
+    assert!(
+        size(1) < size(0),
+        "second request is smaller: {} vs {}",
+        size(1),
+        size(0)
+    );
+    // The person's latest message is never cut.
+    assert!(seen[1].1["messages"].to_string().contains("continue"));
+}

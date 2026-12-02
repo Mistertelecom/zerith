@@ -532,7 +532,10 @@ impl Jobs {
         for (id, j) in jobs.iter_mut() {
             if j.watch.is_none() {
                 if !j.notified {
-                    to_join.extend(refresh(j));
+                    // The pipes may still hold the last lines when the
+                    // process has just exited: drain them before the
+                    // notice, or the tail shows up later as "new output".
+                    join_readers_with_grace(refresh(j), Duration::from_millis(150));
                     if j.exit.is_some() {
                         j.notified = true;
                         out.extend(done_notice(id, j));

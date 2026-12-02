@@ -268,6 +268,71 @@ pub fn is_ui_request(text: &str) -> bool {
     !ui.is_empty() && (ui.len() >= 2 || words.iter().any(|w| MAKE.contains(&w.as_str())))
 }
 
+/// Desktop GUI toolkits and words: with an app/UI word or a making verb they
+/// say "build or review a desktop interface". No `janela`/`window`: in an ISP
+/// that is a maintenance window far more often than a GUI one.
+const DESKTOP: &[&str] = &[
+    "desktop",
+    "gui",
+    "tauri",
+    "electron",
+    "egui",
+    "eframe",
+    "iced",
+    "slint",
+    "pyside",
+    "pyside6",
+    "pyqt",
+    "pyqt5",
+    "pyqt6",
+    "qt",
+    "qml",
+    "tkinter",
+    "customtkinter",
+    "wails",
+    "fyne",
+    "flet",
+    "wxpython",
+    "gtk",
+    "winui",
+    "wpf",
+    "avalonia",
+];
+
+const APP: &[&str] = &[
+    "app",
+    "apps",
+    "aplicativo",
+    "programa",
+    "interface",
+    "tela",
+    "telas",
+    "ui",
+    "ux",
+    "visual",
+    "design",
+    "layout",
+    "menu",
+    "tema",
+    "theme",
+    "gui",
+];
+
+/// Whether `text` builds or reviews a desktop app's interface ("crie uma
+/// interface em PySide6", "melhore a GUI do programa", "review my desktop
+/// app menu"): a desktop or toolkit word with an app/UI word or a making
+/// verb. The agent-desktop skills (operating a finished GUI) match the word
+/// "desktop" by name; this is what puts the design skills ahead of them.
+pub fn is_desktop_ui_request(text: &str) -> bool {
+    let words = tokens(text);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    // "gui" is in both lists: on its own it is not a second word.
+    let app = words
+        .iter()
+        .any(|w| w != "gui" && APP.contains(&w.as_str()));
+    has(DESKTOP) && (app || has(MAKE) || has(&["melhore", "melhorar", "review", "improve"]))
+}
+
 /// How many skills the index holds (the enabled ones).
 pub fn count(lib: &Library) -> usize {
     index(lib).map_or(0, |i| i.docs.len())
@@ -887,6 +952,22 @@ mod tests {
         assert!(!is_ui_request("corrija o css"));
         assert!(!is_ui_request("olha o painel do grafana"));
         assert!(!is_ui_request("refatore o parser em Rust"));
+        assert!(is_desktop_ui_request("crie uma interface em PySide6"));
+        assert!(is_desktop_ui_request(
+            "melhore a GUI do programa em Tkinter"
+        ));
+        assert!(is_desktop_ui_request("review my desktop app menu bar"));
+        assert!(is_desktop_ui_request("make a Tauri app"));
+        // A toolkit alone, or a desktop word with no UI or making word: no.
+        assert!(!is_desktop_ui_request(
+            "qual versão do egui está no Cargo.lock"
+        ));
+        assert!(!is_desktop_ui_request(
+            "agende a janela de manutenção do desktop do NOC"
+        ));
+        assert!(!is_desktop_ui_request(
+            "corrija o erro de compilação no parser em Rust"
+        ));
     }
 
     fn scratch() -> PathBuf {

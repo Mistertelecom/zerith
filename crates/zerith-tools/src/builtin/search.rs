@@ -29,34 +29,42 @@ pub(super) fn list_dir(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<
 }
 
 /// Directories nobody wants searched: build output, caches, virtualenvs, and VCS internals.
+/// Folders no search walks into: build output, dependencies, caches, and
+/// backup or blob stores of other tools (`.curator_backups`, a WhatsApp
+/// session folder full of binary keys). The ripgrep path passes the same
+/// list as `--glob !name/`.
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    "build",
+    "out",
+    "coverage",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".gradle",
+    "bin",
+    "obj",
+    ".curator_backups",
+    "blobs",
+    ".cache",
+];
+
 fn skipped(e: &walkdir::DirEntry) -> bool {
     e.depth() > 0
         && e.file_type().is_dir()
-        && matches!(
-            e.file_name().to_str(),
-            Some(
-                ".git"
-                    | "target"
-                    | "node_modules"
-                    | "dist"
-                    | ".next"
-                    | ".nuxt"
-                    | ".svelte-kit"
-                    | ".turbo"
-                    | "build"
-                    | "out"
-                    | "coverage"
-                    | ".venv"
-                    | "venv"
-                    | "__pycache__"
-                    | ".mypy_cache"
-                    | ".ruff_cache"
-                    | ".pytest_cache"
-                    | ".gradle"
-                    | "bin"
-                    | "obj"
-            )
-        )
+        && e.file_name()
+            .to_str()
+            .is_some_and(|n| SKIPPED_DIRS.contains(&n))
 }
 
 #[derive(Clone)]
@@ -272,21 +280,36 @@ pub(super) fn glob(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
     Ok(hits.join("\n"))
 }
 
-fn rg_available() -> bool {
-    static RG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RG.get_or_init(|| {
-        let mut cmd = Command::new("rg");
-        cmd.arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd.status().is_ok_and(|s| s.success())
+/// ripgrep: the one that ships in `bundled-tools` beside the app (Unlicense
+/// / MIT), else one on PATH. Without it `grep` falls back to the slower
+/// in-process walker; on this machine `rg` was not on the app's PATH and a
+/// search of a big folder took 34 s.
+fn rg_program() -> Option<&'static Path> {
+    static RG: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    RG.get_or_init(|| {
+        let exe = if cfg!(windows) { "rg.exe" } else { "rg" };
+        let bundled = zerith_core::Paths::resolve()
+            .bundled_tools()
+            .map(|d| d.join(exe))
+            .filter(|p| p.is_file());
+        bundled
+            .into_iter()
+            .chain(std::iter::once(PathBuf::from("rg")))
+            .find(|p| {
+                let mut cmd = Command::new(p);
+                cmd.arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                cmd.status().is_ok_and(|s| s.success())
+            })
     })
+    .as_deref()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,14 +325,19 @@ fn try_rg_grep(
     base: &Path,
     exec: &Exec<'_>,
 ) -> Option<Result<String>> {
-    if !rg_available() || base.is_file() {
+    if base.is_file() {
         return None;
     }
-    let mut cmd = Command::new("rg");
+    let mut cmd = Command::new(rg_program()?);
     cmd.current_dir(base)
         .arg("--color")
         .arg("never")
         .arg("--no-heading");
+    // Same skipped folders as the walker, plus backup and blob stores
+    // (a `.curator_backups/blobs` folder made one search take 34 s).
+    for d in SKIPPED_DIRS {
+        cmd.arg("--glob").arg(format!("!{d}/"));
+    }
     if literal {
         cmd.arg("-F");
     }

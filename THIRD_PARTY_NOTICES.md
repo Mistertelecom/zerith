@@ -42,6 +42,17 @@ tem arquivo NOTICE. As fixtures de `crates/zerith-tools/tests/fixtures/ntc/`
 vêm do mesmo commit (pasta `tests/`). O parser é o crate `textfsm-core`
 (MIT OR Apache-2.0).
 
+## ripgrep (programa embutido em `bundled-tools`)
+
+`bundled-tools/rg.exe` é o binário oficial do
+[ripgrep](https://github.com/BurntSushi/ripgrep) 15.2.0 para Windows x86_64
+(`ripgrep-15.2.0-x86_64-pc-windows-msvc.zip`, SHA-256
+`71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5`, conferido
+com o `.sha256` da release), sem alteração. Licença dupla Unlicense ou MIT, ©
+Andrew Gallant; os textos estão em `bundled-tools/LICENSE.ripgrep`. A ferramenta
+`grep` o usa antes de um `rg` do PATH, e o `shell` o encontra no PATH junto com
+os outros programas de `bundled-tools`.
+
 ## Pendente
 
 Um instalador precisa juntar os textos completos das licenças

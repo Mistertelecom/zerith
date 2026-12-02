@@ -43,6 +43,8 @@ export interface ChatMessage {
   tool_name: string | null;
   /** The stored `tool_calls` JSON, when the core sends it. */
   tool_calls?: unknown;
+  /** A compaction summary (stored as a user row): drawn as a folded note. */
+  summary?: boolean;
 }
 
 export interface Boot {

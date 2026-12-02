@@ -127,6 +127,46 @@ function BtwNote(props: { btw: NonNullable<Extract<Block, { kind: "note" }>["btw
   );
 }
 
+/** A compaction summary: the agent's note to itself, folded. Opening it
+ * shows the text the model reads (section titles are in English, the
+ * content in the conversation's language). */
+function SummaryNote(props: { text: string }) {
+  const lang = useLang();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className={"learned-card" + (open ? " open" : "")}>
+      <div className="learned-head">
+        <button
+          type="button"
+          className="learned-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <Info size={13} strokeWidth={2} className="learned-icon" aria-hidden />
+          <span className="learned-title">
+            {tr(lang, "Resumo automático da conversa", "Automatic conversation summary")}
+          </span>
+          <span className="learned-preview">
+            {tr(
+              lang,
+              "o início da conversa foi resumido para caber no contexto",
+              "the start of the conversation was summarized to fit the context",
+            )}
+          </span>
+        </button>
+        <span className="learned-chev" aria-hidden="true" onClick={() => setOpen((v) => !v)}>
+          <ChevronRight size={14} strokeWidth={2} className="chev" />
+        </span>
+      </div>
+      {open ? (
+        <div className="learned-body">
+          <Markdown text={props.text} streaming={false} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** Antigravity-style collapsible card for what the background review saved after a turn. */
 function LearnedNote(props: { text: string; items: LearnedItem[] }) {
   const [open, setOpen] = useState(false);
@@ -3083,6 +3123,10 @@ export const Transcript = memo(function Transcript(props: {
               }
               if (b.kind === "note" && b.learned?.length) {
                 rendered.push(<LearnedNote key={`n-${nOrd++}`} text={b.text} items={b.learned} />);
+                continue;
+              }
+              if (b.kind === "note" && b.summary) {
+                rendered.push(<SummaryNote key={`n-${nOrd++}`} text={b.text} />);
                 continue;
               }
               if (b.kind === "note") {

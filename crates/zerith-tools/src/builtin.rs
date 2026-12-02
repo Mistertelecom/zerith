@@ -812,6 +812,27 @@ fn inventory_ssh_hint_at(
     })
 }
 
+/// The question a command's output ends on, when it waits for a human:
+/// a password or passphrase prompt, a y/n confirm, plink's host-key cache
+/// question. Only the last non-empty line counts: a question earlier in
+/// the output was already answered.
+fn waiting_for_answer(output: &str) -> Option<String> {
+    let last = output.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let low = last.to_ascii_lowercase();
+    let asks = low.ends_with("password:")
+        || low.ends_with("password: ")
+        || low.ends_with("'s password:")
+        || low.ends_with("passphrase:")
+        || low.ends_with("passphrase for key")
+        || low.contains("(y/n)")
+        || low.contains("[y/n]")
+        || low.contains("(yes/no)")
+        || low.contains("(yes/no/[fingerprint])")
+        || low.contains("store key in cache?")
+        || low.ends_with("senha:");
+    asks.then(|| last.chars().take(120).collect())
+}
+
 /// A shell that waits in a loop (`for i in $(seq ..); do ...; sleep`,
 /// `while ...; sleep`): the turn sits on it. A background job and its
 /// completion notice do the waiting instead.
@@ -1001,6 +1022,24 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
                 }
             } else {
                 modal_seen = None;
+            }
+        }
+
+        // A foreground command stopped on a question nobody will answer
+        // (plink's host-key "Store key in cache? (y/n)", a password prompt,
+        // a "[Y/n]" confirm): said after 3 s of quiet instead of at the
+        // 60 s timeout.
+        if silent_ms >= 3_000 {
+            let tail = format!("{}{}", text_of(&out), text_of(&err));
+            if let Some(q) = waiting_for_answer(&tail) {
+                jailed.kill_tree();
+                std::thread::sleep(Duration::from_millis(150));
+                return Err(ToolError::Failed(format!(
+                    "parado esperando resposta: o comando perguntou `{q}` e ninguém responde a um shell em primeiro plano. Foi encerrado após {}s.\nDICA: passe a resposta por opção (plink -batch -hostkey <fingerprint>, ssh -o BatchMode=yes, apt -y), ou para um equipamento use `net_connect` (responde a senha pelo cofre).\n--- stdout (parcial)\n{}\n--- stderr (parcial)\n{}",
+                    elapsed_ms / 1000,
+                    text_of(&out),
+                    text_of(&err)
+                )));
             }
         }
 
@@ -1518,7 +1557,7 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 mod root_hint_tests {
     use super::{
         error_lines, inventory_ssh_hint_at, memory_hint, missing_tool_hint, root_hint,
-        wait_loop_hint, Capture, CAPTURE_HALF,
+        wait_loop_hint, waiting_for_answer, Capture, CAPTURE_HALF,
     };
 
     #[test]
@@ -1552,6 +1591,19 @@ jump_host = "198.18.251.1"
         // Not a device of the inventory, or not ssh at all: no note.
         assert!(inventory_ssh_hint_at("ssh root@10.9.9.9 true", &ws, &root).is_none());
         assert!(inventory_ssh_hint_at("ping 172.25.254.1", &ws, &root).is_none());
+    }
+
+    #[test]
+    fn a_command_waiting_for_an_answer_is_named() {
+        let plink = "The server's host key is not cached.\nStore key in cache? (y/n, Return cancels connection, i for more info) ";
+        assert!(waiting_for_answer(plink)
+            .unwrap()
+            .contains("Store key in cache?"));
+        assert!(waiting_for_answer("joao@10.0.0.1's password: ").is_some());
+        assert!(waiting_for_answer("Do you want to continue? [Y/n] ").is_some());
+        // A question already answered, followed by output, is not waiting.
+        assert!(waiting_for_answer("Password:\nWelcome to switch\nSW#").is_none());
+        assert!(waiting_for_answer("compilando 3/10").is_none());
     }
 
     #[test]

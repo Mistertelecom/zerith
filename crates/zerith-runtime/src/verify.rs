@@ -211,6 +211,100 @@ pub(crate) fn project_commands(root: &Path) -> Vec<Vec<String>> {
     seen
 }
 
+/// The narrowest test command for each edited file, from the nearest
+/// manifest at or above it inside `root`: `cargo test -p <crate>`, `go test
+/// ./<pkg>/...`, `pytest <the test file>` or, for code, `pytest <its tests
+/// dir>`, the package's own `npm test`. Deduplicated, at most 4. Empty when
+/// nothing narrower than the whole project is known. Concept after
+/// Agentless and pytest-testmon (map the change to the tests it can break);
+/// the mapping is Zerith's, by manifest, not by call graph.
+pub(crate) fn affected_tests(root: &Path, edited: &[String]) -> Vec<String> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut out: Vec<String> = Vec::new();
+    for e in edited {
+        let p = Path::new(e);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+        let Ok(rel) = abs.strip_prefix(&root) else {
+            continue;
+        };
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        // The nearest manifest owns the file and decides alone: a frontend
+        // package.json without a test script must not fall through to the
+        // crate's Cargo.toml above it.
+        let cmd = abs
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&root))
+            .find_map(|d| narrow_test(&root, d, &rel_s))
+            .flatten();
+        if let Some(c) = cmd.filter(|c| !out.contains(c)) {
+            out.push(c);
+        }
+    }
+    out.truncate(4);
+    out
+}
+
+/// For [`affected_tests`]: `None` when `d` holds no manifest (keep climbing),
+/// `Some(None)` when it does but knows nothing narrower than the project,
+/// `Some(Some(cmd))` otherwise. `rel` is the edited file from `root`.
+fn narrow_test(root: &Path, d: &Path, rel: &str) -> Option<Option<String>> {
+    let dir = d
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let inside = rel.strip_prefix(&format!("{dir}/")).unwrap_or(rel);
+    let cd = |c: String| {
+        Some(if dir.is_empty() {
+            c
+        } else {
+            format!("cd {dir} && {c}")
+        })
+    };
+    if let Ok(toml) = std::fs::read_to_string(d.join("Cargo.toml")) {
+        // A workspace root alone says nothing narrower.
+        let name = toml
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_string));
+        return Some(name.map(|n| format!("cargo test -p {n}")));
+    }
+    if d.join("go.mod").is_file() {
+        let pkg = match inside.rsplit_once('/') {
+            Some((p, _)) => format!("./{p}/..."),
+            None => "./...".into(),
+        };
+        return Some(cd(format!("go test {pkg}")));
+    }
+    if ["pyproject.toml", "setup.py", "pytest.ini", "conftest.py"]
+        .iter()
+        .any(|m| d.join(m).is_file())
+    {
+        return Some(if is_test_file(inside) {
+            cd(format!("pytest {inside}"))
+        } else if d.join("tests").is_dir() {
+            cd("pytest tests".into())
+        } else {
+            None
+        });
+    }
+    let pkg = std::fs::read_to_string(d.join("package.json")).ok()?;
+    let has_test = serde_json::from_str::<serde_json::Value>(&pkg)
+        .is_ok_and(|v| v["scripts"]["test"].is_string());
+    // The root's own `npm test` is the whole project, not narrower.
+    Some(
+        (has_test && d != root)
+            .then(|| cd("npm test".into()))
+            .flatten(),
+    )
+}
+
 /// The project the turn works in: the workspace itself, when it holds a
 /// manifest. Never a folder above it: a scratch folder inside another repo
 /// (or a temp dir under `target/`) must not inherit that repo's commands.
@@ -501,6 +595,61 @@ mod tests {
 
     fn cmds(list: &[&str]) -> Vec<Vec<String>> {
         list.iter().map(|c| tokens(c)).collect()
+    }
+
+    #[test]
+    fn affected_tests_point_at_the_nearest_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let w = |p: &str, s: &str| {
+            let f = r.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        w("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        w(
+            "crates/net/Cargo.toml",
+            "[package]\nname = \"zerith-net\"\n",
+        );
+        w("crates/net/src/lib.rs", "");
+        w("crates/net/src/a.rs", "");
+        w("svc/go.mod", "module x\n");
+        w("svc/bgp/peer.go", "");
+        w("py/pyproject.toml", "");
+        w("py/tests/test_calc.py", "");
+        w("py/calc.py", "");
+        w("web/package.json", r#"{"scripts":{"test":"vitest"}}"#);
+        w("web/src/x.ts", "");
+        // A frontend without a test script inside a crate: nothing, not cargo.
+        w(
+            "crates/net/ui/package.json",
+            r#"{"scripts":{"build":"vite build"}}"#,
+        );
+        w("crates/net/ui/src/App.tsx", "");
+        w("README.md", "");
+        let got = affected_tests(
+            r,
+            &[
+                "crates/net/src/lib.rs".into(),
+                "crates/net/src/a.rs".into(),
+                "svc/bgp/peer.go".into(),
+                "py/calc.py".into(),
+                "README.md".into(),
+                "crates/net/ui/src/App.tsx".into(),
+            ],
+        );
+        assert_eq!(
+            got,
+            [
+                "cargo test -p zerith-net",
+                "cd svc && go test ./bgp/...",
+                "cd py && pytest tests"
+            ]
+        );
+        assert_eq!(
+            affected_tests(r, &["py/tests/test_calc.py".into(), "web/src/x.ts".into()]),
+            ["cd py && pytest tests/test_calc.py", "cd web && npm test"]
+        );
     }
 
     #[test]

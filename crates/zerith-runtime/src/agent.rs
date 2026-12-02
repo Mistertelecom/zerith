@@ -1566,7 +1566,10 @@ fn turn_body(
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
                 verify_nudged = true;
-                let msg = verify_nudge(&unverified);
+                let msg = verify_nudge(
+                    &unverified,
+                    &crate::verify::affected_tests(&cwd, &unverified),
+                );
                 let id = store.append(
                     session_id,
                     &NewMessage {
@@ -2533,13 +2536,26 @@ fn retain_existing_unverified(cwd: &Path, unverified: &mut Vec<String>) {
 }
 
 /// What sends the model back to verify. Shown once per turn.
-fn verify_nudge(files: &[String]) -> String {
+fn verify_nudge(files: &[String], affected: &[String]) -> String {
     let mut list: Vec<String> = files.iter().take(8).map(|f| format!("- `{f}`")).collect();
     if files.len() > 8 {
         list.push(format!("- ... e mais {}", files.len() - 8));
     }
+    // Model-facing text: English (docs/i18n-plan.md), the rest migrates later.
+    let hint = if affected.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nNarrowest tests for these files (start here, widen if they pass and the change reaches further): {}",
+            affected
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     format!(
-        "[Verificação] Você editou código neste turno e não rodou nada para conferir:\n{}\nRode agora o teste, build ou lint que cobre essa mudança (ou execute o programa), leia o resultado e corrija o que falhar. Se não for possível verificar, diga o motivo concreto em vez de dar o trabalho como pronto. Sua próxima resposta substitui a anterior para o usuário: depois de verificar, repita o relatório completo (o que fez, decisões, o que ficou de fora) com o resultado novo, não só a verificação.\n[aviso automático do Zerith, não escrito pelo usuário]",
+        "[Verificação] Você editou código neste turno e não rodou nada para conferir:\n{}{hint}\nRode agora o teste, build ou lint que cobre essa mudança (ou execute o programa), leia o resultado e corrija o que falhar. Se não for possível verificar, diga o motivo concreto em vez de dar o trabalho como pronto. Sua próxima resposta substitui a anterior para o usuário: depois de verificar, repita o relatório completo (o que fez, decisões, o que ficou de fora) com o resultado novo, não só a verificação.\n[aviso automático do Zerith, não escrito pelo usuário]",
         list.join("\n")
     )
 }

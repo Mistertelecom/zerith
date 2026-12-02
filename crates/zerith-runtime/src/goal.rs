@@ -265,6 +265,13 @@ impl Evidence {
                             self.touch(p);
                         }
                     }
+                    // A reescrita aplicada lista os arquivos, um por linha,
+                    // depois do cabeçalho.
+                    "ast_grep" if *ok && output_preview.starts_with("ast_grep rewrote ") => {
+                        for p in output_preview.lines().skip(1).take_while(|l| !l.is_empty()) {
+                            self.touch(p.trim());
+                        }
+                    }
                     "apply_patch" if *ok => {
                         let patch = args["patch"].as_str().unwrap_or_default();
                         for l in patch.lines() {

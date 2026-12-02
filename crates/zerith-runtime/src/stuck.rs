@@ -57,6 +57,9 @@ pub(crate) fn is_edit(name: &str) -> bool {
 fn changes_workspace(name: &str, args: &str) -> bool {
     match name {
         "agent" => true,
+        // Só a reescrita aplicada; busca e prévia não mudam nada.
+        "ast_grep" => serde_json::from_str::<serde_json::Value>(args)
+            .is_ok_and(|v| v["rewrite"].is_string() && v["dry_run"] == false),
         "shell" => serde_json::from_str::<serde_json::Value>(args)
             .ok()
             .and_then(|v| v["command"].as_str().map(str::to_string))

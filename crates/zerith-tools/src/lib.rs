@@ -12,6 +12,7 @@
 
 mod agent_tool;
 mod ask_user;
+mod ast_grep;
 mod authoring;
 mod blender;
 mod browser;

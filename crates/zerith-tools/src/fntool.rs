@@ -121,5 +121,6 @@ pub(crate) fn extra() -> Vec<Box<dyn Tool>> {
     v.extend(crate::workflows::all());
     v.extend(crate::lsp::all());
     v.push(crate::patch::tool());
+    v.push(crate::ast_grep::tool());
     v
 }

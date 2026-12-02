@@ -43,6 +43,7 @@ const ALLOWED: &[&str] = &[
     "edit_file",
     "multi_edit",
     "apply_patch",
+    "ast_grep",
     "repo_map",
     "diagnostics",
     "lsp",

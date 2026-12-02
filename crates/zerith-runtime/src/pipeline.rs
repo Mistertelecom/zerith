@@ -150,6 +150,7 @@ fn changes_state(tool: &str) -> bool {
             | "edit_file"
             | "multi_edit"
             | "apply_patch"
+            | "ast_grep"
             | "net_change"
             | "net_broadcast"
             | "net_transfer"

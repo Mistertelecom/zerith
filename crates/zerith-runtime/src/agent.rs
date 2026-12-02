@@ -2489,6 +2489,14 @@ fn track_verification(
                 }
             }
         }
+        "ast_grep" if ok && output.starts_with("ast_grep rewrote ") => {
+            for p in output.lines().skip(1).take_while(|l| !l.is_empty()) {
+                let p = p.trim();
+                if !is_prose(p) && !unverified.iter().any(|u| u == p) {
+                    unverified.push(p.to_string());
+                }
+            }
+        }
         "shell" if !unverified.is_empty() => {
             let (Some(line), Some(exit)) =
                 (args["command"].as_str(), crate::verify::exit_of(output))

@@ -225,6 +225,15 @@ fn walk<'a>(
         })
 }
 
+/// The files under `base` (or `base` itself) as `(relative path, path)`,
+/// with the same .gitignore and skipped-folder rules as `glob` and `grep`.
+pub(crate) fn walk_files<'a>(
+    base: &'a Path,
+    exec: &'a Exec<'_>,
+) -> impl Iterator<Item = Result<(String, PathBuf)>> + 'a {
+    walk(base, exec).map(|r| r.map(|(rel, e)| (rel, e.into_path())))
+}
+
 const MAX_MATCHES: usize = 500;
 const MAX_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;

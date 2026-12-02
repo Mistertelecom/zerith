@@ -33,6 +33,10 @@ tree-sitter-typescript = "0.23.2"
 tree-sitter-go = "0.25.0"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
+# `ast_grep`: structural search and rewrite (MIT), same tree-sitter and the
+# same grammars as above, nothing else compiled in.
+ast-grep-core = "0.51.3"
+ast-grep-language = { version = "0.51.3", default-features = false, features = ["tree-sitter-rust", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-go", "tree-sitter-c", "tree-sitter-cpp"] }
 
 [target.'cfg(windows)'.dependencies]
 # ConPTY for `terminal_*` (already in Cargo.lock through zerith-security).

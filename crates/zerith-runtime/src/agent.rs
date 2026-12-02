@@ -1087,6 +1087,9 @@ fn turn_body(
 
     let (mut prompt_tokens, mut completion_tokens) = (0u64, 0u64);
     let mut last_prompt_tokens = 0u64;
+    // The estimate (history + tool schemas) of the request whose answer set
+    // `last_prompt_tokens`.
+    let mut last_estimate = 0usize;
     let (mut cache_read_tokens, mut cache_write_tokens) = (0u64, 0u64);
     let mut pending_rtk_tokens: u64 = 0;
     let mut total_saved_rtk_tokens: u64 = 0;
@@ -1159,8 +1162,27 @@ fn turn_body(
         reply_now |= steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0;
 
         if let Some(b) = budget {
-            if hist.tokens() > shrink_at(window, schema_tokens, b, folded()) {
+            // The estimate (4 chars a token) ran 2.3-4x under what Claude
+            // billed (tool schemas, code and JSON tokenize denser): a
+            // session at 230k real tokens read as 100k, the 120k comfort cap
+            // never fired, and each step re-sent 300k with 25-81 s to the
+            // first token. Once the provider has reported a prompt, scale the
+            // estimate by real/estimated from that request.
+            let real_scale = (last_prompt_tokens > 0 && last_estimate > 0)
+                .then(|| last_prompt_tokens as f64 / last_estimate as f64)
+                .filter(|r| *r > 1.0)
+                .unwrap_or(1.0);
+            let calibrated = (hist.tokens() as f64 * real_scale) as usize;
+            if calibrated > shrink_at(window, schema_tokens, b, folded()) {
                 let before = hist.tokens();
+                // shrink measures in estimate units: the same cap, in them.
+                // Only when calibrated; the floor keeps a wild ratio from
+                // summarizing everything, and never raises a smaller cap.
+                let b = if real_scale > 1.0 {
+                    ((b as f64 / real_scale) as usize).max((MIN_COMFORT / 2).min(b))
+                } else {
+                    b
+                };
                 shrink(
                     store,
                     session_id,
@@ -1186,6 +1208,9 @@ fn turn_body(
             }
         }
 
+        // What this request carries, by the estimate: the reported prompt
+        // tokens of its answer calibrate the next step's comfort check.
+        last_estimate = hist.tokens() + schema_tokens;
         log.emit(
             "step/start",
             json!({

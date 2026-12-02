@@ -345,11 +345,45 @@ impl SecretStore for Configured {
 }
 
 pub fn set_secret(name: &str, value: &str) -> Result<(), SecretError> {
+    remember_known(value);
     Configured.set(name, value)
 }
 
 pub fn get_secret(name: &str) -> Result<String, SecretError> {
-    Configured.get(name)
+    let v = Configured.get(name)?;
+    remember_known(&v);
+    Ok(v)
+}
+
+/// Shortest value masked by exact match: below this a password would also
+/// hit ordinary words and numbers in output ("admin", "1234").
+const KNOWN_MIN: usize = 6;
+
+fn known() -> &'static RwLock<Vec<String>> {
+    static K: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    K.get_or_init(Default::default)
+}
+
+/// A secret value this process has seen (read from or written to the
+/// vault, or typed for a device): masked wherever it appears afterwards,
+/// whatever it looks like. How CI masks secrets (GitHub `::add-mask::`);
+/// the keyword heuristics miss a password that reads like a word.
+pub fn remember_known(value: &str) {
+    let v = value.trim();
+    if v.chars().count() < KNOWN_MIN || v.contains('\n') {
+        return;
+    }
+    let mut k = known().write().unwrap_or_else(|e| e.into_inner());
+    if !k.iter().any(|x| x == v) {
+        k.push(v.to_string());
+        // Longest first: a value that contains another is masked whole.
+        k.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    }
+}
+
+/// Every known secret, longest first.
+pub fn known_secrets() -> Vec<String> {
+    known().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn delete_secret(name: &str) -> Result<(), SecretError> {

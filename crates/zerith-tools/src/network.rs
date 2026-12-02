@@ -3781,6 +3781,8 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
     let mut secrets = Vec::new();
     let direct_password = opt_str(args, "password").map(str::to_string);
     let password = if let Some(ref direct_pw) = direct_password {
+        // Typed here, not from the vault: masked by value from now on too.
+        zerith_core::secrets::remember_known(direct_pw);
         secrets.push(direct_pw.clone());
         Some(direct_pw.clone())
     } else if let Some(secret_name) = dev.secret_ref.as_deref() {
@@ -3796,6 +3798,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
     };
     let direct_enable = opt_str(args, "enable_password").map(str::to_string);
     if let Some(pw) = &direct_enable {
+        zerith_core::secrets::remember_known(pw);
         secrets.push(pw.clone());
     }
     let enable_password = match dev.enable_secret_ref.as_deref() {
@@ -7415,6 +7418,7 @@ fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Stri
     }
 
     let password: Option<String> = if let Some(pw) = opt_str(args, "password") {
+        zerith_core::secrets::remember_known(pw);
         Some(pw.to_string())
     } else if let Some(secret_name) = dev.secret_ref.as_deref() {
         let val = zerith_core::secrets::get_secret(secret_name).map_err(|e| {

@@ -1130,10 +1130,101 @@ struct FileSyms {
     refs: BTreeMap<String, usize>,
 }
 
+type Stamp = (u64, Option<SystemTime>);
+/// One parsed file of a map: when it was read and its tags.
+type Parsed = Option<(Stamp, Arc<FileSyms>)>;
+
+/// Bumped when the tags or the line format below change: an old file is
+/// then ignored, not misread.
+const TAG_CACHE_VERSION: &str = "v1";
+
+/// `<root>/cache/repo_map/<hash of the folder>.jsonl`: the tags of one
+/// mapped folder, kept between runs (the CLI is a new process every call,
+/// and the window restarts). One line per file: path, size, mtime, defs and
+/// refs. Same idea as Aider's `.aider.tags.cache` (Apache-2.0), in the
+/// Zerith data folder instead of the repository.
+fn tag_cache_file(base: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::canonicalize(base)
+        .unwrap_or_else(|_| base.to_path_buf())
+        .hash(&mut h);
+    zerith_core::Paths::resolve()
+        .root()
+        .join("cache")
+        .join("repo_map")
+        .join(format!("{TAG_CACHE_VERSION}-{:016x}.jsonl", h.finish()))
+}
+
+fn stamp_json(s: &Stamp) -> Value {
+    let t =
+        s.1.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().to_string());
+    serde_json::json!([s.0, t])
+}
+
+fn load_tag_cache(file: &Path) -> HashMap<PathBuf, (Value, Arc<FileSyms>)> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return HashMap::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            let syms = v["s"]
+                .as_array()?
+                .iter()
+                .map(|s| {
+                    Some(Sym {
+                        line: s[0].as_u64()? as usize,
+                        end: s[1].as_u64()? as usize,
+                        name: s[2].as_str().map(str::to_string),
+                        sig: s[3].as_str()?.to_string(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let refs = v["r"]
+                .as_object()?
+                .iter()
+                .map(|(k, n)| Some((k.clone(), n.as_u64()? as usize)))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            Some((
+                PathBuf::from(v["p"].as_str()?),
+                (v["t"].clone(), Arc::new(FileSyms { syms, refs })),
+            ))
+        })
+        .collect()
+}
+
+/// Rewritten whole after a map that parsed something new: small (one line
+/// per source file) and never read by two writers at once in practice; a
+/// torn write only costs a reparse, the loader skips bad lines.
+fn save_tag_cache(file: &Path, rows: &[(&Path, &Stamp, &FileSyms)]) {
+    let mut out = String::new();
+    for (p, s, f) in rows {
+        let syms: Vec<Value> = f
+            .syms
+            .iter()
+            .map(|s| serde_json::json!([s.line, s.end, s.name, s.sig]))
+            .collect();
+        out.push_str(
+            &serde_json::json!({"p": p, "t": stamp_json(s), "s": syms, "r": f.refs}).to_string(),
+        );
+        out.push('\n');
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = super::write_atomic(file, out.as_bytes());
+}
+
 /// Tags do arquivo, em cache por tamanho e mtime (como o Aider
-/// `repomap.py`). `None`: sem gramática ou ilegível.
-fn ts_syms(path: &Path, meta: &std::fs::Metadata) -> Option<Arc<FileSyms>> {
-    type Stamp = (u64, Option<SystemTime>);
+/// `repomap.py`): na memória do processo e, por `disk`, no arquivo do
+/// mapa. `None`: sem gramática ou ilegível.
+fn ts_syms(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    disk: &HashMap<PathBuf, (Value, Arc<FileSyms>)>,
+) -> Option<Arc<FileSyms>> {
     type Cache = Mutex<HashMap<PathBuf, (Stamp, Arc<FileSyms>)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -1141,6 +1232,14 @@ fn ts_syms(path: &Path, meta: &std::fs::Metadata) -> Option<Arc<FileSyms>> {
     if let Some((s, f)) = cache.lock().ok().and_then(|g| g.get(path).cloned()) {
         if s == stamp {
             return Some(f);
+        }
+    }
+    if let Some((s, f)) = disk.get(path) {
+        if *s == stamp_json(&stamp) {
+            if let Ok(mut g) = cache.lock() {
+                g.insert(path.to_path_buf(), (stamp, f.clone()));
+            }
+            return Some(f.clone());
         }
     }
     let text = std::fs::read_to_string(path).ok()?;
@@ -1315,25 +1414,66 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
         return Ok("nenhum arquivo de código ou configuração encontrado para mapear".into());
     }
 
-    // Tags até um orçamento de tempo; o que passar dele entra pelo
-    // reconhecimento por linha, sem referências.
+    // Tags até um orçamento de tempo, um arquivo por vez em cada núcleo; o
+    // que passar dele entra pelo reconhecimento por linha, sem referências.
     let parse_until = Instant::now() + Duration::from_secs(10);
-    let mut partial = false;
-    let mut syms = Vec::with_capacity(files.len());
-    for (_, path) in &files {
-        exec.check()?;
-        let meta = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.len() <= 1_048_576);
-        syms.push(meta.and_then(|m| {
-            crate::syntax::language(path)?;
-            if Instant::now() >= parse_until {
-                partial = true;
-                return None;
-            }
-            ts_syms(path, &m)
-        }));
+    let cache_file = tag_cache_file(&base);
+    let disk = load_tag_cache(&cache_file);
+    let partial = std::sync::atomic::AtomicBool::new(false);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<Mutex<Parsed>> = files.iter().map(|_| Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(2);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((_, path)) = files.get(i) else { break };
+                if exec.cancel.is_cancelled() {
+                    break;
+                }
+                let Some(m) = std::fs::metadata(path)
+                    .ok()
+                    .filter(|m| m.len() <= 1_048_576)
+                else {
+                    continue;
+                };
+                if crate::syntax::language(path).is_none() {
+                    continue;
+                }
+                if Instant::now() >= parse_until {
+                    partial.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(f) = ts_syms(path, &m, &disk) {
+                    if let Ok(mut slot) = slots[i].lock() {
+                        *slot = Some(((m.len(), m.modified().ok()), f));
+                    }
+                }
+            });
+        }
+    });
+    exec.check()?;
+    let partial = partial.into_inner();
+    let parsed: Vec<Parsed> = slots
+        .into_iter()
+        .map(|m| m.into_inner().ok().flatten())
+        .collect();
+    // Grava só quando algo mudou desde o arquivo do disco.
+    let changed = parsed.iter().zip(&files).any(|(p, (_, path))| {
+        p.as_ref()
+            .is_some_and(|(s, _)| disk.get(path).is_none_or(|(d, _)| *d != stamp_json(s)))
+    }) || parsed.iter().flatten().count() != disk.len();
+    if changed && !partial {
+        let rows: Vec<(&Path, &Stamp, &FileSyms)> = parsed
+            .iter()
+            .zip(&files)
+            .filter_map(|(p, (_, path))| p.as_ref().map(|(s, f)| (path.as_path(), s, &**f)))
+            .collect();
+        save_tag_cache(&cache_file, &rows);
     }
+    let syms: Vec<Option<Arc<FileSyms>>> = parsed.into_iter().map(|p| p.map(|(_, f)| f)).collect();
 
     // Arquivos que a sessão leu ou gravou semeiam o PageRank; canonicalize
     // só quando o nome bate.
@@ -1451,6 +1591,32 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_cache_round_trips_and_misses_on_a_changed_stamp() {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&p).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(p).unwrap();
+        let src = dir.path().join("a.rs");
+        std::fs::write(&src, "fn one() { two(); }\nfn two() {}\n").unwrap();
+        let meta = std::fs::metadata(&src).unwrap();
+        let none = HashMap::new();
+        let f = ts_syms(&src, &meta, &none).unwrap();
+        let stamp = (meta.len(), meta.modified().ok());
+        let file = dir.path().join("tags.jsonl");
+        save_tag_cache(&file, &[(&src, &stamp, &f)]);
+        let disk = load_tag_cache(&file);
+        let (s, back) = &disk[&src];
+        assert_eq!(*s, stamp_json(&stamp));
+        let names = |f: &FileSyms| f.syms.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(back), names(&f));
+        assert_eq!(back.refs, f.refs);
+        assert_eq!(back.syms[0].sig, "fn one()");
+        // Mesmo tamanho, outro mtime: o disco não serve, e o arquivo é relido.
+        let other = (stamp.0, Some(SystemTime::UNIX_EPOCH));
+        assert_ne!(stamp_json(&other), *s);
+        assert!(load_tag_cache(&dir.path().join("none.jsonl")).is_empty());
+    }
 
     #[test]
     fn page_rank_puts_the_most_referenced_file_first_and_keeps_its_cited_symbols() {

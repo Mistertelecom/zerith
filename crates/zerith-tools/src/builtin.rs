@@ -88,7 +88,8 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "primeira linha (1 = início)"},
-                "limit": {"type": "integer", "description": "máximo de linhas (padrão 2000)"}
+                "limit": {"type": "integer", "description": "máximo de linhas (padrão 2000)"},
+                "symbol": {"type": "string", "description": "Read only this definition (function, method, class, struct...) instead of offset/limit: `name`, or `Parent.name` to pick the one inside a class/impl. Rust, Python, JS/TS, Go, C/C++."}
             }, "required": ["path"]}),
             "linhas no formato \"N\\ttexto\"",
             Permission::Read,
@@ -127,8 +128,9 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
                 "path": {"type": "string"},
                 "old_string": {"type": "string"},
                 "new_string": {"type": "string"},
-                "replace_all": {"type": "boolean"}
-            }, "required": ["path", "old_string", "new_string"]}),
+                "replace_all": {"type": "boolean"},
+                "symbol": {"type": "string", "description": "Instead of old_string: replace this whole definition (`name` or `Parent.name`, as in read_file) with new_string, written as the complete new definition. Rust, Python, JS/TS, Go, C/C++."}
+            }, "required": ["path", "new_string"]}),
             "quantas ocorrências foram substituídas",
             Permission::Write,
             10,
@@ -502,8 +504,16 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     exec.host.note_read(&path);
-    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(2000).max(1) as usize;
+    let (offset, limit) = match args["symbol"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(sym) => {
+            let (a, b) = crate::syntax::find_symbol(&path, text, sym).map_err(ToolError::Failed)?;
+            (a, b - a + 1)
+        }
+        None => (
+            args["offset"].as_u64().unwrap_or(1).max(1) as usize,
+            args["limit"].as_u64().unwrap_or(2000).max(1) as usize,
+        ),
+    };
     let total = text.lines().count();
     if total > 0 && offset > total {
         return Ok(format!(
@@ -1979,6 +1989,55 @@ mod ondav4_tests {
             "{by_alias}"
         );
         assert!(by_alias.contains("sub/code-file.rs:3: omega"), "{by_alias}");
+    }
+
+    #[test]
+    fn read_and_edit_by_symbol_keep_indent_crlf_and_the_rest_of_the_file() {
+        let dir = scratch();
+        let root = dir.path();
+        let pol = Policy::new(preset("workspace-write").unwrap(), Mode::Bypass, root);
+        let ctx = CallCtx {
+            workspace: pol.workspace.as_path(),
+            policy: &pol,
+            memory: None,
+            scope: None,
+        };
+        let reg = Registry::new();
+        std::fs::write(
+            root.join("a.rs"),
+            "struct A;\r\nimpl A {\r\n    fn new() -> Self {\r\n        A\r\n    }\r\n}\r\nfn new() {}\r\n",
+        )
+        .unwrap();
+        let out = reg
+            .call(
+                "read_file",
+                &json!({"path": "a.rs", "symbol": "A::new"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.starts_with("3\t    fn new() -> Self {\n"), "{out}");
+        assert!(out.contains("5\t    }\n") && !out.contains("6\t"), "{out}");
+
+        // Sem recuo no novo texto: assume o da definição; CRLF mantido.
+        reg.call(
+            "edit_file",
+            &json!({"path": "a.rs", "symbol": "A.new", "new_string": "fn new() -> Self {\n    Self\n}\n"}),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "struct A;\r\nimpl A {\r\n    fn new() -> Self {\r\n        Self\r\n    }\r\n}\r\nfn new() {}\r\n"
+        );
+        let err = reg
+            .call(
+                "edit_file",
+                &json!({"path": "a.rs", "symbol": "new", "new_string": "x"}),
+                &ctx,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 2"), "{err}");
     }
 
     #[test]

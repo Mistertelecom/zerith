@@ -143,9 +143,16 @@ pub(crate) fn tags(path: &Path, text: &str) -> Option<Tags> {
             let Ok(t) = n.utf8_text(src) else { continue };
             Some(t.to_string())
         };
+        let (s, e) = (node.start_position(), node.end_position());
         defs.push(Def {
-            line: node.start_position().row + 1,
-            end: node.end_position().row + 1,
+            line: s.row + 1,
+            // Terminar na coluna 0 é ter levado a quebra de linha: a última
+            // linha com texto é a anterior.
+            end: if e.column == 0 && e.row > s.row {
+                e.row
+            } else {
+                e.row + 1
+            },
             name,
         });
     }
@@ -178,9 +185,89 @@ pub(crate) fn tags(path: &Path, text: &str) -> Option<Tags> {
     }
 }
 
+/// Linhas (a partir de 1, inclusivas) da definição que `query` nomeia:
+/// `nome`, ou `Pai.nome` / `Pai::nome` para escolher a que fica dentro de
+/// algo cuja primeira linha cita `Pai` (classe, `impl`, receptor de Go).
+/// O erro é texto para o modelo.
+pub(crate) fn find_symbol(
+    path: &Path,
+    text: &str,
+    query: &str,
+) -> std::result::Result<(usize, usize), String> {
+    let Some(t) = tags(path, text) else {
+        return Err(format!(
+            "symbol lookup covers Rust, Python, JS/TS, Go and C/C++, not {}; use offset/limit or old_string",
+            path.display()
+        ));
+    };
+    let q = query.trim();
+    let (parent, name) = match q.rsplit_once("::").or_else(|| q.rsplit_once('.')) {
+        Some((p, n)) => (p.rsplit([':', '.']).next(), n),
+        None => (None, q),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let first = |d: &Def| lines.get(d.line - 1).map_or("", |l| l.trim());
+    let cites = |d: &Def, w: &str| {
+        first(d)
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|x| x == w)
+    };
+    let hits: Vec<&Def> = t
+        .defs
+        .iter()
+        .filter(|d| d.name.as_deref() == Some(name))
+        .filter(|d| {
+            parent.is_none_or(|p| {
+                t.defs
+                    .iter()
+                    .any(|c| c.line <= d.line && d.end <= c.end && cites(c, p))
+            })
+        })
+        .collect();
+    match hits.as_slice() {
+        [d] => Ok((d.line, d.end)),
+        [] => Err(format!(
+            "no definition named `{q}` in {}; repo_map with path lists its symbols",
+            path.display()
+        )),
+        many => Err(format!(
+            "`{q}` matches {} definitions in {}: {}; qualify it as Parent.name or use offset/limit",
+            many.len(),
+            path.display(),
+            many.iter()
+                .map(|d| format!("L{}: {}", d.line, first(d)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_symbol_picks_one_definition_and_lists_the_ambiguous_ones() {
+        let rs = "struct A;\nimpl A {\n    fn new() -> Self {\n        A\n    }\n}\nstruct B;\nimpl B {\n    fn new() -> Self { B }\n}\n";
+        let p = Path::new("a.rs");
+        assert_eq!(find_symbol(p, rs, "A::new"), Ok((3, 5)));
+        assert_eq!(find_symbol(p, rs, "B.new"), Ok((9, 9)));
+        let err = find_symbol(p, rs, "new").unwrap_err();
+        assert!(
+            err.contains("matches 2") && err.contains("L3: fn new() -> Self {"),
+            "{err}"
+        );
+        assert!(find_symbol(p, rs, "nope")
+            .unwrap_err()
+            .contains("no definition"));
+        // Python: o bloco não inclui a linha em branco seguinte.
+        let py = "class Peer:\n    def dial(self):\n        return 1\n\n\ndef dial():\n    pass\n";
+        assert_eq!(find_symbol(Path::new("a.py"), py, "Peer.dial"), Ok((2, 3)));
+        // Go: o receptor fica na própria linha do método.
+        let go = "package a\n\nfunc (p *Peer) Dial() error {\n\treturn nil\n}\n";
+        assert_eq!(find_symbol(Path::new("a.go"), go, "Peer.Dial"), Ok((3, 5)));
+        assert!(find_symbol(Path::new("a.cfg"), "x", "x").is_err());
+    }
 
     #[test]
     fn every_tags_query_compiles_and_rust_yields_defs_context_and_refs() {

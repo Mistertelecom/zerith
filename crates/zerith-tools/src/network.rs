@@ -2193,7 +2193,10 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "revert_timer_secs": {"type": "integer", "description": "prazo do rollback automático do vendor em segundos (60..=600, padrão 180)"},
                 "use_vendor_rollback": {"type": "boolean", "description": "usa mecanismo nativo do vendor (revert timer / commit confirmed), padrão true"},
                 "dry_run": {"type": "boolean", "description": "true apenas monta e valida o plano transacional sem enviar comandos"},
-                "timeout_secs": {"type": "integer", "description": "prazo por comando em segundos, padrão 20 (2..=300)"}
+                "timeout_secs": {"type": "integer", "description": "prazo por comando em segundos, padrão 20 (2..=300)"},
+                "snapshot": {"type": "boolean", "description": "read the device state (neighbors, interfaces, ONTs) before the apply and after the post-checks, parse it with TextFSM and return what changed (peer Established -> Idle, interface up -> down, ONT online -> offline); counters and uptimes are ignored"},
+                "snapshot_commands": {"type": "array", "items": {"type": "string"}, "description": "read-only shows for the snapshot instead of the vendor's defaults"},
+                "snapshot_guard": {"type": "boolean", "description": "implies snapshot; roll back when a row is gone or a field changed (a new row alone does not count)"}
             }, "required": ["config_commands"]}),
             "JSON com status (`dry_run`, `committed` ou `rolled_back`), plano, pré/pós-checks e motivos",
             Permission::Shell,
@@ -3111,10 +3114,34 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         )
     });
 
+    // `snapshot`: the same shows before the apply and after the post-checks,
+    // parsed and compared (snapshot.rs). `snapshot_guard` rolls back on a loss.
+    let guard = args["snapshot_guard"].as_bool() == Some(true);
+    let snap_cmds: Vec<String> = if guard || args["snapshot"].as_bool() == Some(true) {
+        let given = str_list(args, "snapshot_commands");
+        if given.is_empty() {
+            crate::snapshot::default_commands(vendor.as_str())
+                .iter()
+                .map(|c| c.to_string())
+                .collect()
+        } else {
+            given
+        }
+    } else {
+        Vec::new()
+    };
+    if (guard || args["snapshot"].as_bool() == Some(true)) && snap_cmds.is_empty() {
+        return Err(ToolError::BadArguments(format!(
+            "no default snapshot shows for vendor {}: pass snapshot_commands",
+            vendor.as_str()
+        )));
+    }
+
     if dry_run {
         return serde_json::to_string_pretty(&json!({
             "status": "dry_run",
             "plan": plan,
+            "snapshot_commands": snap_cmds,
             "warning": no_rollback,
         }))
         .map_err(|e| ToolError::Failed(e.to_string()));
@@ -3135,6 +3162,17 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
             "pre_checks abortado antes de aplicar mudança: {why}"
         )));
     }
+    let snap_before = if snap_cmds.is_empty() {
+        Vec::new()
+    } else {
+        let (out, err) = run_change_commands(id, vendor, &snap_cmds, per_cmd_secs, false, exec)?;
+        if let Some(why) = err {
+            return Err(ToolError::Failed(format!(
+                "snapshot before the change failed, nothing was applied: {why}"
+            )));
+        }
+        crate::snapshot::take(vendor.as_str(), &out)
+    };
 
     let (apply_out, apply_err) =
         run_change_commands(id, vendor, &plan.apply_sequence, per_cmd_secs, true, exec)?;
@@ -3159,6 +3197,35 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     {
         fail_reasons.append(&mut check_errs);
     }
+    // Read after the post-checks and before the confirm: the time counts
+    // against the revert timer, checked just below.
+    let snapshot = if snap_cmds.is_empty() || !apply_ok {
+        None
+    } else {
+        let (out, err) = run_change_commands(id, vendor, &snap_cmds, per_cmd_secs, false, exec)?;
+        match err {
+            Some(why) => {
+                fail_reasons.push(format!("snapshot after the change: {why}"));
+                None
+            }
+            None => {
+                let diff = crate::snapshot::compare(
+                    &snap_before,
+                    &crate::snapshot::take(vendor.as_str(), &out),
+                );
+                if guard {
+                    let lost = crate::snapshot::losses(&diff);
+                    if !lost.is_empty() {
+                        fail_reasons.push(format!(
+                            "snapshot_guard: state lost after the change: {}",
+                            lost.join("; ")
+                        ));
+                    }
+                }
+                Some(diff)
+            }
+        }
+    };
 
     // Slow post-checks can outlast the revert timer: the device has already
     // put the old config back, and a confirm now would "succeed" on nothing.
@@ -3190,6 +3257,7 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
             "apply_outputs": apply_out,
             "post_outputs": post_out,
             "confirm_outputs": confirm_out,
+            "snapshot": snapshot,
         }))
         .map_err(|e| ToolError::Failed(e.to_string()));
     }
@@ -3229,6 +3297,7 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         "apply_outputs": apply_out,
         "post_outputs": post_out,
         "rollback_outputs": rb_out,
+        "snapshot": snapshot,
     }))
     .map_err(|e| ToolError::Failed(e.to_string()))
 }
@@ -8496,6 +8565,9 @@ router bgp 65001
                 };
             let _ = s.write_all(prompt.as_bytes());
             let mut line = Vec::new();
+            // `shutdown` takes Gi0/1 down in `show ip interface brief`
+            // until `no shutdown` (net_change snapshot test).
+            let mut gi1_down = false;
             loop {
                 let b = match key(&mut s) {
                     Err(()) => return,
@@ -8542,6 +8614,23 @@ router bgp 65001
                     let _ = s.write_all(b"\r\nend\r\n");
                 } else if cmd == "sh clock" {
                     let _ = s.write_all(b"*12:30:45.123 UTC Wed Dec 2 2026\r\n");
+                } else if cmd == "show ip interface brief" {
+                    let gi1 = if gi1_down {
+                        "administratively down down    "
+                    } else {
+                        "up                    up      "
+                    };
+                    let _ = s.write_all(
+                        format!(
+                            "Interface              IP-Address      OK? Method Status                Protocol\r\n\
+                             GigabitEthernet0/0     10.0.0.1        YES NVRAM  up                    up      \r\n\
+                             GigabitEthernet0/1     10.0.1.1        YES NVRAM  {gi1}\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                } else if cmd == "shutdown" || cmd == "no shutdown" {
+                    gi1_down = cmd == "shutdown";
+                    let _ = s.write_all(format!("ok: {cmd}\r\n").as_bytes());
                 } else if let Some(x) = cmd
                     .strip_prefix(":put \"")
                     .and_then(|r| r.strip_suffix('"'))
@@ -9344,6 +9433,51 @@ router bgp 65001
                 "{out}"
             );
             assert!(out.contains("ok: show clock"), "{out}");
+        });
+    }
+
+    #[test]
+    fn snapshot_guard_rolls_back_when_an_interface_goes_down() {
+        with_fake_router("R1#", "cisco_ios", |id, ctx, exec| {
+            let change = |cfg: &str, guard: bool| {
+                let out = net_change(
+                    &json!({
+                        "id": id,
+                        "config_commands": [cfg],
+                        "use_vendor_rollback": false,
+                        "rollback_commands": ["no shutdown"],
+                        "snapshot_commands": ["show ip interface brief"],
+                        "snapshot": true,
+                        "snapshot_guard": guard,
+                    }),
+                    ctx,
+                    exec,
+                )
+                .unwrap();
+                serde_json::from_str::<Value>(&out).unwrap()
+            };
+            // Nothing lost: committed, the diff is empty.
+            let v = change("description x", true);
+            assert_eq!(v["status"], "committed", "{v}");
+            assert_eq!(v["snapshot"]["changed"], false, "{v}");
+            // Gi0/1 goes down: the diff says so, and the guard rolls back.
+            let v = change("shutdown", true);
+            assert_eq!(v["status"], "rolled_back", "{v}");
+            let t = &v["snapshot"]["tables"]["show ip interface brief"]["changes"][0];
+            assert_eq!(
+                t,
+                "~ interface=GigabitEthernet0/1: status: up -> administratively down, proto: up -> down",
+                // `ip_address` is not part of the key: one line, not gone + new.
+                "{v}"
+            );
+            assert!(v["reasons"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("snapshot_guard: state lost"));
+            // Without the guard the same loss is reported, not acted on.
+            let v = change("shutdown", false);
+            assert_eq!(v["status"], "committed", "{v}");
+            assert_eq!(v["snapshot"]["changed"], true, "{v}");
         });
     }
 

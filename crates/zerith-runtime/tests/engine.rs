@@ -1905,3 +1905,55 @@ fn token_saver_full_injects_prompts_compresses_build_output_and_records_savings(
     );
     assert_eq!(summary.total_saved_tokens, report.saved_tokens);
 }
+
+/// After a summary the open tasks are put back once, so a list written in
+/// the summarized turns is not lost; finished tasks are not repeated.
+#[test]
+fn open_tasks_come_back_after_a_summary() {
+    let fake = serve(vec![text("um"), text("dois")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    long_history(&store, &sid);
+    store
+        .todo_create(&sid, "salvar a config do NE20", "")
+        .unwrap();
+    let done = store.todo_create(&sid, "ler a porta 1/3", "").unwrap();
+    store
+        .todo_update(
+            &sid,
+            done.id,
+            &zerith_sessions::TodoPatch {
+                status: Some(zerith_sessions::TodoStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let summarizer = FakeSummary {
+        fail: false,
+        seen: Mutex::new(Vec::new()),
+    };
+    run_agent_turn(
+        &store,
+        &client(&fake.url, Some(2500)),
+        quiet(),
+        AgentOptions {
+            summarizer: Some(&summarizer),
+            history: 100,
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "PERGUNTA FINAL",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let sent = fake.seen.lock().unwrap();
+    let all = sent[0]["messages"].to_string();
+    assert!(all.contains("Open tasks still on your list"), "{all}");
+    assert!(all.contains("salvar a config do NE20"));
+    assert!(
+        !all.contains("ler a porta 1/3"),
+        "a finished task is not repeated"
+    );
+}

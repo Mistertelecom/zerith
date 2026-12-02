@@ -4,14 +4,14 @@ Gerado por `python scripts/dependency-licenses.py` a partir de
 `cargo metadata --format-version 1` (grafo resolvido, todos os alvos).
 Não edite à mão: rode o script de novo depois de mudar `Cargo.lock`.
 
-Total: 540 pacotes de terceiros.
+Total: 542 pacotes de terceiros.
 
 ## Resumo por licença
 
 | Licença | Pacotes |
 | --- | --- |
-| `MIT OR Apache-2.0` | 251 |
-| `MIT` | 127 |
+| `MIT OR Apache-2.0` | 252 |
+| `MIT` | 128 |
 | `Apache-2.0 OR MIT` | 37 |
 | `MIT/Apache-2.0` | 19 |
 | `Unicode-3.0` | 18 |
@@ -160,6 +160,7 @@ Total: 540 pacotes de terceiros.
 | euclid | 0.20.14 | `MIT / Apache-2.0` |
 | fallible-iterator | 0.3.0 | `MIT/Apache-2.0` |
 | fallible-streaming-iterator | 0.1.9 | `MIT/Apache-2.0` |
+| fancy-regex | 0.17.0 | `MIT` |
 | fastrand | 2.5.0 | `Apache-2.0 OR MIT` |
 | fdeflate | 0.3.7 | `MIT OR Apache-2.0` |
 | field-offset | 0.3.6 | `MIT OR Apache-2.0` |
@@ -439,6 +440,7 @@ Total: 540 pacotes de terceiros.
 | tauri-winres | 0.3.7 | `MIT` |
 | tempfile | 3.27.0 | `MIT OR Apache-2.0` |
 | tendril | 0.5.1 | `MIT OR Apache-2.0` |
+| textfsm-core | 0.3.1 | `MIT OR Apache-2.0` |
 | thiserror | 1.0.69 | `MIT OR Apache-2.0` |
 | thiserror | 2.0.21 | `MIT OR Apache-2.0` |
 | thiserror-impl | 1.0.69 | `MIT OR Apache-2.0` |

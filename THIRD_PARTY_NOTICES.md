@@ -29,6 +29,19 @@ Conversas longas usam o [billion-context](https://github.com/ranxianglei/billion
 como processo local. O Zerith não copia nem distribui o código dele; o crédito aparece em
 Ajustes › Geral › Conversas longas, como a licença pede.
 
+## ntc-templates (embutido no binário)
+
+`crates/zerith-tools/ntc-templates/` traz, sem alteração, os templates TextFSM
+de cisco_ios, cisco_nxos, cisco_xr, mikrotik_routeros, huawei_vrp,
+huawei_smartax, huawei_ont e zte_zxros do
+[ntc-templates](https://github.com/networktocode/ntc-templates) v9.4.1
+(commit `d0f5c62`, Apache-2.0, © 2015 Jason Edelman, Network to Code, LLC) e
+o arquivo `index` deles filtrado para essas plataformas. O aviso de licença
+original está em `crates/zerith-tools/ntc-templates/LICENSE`; o projeto não
+tem arquivo NOTICE. As fixtures de `crates/zerith-tools/tests/fixtures/ntc/`
+vêm do mesmo commit (pasta `tests/`). O parser é o crate `textfsm-core`
+(MIT OR Apache-2.0).
+
 ## Pendente
 
 Um instalador precisa juntar os textos completos das licenças

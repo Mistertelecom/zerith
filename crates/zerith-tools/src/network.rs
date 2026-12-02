@@ -1769,12 +1769,40 @@ pub fn prepare_network_command(
                 return add("count 4");
             }
         }
+        // NX-OS reads `| include` as a regex word: `Rx Power` (a space) or
+        // `A|B` (another pipe) is "% Invalid command". Quoted, both work.
+        Vendor::CiscoNxos => {
+            if let Some(fixed) = quote_nxos_filter(cmd) {
+                return Ok((
+                    fixed,
+                    Some("[ajustado: filtro entre aspas para o NX-OS]".into()),
+                ));
+            }
+        }
         // Gancho: VRP8/CE aceita `display ... | no-more`, mas o VRP5 não;
         // `screen-length 0 temporary` (disable_paging_cmd) cobre os dois.
         Vendor::HuaweiVrp | Vendor::HuaweiOlt => {}
         _ => {}
     }
     Ok((cmd.to_string(), None))
+}
+
+/// `show x | include Rx Power` -> `show x | include "Rx Power"`, and
+/// `| include A|B` -> `| include "A|B"`: the first ` | include ` (or
+/// `exclude`, `grep`) takes the whole rest of the line as one quoted
+/// pattern. `None` when it is a single word or already quoted.
+fn quote_nxos_filter(cmd: &str) -> Option<String> {
+    let low = cmd.to_ascii_lowercase();
+    let (at, kw) = ["| include ", "| exclude ", "| grep ", "| inc ", "| ex "]
+        .iter()
+        .filter_map(|k| low.find(k).map(|i| (i, k.len())))
+        .min_by_key(|(i, _)| *i)?;
+    let pattern = cmd[at + kw..].trim();
+    let needs = pattern.contains(' ') || pattern.contains('|');
+    if pattern.is_empty() || pattern.starts_with('"') || !needs || pattern.contains('"') {
+        return None;
+    }
+    Some(format!("{}\"{pattern}\"", &cmd[..at + kw]))
 }
 
 pub(crate) fn has_cli_error(output: &str) -> Option<&'static str> {
@@ -9058,6 +9086,37 @@ router bgp 65001
         );
     }
 
+    /// The five NX-OS batches the Globenet Nexus refused: a spaced or
+    /// piped `include` pattern goes quoted, a single word stays as typed.
+    #[test]
+    fn nxos_include_patterns_are_quoted() {
+        let nx = Vendor::CiscoNxos;
+        let p = |c| prepare_network_command(nx, c).unwrap().0;
+        assert_eq!(
+            p("show interface ethernet1/3 transceiver details | include Rx Power"),
+            r#"show interface ethernet1/3 transceiver details | include "Rx Power""#
+        );
+        assert_eq!(
+            p("show ip bgp summary | include Peer|45.232"),
+            r#"show ip bgp summary | include "Peer|45.232""#
+        );
+        assert_eq!(
+            p("show logging logfile | include 1/3"),
+            "show logging logfile | include 1/3"
+        );
+        assert_eq!(
+            p(r#"show int | include "Rx Power""#),
+            r#"show int | include "Rx Power""#
+        );
+        // Other vendors keep their own syntax.
+        assert_eq!(
+            prepare_network_command(Vendor::CiscoIosXe, "show int | include Rx Power")
+                .unwrap()
+                .0,
+            "show int | include Rx Power"
+        );
+    }
+
     #[test]
     fn continuous_commands_get_a_stop_parameter_or_are_refused() {
         let mk = Vendor::MikrotikRouterOs;
@@ -10195,6 +10254,11 @@ add chain=forward action=drop comment=\"drop-all\"
         .unwrap();
         println!("{res}");
         if let Some(id) = res.split_whitespace().find(|w| w.starts_with("term-")) {
+            // `ZB_LIVE_CMD`: one read-only command, typed as the model would.
+            if let Ok(cmd) = std::env::var("ZB_LIVE_CMD") {
+                let out = terminal_batch(&json!({"id": id, "commands": [cmd]}), &ctx, &exec);
+                println!("{}", out.unwrap_or_else(|e| e.to_string()));
+            }
             let _ = terminal::close_terminal(id);
         }
     }

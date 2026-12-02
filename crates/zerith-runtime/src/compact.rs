@@ -373,7 +373,7 @@ impl History {
 
 /// One line for a demoted tool result: `[saída antiga de <tool> (<args>)
 /// removida: <first line>…]`, plus the spill file when the output names one.
-/// An external-content result keeps its `[conteúdo externo de ...]` header
+/// An external-content result keeps its `[external content from ...]` header
 /// as first line, so none of its body leaves the wrapper.
 fn demoted_line(name: &str, args: &str, content: &str) -> String {
     let clip = |s: &str, n: usize| -> String {

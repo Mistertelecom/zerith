@@ -199,6 +199,10 @@ pub struct ChatMessage {
     /// `{tool_call_id}` on a tool result. The transcript pairs them.
     #[serde(default)]
     pub tool_calls: Option<serde_json::Value>,
+    /// A compaction summary stored as a user row: drawn as a folded note,
+    /// not as something the person typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
 }
 
 /// A question the model asked, ready for the card that draws it.

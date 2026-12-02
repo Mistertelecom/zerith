@@ -208,6 +208,7 @@ pub async fn session_messages(
                 .map(|m| ChatMessage {
                     id: m.id,
                     role: m.role.as_str().to_string(),
+                    summary: m.raw.as_ref().is_some_and(|r| r.get("summary").is_some()),
                     content: m.content,
                     reasoning: m.reasoning,
                     tool_name: m.tool_name,

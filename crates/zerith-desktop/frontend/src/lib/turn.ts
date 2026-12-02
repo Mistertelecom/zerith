@@ -27,6 +27,8 @@ export type Block =
   | {
       kind: "note";
       text: string;
+      /** A compaction summary: folded, `text` is what opens. */
+      summary?: boolean;
       learned?: LearnedItem[];
       sub?: string;
       /** `/btw`: pergunta paralela, mostrada à parte e nunca enviada ao modelo. */
@@ -452,6 +454,14 @@ export function stripAttachments(text: string): string {
   return text.replace(/\n\n<(arquivo|recurso) [^>]*>[\s\S]*?<\/\1>/g, "");
 }
 
+/** The first line every stored compaction summary starts with. */
+export function isSummaryText(content: string): boolean {
+  return (
+    content.startsWith("[summary of the earlier conversation") ||
+    content.startsWith("[resumo da conversa anterior")
+  );
+}
+
 export function toBlocks(list: ChatMessage[]): Block[] {
   const out: Block[] = [];
   let a: (Block & { kind: "assistant" }) | null = null;
@@ -459,6 +469,13 @@ export function toBlocks(list: ChatMessage[]): Block[] {
   // (old rows may lack them; the tool line then just lacks its argument).
   const calls = new Map<string, string>();
   for (const m of list) {
+    // A compaction summary is the agent's note to itself, not the person's
+    // message (older ones are recognized by their first line).
+    if (m.role === "user" && (m.summary || isSummaryText(m.content))) {
+      out.push({ kind: "note", summary: true, text: m.content.replace(/^\[[^\]\n]*\]\n?/, "") });
+      a = null;
+      continue;
+    }
     if (m.role === "user") {
       out.push({ kind: "user", text: stripAttachments(m.content), id: m.id });
       a = null;

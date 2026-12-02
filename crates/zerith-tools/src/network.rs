@@ -1999,6 +1999,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "commands": {"type": "array", "description": "um comando por item; para um prazo maior use timeout_secs", "items": {"type": "string"}},
                 "stop_on_error": {"type": "boolean", "description": "padrão true"},
                 "auto_page": {"type": "boolean", "description": "padrão true"},
+                "parse": {"type": "boolean", "description": "return each show/display table as JSON rows (TextFSM, ntc-templates or the user's own) instead of the screen; raw output for a command with no template"},
                 "timeout_secs": {"type": "integer", "description": "prazo por comando, padrão 20, máximo 300"}
             }, "required": ["id", "commands"]}),
             "saída estruturada de cada comando",
@@ -4347,6 +4348,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
     let cmds: Vec<&String> = items.iter().map(|(c, _)| c).collect();
     let stop_on_error = args["stop_on_error"].as_bool().unwrap_or(true);
     let auto_page = args["auto_page"].as_bool().unwrap_or(true);
+    let parse = args["parse"].as_bool().unwrap_or(false);
     let per_cmd_secs = args["timeout_secs"].as_u64().unwrap_or(20).clamp(2, 300);
     let vendor = terminal::terminal_meta(id)
         .and_then(|(v, _, _)| v)
@@ -4398,7 +4400,14 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
             }
             remember_refused(id, &sent, why);
         }
-        sections.push(format!("### {sent}\n{note}{out}"));
+        // The template is picked by what the model typed: RouterOS's
+        // `without-paging` lands after `print` and would miss the index row.
+        let shown = if parse {
+            crate::textfsm::render(vendor.as_str(), cmd, &out)
+        } else {
+            out.clone()
+        };
+        sections.push(format!("### {sent}\n{note}{shown}"));
         if !alive {
             sections.push("[sessão encerrou durante o lote]".into());
             break;
@@ -8480,6 +8489,8 @@ router bgp 65001
                         }
                     }
                     let _ = s.write_all(b"\r\nend\r\n");
+                } else if cmd == "sh clock" {
+                    let _ = s.write_all(b"*12:30:45.123 UTC Wed Dec 2 2026\r\n");
                 } else if let Some(x) = cmd
                     .strip_prefix(":put \"")
                     .and_then(|r| r.strip_suffix('"'))
@@ -9218,6 +9229,48 @@ router bgp 65001
                 "{out}"
             );
             assert!(out.contains("ok: show clock"), "{out}");
+        });
+    }
+
+    #[test]
+    fn parse_true_turns_a_known_table_into_rows_and_keeps_the_rest_raw() {
+        with_fake_router("R1#", "cisco_ios", |id, ctx, exec| {
+            let out = terminal_batch(
+                &json!({"id": id, "commands": ["sh clock", "show nothing"], "parse": true}),
+                ctx,
+                exec,
+            )
+            .unwrap();
+            assert!(
+                out.contains(
+                    "### sh clock\n[parsed with TextFSM template cisco_ios_show_clock.textfsm: 1 rows"
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains(
+                    r#"["time","timezone","dayweek","month","day","year"]
+["12:30:45.123","UTC","Wed","Dec","2","2026"]"#
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains("ok: show nothing\n[not parsed: no TextFSM template"),
+                "{out}"
+            );
+            let send = terminal::all()
+                .into_iter()
+                .find(|t| t.spec().name == "terminal_send")
+                .unwrap();
+            let one = send
+                .run(
+                    &json!({"id": id, "input": "sh clock", "parse": true}),
+                    ctx,
+                    exec,
+                )
+                .unwrap();
+            assert!(one.contains("[parsed with TextFSM template"), "{one}");
+            assert!(!one.contains("R1#"), "{one}");
         });
     }
 

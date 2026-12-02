@@ -670,6 +670,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "enter": {"type": "boolean", "description": "padrão true"},
                 "auto_page": {"type": "boolean", "description": "envia espaço automaticamente em prompts de paginação (--More--), padrão true"},
                 "expect": {"type": "string", "description": "regex do que esperar"},
+                "parse": {"type": "boolean", "description": "device session: return a show/display table as JSON rows (TextFSM, ntc-templates or the user's own) instead of the screen; raw output when no template fits"},
                 "timeout_secs": {"type": "integer", "description": "padrão 15, máximo 600"}
             }, "required": ["id"]}),
             "a saída nova do terminal",
@@ -1102,7 +1103,12 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         }
         (i, _) => (i.map(str::to_string), None),
     };
-    let (text, alive) = send_session_command(
+    // `parse`: the command is read as a batch reads it (no echo, no closing
+    // prompt, stopped at the deadline), so the template sees only its output.
+    let parse = args["parse"].as_bool() == Some(true)
+        && secret.is_none()
+        && input.as_deref().is_some_and(|i| !i.trim().is_empty());
+    let (text, alive) = send_session_command_with(
         "terminal_send",
         id,
         input.as_deref(),
@@ -1111,6 +1117,7 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         re.as_ref(),
         timeout(args, 15, 600),
         auto_page,
+        parse,
         exec,
     )?;
     let mut note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
@@ -1126,6 +1133,10 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             crate::network::remember_refused(id, cmd, why);
         }
     }
+    let text = match args["input"].as_str().filter(|_| parse) {
+        Some(typed) => crate::textfsm::render(vendor.unwrap_or_default().as_str(), typed, &text),
+        None => text,
+    };
     Ok(format!(
         "{reopened}{id}{}\n{note}{text}",
         if alive {

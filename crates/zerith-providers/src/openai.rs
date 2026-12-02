@@ -95,6 +95,30 @@ pub fn pooled_agent(timeout_ms: u64) -> ureq::Agent {
     agent
 }
 
+/// The opencode Console (Zen, Go) on `opencode.ai` or a subdomain of it.
+fn is_opencode(base_url: &str) -> bool {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
+    let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("opencode.ai") || host.to_ascii_lowercase().ends_with(".opencode.ai")
+}
+
+/// What opencode Go asks of a client (opencode.ai/v2/docs/console/go, "Where
+/// can I use it?"): its own user agent and a stable `x-opencode-session` per
+/// conversation, or it answers 400. Same header opencode itself sends
+/// (anomalyco/opencode, MIT, `packages/core/src/session/model-request.ts`);
+/// the id is this turn's session, set by the runtime for billion-context.
+/// Outside a turn, one id per process, like Hermes' one-shot fallback.
+fn opencode_headers(h: &mut BTreeMap<String, String>) {
+    static ONESHOT: OnceLock<String> = OnceLock::new();
+    let session = crate::bili::conversation_id()
+        .unwrap_or_else(|| ONESHOT.get_or_init(crate::oauth::random_state).clone());
+    h.insert("x-opencode-session".into(), session);
+    h.insert(
+        "user-agent".into(),
+        concat!("zerith/", env!("CARGO_PKG_VERSION")).into(),
+    );
+}
+
 impl Client {
     /// Building a client only needs an endpoint: `GET /models` is usually
     /// public, and requiring a key first would hide a working local server.
@@ -148,6 +172,9 @@ impl Client {
         let mut h = BTreeMap::new();
         if self.cfg.protocol == Protocol::Anthropic {
             h.insert("anthropic-version".into(), "2023-06-01".into());
+        }
+        if is_opencode(&self.cfg.base_url) {
+            opencode_headers(&mut h);
         }
         match (self.cfg.auth, &self.cfg.oauth) {
             (AuthMode::Oauth, Some(cred)) => {
@@ -702,6 +729,38 @@ mod tests {
         assert_eq!(h.get("x-api-key").map(String::as_str), Some("sk-ant-1"));
         assert_eq!(h.get("authorization"), None);
         assert_eq!(h.get("anthropic-beta"), None);
+    }
+
+    #[test]
+    fn only_opencode_gets_the_session_header_and_it_is_the_turn_session() {
+        let mut go = ProviderConfig::new(crate::config::ProviderKind::Custom).with_key("k");
+        go.base_url = "https://opencode.ai/inference/go/openai/v1".into();
+        let go = Client::new(go).unwrap();
+        let h = {
+            let _c = crate::bili::conversation("sess-42");
+            go.headers()
+        };
+        assert_eq!(
+            h.get("x-opencode-session").map(String::as_str),
+            Some("sess-42")
+        );
+        assert!(h["user-agent"].starts_with("zerith/"));
+        let outside = go.headers()["x-opencode-session"].clone();
+        assert!(!outside.is_empty());
+        assert_eq!(go.headers()["x-opencode-session"], outside, "stable");
+
+        let _c = crate::bili::conversation("sess-42");
+        for url in [
+            "https://openrouter.ai/api/v1",
+            "https://notopencode.ai/v1",
+            "https://opencode.ai.evil.com/v1",
+        ] {
+            let mut cfg = ProviderConfig::new(crate::config::ProviderKind::Custom).with_key("k");
+            cfg.base_url = url.into();
+            let h = Client::new(cfg).unwrap().headers();
+            assert_eq!(h.get("x-opencode-session"), None, "{url}");
+            assert_eq!(h.get("user-agent"), None, "{url}");
+        }
     }
 
     /// A `{:?}` of the config must never be enough to steal the session.

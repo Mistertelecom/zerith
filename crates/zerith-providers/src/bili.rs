@@ -84,6 +84,11 @@ pub(crate) fn session_header(cfg: &ProviderConfig) -> Option<String> {
     if !routable(cfg) || origin().is_none() {
         return None;
     }
+    conversation_id()
+}
+
+/// The conversation the requests of this thread belong to, if a turn set one.
+pub(crate) fn conversation_id() -> Option<String> {
     CONVERSATION.with(|c| c.borrow().clone())
 }
 

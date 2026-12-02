@@ -15,6 +15,8 @@ O Zerith fala diretamente com APIs **OpenAI-compatible** (`POST {base}/chat/comp
 | `lmstudio` (alias `lm-studio`) | OpenAI | `http://localhost:1234/v1` | não |
 | `custom` | configurável | defina `ZERITH_BASE_URL` ou `base_url` | sim |
 
+**opencode Go:** use `custom` com `base_url = "https://opencode.ai/inference/go/openai/v1"` (protocolo OpenAI) ou `https://opencode.ai/inference/go/anthropic/v1` (protocolo Anthropic). Para qualquer host `opencode.ai` o Zerith envia `x-opencode-session` (o id da sessão do Zerith) e `User-Agent: zerith/<versão>`, como a [doc do Go](https://opencode.ai/v2/docs/console/go/#where-can-i-use-it) exige; sem o cabeçalho o Go responde HTTP 400.
+
 ## Gateway Multi-Conta, Cotas e Failover Automático
 
 É possível conectar **mais de uma conta por provedor** via `[[accounts]]` em `settings.toml` ou pelo CLI (`zerith accounts`) e tela **Contas / Provedores** em `zerith-desktop`:

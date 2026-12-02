@@ -11,6 +11,18 @@ uma skill na tela Skills depois de ver o que ela contém.
 | skill-creator, mcp-builder, webapp-testing, frontend-design, docx, pdf, pptx, xlsx | https://github.com/anthropics/skills (pasta `skills/<nome>`) | e4bb5d9 | Apache-2.0, arquivo `LICENSE.txt` dentro de cada skill |
 | cloudflare, cloudflare-one, workers-best-practices, turnstile-spin | https://github.com/cloudflare/skills (pasta `skills/<nome>`) | cbf893b | Apache-2.0, ver `LICENSE.cloudflare` |
 | agent-desktop, agent-desktop-windows | https://github.com/vercel-labs/agent-desktop (pasta `skills/<nome>`) | 8ffecc1 | Apache-2.0, ver `LICENSE.vercel-agent-desktop` |
+| ui-ux-pro-max | https://github.com/nextlevelbuilder/ui-ux-pro-max-skill (pasta `.claude/skills/ui-ux-pro-max`) | 5b829a2 | MIT, `LICENSE.txt` dentro da skill (copiado da raiz do repositório) |
+| native-feel-cross-platform-desktop | https://github.com/yetone/native-feel-skill (`SKILL.md`, `references/`, `checklists/`) | 9bd88c6 | MIT, `LICENSE.txt` dentro da skill |
+| apple-design | https://github.com/dickwu/apple-design-skill (`SKILL.md`, `references/`, `scripts/`) | ab027f0 | MIT, `LICENSE.txt` dentro da skill |
+
+As três últimas tratam de interface gráfica: `ui-ux-pro-max` traz regras de
+UI/UX e guias por stack (inclusive PySide6, WPF, WinUI e Avalonia) e um
+buscador local em Python sem dependências nem rede (`scripts/search.py`);
+`native-feel-cross-platform-desktop`, arquitetura de app desktop com WebView
+(Tauri, Electron) que pareça nativo; `apple-design`, revisão contra o HIG da
+Apple, com regras de desktop (menu, janelas, atalhos). O `scripts/pull-hig.mjs`
+do `apple-design` baixa o HIG do site da Apple para regerar as referências: a
+skill não precisa dele para revisar.
 
 ## O que ficou de fora e por quê
 

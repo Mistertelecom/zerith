@@ -127,6 +127,49 @@ pub(crate) struct Pipeline<'a> {
     pub decision: Option<&'a crate::decision::DecisionClient>,
 }
 
+/// Sessions whose context took in external text carrying prompt-injection
+/// patterns (a web page, an MCP answer, a device banner). From then on a
+/// session-wide "allow" no longer covers a state-changing call: it asks
+/// again, with the reason. Meta's "Rule of Two" / the lethal trifecta:
+/// untrusted input, private access and an outward action should not meet
+/// without the person. A prompt, never a block.
+fn tainted() -> &'static Mutex<std::collections::HashSet<String>> {
+    static T: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Tools whose call can change something outside the conversation: files,
+/// processes, devices, remote services. Reads are left alone.
+fn changes_state(tool: &str) -> bool {
+    matches!(
+        tool,
+        "shell"
+            | "execute_code"
+            | "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "apply_patch"
+            | "net_change"
+            | "net_broadcast"
+            | "net_transfer"
+            | "net_api"
+            | "terminal_send"
+            | "terminal_batch"
+            | "browser"
+    ) || tool.starts_with("mcp__")
+}
+
+pub(crate) fn mark_tainted(session_id: &str) {
+    if let Ok(mut t) = tainted().lock() {
+        t.insert(session_id.to_string());
+    }
+}
+
+pub(crate) fn is_tainted(session_id: &str) -> bool {
+    tainted().lock().is_ok_and(|t| t.contains(session_id))
+}
+
 impl Pipeline<'_> {
     /// The turn's policy. Callers check `core` first; a pipeline without
     /// tools never reaches the code that asks.
@@ -500,6 +543,15 @@ impl Pipeline<'_> {
                 denial_hint(tool, &why)
             ));
         };
+        // Injected text in this session's context: a session-wide grant no
+        // longer stands in for the person on a call that changes state.
+        let tainted = !forced && is_tainted(self.session_id) && changes_state(tool);
+        let forced = forced || tainted;
+        let why = if tainted {
+            format!("[conteúdo externo desta sessão trouxe padrões de injeção de prompt: confirme] {why}")
+        } else {
+            why
+        };
         if !forced && gate.granted(grant_key) {
             return Ok(());
         }
@@ -825,6 +877,9 @@ impl Pipeline<'_> {
             {
                 outcome.output =
                     mark_external(&origin, &frame_tag(self.session_id), &outcome.output);
+                if outcome.output.contains(EXTERNAL_ALERT) {
+                    mark_tainted(self.session_id);
+                }
             }
         }
         let spilled = self.finalize(&p.inv.name, &p.inv.id, &mut outcome.output);
@@ -2943,6 +2998,65 @@ mod parallel_panic_tests {
             zerith_core::settings::project_allow(&paths, ws.path()).unwrap(),
             vec!["shell(snmpwalk *)"]
         );
+    }
+
+    /// After external text with injection patterns entered the session, a
+    /// session grant no longer covers a state-changing call: it asks again,
+    /// saying why. Reads and other sessions are not affected.
+    #[test]
+    fn injected_external_text_brings_back_the_prompt_for_changes() {
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let ws = tempfile::Builder::new().tempdir_in(&scratch).unwrap();
+        let reg = Registry::new();
+        let policy = Policy::new(preset("workspace-write").unwrap(), Mode::Default, ws.path());
+        let cancel = Cancel::default();
+        let (tx, gate) = crate::agent::approval_channel();
+        let pipe = Pipeline {
+            core: Some((&reg, &policy)),
+            memory: None,
+            scope: None,
+            middleware: &[],
+            approvals: Some(&gate),
+            relay: true,
+            inbox: None,
+            spill_dir: None,
+            session_id: "s-taint",
+            cancel: &cancel,
+            orchestrator_root: false,
+            offered: &[],
+            decision: None,
+        };
+        let write = ToolCall {
+            id: "w1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "a.txt", "content": "x"}).to_string(),
+        };
+        let first = pipe.prepare(&write, &mut |ev| {
+            if let RunEvent::ApprovalNeeded { id, .. } = ev {
+                assert!(tx.answer(id, Approval::AllowSession));
+            }
+        });
+        assert!(first.settled.is_none());
+        // Granted for the session: no prompt.
+        let mut asked = false;
+        pipe.prepare(&write, &mut |ev| {
+            asked |= matches!(ev, RunEvent::ApprovalNeeded { .. });
+        });
+        assert!(!asked);
+
+        mark_tainted("s-taint");
+        let mut summary = String::new();
+        let prep = pipe.prepare(&write, &mut |ev| {
+            if let RunEvent::ApprovalNeeded { id, summary: s, .. } = ev {
+                summary = s;
+                assert!(tx.answer(id, Approval::AllowOnce));
+            }
+        });
+        assert!(prep.settled.is_none());
+        assert!(summary.contains("injeção de prompt"), "{summary}");
+        assert!(!is_tainted("outra-sessao"));
+        assert!(!changes_state("read_file") && changes_state("net_change"));
     }
 
     #[test]

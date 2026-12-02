@@ -88,6 +88,33 @@ pub(crate) struct Stuck {
     text_repeats: u8,
     /// Logins a device refused this turn (wrong user or password).
     auth_fails: u8,
+    /// Test commands that passed since the last edit: the same one failing
+    /// next, with nothing changed in between, is a flaky test.
+    passed_tests: std::collections::HashSet<Sig>,
+}
+
+/// A shell line that runs a test suite.
+fn is_test_run(name: &str, args: &str) -> bool {
+    if name != "shell" {
+        return false;
+    }
+    let cmd = serde_json::from_str::<serde_json::Value>(args)
+        .ok()
+        .and_then(|v| v["command"].as_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    [
+        "pytest",
+        "unittest",
+        "cargo test",
+        "cargo nextest",
+        "go test",
+        "npm test",
+        "npm run test",
+        "vitest",
+        "jest",
+    ]
+    .iter()
+    .any(|t| cmd.contains(t))
 }
 
 /// Tools that log into devices, whose output can carry a login refusal.
@@ -154,6 +181,20 @@ impl Stuck {
             self.seen = 0;
             self.cycle_warned = 0;
             self.poll_streak = 0;
+            self.passed_tests.clear();
+        }
+        // The Parks ONT app: a Tkinter suite passed, then failed with no
+        // edit in between, and was run again and again (150 s a run). A
+        // test that changes its answer on the same code is flaky: one more
+        // run cannot settle it.
+        if is_test_run(name, args) {
+            if ok {
+                self.passed_tests.insert(s.clone());
+            } else if self.passed_tests.contains(&s) {
+                out.push(format!(
+                    "[Flaky test] `{name}` with these same arguments passed earlier in this turn and fails now, with no file edited in between: the test is intermittent (a race, a thread touching the GUI, a timing wait, shared state). Do not rerun it to see which answer wins: find the nondeterminism and fix it, or make the test deterministic."
+                ));
+            }
         }
         if is_poll(name) {
             self.poll_streak = self.poll_streak.saturating_add(1);
@@ -315,6 +356,27 @@ fn similar(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_that_passed_then_fails_unchanged_is_flagged_as_flaky() {
+        let mut s = Stuck::default();
+        let suite = r#"{"command":"cd app && timeout 250 python -m unittest discover -s tests"}"#;
+        assert!(s.observe("shell", suite, true).is_empty());
+        let w = s.observe("shell", suite, false);
+        assert!(w.iter().any(|m| m.contains("[Flaky test]")), "{w:?}");
+        // After an edit, a failure is a new result, not flakiness.
+        s.observe("edit_file", r#"{"path":"app.py"}"#, true);
+        let w = s.observe("shell", suite, false);
+        assert!(!w.iter().any(|m| m.contains("[Flaky test]")), "{w:?}");
+        // A plain command is never a test run.
+        let mut s = Stuck::default();
+        let ls = r#"{"command":"ls -la"}"#;
+        s.observe("shell", ls, true);
+        assert!(!s
+            .observe("shell", ls, false)
+            .iter()
+            .any(|m| m.contains("Flaky")));
+    }
 
     #[test]
     fn identical_failure_warns_at_two_and_blocks_after_five() {

@@ -1057,7 +1057,8 @@ fn slashes(p: &Path) -> String {
 /// Deliberately blunt: a false positive costs one unreadable log line, a false
 /// negative leaks a key into a file the user may share.
 pub fn redact(text: &str) -> String {
-    let text = &redact_pem(text);
+    let exact = mask_known(text);
+    let text = &redact_pem(&exact);
     let mut out = String::with_capacity(text.len());
     // The word after a password keyword is the password, whatever it looks
     // like: `sshpass -p Admin@123`, `plink -pw x`, `password cipher x`,
@@ -1316,6 +1317,57 @@ pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
         Value::String(s) => Value::String(redact(s)),
         other => other.clone(),
     }
+}
+
+/// The secrets the vault handed out (and passwords typed for a device),
+/// replaced by exact value before any heuristic: with their base64 and
+/// URL-encoded forms, the ways a value is usually transformed in a
+/// command (`Authorization: Basic`, a URL with credentials).
+fn mask_known(text: &str) -> std::borrow::Cow<'_, str> {
+    let known = zerith_core::secrets::known_secrets();
+    if known.is_empty() {
+        return text.into();
+    }
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for v in &known {
+        for form in [v.clone(), base64(v.as_bytes()), url_encode(v)] {
+            if form.chars().count() >= 6 && out.contains(form.as_str()) {
+                out = out.replace(form.as_str(), "[redacted]").into();
+            }
+        }
+    }
+    out
+}
+
+/// Standard base64 with padding: the form `Basic` auth and most tools use.
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Percent-encoding of everything but unreserved characters (RFC 3986).
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// `-----BEGIN ... PRIVATE KEY-----` blocks, through their END line (or to
@@ -2099,6 +2151,32 @@ mod tests {
 
     /// A Portuguese password is masked like an English one; the same word in
     /// a sentence about the password is not.
+    /// A device password that reads like a word slips past every keyword
+    /// rule; once the vault handed it out, its exact value is masked
+    /// anywhere, in its base64 and URL forms too.
+    #[test]
+    fn a_vault_value_is_masked_by_its_exact_value() {
+        let pw = "Facil9Telecom";
+        assert_eq!(
+            redact(&format!("banner ok {pw} fim")),
+            format!("banner ok {pw} fim")
+        );
+        zerith_core::secrets::remember_known(pw);
+        assert_eq!(
+            redact(&format!("banner ok {pw} fim")),
+            "banner ok [redacted] fim"
+        );
+        assert!(
+            !redact(&format!("Authorization: Basic {}", base64(pw.as_bytes())))
+                .contains(&base64(pw.as_bytes()))
+        );
+        assert!(!redact("ssh://admin:Facil9Telecom@10.0.0.1").contains(pw));
+        // Too short to mask safely by value: left to the heuristics.
+        zerith_core::secrets::remember_known("1234");
+        assert_eq!(redact("vlan 1234"), "vlan 1234");
+        assert_eq!(base64(b"admin:pw"), "YWRtaW46cHc=");
+    }
+
     #[test]
     fn a_portuguese_password_is_masked_and_prose_about_it_is_kept() {
         for (line, hidden) in [

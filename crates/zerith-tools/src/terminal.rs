@@ -99,6 +99,7 @@ struct TermMeta {
     client: Option<String>,
     vpn: Option<String>,
     transport: Option<String>,
+    login_key: Option<String>,
     /// The session that opened it (see [`terminal_open_for`]).
     owner: Option<String>,
     buf: Arc<Mutex<VecDeque<u8>>>,
@@ -109,6 +110,8 @@ struct TermMeta {
     /// The prompt this session showed right after login (see
     /// [`learn_prompt`]) and the regex that matches it in any mode.
     prompt: Arc<Mutex<Option<(String, Regex)>>>,
+    /// Last non-empty line a read handed back (see [`live_device_session`]).
+    last_line: Arc<Mutex<String>>,
 }
 
 pub(crate) struct Term {
@@ -508,6 +511,11 @@ pub fn send_terminal_input(id: &str, input: &str) -> std::result::Result<(), Str
     if let Ok(mut lu) = meta.last_used.lock() {
         *lu = Instant::now();
     }
+    // Typed by hand, answer unread: may now sit at `[confirm]`, so
+    // `net_connect` does not reuse it until a read sees a prompt.
+    if let Ok(mut l) = meta.last_line.lock() {
+        l.clear();
+    }
     notify_changed();
     Ok(())
 }
@@ -787,6 +795,64 @@ pub(crate) struct OpenSpec<'a> {
     pub client: Option<String>,
     pub vpn: Option<String>,
     pub transport: Option<String>,
+    /// `net_connect` only: the device endpoint (transport, host, port, user,
+    /// jump host, client, VPN, vendor). A later `net_connect` with the same
+    /// key reuses the session (see [`live_device_session`]).
+    pub login_key: Option<String>,
+}
+
+/// A `net_connect` terminal of this conversation opened with the same
+/// `login_key` (see [`OpenSpec::login_key`]), still running and answering
+/// an Enter with a prompt: its id and what the Enter brought back (the
+/// prompt shows the CLI mode it was left in). Only a session whose last
+/// read ended at a prompt gets the Enter: one left at `[confirm]` or
+/// `Password:` would take it as the answer. One in use by another call is
+/// out of the table and is not taken. Idea from OpenSSH `ControlMaster` /
+/// `ControlPersist` and the per-host connection of netmiko / scrapli /
+/// Nornir: one session per device, kept between tasks.
+pub(crate) fn live_device_session(login_key: &str, exec: &Exec<'_>) -> Option<(String, String)> {
+    reap();
+    let owner = exec.host.session();
+    let ids: Vec<String> = lock()
+        .iter()
+        .filter(|(_, t)| {
+            t.owner == owner
+                && t.meta.login_key.as_deref() == Some(login_key)
+                && t.meta.last_line.lock().is_ok_and(|l| at_prompt(&l))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.into_iter().find_map(|id| {
+        let (out, alive) = send_session_command(
+            "net_connect",
+            &id,
+            Some(""),
+            None,
+            true,
+            None,
+            Duration::from_secs(3),
+            false,
+            exec,
+        )
+        .ok()?;
+        let last = out.lines().last().unwrap_or("");
+        (alive && at_prompt(last)).then_some((id, out))
+    })
+}
+
+/// `line` is a CLI prompt waiting for a command: not a question
+/// (`Password:`, `Continue? [Y/N]`, `Proceed with reload? [confirm]`) nor
+/// one of the reader's notes (`[sem saída ainda; ...]`, unlike `[HW]`).
+fn at_prompt(line: &str) -> bool {
+    let l = line.trim();
+    let low = l.to_ascii_lowercase();
+    let note = l.starts_with('[') && l.ends_with(']') && l.contains(' ');
+    looks_like_prompt(l)
+        && !l.ends_with(':')
+        && !l.contains('?')
+        && !low.contains("y/n")
+        && !low.ends_with("[confirm]")
+        && !note
 }
 
 pub(crate) fn open_with_meta(
@@ -842,6 +908,7 @@ pub(crate) fn open_with_meta(
         client: spec.client,
         vpn: spec.vpn,
         transport: spec.transport,
+        login_key: spec.login_key,
         owner: exec.host.session(),
         buf: buf.clone(),
         input: input.clone(),
@@ -849,6 +916,7 @@ pub(crate) fn open_with_meta(
         alive,
         busy,
         prompt: Arc::default(),
+        last_line: Arc::default(),
     };
     if let Ok(mut m) = meta_table().lock() {
         m.insert(id.clone(), meta.clone());
@@ -923,6 +991,7 @@ fn open(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             client: None,
             vpn: None,
             transport: None,
+            login_key: None,
         },
         exec,
     )?;
@@ -1363,6 +1432,10 @@ fn collect(
     let mut text = clean(&raw);
     for s in &t.secrets {
         text = text.replace(s.as_str(), "[segredo]");
+    }
+    // Nothing back is not "at a prompt": a command may still be answering.
+    if let Ok(mut g) = t.meta.last_line.lock() {
+        *g = text.lines().last().unwrap_or("").trim().to_string();
     }
     let note = note.map(|n| match n {
         Ok(n) => n,

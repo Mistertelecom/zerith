@@ -2180,6 +2180,22 @@ fn shrink(
                    "tokens_after": hist.tokens()}),
         );
     }
+    // The task list the model wrote may have gone with the summarized or
+    // dropped turns: put the open items back once, right after (Cline
+    // re-reads its list for the same reason).
+    if summary.is_some() || dropped > 0 {
+        if let Some(note) = open_tasks_note(store, session_id) {
+            if let Ok(id) = store.append(
+                session_id,
+                &NewMessage {
+                    raw: Some(json!({"tool_context": true})),
+                    ..NewMessage::new(Role::User, note.clone())
+                },
+            ) {
+                hist.push(ChatMessage::synthetic_user(note), id);
+            }
+        }
+    }
     if let (Some(st), true) = (
         settings,
         deduped + demoted + dropped > 0 || summary.is_some(),
@@ -2195,6 +2211,25 @@ fn shrink(
         };
         crate::compact::post_compact(st, log, session_id, cwd, &done);
     }
+}
+
+/// The session's unfinished tasks as one note for the model, or `None`
+/// when there are none.
+fn open_tasks_note(store: &Store, session_id: &str) -> Option<String> {
+    use zerith_sessions::tasks::TodoStatus;
+    let open: Vec<String> = store
+        .todo_list(session_id)
+        .ok()?
+        .into_iter()
+        .filter(|t| matches!(t.status, TodoStatus::Pending | TodoStatus::InProgress))
+        .map(|t| format!("- #{} [{}] {}", t.id, t.status.as_str(), t.subject))
+        .collect();
+    (!open.is_empty()).then(|| {
+        format!(
+            "[The conversation was compacted. Open tasks still on your list:\n{}\nUpdate them with task_update as you go.]",
+            open.join("\n")
+        )
+    })
 }
 
 fn log_hook_errors(log: &TurnLog<'_>, event: HookEvent, errors: &[String]) {

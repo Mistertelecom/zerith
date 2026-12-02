@@ -292,20 +292,24 @@ fn auth_param(header: &str, key: &str) -> Option<String> {
     None
 }
 
-/// An unauthenticated `initialize`: the 401 names the metadata and scopes.
+/// An unauthenticated `server/discover`: the 401 names the metadata and
+/// scopes. Any first request works; this one is valid in every revision's
+/// eyes (a handshake server answers it with an error, after the 401).
 fn probe(mcp_url: &str) -> (Option<String>, Option<String>) {
     let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": crate::PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "zerith", "version": zerith_core::VERSION },
-        },
+        "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+        "params": { "_meta": {
+            "io.modelcontextprotocol/protocolVersion": crate::PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": { "name": "zerith", "version": zerith_core::VERSION },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }},
     });
     match agent()
         .post(mcp_url)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream")
+        .set("MCP-Protocol-Version", crate::PROTOCOL_VERSION)
+        .set("Mcp-Method", "server/discover")
         .send_string(&body.to_string())
     {
         Err(ureq::Error::Status(401, r)) => {

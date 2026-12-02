@@ -1,27 +1,49 @@
-//! The handshake is proven against a script that answers like a server, so the
-//! suite needs no network and no installed MCP server.
+//! The handshake is proven against scripts that answer like servers, so the
+//! suite needs no network and no installed MCP server. One speaks the
+//! handshake revisions (2025-11-25 and earlier), one the stateless
+//! 2026-07-28 revision: the client finds out which with `server/discover`.
 
 #[cfg(windows)]
-use zerith_mcp::Client;
+use zerith_mcp::{Client, Era};
 
+/// A handshake-era server: rejects `server/discover` (unknown method),
+/// then answers `initialize`, takes `notifications/initialized` and lists.
 #[cfg(windows)]
-const SCRIPT: &str = r#"
+const LEGACY: &str = r#"
 $null = [Console]::In.ReadLine()
-[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"0"}}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}')
+[Console]::Out.Flush()
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"0"}}}')
 [Console]::Out.Flush()
 $null = [Console]::In.ReadLine()
 $null = [Console]::In.ReadLine()
-[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}}')
 [Console]::Out.Flush()
 "#;
 
-#[test]
+/// A stateless server: answers `server/discover`, then lists tools only for
+/// a request whose `_meta` names its version (no `initialize` ever comes).
 #[cfg(windows)]
-fn the_handshake_lists_tools_without_a_network() {
+const MODERN: &str = r#"
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}}')
+[Console]::Out.Flush()
+$req = [Console]::In.ReadLine()
+if ($req -match '"io.modelcontextprotocol/protocolVersion":"2026-07-28"' -and $req -match '"tools/list"') {
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"echo"}],"ttlMs":0,"cacheScope":"private"}}')
+} else {
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"]}}}')
+}
+[Console]::Out.Flush()
+"#;
+
+#[cfg(windows)]
+fn connect(tag: &str, script_text: &str) -> (Client, std::path::PathBuf) {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let script = dir.join(format!("mcp-{}.ps1", std::process::id()));
-    std::fs::write(&script, SCRIPT).unwrap();
-    let mut c = Client::connect(
+    let script = dir.join(format!("mcp-{tag}-{}.ps1", std::process::id()));
+    std::fs::write(&script, script_text).unwrap();
+    let c = Client::connect(
         "test",
         "powershell",
         &[
@@ -33,8 +55,26 @@ fn the_handshake_lists_tools_without_a_network() {
         ],
     )
     .expect("connect");
+    (c, script)
+}
+
+#[test]
+#[cfg(windows)]
+fn a_handshake_server_gets_initialize_after_the_probe() {
+    let (mut c, script) = connect("legacy", LEGACY);
+    assert_eq!(c.era(), Era::Legacy);
     let tools = c.tools().expect("tools");
     assert_eq!(tools[0].name, "echo");
     assert!(c.pid() > 0);
+    let _ = std::fs::remove_file(&script);
+}
+
+#[test]
+#[cfg(windows)]
+fn a_stateless_server_gets_meta_on_every_request_and_no_handshake() {
+    let (mut c, script) = connect("modern", MODERN);
+    assert_eq!(c.era(), Era::Modern);
+    let tools = c.tools().expect("tools");
+    assert_eq!(tools[0].name, "echo");
     let _ = std::fs::remove_file(&script);
 }

@@ -67,6 +67,9 @@ fn server_tools_register_with_their_schema_and_calls_reach_the_server() {
     let url = format!("http://{}/mcp", l.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut seen = Vec::new();
+        // A handshake-era server: the `server/discover` probe is a 400 with
+        // no modern error, so `initialize` follows.
+        seen.push(serve_one(&l, |_| (400, String::new())));
         seen.push(serve_one(&l, |r| ok(r, json!({}))));
         seen.push(serve_one(&l, |_| (202, String::new())));
         seen.push(serve_one(&l, |r| {
@@ -126,7 +129,7 @@ fn server_tools_register_with_their_schema_and_calls_reach_the_server() {
     assert_eq!(err.to_string(), "falhou");
 
     let seen = server.join().unwrap();
-    assert_eq!(seen[3]["params"]["name"], "echo tool");
+    assert_eq!(seen[4]["params"]["name"], "echo tool");
 }
 
 #[test]
@@ -150,6 +153,7 @@ fn resources_and_prompts_are_reachable_for_mentions_and_slash_commands() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/mcp", l.local_addr().unwrap());
     let server = std::thread::spawn(move || {
+        serve_one(&l, |_| (400, String::new()));
         serve_one(&l, |r| ok(r, json!({})));
         serve_one(&l, |_| (202, String::new()));
         // resources/list (name -> uri), then resources/read.

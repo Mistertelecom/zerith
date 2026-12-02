@@ -111,6 +111,11 @@ fn load_root_gitignore(base: &Path) -> Vec<IgnoreRule> {
             }
         }
         if dir.join(".git").exists() {
+            // Regras locais do repositório, fora do controle de versão (o
+            // ripgrep também as lê). Os padrões valem a partir da raiz.
+            if let Ok(text) = std::fs::read_to_string(dir.join(".git/info/exclude")) {
+                chain.push(parse_gitignore(&text));
+            }
             break;
         }
         match dir.parent() {

@@ -1977,6 +1977,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "enable_password": {"type": "string", "description": "enable password typed once; goes to the vault when remember=true"},
                 "legacy_ssh": {"type": "boolean"},
                 "disable_paging": {"type": "boolean", "description": "padrão true"},
+                "new_session": {"type": "boolean", "description": "log in again even when a live session to this device is open (default false: that session and its id are reused, in the CLI mode it was left in)"},
                 "timeout_secs": {"type": "integer", "description": "padrão 25"}
             }}),
             "id do terminal (`term-N`), cliente, VPN, transporte, banner e se a paginação foi desligada",
@@ -3763,9 +3764,65 @@ fn in_user_mode(vendor: Vendor, prompt: &str) -> bool {
     }
 }
 
+/// `via ssh a cliente/core-1 (10.0.0.1, vendor=…, role=…)`: the part of
+/// `net_connect`'s first line after the id and state.
+fn connect_summary(dev: &DeviceEntry) -> String {
+    format!(
+        "via {} a {} ({}, vendor={}, role={}{}{})",
+        dev.transport.as_str(),
+        dev.display_qualified_name(),
+        dev.serial_port.as_deref().unwrap_or(&dev.host),
+        dev.vendor.as_str(),
+        dev.role.as_str(),
+        dev.site
+            .as_deref()
+            .map(|s| format!(", site={s}"))
+            .unwrap_or_default(),
+        dev.vpn
+            .as_deref()
+            .map(|v| format!(", vpn={v}"))
+            .unwrap_or_default(),
+    )
+}
+
+/// The endpoint a `net_connect` session is logged in to: a later call with
+/// the same key reuses it (see [`terminal::live_device_session`]). Client
+/// and VPN are in it, so one private IP at two clients never shares a
+/// session; the vendor too, so its commands are prepared the same way.
+fn login_key(dev: &DeviceEntry) -> String {
+    format!(
+        "{}|{}:{}|{}|{:?}|{:?}|{:?}|{}",
+        dev.transport.as_str(),
+        dev.serial_port
+            .as_deref()
+            .unwrap_or(&dev.host)
+            .trim()
+            .to_ascii_lowercase(),
+        dev.port,
+        dev.user.trim(),
+        dev.jump_host.as_deref().map(str::trim),
+        dev.client.as_deref().map(str::to_ascii_lowercase),
+        dev.vpn.as_deref().map(str::to_ascii_lowercase),
+        dev.vendor.as_str(),
+    )
+}
+
 fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let mut dev = resolve_connect_device(args, ctx)?;
     let root = zerith_core::Paths::resolve().root().to_path_buf();
+
+    // A live session to this device: no second login (2-10 s on a
+    // Huawei/OLT). A live session means its VPN is the active one
+    // (switching closes the others), so the tunnel step is skipped too.
+    if !args["new_session"].as_bool().unwrap_or(false) {
+        if let Some((id, out)) = terminal::live_device_session(&login_key(&dev), exec) {
+            return Ok(format!(
+                "{id} conectado {}\n[reused live session {id}, no new login: the CLI is in the \
+                 mode it was left in (see the prompt); new_session=true logs in again]\n{out}",
+                connect_summary(&dev)
+            ));
+        }
+    }
 
     // Automatic exclusive WireGuard VPN switch before connecting if device has a VPN assigned
     let auto_vpn = args["auto_vpn"].as_bool().unwrap_or(true);
@@ -3842,6 +3899,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
                 client: dev.client.clone(),
                 vpn: dev.vpn.clone(),
                 transport: Some(dev.transport.as_str().into()),
+                login_key: Some(login_key(dev)),
             },
             exec,
         )
@@ -4128,20 +4186,8 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         (false, false) => "NÃO conectou",
     };
     Ok(format!(
-        "{vpn_status_note}{device_note}{id} {state} via {} a {} ({}, vendor={}, role={}{}{}){}\n{banner}",
-        dev.transport.as_str(),
-        dev.display_qualified_name(),
-        dev.serial_port.as_deref().unwrap_or(&dev.host),
-        dev.vendor.as_str(),
-        dev.role.as_str(),
-        dev.site
-            .as_deref()
-            .map(|s| format!(", site={s}"))
-            .unwrap_or_default(),
-        dev.vpn
-            .as_deref()
-            .map(|v| format!(", vpn={v}"))
-            .unwrap_or_default(),
+        "{vpn_status_note}{device_note}{id} {state} {}{}\n{banner}",
+        connect_summary(&dev),
         if alive { "" } else { " — sessão encerrou" }
     ))
 }
@@ -4180,9 +4226,14 @@ pub(crate) fn reopen_if_dropped(
     ctx: &CallCtx<'_>,
     exec: &Exec<'_>,
 ) -> Result<Option<String>> {
-    let Some(args) = terminal::reopen_args(id, exec.host.session().as_deref()) else {
+    let Some(mut args) = terminal::reopen_args(id, exec.host.session().as_deref()) else {
         return Ok(None);
     };
+    // A fresh login: reusing another live session here would rename it to
+    // `id` and take away the id the model knows it by.
+    if let Some(o) = args.as_object_mut() {
+        o.insert("new_session".into(), Value::Bool(true));
+    }
     let out = net_connect(&args, ctx, exec).map_err(|e| {
         ToolError::Failed(format!(
             "terminal {id} tinha caído e não reabriu ({e}); chame net_connect de novo"
@@ -8547,6 +8598,7 @@ router bgp 65001
                 client: None,
                 vpn: None,
                 transport: Some("telnet".into()),
+                login_key: None,
             },
             &exec,
         )
@@ -8663,6 +8715,7 @@ router bgp 65001
                 client: None,
                 vpn: None,
                 transport: Some("telnet".into()),
+                login_key: None,
             },
             &exec,
         )
@@ -8885,6 +8938,7 @@ router bgp 65001
                     client: None,
                     vpn: None,
                     transport: Some("telnet".into()),
+                    login_key: None,
                 },
                 exec,
             )
@@ -9023,6 +9077,67 @@ router bgp 65001
         .to_string();
         assert!(err.contains("chame net_connect de novo"), "{err}");
         assert!(err.contains("abertos:"), "{err}");
+    }
+
+    /// A second `net_connect` to a device with a live session takes that
+    /// session (no login); `new_session` logs in again; a closed session is
+    /// not taken.
+    #[test]
+    fn net_connect_reuses_a_live_session_unless_new_session() {
+        use std::io::{Read, Write};
+        // Every connection is a login: `R1# `, then echoes each line.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let logins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = logins.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ = s.write_all(b"R1# ");
+                    let mut b = [0u8; 1];
+                    while let Ok(1) = s.read(&mut b) {
+                        if b[0] == b'\r' {
+                            let _ = s.write_all(b"\r\nR1# ");
+                        }
+                    }
+                });
+            }
+        });
+        with_env(|ctx, exec| {
+            let args = json!({"transport": "telnet", "host": "127.0.0.1", "port": port,
+                              "vendor": "cisco_ios", "remember": false,
+                              "disable_paging": false});
+            let id_of = |out: &str| out.split_whitespace().next().unwrap().to_string();
+            let first = net_connect(&args, ctx, exec).unwrap();
+            let id = id_of(&first);
+            let again = net_connect(&args, ctx, exec).unwrap();
+            assert_eq!(id_of(&again), id, "{again}");
+            assert!(
+                again.contains(&format!("reused live session {id}")),
+                "{again}"
+            );
+            assert!(again.contains("vendor=cisco_ios"), "{again}");
+            assert_eq!(logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let mut fresh_args = args.clone();
+            fresh_args["new_session"] = json!(true);
+            let fresh = net_connect(&fresh_args, ctx, exec).unwrap();
+            let fresh_id = id_of(&fresh);
+            assert_ne!(fresh_id, id, "{fresh}");
+            assert!(!fresh.contains("reused"), "{fresh}");
+            assert_eq!(logins.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            terminal::close_terminal(&id).unwrap();
+            terminal::close_terminal(&fresh_id).unwrap();
+            let after = net_connect(&args, ctx, exec).unwrap();
+            let after_id = id_of(&after);
+            assert!(![&id, &fresh_id].contains(&&after_id), "{after}");
+            assert!(!after.contains("reused"), "{after}");
+            assert_eq!(logins.load(std::sync::atomic::Ordering::SeqCst), 3);
+            let _ = terminal::close_terminal(&after_id);
+        });
     }
 
     /// What is typed into a device session is shown with its terminal, so the

@@ -134,6 +134,38 @@ pub fn is_failover_error(err: &ProviderError) -> bool {
     }
 }
 
+/// The prompt did not fit the model's context window (OpenAI
+/// `context_length_exceeded`, Anthropic `prompt is too long`, Gemini
+/// `exceeds the maximum number of tokens`, 413 from a proxy). Not the
+/// account's fault: no cooldown, and sending the same body again (the
+/// blocking retry below) fails the same way. The caller shrinks it.
+pub fn is_context_overflow(err: &ProviderError) -> bool {
+    let ProviderError::Http { status, body } = err else {
+        return false;
+    };
+    if *status == 413 {
+        return true;
+    }
+    if *status != 400 {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "maximum context",
+        "prompt is too long",
+        "too many tokens",
+        "exceeds the maximum number of tokens",
+        "input is too long",
+        "reduce the length",
+        "token limit",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
+
 /// Tempo de cooldown sugerido (em ms) para colocar uma conta em espera após
 /// um erro de failover.
 pub fn suggested_cooldown_ms(err: &ProviderError) -> u64 {
@@ -265,6 +297,13 @@ impl Gateway {
                 Err(err) if painted => return Err(err),
                 Err(err) if is_failover_error(&err) => {
                     on_failover(cand, &err, suggested_cooldown_ms(&err));
+                    last_err = Some(err);
+                }
+                // Too long for this model: the next candidate may have a
+                // larger window; no cooldown, and no blocking retry of the
+                // same body.
+                Err(err) if is_context_overflow(&err) => {
+                    on_failover(cand, &err, 0);
                     last_err = Some(err);
                 }
                 Err(ProviderError::Http { status: 400, .. }) => {
@@ -547,6 +586,28 @@ mod tests {
             quota_requests: None,
             window_hours: 24,
         }
+    }
+
+    #[test]
+    fn a_context_overflow_is_told_apart_from_other_400s() {
+        let http = |status, body: &str| ProviderError::Http {
+            status,
+            body: body.into(),
+        };
+        assert!(is_context_overflow(&http(
+            400,
+            r#"{"error":{"code":"context_length_exceeded"}}"#
+        )));
+        assert!(is_context_overflow(&http(
+            400,
+            "prompt is too long: 210000 tokens > 200000 maximum"
+        )));
+        assert!(is_context_overflow(&http(413, "")));
+        // An ordinary bad request (a server refusing `stream: true`) is not.
+        assert!(!is_context_overflow(&http(400, "stream is not supported")));
+        assert!(!is_context_overflow(&http(429, "context length")));
+        // Not an account failure: no cooldown is asked for it.
+        assert!(!is_failover_error(&http(400, "prompt is too long")));
     }
 
     #[test]

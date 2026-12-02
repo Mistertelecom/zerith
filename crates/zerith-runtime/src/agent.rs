@@ -1226,6 +1226,7 @@ fn turn_body(
         // tool ran, nothing painted): the same request is sent again after a
         // pause, instead of ending a long task on one overloaded answer.
         let mut step_retry = 0u32;
+        let mut overflow_shrinks = 0usize;
         let out = loop {
             let out = request(
                 store,
@@ -1246,6 +1247,32 @@ fn turn_body(
                 &mut failed,
                 &mut pending_rtk_tokens,
             );
+            // The prompt did not fit the model that answered (failover to a
+            // smaller window, or an estimate that ran short): shrink the
+            // request in steps without a model call, as OpenHands and
+            // opencode do, instead of ending the turn on the same error.
+            if let Err(RunError::Provider(e)) = &out {
+                if painted.is_empty()
+                    && zerith_providers::is_context_overflow(e)
+                    && overflow_shrinks < OVERFLOW_STEPS.len()
+                {
+                    let before = crate::compact::estimate_tokens(&req.messages);
+                    let budget = (before as f64 * OVERFLOW_STEPS[overflow_shrinks]) as usize;
+                    overflow_shrinks += 1;
+                    crate::compact::fit_context(&mut req.messages, budget);
+                    for m in &mut req.messages {
+                        m.thinking_blocks.clear();
+                    }
+                    let after = crate::compact::estimate_tokens(&req.messages);
+                    log.emit(
+                        "assistant/context_overflow",
+                        json!({"step": step, "tokens_before": before, "tokens_after": after}),
+                    );
+                    if after < before {
+                        continue;
+                    }
+                }
+            }
             // OpenRouter refuses with 402 when the credit cannot cover the
             // max_tokens asked, and says what it can: ask for that once,
             // rather than failing a turn the balance could still answer.
@@ -2636,6 +2663,10 @@ chamada; nada foi executado. Divida o conteúdo: escreva o arquivo em partes men
 /// Appended to a text answer the output cap cut short.
 const CUT_TEXT: &str = "\n\n_[resposta cortada pelo limite de saída do modelo]_";
 
+/// Fractions of the request's own size it is shrunk to, one per retry,
+/// when a provider says it does not fit (opencode's steps).
+const OVERFLOW_STEPS: [f64; 3] = [0.85, 0.7, 0.5];
+
 /// A stop reason (lowercase) that is a refusal or a content filter, from any
 /// provider: Claude `refusal[:category]`, OpenAI `content_filter`, Gemini
 /// `SAFETY`/`RECITATION`/`BLOCKLIST`.
@@ -2871,7 +2902,10 @@ fn request_single(
             "partial_chars": out.text.chars().count(),
         }));
     }
-    if painted || !matches!(e, ProviderError::Http { status: 400, .. }) {
+    if painted
+        || !matches!(e, ProviderError::Http { status: 400, .. })
+        || zerith_providers::is_context_overflow(&e)
+    {
         if !painted && is_failover_error(&e) {
             record_failover(store, session_id, role_kind, cand, &e, 0, failed);
         }

@@ -26,8 +26,8 @@ pub mod stream;
 
 pub use config::{AuthMode, OAuthCredential, OAuthTool, Protocol, ProviderConfig, ProviderKind};
 pub use gateway::{
-    infer_provider, is_failover_error, suggested_cooldown_ms, Gateway, GatewayOutcome, ModelSpec,
-    RouteCandidate,
+    infer_provider, is_context_overflow, is_failover_error, suggested_cooldown_ms, Gateway,
+    GatewayOutcome, ModelSpec, RouteCandidate,
 };
 pub use openai::{pooled_agent as shared_http_agent, Client, Completion, Probe, Usage};
 pub use retry::RetryPolicy;

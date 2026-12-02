@@ -4,31 +4,32 @@ Gerado por `python scripts/dependency-licenses.py` a partir de
 `cargo metadata --format-version 1` (grafo resolvido, todos os alvos).
 Não edite à mão: rode o script de novo depois de mudar `Cargo.lock`.
 
-Total: 510 pacotes de terceiros.
+Total: 530 pacotes de terceiros.
 
 ## Resumo por licença
 
 | Licença | Pacotes |
 | --- | --- |
-| `MIT OR Apache-2.0` | 243 |
-| `MIT` | 114 |
+| `MIT OR Apache-2.0` | 247 |
+| `MIT` | 124 |
 | `Apache-2.0 OR MIT` | 37 |
-| `MIT/Apache-2.0` | 18 |
+| `MIT/Apache-2.0` | 19 |
 | `Unicode-3.0` | 18 |
 | `Zlib OR Apache-2.0 OR MIT` | 17 |
-| `Unlicense OR MIT` | 9 |
+| `Unlicense OR MIT` | 10 |
 | `MPL-2.0` | 7 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 5 |
 | `Apache-2.0/MIT` | 4 |
+| `MIT OR Apache-2.0 OR Zlib` | 4 |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 3 |
 | `BSD-3-Clause` | 3 |
 | `ISC` | 3 |
 | `Apache-2.0` | 2 |
 | `BSD-2-Clause OR Apache-2.0 OR MIT` | 2 |
+| `BSD-3-Clause OR Apache-2.0` | 2 |
 | `BSD-3-Clause OR MIT OR Apache-2.0` | 2 |
 | `CDLA-Permissive-2.0` | 2 |
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 2 |
-| `MIT OR Apache-2.0 OR Zlib` | 2 |
 | `MIT OR Zlib OR Apache-2.0` | 2 |
 | `Unlicense/MIT` | 2 |
 | `Zlib` | 2 |
@@ -80,6 +81,7 @@ Total: 510 pacotes de terceiros.
 | bumpalo | 3.20.4 | `MIT OR Apache-2.0` |
 | bytemuck | 1.25.2 | `Zlib OR Apache-2.0 OR MIT` |
 | byteorder | 1.5.0 | `Unlicense OR MIT` |
+| byteorder-lite | 0.1.0 | `Unlicense OR MIT` |
 | bytes | 1.12.1 | `MIT` |
 | cairo-rs | 0.18.5 | `MIT` |
 | cairo-sys-rs | 0.18.2 | `MIT` |
@@ -97,6 +99,7 @@ Total: 510 pacotes de terceiros.
 | chacha20 | 0.10.2 | `MIT OR Apache-2.0` |
 | chrono | 0.4.45 | `MIT OR Apache-2.0` |
 | cipher | 0.4.4 | `MIT OR Apache-2.0` |
+| color_quant | 1.1.0 | `MIT` |
 | combine | 4.6.9 | `MIT` |
 | const-oid | 0.10.3 | `Apache-2.0 OR MIT` |
 | cookie | 0.18.2 | `MIT OR Apache-2.0` |
@@ -179,6 +182,7 @@ Total: 510 pacotes de terceiros.
 | getrandom | 0.2.17 | `MIT OR Apache-2.0` |
 | getrandom | 0.3.4 | `MIT OR Apache-2.0` |
 | getrandom | 0.4.3 | `MIT OR Apache-2.0` |
+| gif | 0.14.2 | `MIT OR Apache-2.0` |
 | gio | 0.18.4 | `MIT` |
 | gio-sys | 0.18.1 | `MIT` |
 | glib | 0.18.5 | `MIT` |
@@ -218,6 +222,8 @@ Total: 510 pacotes de terceiros.
 | ident_case | 1.0.1 | `MIT/Apache-2.0` |
 | idna | 1.1.0 | `MIT OR Apache-2.0` |
 | idna_adapter | 1.2.2 | `Apache-2.0 OR MIT` |
+| image | 0.25.10 | `MIT OR Apache-2.0` |
+| image-webp | 0.2.4 | `MIT OR Apache-2.0` |
 | indexmap | 1.9.3 | `Apache-2.0 OR MIT` |
 | indexmap | 2.14.2 | `Apache-2.0 OR MIT` |
 | infer | 0.22.0 | `MIT` |
@@ -263,6 +269,7 @@ Total: 510 pacotes de terceiros.
 | miniz_oxide | 0.8.9 | `MIT OR Zlib OR Apache-2.0` |
 | miniz_oxide | 0.9.1 | `MIT OR Zlib OR Apache-2.0` |
 | mio | 1.2.5 | `MIT` |
+| moxcms | 0.8.1 | `BSD-3-Clause OR Apache-2.0` |
 | muda | 0.20.0 | `Apache-2.0 OR MIT` |
 | multiversion_no_op | 1.0.0 | `Apache-2.0 OR MIT` |
 | ndk | 0.9.0 | `MIT OR Apache-2.0` |
@@ -326,6 +333,8 @@ Total: 510 pacotes de terceiros.
 | proc-macro-error | 1.0.4 | `MIT OR Apache-2.0` |
 | proc-macro-error-attr | 1.0.4 | `MIT OR Apache-2.0` |
 | proc-macro2 | 1.0.107 | `MIT OR Apache-2.0` |
+| pxfm | 0.1.30 | `BSD-3-Clause OR Apache-2.0` |
+| quick-error | 2.0.1 | `MIT/Apache-2.0` |
 | quick-xml | 0.42.0 | `MIT` |
 | quote | 1.0.47 | `MIT OR Apache-2.0` |
 | r-efi | 5.3.0 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
@@ -392,6 +401,7 @@ Total: 510 pacotes de terceiros.
 | soup3-sys | 0.5.0 | `MIT` |
 | stable_deref_trait | 1.2.1 | `MIT OR Apache-2.0` |
 | static_vcruntime | 3.0.0 | `MIT OR Apache-2.0 OR Zlib` |
+| streaming-iterator | 0.1.9 | `MIT OR Apache-2.0` |
 | string_cache | 0.11.0 | `MIT OR Apache-2.0` |
 | string_cache | 0.9.0 | `MIT OR Apache-2.0` |
 | string_cache_codegen | 0.11.2 | `MIT OR Apache-2.0` |
@@ -447,6 +457,15 @@ Total: 510 pacotes de terceiros.
 | tracing | 0.1.44 | `MIT` |
 | tracing-core | 0.1.36 | `MIT` |
 | tray-icon | 0.25.1 | `MIT OR Apache-2.0` |
+| tree-sitter | 0.27.2 | `MIT` |
+| tree-sitter-c | 0.24.2 | `MIT` |
+| tree-sitter-cpp | 0.23.4 | `MIT` |
+| tree-sitter-go | 0.25.0 | `MIT` |
+| tree-sitter-javascript | 0.25.0 | `MIT` |
+| tree-sitter-language | 0.1.9 | `MIT` |
+| tree-sitter-python | 0.25.0 | `MIT` |
+| tree-sitter-rust | 0.24.2 | `MIT` |
+| tree-sitter-typescript | 0.23.2 | `MIT` |
 | try-lock | 0.2.5 | `MIT` |
 | ttf-parser | 0.25.1 | `MIT OR Apache-2.0` |
 | type1-encoding-parser | 0.1.1 | `MIT` |
@@ -558,3 +577,5 @@ Total: 510 pacotes de terceiros.
 | zerovec-derive | 0.11.7 | `Unicode-3.0` |
 | zlib-rs | 0.6.8 | `Zlib` |
 | zmij | 1.0.23 | `MIT` |
+| zune-core | 0.5.3 | `MIT OR Apache-2.0 OR Zlib` |
+| zune-jpeg | 0.5.15 | `MIT OR Apache-2.0 OR Zlib` |

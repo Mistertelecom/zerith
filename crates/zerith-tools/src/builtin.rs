@@ -767,7 +767,7 @@ pub(crate) fn shell_without_snapshot(
 /// target or a `-J` jump, by host or name). A note, not a block: net_connect
 /// already builds the jump, the legacy options and sends the vault password,
 /// where a hand-made one took 66-78 s a call and a fresh tunnel each time.
-fn inventory_ssh_hint(cmd: &str, workspace: &std::path::Path) -> Option<String> {
+pub fn inventory_ssh_hint(cmd: &str, workspace: &std::path::Path) -> Option<String> {
     inventory_ssh_hint_at(cmd, workspace, &zerith_core::Paths::resolve().root)
 }
 
@@ -777,7 +777,19 @@ fn inventory_ssh_hint_at(
     root: &std::path::Path,
 ) -> Option<String> {
     let low = cmd.to_ascii_lowercase();
-    if !(low.contains("ssh ") || low.contains("plink ")) {
+    // A shell `ssh`/`plink`, or a Python script logging in itself
+    // (paramiko, netmiko, telnetlib, pexpect).
+    let logs_in = [
+        "ssh ",
+        "plink ",
+        "paramiko",
+        "netmiko",
+        "telnetlib",
+        "pexpect",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    if !logs_in {
         return None;
     }
     let devices = crate::network::load_inventory(workspace, Some(root)).ok()?;
@@ -793,8 +805,9 @@ fn inventory_ssh_hint_at(
             .iter()
             .find(|d| !d.host.is_empty() && (d.host == host || d.name.eq_ignore_ascii_case(host)))
     };
+    // Quotes and call punctuation split too: `connect("10.0.0.1", ...)`.
     let hits: Vec<String> = cmd
-        .split(|c: char| c.is_whitespace() || c == ',')
+        .split(|c: char| c.is_whitespace() || ",()[]{}=\"'".contains(c))
         .filter_map(hit_word)
         .filter(|d| !matches!(d.vendor, crate::network::Vendor::Generic) || d.jump_host.is_some())
         .map(|d| match &d.client {
@@ -1591,6 +1604,12 @@ jump_host = "198.18.251.1"
         // Not a device of the inventory, or not ssh at all: no note.
         assert!(inventory_ssh_hint_at("ssh root@10.9.9.9 true", &ws, &root).is_none());
         assert!(inventory_ssh_hint_at("ping 172.25.254.1", &ws, &root).is_none());
+        // A Python script logging in to an inventory host gets the same note.
+        let script = "import paramiko\nc.connect(\"172.25.254.1\", username=\"alex\")";
+        assert!(
+            inventory_ssh_hint_at(script, &ws, &root).is_some(),
+            "{script}"
+        );
     }
 
     #[test]

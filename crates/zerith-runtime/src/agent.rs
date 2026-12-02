@@ -1696,7 +1696,15 @@ fn turn_body(
                             output: "erro: `code` precisa ter o script Python".into(),
                         }
                     } else {
-                        crate::code_exec::run(&pipe, &p.inv.id, &p.inv.cwd, code, cancel, on_event)
+                        let mut out = crate::code_exec::run(
+                            &pipe, &p.inv.id, &p.inv.cwd, code, cancel, on_event,
+                        );
+                        // A script that logs in to an inventory device by hand.
+                        if let Some(hint) = zerith_tools::inventory_ssh_hint(code, &p.inv.cwd) {
+                            out.output.push('\n');
+                            out.output.push_str(&hint);
+                        }
+                        out
                     };
                     p.settled = Some(crate::pipeline::ToolOutcome::new(out.ok, out.output));
                 }

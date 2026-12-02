@@ -868,6 +868,89 @@ fn wait_loop_hint(cmd: &str) -> Option<&'static str> {
     )
 }
 
+/// A recursive search by hand (`grep -r`, `find` with no `-maxdepth`,
+/// `findstr /s`, `dir /s`): it reads every file, binaries and backup stores
+/// included, where the `grep`/`glob` tools skip what .gitignore and the
+/// build folders hide and run ripgrep in parallel. A `grep -ril` over the
+/// home folder hit the 60 s timeout.
+fn recursive_search_hint(cmd: &str) -> Option<&'static str> {
+    let low = cmd.to_ascii_lowercase();
+    let segs = low
+        .split(['|', ';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .map(str::trim);
+    let hit = segs.into_iter().any(|s| {
+        let mut w = s.split_whitespace();
+        let first = w.next().unwrap_or("");
+        let rest: Vec<&str> = w.collect();
+        let flag = |f: char| {
+            rest.iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(f))
+        };
+        match first {
+            "grep" | "egrep" | "fgrep" => flag('r') || flag('R') || rest.contains(&"--recursive"),
+            "find" => !rest.contains(&"-maxdepth"),
+            "findstr" | "dir" => rest.contains(&"/s"),
+            _ => false,
+        }
+    });
+    hit.then_some(
+        "[nota: busca recursiva pelo shell lê tudo, binários e backups inclusive. A ferramenta `grep` (conteúdo) e a `glob` (nomes) pulam .gitignore e pastas de build e usam o ripgrep em paralelo: prefira-as.]",
+    )
+}
+
+/// `user@host` or `host` a hand-made `ssh`/`plink` logs in to, first one.
+fn ssh_target(cmd: &str) -> Option<String> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| matches!(*w, "ssh" | "plink" | "plink.exe" | "ssh.exe"))?;
+    // Options that take a value: their value is not the target.
+    const WITH_VALUE: &[&str] = &[
+        "-i", "-p", "-P", "-o", "-l", "-J", "-F", "-L", "-R", "-D", "-W", "-pw", "-b", "-c", "-m",
+    ];
+    let mut skip = false;
+    for w in &words[at + 1..] {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if WITH_VALUE.contains(w) {
+            skip = true;
+            continue;
+        }
+        if w.starts_with('-') {
+            continue;
+        }
+        let host = w.trim_matches(['"', '\'']);
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    None
+}
+
+/// The same host reached again by a hand-made `ssh` in this session: each
+/// call paid a fresh login (66-84 s apiece, once 618 s, to one VPS that ran
+/// scripts against a Cisco). From the second time on, point at a kept
+/// session or a background job. Counted per session, in the process.
+fn repeated_ssh_hint(cmd: &str, session: Option<&str>) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<(String, String), u32>>> = Mutex::new(None);
+    let host = ssh_target(cmd)?;
+    let key = (session.unwrap_or("").to_string(), host.clone());
+    let n = {
+        let mut g = SEEN.lock().ok()?;
+        let n = g.get_or_insert_with(HashMap::new).entry(key).or_insert(0);
+        *n += 1;
+        *n
+    };
+    (n >= 2).then(|| {
+        format!(
+            "[nota: {n}º ssh a `{host}` nesta sessão, cada um com login novo. Para um equipamento, `net_connect` mantém a sessão aberta e a reaproveita (cadastre o host, ou ele como `jump_host`, em net_inventory). Para um script longo nesse servidor, use `run_in_background: true`.]"
+        )
+    })
+}
+
 fn looks_like_detached_launch(cmd: &str) -> bool {
     cmd.split("&&")
         .flat_map(|s| s.split("||"))
@@ -1152,11 +1235,24 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
     if status.success() && (killed_descendant || looks_like_detached_launch(cmd)) {
         text.push_str("\n[AVISO] O comando deixou ou tentou abrir um processo filho/janela em segundo plano, que foi ENCERRADO automaticamente ao fim do shell em primeiro plano. Para abrir janelas GUI ou servidores contínuos, execute o comando direto (sem `start`/`nohup`) UMA ÚNICA VEZ com `run_in_background: true`.");
     }
-    if let Some(hint) = inventory_ssh_hint(cmd, ctx.workspace) {
-        text.push('\n');
-        text.push_str(&hint);
+    // The inventory note is the more specific one: the repeat note only
+    // when the host is not a device the inventory already knows.
+    match inventory_ssh_hint(cmd, ctx.workspace) {
+        Some(hint) => {
+            text.push('\n');
+            text.push_str(&hint);
+        }
+        None => {
+            if let Some(hint) = repeated_ssh_hint(cmd, exec.host.session().as_deref()) {
+                text.push('\n');
+                text.push_str(&hint);
+            }
+        }
     }
-    if let Some(hint) = wait_loop_hint(cmd) {
+    for hint in [wait_loop_hint(cmd), recursive_search_hint(cmd)]
+        .into_iter()
+        .flatten()
+    {
         text.push('\n');
         text.push_str(hint);
     }
@@ -1580,8 +1676,9 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 #[cfg(test)]
 mod root_hint_tests {
     use super::{
-        error_lines, inventory_ssh_hint_at, memory_hint, missing_tool_hint, root_hint,
-        wait_loop_hint, waiting_for_answer, Capture, CAPTURE_HALF,
+        error_lines, inventory_ssh_hint_at, memory_hint, missing_tool_hint, recursive_search_hint,
+        repeated_ssh_hint, root_hint, ssh_target, wait_loop_hint, waiting_for_answer, Capture,
+        CAPTURE_HALF,
     };
 
     #[test]
@@ -1634,6 +1731,46 @@ jump_host = "198.18.251.1"
         // A question already answered, followed by output, is not waiting.
         assert!(waiting_for_answer("Password:\nWelcome to switch\nSW#").is_none());
         assert!(waiting_for_answer("compilando 3/10").is_none());
+    }
+
+    #[test]
+    fn a_recursive_search_by_hand_points_at_the_grep_tool() {
+        for cmd in [
+            r#"cd "C:/Users/Joao" && grep -ril "10.77.76.2" --include=*.txt . | head -20"#,
+            "grep -rn TODO src",
+            "find /d -iname '*parks*'",
+            "findstr /s /i password *.txt",
+        ] {
+            assert!(recursive_search_hint(cmd).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "grep -n fn src/main.rs",
+            "find . -maxdepth 2 -name Cargo.toml",
+            "ls -la | grep rs",
+            "cargo test -- --nocapture",
+        ] {
+            assert!(recursive_search_hint(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn the_second_ssh_to_one_host_in_a_session_gets_a_note() {
+        let vps = "ssh -o BatchMode=yes -i C:/k/id root@1.2.76.141 'cd /root && python3 run.py'";
+        assert_eq!(ssh_target(vps).as_deref(), Some("root@1.2.76.141"));
+        assert_eq!(
+            ssh_target("plink -batch -pw x admin@10.0.0.1 show").as_deref(),
+            Some("admin@10.0.0.1")
+        );
+        assert_eq!(ssh_target("ls -la"), None);
+        let s = Some("sess-ssh-note");
+        assert!(repeated_ssh_hint(vps, s).is_none(), "first call: no note");
+        let n = repeated_ssh_hint(vps, s).unwrap();
+        assert!(
+            n.contains("2º ssh a `root@1.2.76.141`") && n.contains("net_connect"),
+            "{n}"
+        );
+        // Another session counts on its own.
+        assert!(repeated_ssh_hint(vps, Some("other-sess")).is_none());
     }
 
     #[test]

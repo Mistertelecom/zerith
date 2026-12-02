@@ -1,9 +1,12 @@
 //! Read-only search tools: `list_dir`, `glob` and `grep` (ripgrep when
 //! available, a parallel gitignore-aware walker otherwise).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use zerith_security::glob_match;
@@ -1103,13 +1106,180 @@ fn focus_rank_key(shown: &str, focus_norm: &str) -> (u8, usize, u8, String) {
     (tier, usize::MAX - shared_prefix, entrypoint_rank, p)
 }
 
+/// Uma linha do mapa; `name: None` é um cabeçalho (`impl`) que contém
+/// definições, mostrado como contexto.
+struct Sym {
+    line: usize,
+    end: usize,
+    name: Option<String>,
+    sig: String,
+}
+
+/// Definições e referências tree-sitter de um arquivo.
+struct FileSyms {
+    syms: Vec<Sym>,
+    refs: BTreeMap<String, usize>,
+}
+
+/// Tags do arquivo, em cache por tamanho e mtime (como o Aider
+/// `repomap.py`). `None`: sem gramática ou ilegível.
+fn ts_syms(path: &Path, meta: &std::fs::Metadata) -> Option<Arc<FileSyms>> {
+    type Stamp = (u64, Option<SystemTime>);
+    type Cache = Mutex<HashMap<PathBuf, (Stamp, Arc<FileSyms>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let stamp = (meta.len(), meta.modified().ok());
+    if let Some((s, f)) = cache.lock().ok().and_then(|g| g.get(path).cloned()) {
+        if s == stamp {
+            return Some(f);
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let tags = crate::syntax::tags(path, &text)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let syms = tags
+        .defs
+        .into_iter()
+        .map(|d| Sym {
+            sig: clean_signature(lines.get(d.line - 1).map_or("", |l| l.trim())),
+            line: d.line,
+            end: d.end,
+            name: d.name,
+        })
+        .collect();
+    let f = Arc::new(FileSyms {
+        syms,
+        refs: tags.refs,
+    });
+    if let Ok(mut g) = cache.lock() {
+        // ponytail: esvazia inteiro passados 20 mil arquivos (vários repos no
+        // mesmo processo); LRU se isso pesar.
+        if g.len() > 20_000 {
+            g.clear();
+        }
+        g.insert(path.to_path_buf(), (stamp, f.clone()));
+    }
+    Some(f)
+}
+
+/// PageRank personalizado no grafo "quem referencia → quem define" (Aider
+/// `repomap.py` `get_ranked_tags`, Apache-2.0: ×10 para o identificador em
+/// `focus` e para nomes longos snake/camel, ×0,1 para `_x` e para nomes
+/// definidos em mais de 5 arquivos, ×50 a partir de arquivos que a sessão
+/// viu, √contagem). Devolve o rank de cada arquivo e a nota de cada
+/// definição `(arquivo, nome)`.
+fn rank<'a>(
+    files: &'a [Option<Arc<FileSyms>>],
+    pers: &[bool],
+    seen: &[bool],
+    focus: Option<&str>,
+) -> (Vec<f64>, HashMap<(usize, &'a str), f64>) {
+    let n = files.len();
+    let mut defines: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, f) in files.iter().enumerate() {
+        for name in f
+            .iter()
+            .flat_map(|f| &f.syms)
+            .filter_map(|s| s.name.as_deref())
+        {
+            let v = defines.entry(name).or_default();
+            if v.last() != Some(&i) {
+                v.push(i);
+            }
+        }
+    }
+    let mut edges: Vec<(usize, usize, f64, &str)> = Vec::new();
+    let mut cited: HashSet<&str> = HashSet::new();
+    for (src, f) in files.iter().enumerate() {
+        for (ident, &count) in f.iter().flat_map(|f| &f.refs) {
+            let Some(definers) = defines.get(ident.as_str()) else {
+                continue;
+            };
+            cited.insert(ident);
+            let alpha = ident.chars().any(char::is_alphabetic);
+            let long_name = ident.len() >= 8
+                && ((ident.contains('_') && alpha)
+                    || (ident.chars().any(char::is_uppercase)
+                        && ident.chars().any(char::is_lowercase)));
+            let mut w = (count as f64).sqrt();
+            for (hit, mul) in [
+                (focus == Some(ident.as_str()), 10.0),
+                (long_name, 10.0),
+                (ident.starts_with('_'), 0.1),
+                (definers.len() > 5, 0.1),
+                (seen[src], 50.0),
+            ] {
+                if hit {
+                    w *= mul;
+                }
+            }
+            edges.extend(definers.iter().map(|&dst| (src, dst, w, ident.as_str())));
+        }
+    }
+    // Pesos somados por par antes de dividir: arquivos de mesma forma dão o
+    // mesmo rank bit a bit e o empate cai na ordem do diretório.
+    let mut pair: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    for &(s, t, w, _) in &edges {
+        *pair.entry((s, t)).or_default() += w;
+    }
+    // Definição que ninguém cita ainda segura um pouco de rank no arquivo,
+    // mas fica fora da nota dos símbolos: num arquivo que não cita nada,
+    // ela levaria o rank inteiro e passaria à frente da mais citada. Arquivo
+    // sem aresta nenhuma (configuração de rede, YAML) ganha a mesma
+    // auto-aresta e empata com o código que ninguém cita.
+    for (ident, definers) in &defines {
+        if !cited.contains(ident) {
+            for &d in definers {
+                *pair.entry((d, d)).or_default() += 0.1;
+            }
+        }
+    }
+    let mut out = vec![0.0; n];
+    for (&(s, _), &w) in &pair {
+        out[s] += w;
+    }
+    for (i, o) in out.iter_mut().enumerate() {
+        if *o == 0.0 {
+            pair.insert((i, i), 0.1);
+            *o = 0.1;
+        }
+    }
+    let k = pers.iter().filter(|&&p| p).count();
+    let p: Vec<f64> = if k == 0 {
+        vec![1.0 / n as f64; n]
+    } else {
+        pers.iter()
+            .map(|&b| if b { 1.0 / k as f64 } else { 0.0 })
+            .collect()
+    };
+    const D: f64 = 0.85;
+    let mut r = vec![1.0 / n as f64; n];
+    for _ in 0..100 {
+        let mut next: Vec<f64> = p.iter().map(|pi| (1.0 - D) * pi).collect();
+        for (&(s, t), &w) in &pair {
+            next[t] += D * r[s] * w / out[s];
+        }
+        let diff: f64 = next.iter().zip(&r).map(|(a, b)| (a - b).abs()).sum();
+        r = next;
+        if diff < 1e-9 {
+            break;
+        }
+    }
+    let mut score: HashMap<(usize, &str), f64> = HashMap::new();
+    for &(s, t, w, ident) in &edges {
+        *score.entry((t, ident)).or_default() += r[s] * w / out[s];
+    }
+    (r, score)
+}
+
 pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let base = ctx.resolve(args["path"].as_str().unwrap_or("."));
     let filter = args["glob"].as_str();
-    let focus = args["focus"]
+    let focus_raw = args["focus"]
         .as_str()
-        .map(norm_rel_path)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
+    let focus = focus_raw.map(norm_rel_path).filter(|s| !s.is_empty());
     let max_chars = args["max_chars"]
         .as_u64()
         .map_or(6_000usize, |n| (n as usize).clamp(500, 24_000));
@@ -1136,27 +1306,108 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
         return Ok("nenhum arquivo de código ou configuração encontrado para mapear".into());
     }
 
-    if let Some(focus_norm) = focus.as_deref() {
-        files.sort_by_cached_key(|(shown, _)| focus_rank_key(shown, focus_norm));
+    // Tags até um orçamento de tempo; o que passar dele entra pelo
+    // reconhecimento por linha, sem referências.
+    let parse_until = Instant::now() + Duration::from_secs(10);
+    let mut partial = false;
+    let mut syms = Vec::with_capacity(files.len());
+    for (_, path) in &files {
+        exec.check()?;
+        let meta = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.len() <= 1_048_576);
+        syms.push(meta.and_then(|m| {
+            crate::syntax::language(path)?;
+            if Instant::now() >= parse_until {
+                partial = true;
+                return None;
+            }
+            ts_syms(path, &m)
+        }));
     }
+
+    // Arquivos que a sessão leu ou gravou semeiam o PageRank; canonicalize
+    // só quando o nome bate.
+    let seen_paths: HashSet<PathBuf> = exec.host.seen_paths().into_iter().collect();
+    let seen_names: HashSet<&std::ffi::OsStr> =
+        seen_paths.iter().filter_map(|p| p.file_name()).collect();
+    let seen: Vec<bool> = files
+        .iter()
+        .map(|(_, p)| {
+            p.file_name().is_some_and(|n| seen_names.contains(n))
+                && std::fs::canonicalize(p).is_ok_and(|c| seen_paths.contains(&c))
+        })
+        .collect();
+    let tiers: Option<Vec<_>> = focus
+        .as_deref()
+        .map(|f| files.iter().map(|(s, _)| focus_rank_key(s, f)).collect());
+    let pers: Vec<bool> = (0..files.len())
+        .map(|i| seen[i] || tiers.as_ref().is_some_and(|t| t[i].0 <= 1))
+        .collect();
+    let (ranks, score) = rank(&syms, &pers, &seen, focus_raw);
+    // Com `focus`, a proximidade de caminho vem antes; o rank ordena dentro
+    // de cada faixa.
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&a, &b| match &tiers {
+        Some(t) => t[a]
+            .0
+            .cmp(&t[b].0)
+            .then(ranks[b].total_cmp(&ranks[a]))
+            .then_with(|| (t[a].1, t[a].2, &t[a].3).cmp(&(t[b].1, t[b].2, &t[b].3))),
+        None => ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)),
+    });
 
     let mut out = String::new();
     let mut mapped_files = 0usize;
     let mut total_symbols = 0usize;
     let mut truncated = false;
 
-    for (shown, path) in &files {
+    for i in order {
         exec.check()?;
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
+        let (shown, path) = &files[i];
+        let symbols: Vec<(usize, String)> = match &syms[i] {
+            Some(f) => {
+                let named: Vec<&Sym> = f.syms.iter().filter(|s| s.name.is_some()).collect();
+                let picked: Vec<&Sym> = if named.len() <= max_per_file {
+                    f.syms.iter().collect()
+                } else {
+                    // As mais citadas; um cabeçalho só se contém uma delas.
+                    let sc = |s: &Sym| {
+                        score
+                            .get(&(i, s.name.as_deref().unwrap_or("")))
+                            .copied()
+                            .unwrap_or(0.0)
+                    };
+                    let mut top = named;
+                    top.sort_by(|a, b| sc(b).total_cmp(&sc(a)).then(a.line.cmp(&b.line)));
+                    top.truncate(max_per_file);
+                    let heads: Vec<&Sym> = f
+                        .syms
+                        .iter()
+                        .filter(|c| {
+                            c.name.is_none()
+                                && top.iter().any(|s| c.line < s.line && s.line <= c.end)
+                        })
+                        .collect();
+                    top.extend(heads);
+                    top.sort_by_key(|s| s.line);
+                    top
+                };
+                picked.iter().map(|s| (s.line, s.sig.clone())).collect()
+            }
+            None => {
+                let Ok(meta) = std::fs::metadata(path) else {
+                    continue;
+                };
+                if meta.len() > 1_048_576 {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                extract_file_symbols(shown, &text, max_per_file)
+            }
         };
-        if meta.len() > 1_048_576 {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let symbols = extract_file_symbols(shown, &text, max_per_file);
         let mut block = String::new();
         block.push_str(shown);
         block.push('\n');
@@ -1182,12 +1433,54 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
             "[repo_map: {mapped_files} arquivo(s), {total_symbols} símbolo(s)]"
         ));
     }
+    if partial {
+        out.push_str("\n[parsing stopped at the 10 s budget: the remaining files are ranked without their references; narrow with path or glob]");
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_rank_puts_the_most_referenced_file_first_and_keeps_its_cited_symbols() {
+        let fs = |defs: &[&str], refs: &[(&str, usize)]| {
+            Some(Arc::new(FileSyms {
+                syms: defs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| Sym {
+                        line: i + 1,
+                        end: i + 1,
+                        name: Some(d.to_string()),
+                        sig: d.to_string(),
+                    })
+                    .collect(),
+                refs: refs.iter().map(|(r, c)| (r.to_string(), *c)).collect(),
+            }))
+        };
+        // a e c usam `parse_config` de b; ninguém usa `unused_helper` de b
+        // nem nada de d.
+        let files = [
+            fs(&["run"], &[("parse_config", 3)]),
+            fs(&["parse_config", "unused_helper"], &[]),
+            fs(&["start"], &[("parse_config", 1)]),
+            fs(&["orphan"], &[]),
+            None,
+        ];
+        let none = [false; 5];
+        let (r, score) = rank(&files, &none, &none, None);
+        assert!(r[1] > r[0] && r[1] > r[2] && r[1] > r[3], "{r:?}");
+        assert!(score[&(1, "parse_config")] > 0.0);
+        assert!(!score.contains_key(&(1, "unused_helper")));
+        // Arquivo sem tags (None) empata com o código que ninguém cita.
+        assert!((r[4] - r[3]).abs() < 1e-12, "{r:?}");
+        // Semente em d: ele sobe acima de quem só usa b.
+        let pers = [false, false, false, true, false];
+        let (r, _) = rank(&files, &pers, &none, None);
+        assert!(r[3] > r[0] && r[3] > r[2], "{r:?}");
+    }
 
     #[test]
     fn parse_rg_content_line_handles_digits_in_filenames_context_and_windows_paths() {

@@ -202,7 +202,7 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "repo_map",
-            "Mapeia a estrutura e assinaturas principais do repositório (Rust, TypeScript/JS, Python, Go, C/C++, blocos de rede em .cfg/.conf/.rsc e playbooks Ansible .yml/.yaml) respeitando .gitignore, ranking por proximidade (`focus`) e orçamento de caracteres.",
+            "Maps the repository's files and main signatures (Rust, TypeScript/JS, Python, Go, C/C++, network blocks in .cfg/.conf/.rsc and Ansible playbooks .yml/.yaml), honoring .gitignore. Files referenced by many others, and by the files this session read or edited, come first; `focus` puts nearby paths on top. Cut to a character budget.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": "diretório ou arquivo base (padrão: workspace)"},
                 "glob": {"type": "string", "description": "filtro opcional de arquivos (ex.: *.rs, src/**/*.ts, *.cfg, *.rsc, *.yml)"},

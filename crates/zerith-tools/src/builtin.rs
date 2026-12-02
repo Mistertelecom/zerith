@@ -951,6 +951,45 @@ fn repeated_ssh_hint(cmd: &str, session: Option<&str>) -> Option<String> {
     })
 }
 
+/// A GUI toolkit touched from a worker thread: Tkinter's `main thread is
+/// not in main loop` / `Calling Tcl from different apartment`, Qt's
+/// `QObject::setParent: Cannot set parent, new parent is in a different
+/// thread` and its siblings. It fails one run and passes the next, so a
+/// rerun looks like progress: in the Parks ONT app session the same test
+/// suite ran six more times, 150 s each. The fix is in the design, not in
+/// the retry.
+fn gui_thread_hint(output: &str) -> Option<&'static str> {
+    let low = output.to_ascii_lowercase();
+    let tk = low.contains("main thread is not in main loop")
+        || low.contains("calling tcl from different apartment")
+        || low.contains("tcl_asyncdelete")
+        || low.contains("async handler deleted by the wrong thread");
+    let qt = low.contains("in a different thread")
+        && (low.contains("qobject") || low.contains("qwidget") || low.contains("qt"))
+        || low.contains("cannot create children for a parent that is in a different thread")
+        || low.contains("widgets must be created in the gui thread");
+    (tk || qt).then_some(
+        "[note: a GUI toolkit was touched from a worker thread (Tkinter and Qt allow it only from the main thread). This fails at random, so rerunning the same test proves nothing. Fix the design: workers put results on a queue (queue.Queue) and the main thread applies them (Tkinter `root.after(100, poll)`, Qt a signal/slot or QMetaObject.invokeMethod); test the logic without opening a window.]",
+    )
+}
+
+/// A GUI test run with a long timeout (`timeout 250 python -m unittest
+/// tests.test_app`): in the Parks session these runs took 76-300 s each
+/// and decided most of the 48 minutes. Long waits in a GUI test mean the
+/// logic is being driven through the window.
+fn slow_gui_test_hint(cmd: &str, elapsed: Duration) -> Option<&'static str> {
+    let low = cmd.to_ascii_lowercase();
+    let test = ["unittest", "pytest", "test_app", "test_gui", "test_ui"]
+        .iter()
+        .any(|w| low.contains(w));
+    let gui = ["tkinter", "tk", "gui", "app", "qt", "pyside", "ui"]
+        .iter()
+        .any(|w| low.contains(w));
+    (test && gui && elapsed >= Duration::from_secs(60)).then_some(
+        "[note: this GUI test took over a minute. Split the app: the logic (parsing, the device session, the plan) in a module tested without a window, in seconds; the window test only checks the wiring, with the device faked and short waits. Rerunning a slow GUI suite costs a minute every time.]",
+    )
+}
+
 fn looks_like_detached_launch(cmd: &str) -> bool {
     cmd.split("&&")
         .flat_map(|s| s.split("||"))
@@ -1082,12 +1121,26 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
             // stopped; a timeout that says nothing is not diagnosable.
             std::thread::sleep(Duration::from_millis(150));
             return Err(match e {
-                ToolError::Timeout(d) => ToolError::Failed(format!(
-                    "tempo esgotado após {}s: o comando e o que ele iniciou foram encerrados.\nDICA: Se o comando abre uma janela gráfica (GUI) ou servidor contínuo, NÃO repita em primeiro plano — execute UMA ÚNICA VEZ com run_in_background: true. Se for um teste de GUI (ex.: Tkinter/PyQt), verifique diálogos modais bloqueantes (como messagebox.showerror) e remova pipes como `| tail` para enxergar onde travou.\n--- stdout (parcial)\n{}\n--- stderr (parcial)\n{}",
-                    d.as_secs(),
-                    text_of(&out),
-                    text_of(&err)
-                )),
+                ToolError::Timeout(d) => {
+                    let (o, e) = (text_of(&out), text_of(&err));
+                    let mut msg = format!(
+                        "tempo esgotado após {}s: o comando e o que ele iniciou foram encerrados.\nDICA: Se o comando abre uma janela gráfica (GUI) ou servidor contínuo, NÃO repita em primeiro plano — execute UMA ÚNICA VEZ com run_in_background: true. Se for um teste de GUI (ex.: Tkinter/PyQt), verifique diálogos modais bloqueantes (como messagebox.showerror) e remova pipes como `| tail` para enxergar onde travou.\n--- stdout (parcial)\n{o}\n--- stderr (parcial)\n{e}",
+                        d.as_secs()
+                    );
+                    // A GUI test that hung is the slow-test case at its worst
+                    // (the Parks suite once sat 300 s on the timeout).
+                    for hint in [
+                        gui_thread_hint(&format!("{o}\n{e}")),
+                        slow_gui_test_hint(cmd, started.elapsed()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        msg.push('\n');
+                        msg.push_str(hint);
+                    }
+                    ToolError::Failed(msg)
+                }
                 other => other,
             });
         }
@@ -1249,9 +1302,14 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
             }
         }
     }
-    for hint in [wait_loop_hint(cmd), recursive_search_hint(cmd)]
-        .into_iter()
-        .flatten()
+    for hint in [
+        wait_loop_hint(cmd),
+        recursive_search_hint(cmd),
+        gui_thread_hint(&text),
+        slow_gui_test_hint(cmd, started.elapsed()),
+    ]
+    .into_iter()
+    .flatten()
     {
         text.push('\n');
         text.push_str(hint);
@@ -1676,9 +1734,9 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 #[cfg(test)]
 mod root_hint_tests {
     use super::{
-        error_lines, inventory_ssh_hint_at, memory_hint, missing_tool_hint, recursive_search_hint,
-        repeated_ssh_hint, root_hint, ssh_target, wait_loop_hint, waiting_for_answer, Capture,
-        CAPTURE_HALF,
+        error_lines, gui_thread_hint, inventory_ssh_hint_at, memory_hint, missing_tool_hint,
+        recursive_search_hint, repeated_ssh_hint, root_hint, slow_gui_test_hint, ssh_target,
+        wait_loop_hint, waiting_for_answer, Capture, CAPTURE_HALF,
     };
 
     #[test]
@@ -1731,6 +1789,23 @@ jump_host = "198.18.251.1"
         // A question already answered, followed by output, is not waiting.
         assert!(waiting_for_answer("Password:\nWelcome to switch\nSW#").is_none());
         assert!(waiting_for_answer("compilando 3/10").is_none());
+    }
+
+    #[test]
+    fn a_gui_touched_from_a_thread_and_a_slow_gui_test_get_notes() {
+        use std::time::Duration;
+        let tk = "Exception in thread Thread-3:\nRuntimeError: main thread is not in main loop\nFAILED (failures=1)";
+        assert!(gui_thread_hint(tk).unwrap().contains("queue.Queue"));
+        assert!(gui_thread_hint(
+            "QObject::setParent: Cannot set parent, new parent is in a different thread"
+        )
+        .is_some());
+        assert!(gui_thread_hint("AssertionError: 1 != 2").is_none());
+        let suite =
+            "cd /c/Users/Joao/parks-ont-app && timeout 250 python -m unittest tests.test_app";
+        assert!(slow_gui_test_hint(suite, Duration::from_secs(150)).is_some());
+        assert!(slow_gui_test_hint(suite, Duration::from_secs(8)).is_none());
+        assert!(slow_gui_test_hint("cargo build --release", Duration::from_secs(300)).is_none());
     }
 
     #[test]

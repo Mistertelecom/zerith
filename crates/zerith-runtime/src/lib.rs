@@ -2903,6 +2903,13 @@ CORPO-{name}
             "destaques: {:?}",
             likely_skills(&lib, SYSLOG_DUDE_PROMPT, &devices)
         );
+        for p in [
+            "crie uma interface desktop em PySide6 para monitorar OLTs",
+            "melhore o visual da GUI do meu programa em Python Tkinter",
+            "make a Tauri app that feels native on Windows and macOS",
+        ] {
+            println!("{p}\n  -> {:?}", likely_skills(&lib, p, &devices));
+        }
         let mut seen = std::collections::HashSet::new();
         println!(
             "net_connect: {:?}",

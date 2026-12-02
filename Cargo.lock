@@ -1044,6 +1044,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fancy-regex"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4138,6 +4149,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "textfsm-core"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8049f0cd09e144859787ec45b95af4042284c0886070390e9d3f12587975fdc3"
+dependencies = [
+ "fancy-regex",
+ "indexmap 2.14.2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5690,6 +5712,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "textfsm-core",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
  "tree-sitter",

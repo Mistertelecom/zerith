@@ -1064,6 +1064,69 @@ fn long_history(store: &Store, sid: &str) {
     }
 }
 
+/// The provider bills far more than the 4-chars estimate (Claude counted
+/// 2.3-4x, and a 230k-token session read as 100k): once a reply reports its
+/// prompt tokens, the comfort cap fires on the real size, not the estimate.
+#[test]
+fn the_comfort_cap_follows_the_prompt_tokens_the_provider_reports() {
+    let dir = tmp();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    // A ~40k-token history by the estimate (above the summary floor), far
+    // under the 120k cap; step 1 reports 2M prompt tokens for it, so step 2
+    // must summarize before it is sent.
+    let heavy = sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":2_000_000,"completion_tokens":5,"total_tokens":2_000_005}}),
+    ]);
+    let fake = serve(vec![heavy, text("fim")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    for i in 0..40 {
+        let role = if i % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        let body = format!("mensagem {i} {}", "g".repeat(4000));
+        store.append(&sid, &NewMessage::new(role, body)).unwrap();
+    }
+    let summarizer = FakeSummary {
+        fail: false,
+        seen: Mutex::new(Vec::new()),
+    };
+    let mut settings = zerith_core::Settings::default();
+    settings.context.comfort_tokens = 120_000;
+    let reg = Registry::new();
+    let pol = policy(dir.path());
+    let mut compacted = false;
+    run_agent_turn(
+        &store,
+        &client(&fake.url, Some(1_000_000)),
+        TurnContext {
+            settings: Some(&settings),
+            ..quiet()
+        },
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&pol),
+            summarizer: Some(&summarizer),
+            history: 100,
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "faça",
+        &Cancel::default(),
+        |e| compacted |= matches!(e, RunEvent::Compacted { .. }),
+    )
+    .unwrap();
+    assert!(
+        compacted,
+        "the estimate alone (~40k) is under the cap; only the reported size sends it over"
+    );
+    assert_eq!(summarizer.seen.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn pressure_summarizes_the_oldest_span_and_replay_shows_the_summary() {
     let fake = serve(vec![text("um"), text("dois")]);

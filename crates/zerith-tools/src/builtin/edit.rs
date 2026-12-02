@@ -72,25 +72,11 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
                 };
                 if text.matches(&fixed_for_file).count() == 1 {
                     let out = text.replacen(&fixed_for_file, &rep, 1);
-                    crate::lint::check(&path, out.as_bytes())?;
-                    let pc = crate::postcheck::before(ctx.workspace, &path);
-                    exec.host.before_write(&path)?;
-                    super::write_atomic(&path, out.as_bytes())?;
-                    let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
-                    exec.host.note_read(&path);
-                    let mut msg = format!(
+                    let msg = format!(
                         "1 ocorrência substituída em {} (escape-drift de \\\\ corrigido)",
                         path.display()
                     );
-                    if let Some(n) = fmt_note {
-                        msg.push_str(&n);
-                    }
-                    if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &path)
-                    {
-                        msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
-                    }
-                    crate::postcheck::append(&mut msg, &path, pc);
-                    return Ok(msg);
+                    return commit(&path, out.as_bytes(), msg, ctx, exec);
                 }
             }
             EscapeDrift::None => {}
@@ -106,24 +92,11 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
                 };
                 let mut buf = text;
                 buf.replace_range(start..end, &rep);
-                crate::lint::check(&path, buf.as_bytes())?;
-                let pc = crate::postcheck::before(ctx.workspace, &path);
-                exec.host.before_write(&path)?;
-                super::write_atomic(&path, buf.as_bytes())?;
-                let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
-                exec.host.note_read(&path);
-                let mut msg = format!(
+                let msg = format!(
                     "1 ocorrência substituída em {} (casada ignorando espaços)",
                     path.display()
                 );
-                if let Some(n) = fmt_note {
-                    msg.push_str(&n);
-                }
-                if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &path) {
-                    msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
-                }
-                crate::postcheck::append(&mut msg, &path, pc);
-                Ok(msg)
+                commit(&path, buf.as_bytes(), msg, ctx, exec)
             }
             WhitespaceFallback::Ambiguous(k) => Err(ToolError::Failed(format!(
                 "old_string não encontrado exato; {k} trechos casam ignorando espaços em {}: inclua mais contexto",
@@ -140,23 +113,35 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
         ))),
         _ => {
             let out = text.replace(old, new);
-            crate::lint::check(&path, out.as_bytes())?;
-            let pc = crate::postcheck::before(ctx.workspace, &path);
-            exec.host.before_write(&path)?;
-            super::write_atomic(&path, out.as_bytes())?;
-            let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
-            exec.host.note_read(&path);
-            let mut msg = format!("{n} ocorrência(s) substituída(s) em {}", path.display());
-            if let Some(n) = fmt_note {
-                msg.push_str(&n);
-            }
-            if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &path) {
-                msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
-            }
-            crate::postcheck::append(&mut msg, &path, pc);
-            Ok(msg)
+            let msg = format!("{n} ocorrência(s) substituída(s) em {}", path.display());
+            commit(&path, out.as_bytes(), msg, ctx, exec)
         }
     }
+}
+
+/// O fim comum das edições: lint, checkpoint, gravação atômica, formatador,
+/// diagnósticos do LSP e do pós-gravação. `msg` diz o que foi feito.
+fn commit(
+    path: &std::path::Path,
+    out: &[u8],
+    mut msg: String,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+) -> Result<String> {
+    crate::lint::check(path, out)?;
+    let pc = crate::postcheck::before(ctx.workspace, path);
+    exec.host.before_write(path)?;
+    super::write_atomic(path, out)?;
+    let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, path);
+    exec.host.note_read(path);
+    if let Some(n) = fmt_note {
+        msg.push_str(&n);
+    }
+    if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, path) {
+        msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
+    }
+    crate::postcheck::append(&mut msg, path, pc);
+    Ok(msg)
 }
 
 /// The miss, plus a short snippet around the file line closest to `old`'s
@@ -483,24 +468,12 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
     } else {
         buf.into_bytes()
     };
-    crate::lint::check(&path, &out_bytes)?;
-    let pc = crate::postcheck::before(ctx.workspace, &path);
-    exec.host.before_write(&path)?;
-    super::write_atomic(&path, &out_bytes)?;
-    let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
-    exec.host.note_read(&path);
-    let mut msg = format!(
+    let msg = format!(
         "{} edição(ões) atômica(s) ({applied_count} substituição(ões)) em {}",
         edits.len(),
         path.display()
     );
-    if let Some(n) = fmt_note {
-        msg.push_str(&n);
-    }
-    if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &path) {
-        msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
-    }
-    crate::postcheck::append(&mut msg, &path, pc);
+    let mut msg = commit(&path, &out_bytes, msg, ctx, exec)?;
     if let Some(cmd) = args["verify_cmd"]
         .as_str()
         .map(str::trim)

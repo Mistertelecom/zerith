@@ -67,6 +67,7 @@ export interface TurnState {
     cacheRead?: number;
     cacheWrite?: number;
     ttftMs?: number;
+    window?: number;
   } | null;
   saved: number;
   /** The measured part of `saved`: bytes RTK cut, at 4 bytes per token. */
@@ -256,6 +257,7 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
         cacheRead,
         cacheWrite: ev.cacheWrite ?? 0,
         ttftMs: ev.ttftMs ?? 0,
+        window: ev.window || prev.usage?.window,
       };
       const a = assistant(state);
       const prevStats = a.stats ?? {};

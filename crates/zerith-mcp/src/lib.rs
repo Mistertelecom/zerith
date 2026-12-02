@@ -45,7 +45,11 @@ pub enum McpError {
     #[error("protocol: {0}")]
     Protocol(String),
     #[error("rpc {code}: {message}")]
-    Rpc { code: i64, message: String },
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
     #[error("server closed the connection")]
     Closed,
     #[error("server did not answer within {0:?}")]
@@ -75,6 +79,15 @@ enum Transport {
     },
 }
 
+/// Which revision family the server speaks, found once per connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Era {
+    /// 2026-07-28 and later: stateless, `_meta` on each request.
+    Modern,
+    /// 2025-11-25 and earlier: an `initialize` handshake opens a session.
+    Legacy,
+}
+
 /// A live server. Dropping it kills a stdio child: a leaked MCP process would
 /// outlive the window it serves.
 pub struct Client {
@@ -82,6 +95,52 @@ pub struct Client {
     next_id: AtomicU64,
     timeout: Duration,
     pub name: String,
+    era: Era,
+    /// The modern version both sides speak (from `server/discover`).
+    version: String,
+    /// Headers for the next HTTP POST only (`Mcp-Method`, `Mcp-Name`).
+    request_headers: Vec<(String, String)>,
+}
+
+/// The newest version in `supported` that this client speaks.
+fn pick_version(supported: &Value) -> Option<String> {
+    let list = supported.as_array()?;
+    [protocol::PROTOCOL_VERSION]
+        .iter()
+        .find(|v| list.iter().any(|s| s.as_str() == Some(v)))
+        .map(|v| v.to_string())
+}
+
+/// A JSON-RPC error object in an HTTP error body.
+fn rpc_error_in(body: &str) -> Option<McpError> {
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    let e = v.get("error")?;
+    Some(McpError::Rpc {
+        code: e.get("code")?.as_i64()?,
+        message: e
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        data: e.get("data").cloned(),
+    })
+}
+
+/// An `Mcp-Name` value: as is when it is plain header-safe ASCII, else the
+/// spec's `=?base64?...?=` form.
+fn header_value(v: &str) -> String {
+    use base64::Engine as _;
+    let safe = !v.is_empty()
+        && v.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        && !(v.starts_with("=?base64?") && v.ends_with("?="));
+    if safe {
+        v.to_string()
+    } else {
+        format!(
+            "=?base64?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
+        )
+    }
 }
 
 impl Client {
@@ -157,6 +216,9 @@ impl Client {
             next_id: AtomicU64::new(1),
             timeout,
             name: name.to_string(),
+            era: Era::Legacy,
+            version: protocol::LEGACY_PROTOCOL_VERSION.to_string(),
+            request_headers: Vec::new(),
         })
     }
 
@@ -199,20 +261,86 @@ impl Client {
             next_id: AtomicU64::new(1),
             timeout,
             name: name.to_string(),
+            era: Era::Legacy,
+            version: protocol::LEGACY_PROTOCOL_VERSION.to_string(),
+            request_headers: Vec::new(),
         })
     }
 
+    /// Finds the server's era, as the 2026-07-28 spec asks of a client that
+    /// talks to both: probe with `server/discover`; a result or a modern
+    /// error means a stateless server (no handshake), anything else (an
+    /// unknown method, an HTTP 4xx without a modern error, silence) means a
+    /// handshake server, which gets `initialize` as before.
     fn handshake(mut client: Self) -> Result<Self> {
+        let probe_timeout = client.timeout.min(Duration::from_secs(10));
+        let saved = std::mem::replace(&mut client.timeout, probe_timeout);
+        client.era = Era::Modern;
+        let probe = client.request("server/discover", None);
+        client.timeout = saved;
+        match probe {
+            // A real DiscoverResult names its versions; a reply without them
+            // is a handshake server answering anything, so it falls through.
+            Ok(found) if found["supportedVersions"].is_array() => {
+                let Some(v) = pick_version(&found["supportedVersions"]) else {
+                    return Err(McpError::Protocol(format!(
+                        "o servidor não aceita nenhuma versão do protocolo MCP que o Zerith fala ({PROTOCOL_VERSION})"
+                    )));
+                };
+                client.version = v;
+                return Ok(client);
+            }
+            Ok(_) => {}
+            Err(McpError::Rpc { code, data, .. }) if protocol::is_modern_error(code) => {
+                // Modern, but not this version: use one it names.
+                if let Some(v) = data.as_ref().and_then(|d| pick_version(&d["supported"])) {
+                    client.version = v;
+                    return Ok(client);
+                }
+                return Err(McpError::Protocol(format!(
+                    "o servidor não aceita nenhuma versão do protocolo MCP que o Zerith fala ({PROTOCOL_VERSION})"
+                )));
+            }
+            // OAuth and transport failures are not an era answer.
+            Err(e @ (McpError::Cancelled | McpError::Spawn { .. })) => return Err(e),
+            Err(McpError::Http(msg))
+                if msg.contains(oauth::EXPIRED) || msg.contains(oauth::NOT_CONNECTED) =>
+            {
+                return Err(McpError::Http(msg))
+            }
+            // A stdio server that went silent was killed by the timeout:
+            // start over is the caller's job, so say so.
+            Err(McpError::Closed) if matches!(client.transport, Transport::Stdio { .. }) => {
+                return Err(McpError::Closed)
+            }
+            Err(_) => {}
+        }
+        client.era = Era::Legacy;
+        client.version = protocol::LEGACY_PROTOCOL_VERSION.to_string();
         client.request(
             "initialize",
             Some(json!({
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": protocol::LEGACY_PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": { "name": "zerith", "version": zerith_core::VERSION },
             })),
         )?;
         client.notify("notifications/initialized")?;
         Ok(client)
+    }
+
+    /// The revision family this server speaks.
+    pub fn era(&self) -> Era {
+        self.era
+    }
+
+    /// The `_meta` every stateless request carries.
+    fn meta(&self) -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": self.version,
+            "io.modelcontextprotocol/clientInfo": { "name": "zerith", "version": zerith_core::VERSION },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        })
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
@@ -247,7 +375,33 @@ impl Client {
         stop: &dyn Fn() -> bool,
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // Stateless revision: version and capabilities ride every request.
+        let params = match (self.era, params) {
+            (Era::Modern, Some(Value::Object(mut p))) => {
+                p.insert("_meta".into(), self.meta());
+                Some(Value::Object(p))
+            }
+            (Era::Modern, _) => Some(json!({ "_meta": self.meta() })),
+            (Era::Legacy, p) => p,
+        };
+        let name_header = params
+            .as_ref()
+            .and_then(|p| p.get("name").or_else(|| p.get("uri")))
+            .and_then(Value::as_str)
+            .map(header_value);
         let req = serde_json::to_value(protocol::Request::new(id, method, params))?;
+        if self.era == Era::Modern {
+            if let Transport::Http { .. } = self.transport {
+                let mut extra = vec![
+                    ("MCP-Protocol-Version".to_string(), self.version.clone()),
+                    ("Mcp-Method".to_string(), method.to_string()),
+                ];
+                if let Some(n) = name_header {
+                    extra.push(("Mcp-Name".to_string(), n));
+                }
+                self.request_headers = extra;
+            }
+        }
         let timeout = self.timeout;
         match &mut self.transport {
             Transport::Stdio {
@@ -311,6 +465,8 @@ impl Client {
             return Err(McpError::Protocol("not an http transport".into()));
         };
         let body = serde_json::to_string(msg)?;
+        let modern = self.era == Era::Modern;
+        let per_request = std::mem::take(&mut self.request_headers);
         let mut retried = false;
         let resp = loop {
             let mut req = agent
@@ -318,14 +474,15 @@ impl Client {
                 .timeout(timeout)
                 .set("Content-Type", "application/json")
                 .set("Accept", "application/json, text/event-stream");
-            for (k, v) in headers.iter() {
+            for (k, v) in headers.iter().chain(per_request.iter()) {
                 req = req.set(k, v);
             }
             if let Some(a) = auth.as_ref() {
                 let token = a.bearer(retried).map_err(McpError::Http)?;
                 req = req.set("Authorization", &format!("Bearer {token}"));
             }
-            if let Some(s) = session.as_deref() {
+            // Sessions exist only in the handshake revisions.
+            if let Some(s) = session.as_deref().filter(|_| !modern) {
                 req = req.set("Mcp-Session-Id", s);
             }
             match req.send_string(&body) {
@@ -339,12 +496,18 @@ impl Client {
                 }
                 Err(ureq::Error::Status(code, r)) => {
                     let body = r.into_string().unwrap_or_default();
+                    // A stateless server answers a rejected request with a
+                    // JSON-RPC error in the 4xx body: keep it as one, so the
+                    // era probe and the caller can read its code.
+                    if let Some(e) = rpc_error_in(&body) {
+                        return Err(e);
+                    }
                     return Err(McpError::Http(format!("status {code}: {body}")));
                 }
                 Err(e) => return Err(McpError::Http(e.to_string())),
             }
         };
-        if let Some(s) = resp.header("Mcp-Session-Id") {
+        if let Some(s) = resp.header("Mcp-Session-Id").filter(|_| !modern) {
             *session = Some(s.to_string());
         }
         Ok(resp)
@@ -489,6 +652,7 @@ pub fn match_response(line: &str, id: u64) -> Option<Result<Value>> {
         Some(e) => Err(McpError::Rpc {
             code: e.code,
             message: e.message,
+            data: e.data,
         }),
         None => Ok(resp.result.unwrap_or(Value::Null)),
     })

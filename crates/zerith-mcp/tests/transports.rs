@@ -9,11 +9,15 @@ use zerith_mcp::Client;
 #[cfg(windows)]
 use zerith_mcp::McpError;
 
-/// Answers `initialize`, then reads forever without answering.
+/// A handshake-era server: rejects the `server/discover` probe, answers
+/// `initialize`, then reads forever without answering.
 #[cfg(windows)]
 const SILENT: &str = r#"
 $null = [Console]::In.ReadLine()
-[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}')
+[Console]::Out.Flush()
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{}}')
 [Console]::Out.Flush()
 while ($true) { $null = [Console]::In.ReadLine(); Start-Sleep -Seconds 60 }
 "#;
@@ -103,13 +107,18 @@ fn http_transport_handles_json_sse_and_session_id() {
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut seen = Vec::new();
+        // server/discover: a handshake-era server has no such method and
+        // answers 400 with no modern error, so the client falls back.
+        seen.push(serve_one(&listener, |_, _| {
+            http("400 Bad Request", "text/plain", "", "unknown method")
+        }));
         // initialize: JSON body, hands out a session.
         seen.push(serve_one(&listener, |_, _| {
             http(
                 "200 OK",
                 "application/json",
                 "Mcp-Session-Id: abc\r\n",
-                r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
             )
         }));
         // notifications/initialized: 202, no body.
@@ -123,7 +132,7 @@ fn http_transport_handles_json_sse_and_session_id() {
                 "text/event-stream",
                 "",
                 "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
-                 data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\"}]}}\n\n",
+                 data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"echo\"}]}}\n\n",
             )
         }));
         seen
@@ -133,13 +142,65 @@ fn http_transport_handles_json_sse_and_session_id() {
     let tools = c.tools().expect("tools");
     assert_eq!(tools[0].name, "echo");
     assert_eq!(c.pid(), 0);
+    assert_eq!(c.era(), zerith_mcp::Era::Legacy);
 
     let seen = server.join().unwrap();
-    assert!(seen[0].contains("\"initialize\""));
-    assert!(seen[0]
+    assert!(seen[0].contains("\"server/discover\""));
+    assert!(seen[1].contains("\"initialize\""));
+    assert!(seen[1]
         .to_ascii_lowercase()
         .contains("accept: application/json, text/event-stream"));
-    assert!(!seen[0].to_ascii_lowercase().contains("mcp-session-id"));
-    assert!(seen[1].to_ascii_lowercase().contains("mcp-session-id: abc"));
+    assert!(!seen[1].to_ascii_lowercase().contains("mcp-session-id"));
     assert!(seen[2].to_ascii_lowercase().contains("mcp-session-id: abc"));
+    assert!(seen[3].to_ascii_lowercase().contains("mcp-session-id: abc"));
+}
+
+/// A stateless (2026-07-28) server: `server/discover` answers, no
+/// `initialize` follows, and every POST carries the version header, the
+/// method and tool name headers and the version in `_meta`; no session.
+#[test]
+fn a_stateless_http_server_gets_headers_and_meta_and_no_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        seen.push(serve_one(&listener, |_, _| {
+            http(
+                "200 OK",
+                "application/json",
+                "",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}}"#,
+            )
+        }));
+        seen.push(serve_one(&listener, |_, _| {
+            http(
+                "200 OK",
+                "application/json",
+                "",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[{"type":"text","text":"ok"}],"structuredContent":{"rx_dbm":-19.2}}}"#,
+            )
+        }));
+        seen
+    });
+
+    let mut c = Client::connect_http("h", &url).expect("connect");
+    assert_eq!(c.era(), zerith_mcp::Era::Modern);
+    let out = c
+        .call("read sfp", serde_json::json!({"port": "1/3"}))
+        .unwrap();
+    assert!(
+        out.text().contains("ok") && out.text().contains("-19.2"),
+        "{}",
+        out.text()
+    );
+
+    let seen = server.join().unwrap();
+    let call = seen[1].to_ascii_lowercase();
+    assert!(call.contains("mcp-protocol-version: 2026-07-28"), "{call}");
+    assert!(call.contains("mcp-method: tools/call"), "{call}");
+    // "read sfp" has a space: the header carries it base64-encoded.
+    assert!(call.contains("mcp-name: =?base64?"), "{call}");
+    assert!(seen[1].contains(r#""io.modelcontextprotocol/protocolVersion":"2026-07-28""#));
+    assert!(!call.contains("mcp-session-id"));
+    assert!(!seen.iter().any(|r| r.contains("\"initialize\"")));
 }

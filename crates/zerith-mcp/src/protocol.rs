@@ -8,7 +8,27 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: &str = "2024-11-05";
+/// The stateless revision: no handshake, version and capabilities on every
+/// request's `_meta`, `server/discover` to learn the server's versions.
+pub const PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// The newest handshake revision, offered in `initialize` to a server that
+/// does not speak [`PROTOCOL_VERSION`]. The server may answer with an older
+/// one (2025-06-18, 2025-03-26, 2024-11-05); the wire use here is the same.
+pub const LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Error codes of the stateless revision: a server that answers with one of
+/// these speaks it, even when it rejects the request.
+pub const ERR_HEADER_MISMATCH: i64 = -32020;
+pub const ERR_MISSING_CLIENT_CAPABILITY: i64 = -32021;
+pub const ERR_UNSUPPORTED_VERSION: i64 = -32022;
+
+pub fn is_modern_error(code: i64) -> bool {
+    matches!(
+        code,
+        ERR_HEADER_MISMATCH | ERR_MISSING_CLIENT_CAPABILITY | ERR_UNSUPPORTED_VERSION
+    )
+}
 
 #[derive(Debug, Serialize)]
 pub struct Request<'a> {
@@ -44,6 +64,9 @@ pub struct Response {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// `UnsupportedProtocolVersionError` puts `{supported, requested}` here.
+    #[serde(default)]
+    pub data: Option<Value>,
 }
 
 /// One tool a server advertises.
@@ -74,6 +97,17 @@ pub struct CallResult {
     /// The wire name is `isError`; the snake_case alias keeps older fixtures.
     #[serde(default, rename = "isError", alias = "is_error")]
     pub is_error: Option<bool>,
+    /// The tool's answer as JSON (2025-06-18+), matching its `outputSchema`.
+    #[serde(default, rename = "structuredContent")]
+    pub structured: Option<Value>,
+    /// `"complete"`, or `"input_required"` when the server needs the person
+    /// first (2026-07-28 multi round-trip). Absent from older servers:
+    /// complete.
+    #[serde(default, rename = "resultType")]
+    pub result_type: Option<String>,
+    /// What an `input_required` result asks for.
+    #[serde(default, rename = "inputRequests")]
+    pub input_requests: Option<Value>,
 }
 
 impl CallResult {
@@ -88,15 +122,45 @@ impl CallResult {
                 .unwrap_or("unknown");
             match kind {
                 "text" => out.push_str(block.get("text").and_then(Value::as_str).unwrap_or("")),
-                "image" => {
+                "image" | "audio" => {
                     let mime = block
                         .get("mimeType")
                         .and_then(Value::as_str)
-                        .unwrap_or("image");
-                    out.push_str(&format!("[image {mime} omitted]"));
+                        .unwrap_or(kind);
+                    out.push_str(&format!("[{kind} {mime} omitted]"));
                 }
+                // A link the agent can read with a resource mention.
+                "resource_link" => {
+                    let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or(uri);
+                    out.push_str(&format!("[resource {name}: {uri}]"));
+                }
+                // An embedded text resource is text the server meant to send.
+                "resource" => match block["resource"].get("text").and_then(Value::as_str) {
+                    Some(t) => out.push_str(t),
+                    None => out.push_str("[binary resource omitted]"),
+                },
                 other => out.push_str(&format!("[{other} block omitted]")),
             }
+        }
+        // A server that answers only in structured form, or whose text is a
+        // summary: the JSON is the answer.
+        if let Some(s) = &self.structured {
+            if out.trim().is_empty() {
+                out = s.to_string();
+            } else if !out.contains(&s.to_string()) {
+                out.push_str(&format!("\n[structured result] {s}"));
+            }
+        }
+        if self.result_type.as_deref() == Some("input_required") {
+            let asks = self
+                .input_requests
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n[the server needs input from the person before it can finish (Zerith does not answer these yet): {asks}]"
+            ));
         }
         out
     }

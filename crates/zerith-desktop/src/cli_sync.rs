@@ -32,19 +32,36 @@ fn version_of(exe: &Path) -> Option<(u32, u32, u32)> {
     parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Every `zerith(.exe)` on PATH, first match per folder.
+/// Every `zerith(.exe)` on PATH, plus `~/bin` and `~/.local/bin`: Git
+/// Bash and most shell profiles add those at login, so the app (started
+/// from the Start menu) does not see them on its own PATH. First match per
+/// folder, each folder once.
 fn on_path() -> Vec<PathBuf> {
     let file = if cfg!(windows) {
         "zerith.exe"
     } else {
         "zerith"
     };
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let profile_bins = home
+        .iter()
+        .flat_map(|h| [h.join("bin"), h.join(".local").join("bin")]);
+    let mut seen = Vec::new();
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
+        .chain(profile_bins)
         .map(|d| d.join(file))
         .filter(|p| p.is_file())
+        .filter(|p| {
+            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+            let fresh = !seen.contains(&key);
+            seen.push(key);
+            fresh
+        })
         .collect()
 }
 

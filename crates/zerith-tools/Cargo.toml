@@ -23,6 +23,16 @@ regex = "1"
 ureq.workspace = true
 # `read_file` on a .pdf (datasheets, manuals): text by page, pure Rust, MIT.
 pdf-extract = "0.12"
+# In-process syntax check after a write (postcheck.rs), all MIT. Grammars:
+# the languages the LSP client serves.
+tree-sitter = "0.27.2"
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-go = "0.25.0"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
 
 [target.'cfg(windows)'.dependencies]
 # ConPTY for `terminal_*` (already in Cargo.lock through zerith-security).

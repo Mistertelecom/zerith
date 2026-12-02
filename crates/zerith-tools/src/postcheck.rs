@@ -10,8 +10,10 @@
 //!
 //! Os dois lados rodam numa cópia em pasta temporária com o mesmo nome de
 //! arquivo: saída simétrica, nada (`.pyc`, `.ruff_cache`) cai no workspace.
-//! `.rs`, `.ts`, `.go` ficam de fora: compilador inteiro por arquivo é lento;
-//! isso é do LSP aquecido e do verify-on-stop.
+//! `.rs`, `.ts`, `.go` e C/C++ não têm verificador rápido (compilador
+//! inteiro por arquivo é lento; tipos são do LSP aquecido e do
+//! verify-on-stop). Para eles, e quando o verificador da extensão não está
+//! instalado, a gramática tree-sitter acusa só sintaxe, dentro do processo.
 //! ponytail: a comparação ignora números (linha mudou de lugar = mesmo erro);
 //! dois erros de mesma mensagem trocados de lugar passam como velhos. Mapa
 //! de deslocamento de linhas entra se isso aparecer na prática.
@@ -512,7 +514,72 @@ fn wait(mut child: Child, deadline: Instant) -> Option<ExitStatus> {
 
 /// Erros de `bytes` como se fossem o arquivo `name`. `None`: nenhum
 /// verificador rodou até o fim (ausente ou tempo esgotado).
+/// Gramática tree-sitter da extensão: as linguagens do cliente LSP.
+fn grammar(path: &Path) -> Option<tree_sitter::Language> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let lang = match ext.as_str() {
+        "rs" => tree_sitter_rust::LANGUAGE,
+        "py" | "pyi" => tree_sitter_python::LANGUAGE,
+        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE,
+        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
+        "go" => tree_sitter_go::LANGUAGE,
+        "c" => tree_sitter_c::LANGUAGE,
+        // `.h` pela de C++: aceita quase todo C, e a de C recusaria `class`.
+        "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx" => tree_sitter_cpp::LANGUAGE,
+        _ => return None,
+    };
+    Some(lang.into())
+}
+
+/// Nós `ERROR` e ausentes da árvore (Aider `linter.py` `basic_lint`,
+/// Apache-2.0), só o mais externo de cada erro. Pilha em vez de recursão:
+/// o Aider caía em `RecursionError` em arquivo grande.
+fn syntax_errors(name: &Path, bytes: &[u8]) -> Option<Vec<Diag>> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&grammar(name)?).ok()?;
+    let tree = parser.parse(bytes, None)?;
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.is_missing() {
+            out.push(Diag {
+                line: n.start_position().row as u32 + 1,
+                msg: format!("syntax error: missing `{}`", n.kind()),
+            });
+        } else if n.is_error() {
+            let text = String::from_utf8_lossy(&bytes[n.byte_range()]);
+            let snip: String = text
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            out.push(Diag {
+                line: n.start_position().row as u32 + 1,
+                msg: format!("syntax error near `{}`", snip.trim_end()),
+            });
+        } else if n.has_error() {
+            stack.extend(n.children(&mut n.walk()));
+        }
+    }
+    out.sort_by_key(|d| d.line);
+    Some(out)
+}
+
+/// Verificador de linha de comando; sem nenhum rodando, a gramática.
 fn diags(name: &Path, bytes: &[u8], deadline: Instant) -> Option<Vec<Diag>> {
+    let cli = if checkers(name).is_empty() {
+        None
+    } else {
+        cli_diags(name, bytes, deadline)
+    };
+    cli.or_else(|| syntax_errors(name, bytes))
+}
+
+fn cli_diags(name: &Path, bytes: &[u8], deadline: Instant) -> Option<Vec<Diag>> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zerith-postcheck-{}-{n}", std::process::id()));
@@ -632,7 +699,7 @@ fn post_write_check_enabled(workspace: &Path) -> bool {
 /// Chamar antes de gravar. `None` quando não há verificador para a
 /// extensão ou `[context] post_write_check = false`.
 pub(crate) fn before(workspace: &Path, path: &Path) -> Option<Before> {
-    if checkers(path).is_empty() {
+    if checkers(path).is_empty() && grammar(path).is_none() {
         return None;
     }
     if !post_write_check_enabled(workspace) {
@@ -749,6 +816,50 @@ mod tests {
     }
 
     /// Com o binário de verdade; pula onde ele não existe.
+    #[test]
+    fn tree_sitter_reports_only_new_syntax_errors_where_no_checker_exists() {
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(dir).unwrap();
+        for (name, ok, broken) in [
+            ("a.rs", "fn main() {}\n", "fn main() {\n    let x = ;\n}\n"),
+            (
+                "a.ts",
+                "const x: number = 1;\n",
+                "const x: number = 1;\nfunction f( {\n",
+            ),
+            (
+                "a.tsx",
+                "const a = <div />;\n",
+                "const a = <div />;\nconst b = <div>;\n",
+            ),
+            ("a.go", "package a\n", "package a\nfunc f( {\n"),
+            (
+                "a.c",
+                "int main(void) { return 0; }\n",
+                "int main(void) {\n  return 0\n}\n",
+            ),
+            ("a.hpp", "class A { int x; };\n", "class A {};\nint f( {\n"),
+        ] {
+            let path = dir.path().join(name);
+            assert_eq!(syntax_errors(&path, ok.as_bytes()), Some(vec![]), "{name}");
+            std::fs::write(&path, broken).unwrap();
+            let out = after(&path, Some(Before(Some(ok.into()))));
+            assert!(
+                out.starts_with("[diagnóstico após gravar] linha 2: syntax error"),
+                "{name}: {out}"
+            );
+            // Já estava quebrado: nada novo.
+            assert_eq!(
+                after(&path, Some(Before(Some(broken.into())))),
+                "",
+                "{name}"
+            );
+        }
+        assert_eq!(syntax_errors(Path::new("a.txt"), b"x"), None);
+    }
+
     #[test]
     fn real_checkers_report_only_the_new_error() {
         let dir =

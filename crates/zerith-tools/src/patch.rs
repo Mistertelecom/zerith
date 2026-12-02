@@ -431,10 +431,6 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     paths.dedup();
     let _held: Vec<_> = paths.iter().map(|p| crate::Host::lock_path(p)).collect();
     // Plan everything first; touch the disk only when every file is ready.
-    enum Step {
-        Write(PathBuf, Vec<u8>),
-        Remove(PathBuf),
-    }
     let mut plan: Vec<Step> = Vec::new();
     let mut summary = Vec::new();
     let mut moved_from = std::collections::HashMap::new();
@@ -493,6 +489,33 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             }
         }
     }
+    execute(
+        plan,
+        format!("patch aplicado:\n{}", summary.join("\n")),
+        &moved_from,
+        ctx,
+        exec,
+    )
+}
+
+/// One planned change of [`execute`].
+pub(crate) enum Step {
+    Write(PathBuf, Vec<u8>),
+    Remove(PathBuf),
+}
+
+/// Applies a plan all or nothing (shared by `apply_patch` and `ast_grep`):
+/// one entry per file, lint on the final content, workspace snapshot and
+/// checkpoint hook, rollback if a write fails halfway, then the LSP and
+/// post-write diagnostics under `head`. `moved_from` maps a `Move to`
+/// target to its source.
+pub(crate) fn execute(
+    plan: Vec<Step>,
+    head: String,
+    moved_from: &std::collections::HashMap<PathBuf, PathBuf>,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+) -> Result<String> {
     // Two blocks on one file would both be computed from the original, and
     // the second write would drop the first block's changes.
     let mut seen_paths = std::collections::HashSet::new();
@@ -584,7 +607,7 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             )
         }));
     }
-    let mut msg = format!("patch aplicado:\n{}", summary.join("\n"));
+    let mut msg = head;
     for (p, pc) in checked {
         let mut extras = Vec::new();
         if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &p) {

@@ -257,6 +257,9 @@ struct LspSession {
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     diagnostics: DiagnosticsMap,
     pull_diagnostics: AtomicBool,
+    /// Edits in a row whose diagnostics did not arrive in time (see
+    /// `warm_diagnostics_for_edit`).
+    slow_edits: AtomicU64,
     open_docs: Mutex<HashMap<String, i32>>,
     last_used: Mutex<std::time::Instant>,
     next_id: AtomicU64,
@@ -408,6 +411,7 @@ impl LspSession {
             pending,
             diagnostics,
             pull_diagnostics: AtomicBool::new(false),
+            slow_edits: AtomicU64::new(0),
             open_docs: Mutex::new(HashMap::new()),
             last_used: Mutex::new(std::time::Instant::now()),
             next_id: AtomicU64::new(1),
@@ -626,6 +630,12 @@ pub fn notify_save(workspace: &Path, path: &Path) {
 /// If a Language Server is ALREADY warm in the pool for `(workspace, language)`,
 /// notifies it of the file edit (`didOpen`/`didChange` + `didSave` if already open)
 /// and returns any non-empty diagnostics immediately without spawning a cold server process.
+/// After `slow` edits in a row without diagnostics in time: skip the wait,
+/// except every 8th edit, which probes the server again.
+fn skips_wait(slow: u64) -> bool {
+    slow >= 2 && !slow.is_multiple_of(8)
+}
+
 pub fn warm_diagnostics_for_edit(workspace: &Path, path: &Path) -> Option<String> {
     let (sess, lang) = warm_session(workspace, path)?;
     // What the server said about the old text is not about this one: drop it
@@ -634,6 +644,22 @@ pub fn warm_diagnostics_for_edit(workspace: &Path, path: &Path) -> Option<String
         d.remove(&file_uri(path));
     }
     let uri = sess.save_doc(path, lang).ok()?;
+    // A server that missed the window on the last edits (rust-analyzer
+    // re-checking a big crate) would cost every edit its full wait for
+    // nothing: it still gets the save, the diagnostics come with the next
+    // `lsp`/`diagnostics` call, and every 8th edit probes it again.
+    // ponytail: a counter, not a latency average; refine if it misjudges.
+    if skips_wait(sess.slow_edits.load(Ordering::Relaxed)) {
+        sess.slow_edits.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let answered = |got: bool| {
+        if got {
+            sess.slow_edits.store(0, Ordering::Relaxed);
+        } else {
+            sess.slow_edits.fetch_add(1, Ordering::Relaxed);
+        }
+    };
     if sess.pull_diagnostics.load(Ordering::Relaxed) {
         if let Ok(res) = sess.request(
             "textDocument/diagnostic",
@@ -641,6 +667,7 @@ pub fn warm_diagnostics_for_edit(workspace: &Path, path: &Path) -> Option<String
             Duration::from_millis(500),
         ) {
             if let Some(items) = res.get("items").and_then(Value::as_array) {
+                answered(true);
                 if !items.is_empty() {
                     return Some(format_diagnostics(items));
                 }
@@ -650,8 +677,9 @@ pub fn warm_diagnostics_for_edit(workspace: &Path, path: &Path) -> Option<String
     }
     // Push servers (rust-analyzer) publish when they finish: wait on the
     // Condvar for that publish with a 300ms bound.
-    sess.wait_diagnostics(&uri, Duration::from_millis(300))
-        .filter(|diags| !diags.is_empty())
+    let got = sess.wait_diagnostics(&uri, Duration::from_millis(300));
+    answered(got.is_some());
+    got.filter(|diags| !diags.is_empty())
         .map(|diags| format_diagnostics(&diags))
 }
 
@@ -1343,6 +1371,16 @@ fn run_lsp_rename(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_slow_server_stops_costing_every_edit_but_is_probed_again() {
+        // Answered, or one miss: wait as before.
+        assert!(!skips_wait(0) && !skips_wait(1));
+        // Two misses in a row: the next edits go without waiting...
+        assert!((2..8).all(skips_wait));
+        // ...until every 8th edit tries the server again.
+        assert!(!skips_wait(8) && skips_wait(9) && !skips_wait(16));
+    }
 
     #[test]
     fn content_length_framing_round_trips_jsonrpc() {

@@ -25,24 +25,41 @@ use crate::events::TurnLog;
 use crate::{Result, RunError};
 
 /// Replaces a tool result dropped to fit the context window.
-pub const DROPPED: &str = "[saída removida para caber no contexto]";
+pub const DROPPED: &str = "[output removed to fit the context]";
 /// Replaces an older copy of a tool result repeated later (same tool, same
 /// arguments, same output).
-pub const DUPLICATE: &str = "[saída idêntica repetida mais adiante]";
+pub const DUPLICATE: &str = "[same output repeated further on]";
 /// Stands in for a result that was never recorded (crash or cancel mid-step):
 /// the API rejects a tool call without an answer.
-pub(crate) const INTERRUPTED: &str = "[sem resultado: o turno foi interrompido]";
+pub(crate) const INTERRUPTED: &str = "[no result: the turn was interrupted]";
+/// The person's own words survive a summary verbatim, up to this many
+/// characters in all, newest first (Codex keeps ~20k tokens of them;
+/// Hermes always keeps one): a paraphrase can lose a constraint.
+const USER_QUOTES_CHARS: usize = 6_000;
 /// First line of a summary message, so the model knows what it is reading.
-pub const SUMMARY_HEADER: &str = "[resumo da conversa anterior, gerado automaticamente]";
+pub const SUMMARY_HEADER: &str = "[summary of the earlier conversation, written automatically]";
 
-/// The fixed instruction of the summary call.
-pub const SUMMARY_PROMPT: &str =
-    "Você resume o início de uma conversa entre um usuário e um agente técnico, \
-para que o agente continue o trabalho sem reler tudo. Escreva em português, em tópicos objetivos: \
-(1) pedido do usuário; (2) decisões tomadas; (3) entidades exatas (preserve literalmente IPs, CIDRs, \
-ASNs, VLANs, VRFs, nomes de interfaces, hostnames, caminhos de arquivo, símbolos de código e mensagens de erro); \
-(4) arquivos/equipamentos lidos ou alterados; (5) estado atual e pendências. \
-Não invente nada que não esteja no texto. No máximo 500 palavras.";
+/// The fixed instruction of the summary call. Model-facing, so English; the
+/// summary keeps the conversation's own language for quotes and names.
+/// Sections after opencode's and Hermes Agent's compaction templates (MIT),
+/// plus the change state an ISP operator cannot afford to lose.
+pub const SUMMARY_PROMPT: &str = "You summarize the start of a conversation between a person and a \
+technical agent so the agent can carry on without rereading it. When the text begins with a previous \
+summary, update that summary with what came after it instead of rewriting it from scratch. Use these \
+sections, in this order, and leave a section out only when it would be empty:\n\
+## Goal\nWhat the person asked for, in their terms.\n\
+## Constraints\nRules and preferences the person stated (approval before production changes, \
+maintenance windows, what not to touch).\n\
+## Done\nWhat was completed and verified, with results.\n\
+## Device and change state\nFor each device or repository touched: what changed and whether it is \
+saved, committed, pushed, or still pending (unsaved running-config, an open `commit confirmed`, \
+a scheduled rollback, an uncommitted edit). Pending items first.\n\
+## Exact references\nIPs, CIDRs, ASNs, VLANs, VRFs, interface names, hostnames, file paths, code \
+symbols, commands and error messages, copied literally.\n\
+## Blocked\nWhat failed or waits on the person, and why.\n\
+## Next move\nThe single next step the agent was about to take.\n\
+Write in the language the conversation uses. Never invent anything that is not in the text. \
+At most 700 words.";
 
 /// How many rows `compact_now` reads.
 const COMPACT_WINDOW: usize = 500;
@@ -284,17 +301,32 @@ impl History {
     }
 
     /// Phase 1: oldest tool results lose their body until `budget` fits.
+    /// Phase 1: old tool results, oldest first, until `budget` fits. A long
+    /// one keeps a line naming its call and spill file (as phase 0 does), so
+    /// the model can read it again; a short one or a second pass empties it.
     pub fn prune_tools(&mut self, budget: usize) {
         let mut total = self.tokens();
-        for it in &mut self.items {
+        let calls: Vec<Option<(String, String)>> = self
+            .call_of()
+            .into_iter()
+            .map(|c| c.map(|(n, a)| (n.to_string(), a.to_string())))
+            .collect();
+        for (i, it) in self.items.iter_mut().enumerate() {
             if total <= budget {
                 return;
             }
-            if it.msg.role == PRole::Tool && it.msg.content != DROPPED {
-                let before = cost(&it.msg);
-                it.msg.content = DROPPED.into();
-                total -= before.saturating_sub(cost(&it.msg));
+            if it.msg.role != PRole::Tool || it.msg.content == DROPPED {
+                continue;
             }
+            let before = cost(&it.msg);
+            let demoted = it.msg.content.starts_with("[old output of ");
+            it.msg.content = match &calls[i] {
+                Some((name, args)) if !demoted && it.msg.content.len() > 200 => {
+                    demoted_line(name, args, &it.msg.content)
+                }
+                _ => DROPPED.into(),
+            };
+            total -= before.saturating_sub(cost(&it.msg));
         }
     }
 
@@ -371,8 +403,9 @@ impl History {
     }
 }
 
-/// One line for a demoted tool result: `[saída antiga de <tool> (<args>)
-/// removida: <first line>…]`, plus the spill file when the output names one.
+/// One line for a demoted tool result: `[old output of <tool> (<args>)
+/// removed, N lines: <first line>…]`, plus the spill file when the output
+/// names one, so the model knows it can read it again.
 /// An external-content result keeps its `[external content from ...]` header
 /// as first line, so none of its body leaves the wrapper.
 fn demoted_line(name: &str, args: &str, content: &str) -> String {
@@ -392,11 +425,12 @@ fn demoted_line(name: &str, args: &str, content: &str) -> String {
             .flatten()
             .min()
             .unwrap_or(rest.len());
-        format!(" completa em {}", &rest[..end])
+        format!("; full output in {}", &rest[..end])
     });
     format!(
-        "[saída antiga de {name} ({}) removida: {}…{}]",
+        "[old output of {name} ({}) removed, {} lines: {}…{}]",
         clip(args, 80),
+        content.lines().count(),
         clip(first, 120),
         spill.unwrap_or_default()
     )
@@ -435,21 +469,70 @@ fn transcript(items: &[Item]) -> String {
     let mut out = String::new();
     for it in items {
         let m = &it.msg;
+        // A previous summary goes whole, first: the new one updates it.
+        if it.summary_row.is_some() {
+            out.push_str(&format!("[previous summary]\n{}\n", m.content));
+            continue;
+        }
         let who = match m.role {
-            PRole::System => "sistema",
-            PRole::User => "usuário",
-            PRole::Assistant => "agente",
-            PRole::Tool => "resultado de ferramenta",
+            PRole::System => "system",
+            PRole::User if m.synthetic => "note",
+            PRole::User => "person",
+            PRole::Assistant => "agent",
+            PRole::Tool => "tool result",
         };
         let body: String = m.content.chars().take(per).collect();
         out.push_str(&format!("[{who}] {body}\n"));
         for c in &m.tool_calls {
             let args: String = c.arguments.chars().take(300).collect();
-            out.push_str(&format!("[chamou {}] {args}\n", c.name));
+            out.push_str(&format!("[called {}] {args}\n", c.name));
         }
     }
     out
 }
+
+/// The person's own messages in the span, newest first up to `budget`
+/// characters, put back in order: they ride under the summary word for
+/// word. Quotes kept by an earlier summary are carried over.
+fn user_quotes(items: &[Item], budget: usize) -> String {
+    let mut picked: Vec<String> = Vec::new();
+    let mut used = 0;
+    for it in items.iter().rev() {
+        let m = &it.msg;
+        let texts: Vec<String> = if it.summary_row.is_some() {
+            m.content
+                .split_once(QUOTES_HEADER)
+                .map(|(_, q)| {
+                    q.lines()
+                        .filter_map(|l| l.strip_prefix("> "))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else if m.role == PRole::User && !m.synthetic && !m.content.trim().is_empty() {
+            vec![m.content.split_whitespace().collect::<Vec<_>>().join(" ")]
+        } else {
+            continue;
+        };
+        for t in texts.into_iter().rev() {
+            let t: String = t.chars().take(1_500).collect();
+            if used + t.len() > budget {
+                break;
+            }
+            used += t.len();
+            picked.push(t);
+        }
+    }
+    if picked.is_empty() {
+        return String::new();
+    }
+    picked.reverse();
+    let lines: Vec<String> = picked.iter().map(|t| format!("> {t}")).collect();
+    format!("\n\n{QUOTES_HEADER}\n{}", lines.join("\n"))
+}
+
+/// Heads the verbatim quotes under a summary.
+const QUOTES_HEADER: &str = "[the person's own words, verbatim]";
 
 /// Phase 2 on `hist`: summarize the oldest span, store the summary row, swap
 /// the span for it. Brackets the work with `compaction/start` ..
@@ -532,7 +615,16 @@ pub(crate) fn summarize_into(
         );
         return Ok(None);
     }
-    let content = format!("{SUMMARY_HEADER}\n{text}");
+    // The summary's own quote block is dropped: the quotes are rebuilt from
+    // the span, so a model that copied or edited them cannot change them.
+    let text = text
+        .split_once(QUOTES_HEADER)
+        .map_or(text.as_str(), |(t, _)| t)
+        .trim_end();
+    // At most a quarter of the tail kept (~4 chars a token): a small
+    // window must not lose the summary to its own quotes.
+    let quotes = user_quotes(span, USER_QUOTES_CHARS.min(keep));
+    let content = format!("{SUMMARY_HEADER}\n{text}{quotes}");
     let raw_json =
         json!({"summary": {"start_id": lo, "end_id": hi, "supersedes": supersedes}}).to_string();
 
@@ -1498,6 +1590,60 @@ mod tests {
         }
     }
 
+    /// The person's words ride under the summary verbatim, newest first
+    /// within the budget, and a later summary carries the earlier quotes;
+    /// the summarizer gets the previous summary to update, not rewrite.
+    #[test]
+    fn the_persons_words_survive_a_summary_verbatim() {
+        let item = |msg: ChatMessage| Item {
+            msg,
+            lo: 1,
+            hi: 1,
+            summary_row: None,
+        };
+        let span = vec![
+            item(ChatMessage::user(
+                "não mexa no NE20 fora da janela das 2h às 4h",
+            )),
+            item(ChatMessage::assistant("ok", vec![])),
+            item(ChatMessage::synthetic_user("[nota interna do loop]")),
+            item(ChatMessage::user("agora veja a porta 1/3")),
+        ];
+        let q = user_quotes(&span, 6_000);
+        assert!(q.contains(QUOTES_HEADER), "{q}");
+        assert!(q.contains("> não mexa no NE20 fora da janela das 2h às 4h"));
+        assert!(
+            q.find("NE20").unwrap() < q.find("porta 1/3").unwrap(),
+            "in order"
+        );
+        assert!(
+            !q.contains("nota interna"),
+            "synthetic notes are not the person"
+        );
+        // A tight budget keeps the newest, not the oldest.
+        let tight = user_quotes(&span, 30);
+        assert!(
+            tight.contains("porta 1/3") && !tight.contains("NE20"),
+            "{tight}"
+        );
+
+        // A second summary: the earlier one's quotes come along.
+        let earlier = Item {
+            msg: ChatMessage::synthetic_user(format!("{SUMMARY_HEADER}\nresumo{q}")),
+            lo: 1,
+            hi: 4,
+            summary_row: Some(9),
+        };
+        let next = vec![earlier, item(ChatMessage::user("e o BGP?"))];
+        let q2 = user_quotes(&next, 6_000);
+        assert!(q2.contains("NE20") && q2.contains("e o BGP?"), "{q2}");
+        let t = transcript(&next);
+        assert!(t.starts_with("[previous summary]\n"), "{t}");
+        assert!(
+            SUMMARY_PROMPT.contains("## Next move") && SUMMARY_PROMPT.contains("commit confirmed")
+        );
+    }
+
     /// Old big results become one line naming the call and the spill file;
     /// the protected tail, the current turn and small results stay whole.
     #[test]
@@ -1527,12 +1673,12 @@ mod tests {
         let line = &h.items[2].msg.content;
         assert!(
             line.starts_with(
-                r#"[saída antiga de shell ({"command":"cat log"}) removida: cabeça primeira linha…"#
+                r#"[old output of shell ({"command":"cat log"}) removed, 4 lines: cabeça primeira linha…"#
             ),
             "{line}"
         );
         assert!(
-            line.ends_with(" completa em C:/spill/s1/a-1.txt]"),
+            line.ends_with("; full output in C:/spill/s1/a-1.txt]"),
             "{line}"
         );
         assert_eq!(h.items[4].msg.content, "curto");
@@ -1543,7 +1689,7 @@ mod tests {
         assert!(h.items[8]
             .msg
             .content
-            .starts_with("[saída antiga de read_file"));
+            .starts_with("[old output of read_file"));
         assert!(h.items[12].msg.content.starts_with("atual"));
         assert_eq!(pair(h.items.clone()).len(), h.items.len(), "pairing intact");
     }

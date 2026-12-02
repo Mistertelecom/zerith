@@ -1098,10 +1098,19 @@ fn pressure_summarizes_the_oldest_span_and_replay_shows_the_summary() {
     // The model saw the summary, then the recent tail, ending at the prompt.
     let sent = fake.seen.lock().unwrap();
     let msgs = sent[0]["messages"].as_array().unwrap();
-    assert!(msgs[1]["content"]
-        .as_str()
-        .unwrap()
-        .starts_with(SUMMARY_HEADER));
+    assert!(
+        msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(SUMMARY_HEADER),
+        "{}",
+        msgs[1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect::<String>()
+    );
     assert!(msgs[1]["content"].as_str().unwrap().contains("RESUMO-FAKE"));
     assert_eq!(msgs.last().unwrap()["content"], "PERGUNTA FINAL");
     assert!(msgs

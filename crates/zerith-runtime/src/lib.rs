@@ -2178,8 +2178,9 @@ pub fn likely_skills(
     // as the generic template. The first design skill installed leads:
     // impeccable (playbooks and a detector), then the lighter ones.
     const DESIGN: [&str; 3] = ["impeccable", "frontend-design", "claude-design"];
+    let installed = || lib.catalog().unwrap_or_default();
     if zerith_skills::search::is_ui_request(prompt) {
-        let installed = lib.catalog().unwrap_or_default();
+        let installed = installed();
         if let Some(d) = DESIGN
             .iter()
             .find(|d| installed.iter().any(|(n, _)| n == *d))
@@ -2188,6 +2189,26 @@ pub fn likely_skills(
             out.insert(0, d.to_string());
             out.truncate(LIKELY_SKILLS);
         }
+    }
+    // Building or reviewing a desktop app's interface: the desktop design
+    // skills lead, in this order, ahead of the agent-desktop ones that the
+    // word "desktop" in their name ranked first (those operate a finished
+    // GUI, they do not design one). Only the installed ones.
+    const DESKTOP_DESIGN: [&str; 3] = [
+        "ui-ux-pro-max",
+        "native-feel-cross-platform-desktop",
+        "apple-design",
+    ];
+    if zerith_skills::search::is_desktop_ui_request(prompt) {
+        let installed = installed();
+        let lead: Vec<String> = DESKTOP_DESIGN
+            .iter()
+            .filter(|d| installed.iter().any(|(n, _)| n == *d))
+            .map(|d| d.to_string())
+            .collect();
+        out.retain(|n| !lead.contains(n));
+        out.splice(0..0, lead);
+        out.truncate(LIKELY_SKILLS);
     }
     out
 }
@@ -2450,6 +2471,76 @@ mod skills_tests {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// The shipped `bundled-skills`, all enabled: the skills offered for a
+    /// desktop or app UI request are the UI ones, and a network or plain
+    /// code request does not get them.
+    #[test]
+    fn ui_requests_offer_the_bundled_ui_skills() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
+        let bundle =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bundled-skills");
+        let (added, failed) = lib.seed_disabled(&bundle).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        for n in &added {
+            lib.set_status(n, zerith_skills::Status::Enabled).unwrap();
+        }
+        const UI_SKILLS: [&str; 4] = [
+            "ui-ux-pro-max",
+            "native-feel-cross-platform-desktop",
+            "apple-design",
+            "frontend-design",
+        ];
+        let pick = |p: &str| likely_skills(&lib, p, &[]);
+        let ui_cases = [
+            (
+                "crie uma interface desktop em PySide6 para monitorar OLTs",
+                "ui-ux-pro-max",
+            ),
+            (
+                "make a Tauri app that feels native on Windows and macOS",
+                "native-feel-cross-platform-desktop",
+            ),
+            (
+                "faça a tela de configurações do app em egui com tema escuro",
+                "ui-ux-pro-max",
+            ),
+            (
+                "review my desktop app menu bar, windows and keyboard shortcuts",
+                "apple-design",
+            ),
+            (
+                "melhore o visual da GUI do meu programa em Python Tkinter",
+                "ui-ux-pro-max",
+            ),
+            (
+                "crie um app desktop em Go com Wails e uma interface bonita",
+                "ui-ux-pro-max",
+            ),
+        ];
+        let mut report = Vec::new();
+        let mut bad = Vec::new();
+        for (prompt, want) in ui_cases {
+            let got = pick(prompt);
+            report.push(format!("{prompt}\n  -> {got:?}"));
+            if !got.iter().any(|n| n == want) {
+                bad.push(format!("{prompt}: expected {want} in {got:?}"));
+            }
+        }
+        for prompt in [
+            "verifique os vizinhos BGP do roteador MikroTik da facilnet",
+            "corrija o erro de compilação no parser em Rust",
+        ] {
+            let got = pick(prompt);
+            report.push(format!("{prompt}\n  -> {got:?}"));
+            if got.iter().any(|n| UI_SKILLS.contains(&n.as_str())) {
+                bad.push(format!("{prompt}: UI skill offered in {got:?}"));
+            }
+        }
+        eprintln!("{}", report.join("\n"));
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// Settings text and `.zerith/PINNED.md` join under the header; nothing

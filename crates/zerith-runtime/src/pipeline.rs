@@ -3733,6 +3733,75 @@ mod external_tests {
     }
 
     #[test]
+    fn desktop_inspect_reads_batch_in_parallel_and_writes_stay_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::Default,
+            dir.path(),
+        );
+        let tools = Registry::new();
+        let pipe = Pipeline {
+            core: Some((&tools, &policy)),
+            memory: None,
+            scope: None,
+            middleware: &[],
+            approvals: None,
+            relay: false,
+            inbox: None,
+            spill_dir: None,
+            session_id: "s-desk-par",
+            cancel: &Cancel::default(),
+            orchestrator_root: false,
+            offered: &[],
+            decision: None,
+        };
+        let call = |name: &str, args: Value| ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+        let safe = |a: Value| is_call_concurrency_safe(&tools, "desktop_inspect", &a);
+        assert!(safe(json!({"action": "windows"})));
+        assert!(safe(json!({"action": "read", "title": "App"})));
+        for act in ["launch", "screenshot", "wait", "focus", "close"] {
+            assert!(!safe(json!({"action": act})), "{act}");
+        }
+
+        let parallel_reads = [
+            call("desktop_inspect", json!({"action": "windows"})),
+            call(
+                "desktop_inspect",
+                json!({"action": "read", "title": "Main"}),
+            ),
+            call("read_file", json!({"path": "Cargo.toml"})),
+        ];
+        assert_eq!(pipe.plan_batch(&parallel_reads), 3);
+
+        let barrier_before_launch = [
+            call(
+                "desktop_inspect",
+                json!({"action": "read", "title": "Main"}),
+            ),
+            call(
+                "desktop_inspect",
+                json!({"action": "launch", "command": "app.exe"}),
+            ),
+            call("read_file", json!({"path": "Cargo.toml"})),
+        ];
+        assert_eq!(pipe.plan_batch(&barrier_before_launch), 1);
+
+        let launch_alone = [
+            call(
+                "desktop_inspect",
+                json!({"action": "launch", "command": "app.exe"}),
+            ),
+            call("read_file", json!({"path": "Cargo.toml"})),
+        ];
+        assert_eq!(pipe.plan_batch(&launch_alone), 1);
+    }
+
+    #[test]
     fn wave_d_net_tools_parallel_safety_classification() {
         let dir = tempfile::tempdir().unwrap();
         let policy = Policy::new(

@@ -2020,3 +2020,61 @@ fn open_tasks_come_back_after_a_summary() {
         "a finished task is not repeated"
     );
 }
+
+#[test]
+fn shell_exe_inspection_does_not_trigger_desktop_relaunch_warning() {
+    let dir = tmp();
+    let dist = dir.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(dist.join("Parks-ONT.exe"), b"stub").unwrap();
+
+    let pol = Policy::new(preset("workspace-write").unwrap(), Mode::Bypass, dir.path());
+    let reg = Registry::new();
+    let fake = serve(vec![
+        calls(&[("s1", "shell", json!({"command": "ls -la dist/Parks-ONT.exe"}))]),
+        calls(&[(
+            "s2",
+            "shell",
+            json!({"command": "cp dist/Parks-ONT.exe dist/Parks-ONT-copy.exe"}),
+        )]),
+        calls(&[("s3", "shell", json!({"command": "rm dist/Parks-ONT-copy.exe"}))]),
+        calls(&[("s4", "shell", json!({"command": "ls dist/Parks-ONT.exe"}))]),
+        text("verificado"),
+    ]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&pol),
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "inspecione o binario",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.text, "verificado");
+    let seen = fake.seen.lock().unwrap();
+    let last_msgs = seen.last().unwrap()["messages"].as_array().unwrap();
+    let tool_outputs: Vec<&str> = last_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(tool_outputs.len(), 4, "{tool_outputs:?}");
+    for out in tool_outputs {
+        assert!(!out.contains("[Desktop]"), "unexpected desktop warning: {out}");
+        assert!(
+            !out.contains("has been started"),
+            "unexpected launch counter warning: {out}"
+        );
+    }
+}

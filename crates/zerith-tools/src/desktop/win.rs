@@ -316,6 +316,20 @@ pub(crate) fn close(hwnd: isize) -> bool {
 
 // --------------------------------------------------------------- capture
 
+/// Clamps `frame` into the `w`×`ht` bitmap captured for `full` without
+/// panicking even if the window moved between enumeration and capture.
+fn crop_rect(w: i32, ht: i32, full: RECT, frame: RECT) -> (u32, u32, u32, u32) {
+    let (fx, fy) = (
+        (frame.left - full.left).clamp(0, w - 1),
+        (frame.top - full.top).clamp(0, ht - 1),
+    );
+    let (fw, fh) = (
+        (frame.right - frame.left).clamp(1, w - fx),
+        (frame.bottom - frame.top).clamp(1, ht - fy),
+    );
+    (fx as u32, fy as u32, fw as u32, fh as u32)
+}
+
 /// A window's pixels, whatever covers it: `PrintWindow` renders it into our
 /// own bitmap. A minimized window has nothing to render (`None`).
 pub(crate) fn capture(win: &Win) -> Option<RgbaImage> {
@@ -335,15 +349,8 @@ pub(crate) fn capture(win: &Win) -> Option<RgbaImage> {
         unsafe { PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() }
     })?;
     // `GetWindowRect` includes the invisible resize border; crop to the frame.
-    let (fx, fy) = (
-        (win.rect.left - full.left).clamp(0, w - 1),
-        (win.rect.top - full.top).clamp(0, ht - 1),
-    );
-    let (fw, fh) = (
-        (win.rect.right - win.rect.left).clamp(1, w - fx),
-        (win.rect.bottom - win.rect.top).clamp(1, ht - fy),
-    );
-    let img = imageops::crop_imm(&img, fx as u32, fy as u32, fw as u32, fh as u32).to_image();
+    let (fx, fy, fw, fh) = crop_rect(w, ht, full, win.rect);
+    let img = imageops::crop_imm(&img, fx, fy, fw, fh).to_image();
     // An app that ignores WM_PRINT gives back all black: worth no OCR.
     (!is_blank(&img)).then_some(img)
 }
@@ -691,5 +698,56 @@ pub(crate) fn wait_for<T>(limit: Duration, mut cond: impl FnMut() -> Option<T>) 
             return None;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_rect_stays_in_bounds_when_frame_moves_past_bitmap() {
+        let full = RECT {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 400,
+        };
+        let moved = RECT {
+            left: 700,
+            top: 600,
+            right: 1100,
+            bottom: 900,
+        };
+        let (fx, fy, fw, fh) = crop_rect(400, 300, full, moved);
+        assert!(fx + fw <= 400);
+        assert!(fy + fh <= 300);
+        assert!(fw >= 1 && fh >= 1);
+    }
+
+    #[test]
+    fn capture_screen_rejects_empty_and_oversized_rects() {
+        for r in [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 100,
+            },
+            RECT {
+                left: 50,
+                top: 50,
+                right: 10,
+                bottom: 100,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 20_000,
+                bottom: 100,
+            },
+        ] {
+            assert!(capture_screen(r).is_none());
+        }
     }
 }

@@ -4171,6 +4171,32 @@ mod approval_grant_tests {
             browser_ctx
         ));
     }
+
+    #[test]
+    fn desktop_inspect_unlocks_for_modern_desktop_stacks_only() {
+        for prompt in [
+            "compile o app tauri e confira se abriu",
+            "o cliente electron travou ao abrir",
+            "ajuste o layout qt da janela principal",
+            "verifique o dialogo gtk na inicializacao",
+            "teste o app flutter no windows",
+            "avalonia nao renderizou a lista",
+            "teste o instalador nsis gerado",
+            "o icone na tray nao aparece",
+            "o app minimizou para a bandeja",
+        ] {
+            assert!(should_include_tool_schema("desktop_inspect", prompt), "{prompt}");
+        }
+        for generic in [
+            "corrija o parser sql em src/db.rs",
+            "verifique bgp no roteador core-01",
+        ] {
+            assert!(
+                !should_include_tool_schema("desktop_inspect", generic),
+                "{generic}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

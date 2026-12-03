@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use zerith_workflows::{
-    execute_workflow, now_ms, AiExecutor, NodeKind, NoopAiExecutor, RunOptions, Store, Workflow,
-    WorkflowEdge, WorkflowNode,
+    execute_workflow, now_ms, test_workflow_node, AiExecutor, NodeKind, NoopAiExecutor, RunOptions,
+    Store, Workflow, WorkflowEdge, WorkflowNode,
 };
 
 use zerith_security::{Action, Sandbox, Verdict};
@@ -90,7 +90,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         ),
         make_with(
             "workflow_create_or_update",
-            "Cria ou atualiza um workflow visual global no Zerith (salvo em ~/.zerith/workflows.db e sincronizado ao vivo no Canvas). Sempre prefira nós sem gasto de token (trigger_cron, shell, ssh_command, http_request, transform, condition) antes de ai_agent e notify_channel.",
+            "Cria ou atualiza um workflow visual global no Zerith (salvo em ~/.zerith/workflows.db e sincronizado ao vivo no Canvas). Prefira nós sem gasto de token (trigger_cron, shell, ssh_command com 'device' ou host, zabbix, http_request, transform, condition, delay, loop) antes de ai_agent e notify_channel (use 'only_on_change': true contra spam). Suporta 'retry_count' em config e ramos edges[].branch: 'true'/'false' (condition) ou 'error' (recuperação). Valide nós isolados com workflow_test_node.",
             json!({
                 "type": "object",
                 "properties": {
@@ -123,7 +123,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                                 "id": {"type": "string"},
                                 "from": {"type": "string"},
                                 "to": {"type": "string"},
-                                "branch": {"type": ["string", "null"], "description": "null ou 'true'/'false' após nó condition"}
+                                "branch": {"type": ["string", "null"], "description": "null, 'true'/'false' após nó condition, ou 'error' para ramo de recuperação quando o nó falhar"}
                             },
                             "required": ["from", "to"]
                         }
@@ -201,6 +201,36 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 ))))
             },
             workflow_run,
+        ),
+        make_with(
+            "workflow_test_node",
+            "Testa apenas UM nó específico de um workflow salvo sem executar o fluxo inteiro nem gravar histórico de run. Aceita prev_input ({{prev}}) e node_outputs ({{node.<id>}}) simulados.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "id do workflow"},
+                    "node_id": {"type": "string", "description": "id do nó alvo dentro do workflow"},
+                    "prev_input": {"type": "string", "description": "saída simulada do nó anterior ({{prev}})"},
+                    "node_outputs": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "mapa opcional {node_id: saida} para resolver {{node.<id>}}"
+                    }
+                },
+                "required": ["id", "node_id"]
+            }),
+            "status, duração e saída do nó testado",
+            Permission::Shell,
+            60,
+            false,
+            |args, _| {
+                Ok(Some(Action::Shell(format!(
+                    "workflow_test_node {} {}",
+                    args["id"].as_str().unwrap_or(""),
+                    args["node_id"].as_str().unwrap_or("")
+                ))))
+            },
+            workflow_test_node_tool,
         ),
     ]
 }
@@ -607,6 +637,73 @@ fn workflow_run(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String>
     .map_err(|e| ToolError::Failed(e.to_string()))
 }
 
+fn workflow_test_node_tool(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
+    let (root, store) = open_store()?;
+    let id = str_arg(args, "id")?;
+    let node_id = str_arg(args, "node_id")?;
+    let wf = store
+        .get_workflow(id)
+        .map_err(|e| ToolError::Failed(e.to_string()))?
+        .ok_or_else(|| ToolError::Failed(format!("workflow '{id}' não encontrado")))?;
+
+    let target = wf
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .cloned()
+        .ok_or_else(|| {
+            ToolError::Failed(format!("nó '{node_id}' não encontrado no workflow '{id}'"))
+        })?;
+
+    let single_wf = Workflow {
+        nodes: vec![target],
+        edges: vec![],
+        ..wf.clone()
+    };
+    authorize_workflow_nodes(&single_wf, ctx)?;
+
+    let registered_ai = ai_hook_slot().lock().ok().and_then(|g| g.clone());
+    let fallback_ai = NoopAiExecutor;
+    let ai_ref: &dyn AiExecutor = match registered_ai.as_deref() {
+        Some(a) => a,
+        None => &fallback_ai,
+    };
+
+    let prev_input = args["prev_input"].as_str().unwrap_or("");
+    let prior_outputs: HashMap<String, String> = args["node_outputs"]
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut noop = |_| {};
+    let opts = RunOptions {
+        store: &store,
+        data_root: &root,
+        ai: ai_ref,
+        trigger_source: "ai_tool_node_test",
+        tz_offset_minutes: zerith_workflows::local_offset_minutes(zerith_workflows::unix_secs()),
+        initial_input: None,
+        on_event: &mut noop,
+    };
+    let log = test_workflow_node(&wf, node_id, prev_input, prior_outputs, &opts)
+        .map_err(|e| ToolError::Failed(e.to_string()))?;
+
+    serde_json::to_string_pretty(&json!({
+        "workflow_id": wf.id,
+        "node_id": log.node_id,
+        "label": log.label,
+        "kind": log.kind,
+        "status": log.status,
+        "duration_ms": log.duration_ms,
+        "output": log.output,
+    }))
+    .map_err(|e| ToolError::Failed(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,6 +736,7 @@ mod tests {
             ("workflow_toggle", json!({"id": "wf-1", "enabled": true})),
             ("workflow_delete", json!({"id": "wf-1"})),
             ("workflow_run", json!({"id": "wf-1"})),
+            ("workflow_test_node", json!({"id": "wf-1", "node_id": "n1"})),
         ] {
             let (v, _) = reg.authorize(tool, &args, &plan_ctx).unwrap();
             assert!(matches!(v, Verdict::Deny(_)), "{tool} in plan: {v:?}");
@@ -755,5 +853,109 @@ mod tests {
             Err(ToolError::Denied(_))
         ));
         assert!(refuse_bypass_agents(&wf).is_ok());
+    }
+
+    #[test]
+    fn workflow_test_node_authorizes_target_node_and_runs_isolated_step() {
+        let reg = Registry::new();
+        let ws = std::path::Path::new(".");
+        let plan_pol = Policy::new(preset("workspace-write").unwrap(), Mode::Plan, ws);
+        let plan_ctx = make_ctx(&plan_pol);
+        let (v, _) = reg
+            .authorize(
+                "workflow_test_node",
+                &json!({"id": "wf-x", "node_id": "tx"}),
+                &plan_ctx,
+            )
+            .unwrap();
+        assert!(
+            matches!(v, Verdict::Deny(_)),
+            "workflow_test_node should be denied in plan mode"
+        );
+        let ro_pol = Policy::new(preset("read-only").unwrap(), Mode::Bypass, ws);
+        let ro_ctx = make_ctx(&ro_pol);
+
+        let dir = std::env::temp_dir().join(format!(
+            "zerith-tools-wf-node-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("workflows.db")).unwrap();
+
+        let wf = Workflow {
+            alert: Default::default(),
+            run_on: None,
+            id: "wf-test-node".into(),
+            name: "test-node".into(),
+            description: String::new(),
+            icon: "workflow".into(),
+            enabled: false,
+            nodes: vec![
+                WorkflowNode {
+                    id: "bad_sh".into(),
+                    kind: NodeKind::Shell,
+                    label: "sh".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    config: json!({"command": "echo hi"}),
+                },
+                WorkflowNode {
+                    id: "tx".into(),
+                    kind: NodeKind::Transform,
+                    label: "fmt".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    config: json!({
+                        "mode": "template",
+                        "template": "PREV={{prev}}|A={{node.coleta}}"
+                    }),
+                },
+            ],
+            edges: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            last_run_at_ms: None,
+            last_status: None,
+            bot_name: None,
+        };
+
+        let sh_only = Workflow {
+            nodes: vec![wf.nodes[0].clone()],
+            edges: vec![],
+            ..wf.clone()
+        };
+        assert!(matches!(
+            authorize_workflow_nodes(&sh_only, &ro_ctx),
+            Err(ToolError::Denied(_))
+        ));
+        let tx_only = Workflow {
+            nodes: vec![wf.nodes[1].clone()],
+            edges: vec![],
+            ..wf.clone()
+        };
+        assert!(authorize_workflow_nodes(&tx_only, &ro_ctx).is_ok());
+
+        let ai = NoopAiExecutor;
+        let mut noop = |_| {};
+        let opts = RunOptions {
+            store: &store,
+            data_root: &dir,
+            ai: &ai,
+            trigger_source: "ai_tool_node_test",
+            tz_offset_minutes: -180,
+            initial_input: None,
+            on_event: &mut noop,
+        };
+        let mut prior = HashMap::new();
+        prior.insert("coleta".into(), "BGP-UP".into());
+        let log = test_workflow_node(&wf, "tx", "OK", prior, &opts).unwrap();
+        assert_eq!(log.node_id, "tx");
+        assert_eq!(log.status, "ok");
+        assert_eq!(log.output, "PREV=OK|A=BGP-UP");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

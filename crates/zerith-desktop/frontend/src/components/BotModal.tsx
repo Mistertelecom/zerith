@@ -1,8 +1,106 @@
 import { useEffect, useState } from "react";
-import { Save, Trash2, X } from "lucide-react";
+import { Copy, Save, Trash2, X } from "lucide-react";
 import { api, type AgentView } from "../lib/api";
 import { tr, useLang } from "../lib/i18n";
 import { BOT_EMBLEMS, BotEmblem, emblemForAgent } from "./BotEmblem";
+
+const TOOL_PRESETS: {
+  id: string;
+  labelPt: string;
+  labelEn: string;
+  tools: string[];
+}[] = [
+  { id: "all", labelPt: "Todas", labelEn: "All", tools: [] },
+  {
+    id: "readonly",
+    labelPt: "Somente leitura",
+    labelEn: "Read-only",
+    tools: ["read_file", "list_dir", "glob", "grep"],
+  },
+  {
+    id: "dev",
+    labelPt: "Dev",
+    labelEn: "Dev",
+    tools: ["read_file", "list_dir", "glob", "grep", "edit_file", "write_file", "shell"],
+  },
+  {
+    id: "noc",
+    labelPt: "NOC / Redes",
+    labelEn: "NOC / Network",
+    tools: [
+      "read_file",
+      "grep",
+      "net_inventory",
+      "net_probe",
+      "net_connect",
+      "net_snmp",
+      "net_zabbix",
+      "net_api",
+      "shell",
+    ],
+  },
+  {
+    id: "workflows",
+    labelPt: "Workflows",
+    labelEn: "Workflows",
+    tools: [
+      "workflow_list",
+      "channel_list",
+      "workflow_create_or_update",
+      "workflow_toggle",
+      "workflow_run",
+      "workflow_test_node",
+      "workflow_delete",
+    ],
+  },
+];
+
+const TOOL_GROUPS: { labelPt: string; labelEn: string; tools: string[] }[] = [
+  {
+    labelPt: "Código & Shell",
+    labelEn: "Code & Shell",
+    tools: ["read_file", "list_dir", "glob", "grep", "edit_file", "write_file", "shell"],
+  },
+  {
+    labelPt: "NOC / Redes",
+    labelEn: "NOC / Network",
+    tools: [
+      "net_inventory",
+      "net_probe",
+      "net_connect",
+      "net_snmp",
+      "net_zabbix",
+      "net_api",
+      "net_diff",
+      "net_backup",
+    ],
+  },
+  {
+    labelPt: "Workflows",
+    labelEn: "Workflows",
+    tools: [
+      "workflow_list",
+      "channel_list",
+      "workflow_create_or_update",
+      "workflow_toggle",
+      "workflow_run",
+      "workflow_test_node",
+      "workflow_delete",
+    ],
+  },
+  {
+    labelPt: "Web & Desktop",
+    labelEn: "Web & Desktop",
+    tools: ["web_search", "desktop_inspect"],
+  },
+];
+
+function parseToolList(raw: string): string[] {
+  return raw
+    .split(/[,\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 export function BotModal(props: {
   open: boolean;
@@ -12,7 +110,8 @@ export function BotModal(props: {
   onSaved: (agents: AgentView[], savedName?: string) => void;
 }) {
   const lang = useLang();
-  const isEdit = Boolean(props.editing);
+  const [duplicateMode, setDuplicateMode] = useState(false);
+  const isEdit = Boolean(props.editing) && !duplicateMode;
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -27,6 +126,7 @@ export function BotModal(props: {
   useEffect(() => {
     if (!props.open) return;
     setError(null);
+    setDuplicateMode(false);
     if (props.editing) {
       const b = props.editing;
       setName(b.name);
@@ -95,6 +195,27 @@ export function BotModal(props: {
     } finally {
       setSaving(false);
     }
+  };
+
+  const selectedTools = parseToolList(tools);
+  const selectedToolSet = new Set(selectedTools);
+
+  const toggleTool = (toolName: string) => {
+    const next = selectedToolSet.has(toolName)
+      ? selectedTools.filter((t) => t !== toolName)
+      : [...selectedTools, toolName];
+    setTools(next.join(", "));
+  };
+
+  const applyToolPreset = (presetTools: string[]) => {
+    setTools(presetTools.join(", "));
+  };
+
+  const handleDuplicate = () => {
+    if (!props.editing) return;
+    setError(null);
+    setDuplicateMode(true);
+    setName(`${name.trim() || props.editing.name}-copy`);
   };
 
   const handleDelete = async () => {
@@ -249,37 +370,91 @@ export function BotModal(props: {
                 )}
               />
             </label>
-            <label className="bot-field">
+            <div className="bot-field">
               <span>{tr(lang, "Permitir só ferramentas (opcional)", "Allow only tools (optional)")}</span>
+              <div className="bot-tool-presets" role="group" aria-label={tr(lang, "Presets de ferramentas", "Tool presets")}>
+                {TOOL_PRESETS.map((preset) => {
+                  const active =
+                    preset.tools.length === 0
+                      ? selectedTools.length === 0
+                      : selectedTools.length === preset.tools.length &&
+                        preset.tools.every((t) => selectedToolSet.has(t));
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={"bot-tool-chip preset" + (active ? " on" : "")}
+                      onClick={() => applyToolPreset(preset.tools)}
+                    >
+                      {tr(lang, preset.labelPt, preset.labelEn)}
+                    </button>
+                  );
+                })}
+              </div>
               <textarea
-                rows={3}
+                rows={2}
                 value={tools}
                 onChange={(e) => setTools(e.target.value)}
                 placeholder={tr(
                   lang,
-                  "Vazio = todas as ferramentas\nEx: Read, Grep, shell, workflow_run",
-                  "Empty = all tools\ne.g. Read, Grep, shell, workflow_run",
+                  "Vazio = todas as ferramentas\nEx: read_file, grep, shell, workflow_run",
+                  "Empty = all tools\ne.g. read_file, grep, shell, workflow_run",
                 )}
               />
-            </label>
+              <div className="bot-tool-groups">
+                {TOOL_GROUPS.map((grp) => (
+                  <div key={grp.labelPt} className="bot-tool-group">
+                    <span className="bot-tool-group-lbl">{tr(lang, grp.labelPt, grp.labelEn)}</span>
+                    <div className="bot-tool-chips">
+                      {grp.tools.map((toolName) => {
+                        const on = selectedToolSet.has(toolName);
+                        return (
+                          <button
+                            key={toolName}
+                            type="button"
+                            className={"bot-tool-chip" + (on ? " on" : "")}
+                            aria-pressed={on}
+                            onClick={() => toggleTool(toolName)}
+                          >
+                            {toolName}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
 
           {error ? <div className="bot-modal-err">{error}</div> : null}
 
           <footer className="bot-modal-foot">
-            {isEdit && props.editing?.layer === "user" ? (
-              <button
-                type="button"
-                className="btn danger"
-                disabled={saving}
-                onClick={handleDelete}
-              >
-                <Trash2 size={14} />
-                <span>{tr(lang, "Excluir bot", "Delete bot")}</span>
-              </button>
-            ) : (
-              <span />
-            )}
+            <div style={{ display: "flex", gap: 8 }}>
+              {isEdit && props.editing?.layer === "user" ? (
+                <button
+                  type="button"
+                  className="btn danger"
+                  disabled={saving}
+                  onClick={handleDelete}
+                >
+                  <Trash2 size={14} />
+                  <span>{tr(lang, "Excluir bot", "Delete bot")}</span>
+                </button>
+              ) : null}
+              {isEdit ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={saving}
+                  onClick={handleDuplicate}
+                  title={tr(lang, "Criar uma cópia editável deste bot", "Create an editable copy of this bot")}
+                >
+                  <Copy size={14} />
+                  <span>{tr(lang, "Duplicar bot", "Duplicate bot")}</span>
+                </button>
+              ) : null}
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn" onClick={props.onClose} disabled={saving}>
                 {tr(lang, "Cancelar", "Cancel")}

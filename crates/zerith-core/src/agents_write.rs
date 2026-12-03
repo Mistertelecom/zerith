@@ -43,6 +43,8 @@ pub struct NewAgent {
     pub model: Option<String>,
     pub max_turns: Option<u32>,
     pub permission_mode: Option<String>,
+    pub icon: Option<String>,
+    pub quick_prompts: Vec<String>,
 }
 
 /// What the model that is creating the agent can itself do.
@@ -144,6 +146,27 @@ pub fn validate_new(new: &NewAgent, creator: &Creator<'_>) -> Result<Vec<String>
             return Err("maxTurns deve ficar entre 1 e 100".into());
         }
     }
+    if let Some(icon) = new.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if icon.len() > 32 || !icon.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(
+                "icon inválido: use até 32 caracteres ASCII (letras, números ou hífen)".into(),
+            );
+        }
+    }
+    if new.quick_prompts.len() > 8 {
+        return Err("quick_prompts aceita no máximo 8 prompts rápidos".into());
+    }
+    for qp in &new.quick_prompts {
+        let q = qp.trim();
+        if q.is_empty() || q.contains(['\n', '\r']) || q.chars().count() > 240 {
+            return Err(
+                "cada prompt rápido deve ter texto em uma linha só, com até 240 caracteres".into(),
+            );
+        }
+        if private_path(q) || zerith_secret_like(q) {
+            return Err("prompt rápido não pode conter caminho pessoal nem segredo".into());
+        }
+    }
     Ok(wanted)
 }
 
@@ -175,6 +198,18 @@ fn render(new: &NewAgent, tools: &[String]) -> String {
     }
     if let Some(m) = &new.permission_mode {
         head.push_str(&format!("permissionMode: {m}\n"));
+    }
+    if let Some(icon) = new.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        head.push_str(&format!("icon: {icon}\n"));
+    }
+    if !new.quick_prompts.is_empty() {
+        head.push_str("quickPrompts:\n");
+        for qp in &new.quick_prompts {
+            let clean = qp.trim().replace('"', "'");
+            if !clean.is_empty() {
+                head.push_str(&format!("  - \"{clean}\"\n"));
+            }
+        }
     }
     // Written off and marked: the person turns it on after reading it.
     head.push_str("created-by: ai\ndisabled: true\n---\n\n");
@@ -514,5 +549,37 @@ mod tests {
         let mut u = agent("manual");
         u.description = "tentativa da IA".into();
         assert!(upsert_ai_agent(&p, None, &u, &creator(), true).is_err());
+    }
+
+    #[test]
+    fn create_ai_agent_persists_icon_and_quick_prompts() {
+        let (p, _r) = paths();
+        let mut a = agent("noc-expert");
+        a.icon = Some("shield".into());
+        a.quick_prompts = vec![
+            "Auditar BGP nos roteadores".into(),
+            "Listar quedas OLT das últimas 2h".into(),
+        ];
+        create_ai_agent(&p, None, &a, &creator()).unwrap();
+        let loaded = agents::list_all(&p, None)
+            .into_iter()
+            .find(|x| x.name == "noc-expert")
+            .unwrap();
+        assert_eq!(loaded.icon.as_deref(), Some("shield"));
+        assert_eq!(
+            loaded.quick_prompts,
+            vec![
+                "Auditar BGP nos roteadores".to_string(),
+                "Listar quedas OLT das últimas 2h".to_string()
+            ]
+        );
+
+        let mut bad = agent("bad-icon");
+        bad.icon = Some("bad\nicon".into());
+        assert!(validate_new(&bad, &creator()).is_err());
+
+        let mut too_many = agent("many-qp");
+        too_many.quick_prompts = (0..9).map(|i| format!("Prompt {i}")).collect();
+        assert!(validate_new(&too_many, &creator()).is_err());
     }
 }

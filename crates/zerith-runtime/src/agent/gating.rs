@@ -482,6 +482,16 @@ pub(crate) fn should_include_tool_schema(name: &str, context_lower: &str) -> boo
             "criar agente",
             "crie um agente",
             "novo agente",
+            "criar bot",
+            "crie um bot",
+            "crie bot",
+            "novo bot",
+            "bot especialista",
+            "atualizar bot",
+            "editar bot",
+            "create bot",
+            "create a bot",
+            "new bot",
             "create_agent",
             "delete_ai_item",
         ]
@@ -496,6 +506,7 @@ pub(crate) fn should_include_tool_schema(name: &str, context_lower: &str) -> boo
             | "workflow_toggle"
             | "workflow_delete"
             | "workflow_run"
+            | "workflow_test_node"
     ) {
         return [
             "workflow",

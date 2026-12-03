@@ -25,6 +25,10 @@ pub struct DaemonAiExecutor {
 }
 
 impl DaemonAiExecutor {
+    pub fn new(paths: Paths) -> Self {
+        Self { paths }
+    }
+
     fn settings(&self) -> Settings {
         Settings::load(&self.paths, None).settings
     }

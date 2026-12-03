@@ -114,12 +114,14 @@ pub fn tools(ctx: Authoring) -> Vec<Box<dyn Tool>> {
             Op::CreateAgent,
             spec(
                 "create_agent",
-                "Cria um agente (um papel com instruções próprias) para a pessoa revisar. Ele nasce DESATIVADO. Um agente nunca tem mais poder que você: só ferramentas que você tem agora, e o mesmo modo de permissão ou um mais restrito. Sem `tools`, ele recebe só leitura (read_file, list_dir, glob, grep). Dê um papel focado, o mínimo de ferramentas e um critério claro de parada.",
+                "Cria um bot/agente especialista (persona + instruções + ferramentas) para a pessoa revisar e usar com @<nome> no Desktop ou /bot <nome> no Telegram. Ele nasce DESATIVADO. Um agente nunca tem mais poder que você: só ferramentas que você tem agora, e o mesmo modo de permissão ou um mais restrito. Sem `tools`, ele recebe só leitura (read_file, list_dir, glob, grep). Defina `icon`, `quick_prompts`, papel focado, mínimo de ferramentas e critério de parada.",
                 json!({"type": "object", "properties": {
                     "name": {"type": "string"},
                     "description": {"type": "string", "description": "uma frase: para que serve"},
                     "instructions": {"type": "string", "description": "o papel, o que fazer, formato da resposta e quando parar"},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "só ferramentas que você já tem; padrão: somente leitura"},
+                    "icon": {"type": "string", "enum": ["activity", "bot", "trending-up", "rocket", "globe", "terminal", "cpu", "zap", "bell", "shield", "flame", "sparkles"], "description": "emblema visual opcional do bot"},
+                    "quick_prompts": {"type": "array", "items": {"type": "string"}, "description": "até 8 atalhos curtos (1 linha cada) exibidos como chips no chat do bot"},
                     "model": {"type": "string"},
                     "max_turns": {"type": "integer", "description": "1 a 100"},
                     "permission_mode": {"type": "string", "description": "igual ou mais restrito que o seu; nunca bypassPermissions"},
@@ -219,6 +221,8 @@ impl Tool for Kind {
                         "description",
                         "instructions",
                         "tools",
+                        "icon",
+                        "quick_prompts",
                         "model",
                         "max_turns",
                         "permission_mode",
@@ -231,6 +235,15 @@ impl Tool for Kind {
                     description: str_arg(args, "description")?.to_string(),
                     instructions: str_arg(args, "instructions")?.to_string(),
                     tools: args["tools"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|t| t.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    icon: args["icon"].as_str().map(String::from),
+                    quick_prompts: args["quick_prompts"]
                         .as_array()
                         .map(|a| {
                             a.iter()
@@ -388,6 +401,29 @@ mod tests {
         assert!(zerith_core::agents::list(&a.paths, None).is_empty());
         let d = &zerith_core::agents::list_all(&a.paths, None)[0];
         assert!(!d.tools.as_ref().unwrap().iter().any(|t| t == "shell"));
+
+        let out_bot = run(
+            t[by_name(&t, "create_agent")].as_ref(),
+            json!({
+                "name": "noc-bot",
+                "description": "Monitora links BGP.",
+                "instructions": "Verifique peers e reporte quedas.",
+                "icon": "globe",
+                "quick_prompts": ["Checar BGP", "Ver latência"]
+            }),
+            &root,
+        )
+        .unwrap();
+        assert!(out_bot.contains("DESATIVADO"), "{out_bot}");
+        let bot = zerith_core::agents::list_all(&a.paths, None)
+            .into_iter()
+            .find(|x| x.name == "noc-bot")
+            .unwrap();
+        assert_eq!(bot.icon.as_deref(), Some("globe"));
+        assert_eq!(
+            bot.quick_prompts,
+            vec!["Checar BGP".to_string(), "Ver latência".to_string()]
+        );
     }
 
     #[test]

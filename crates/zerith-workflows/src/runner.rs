@@ -161,7 +161,7 @@ pub fn execute_workflow(wf: &Workflow, opts: &mut RunOptions<'_>) -> Result<Work
 
         let prev = last_incoming.get(node_id).cloned().unwrap_or_default();
         let t0 = Instant::now();
-        let res = run_node_with_controls(node, &prev, &outputs, &now_dt, opts);
+        let res = run_node_with_controls(Some(&wf.id), node, &prev, &outputs, &now_dt, opts);
         let duration_ms = t0.elapsed().as_millis() as u64;
 
         match res {
@@ -197,6 +197,7 @@ pub fn execute_workflow(wf: &Workflow, opts: &mut RunOptions<'_>) -> Result<Work
                 if let Some(children) = outgoing.get(node_id) {
                     for edge in children {
                         let edge_matches = match (&branch, &edge.branch) {
+                            (_, Some(expected)) if expected.eq_ignore_ascii_case("error") => false,
                             (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
                             (Some(_), None) => true,
                             (None, Some(expected)) => expected.eq_ignore_ascii_case("true"),
@@ -218,8 +219,6 @@ pub fn execute_workflow(wf: &Workflow, opts: &mut RunOptions<'_>) -> Result<Work
             }
             Err(err) => {
                 let err_str = err.to_string();
-                overall_status = "error".into();
-                summary = format!("Erro no nó '{}': {err_str}", node.label);
                 logs.push(NodeRunLog {
                     node_id: node.id.clone(),
                     label: node.label.clone(),
@@ -233,9 +232,40 @@ pub fn execute_workflow(wf: &Workflow, opts: &mut RunOptions<'_>) -> Result<Work
                     run_id: run_id.clone(),
                     node_id: node.id.clone(),
                     status: "error".into(),
-                    output: err_str,
+                    output: err_str.clone(),
                 });
-                break;
+                let error_edges: Vec<&WorkflowEdge> = outgoing
+                    .get(node_id)
+                    .map(|children| {
+                        children
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                e.branch
+                                    .as_deref()
+                                    .is_some_and(|b| b.eq_ignore_ascii_case("error"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if error_edges.is_empty() {
+                    overall_status = "error".into();
+                    summary = format!("Erro no nó '{}': {err_str}", node.label);
+                    break;
+                }
+                outputs.insert(node.id.clone(), err_str.clone());
+                summary = err_str.clone();
+                for edge in error_edges {
+                    active_nodes.insert(edge.to.clone());
+                    last_incoming.insert(edge.to.clone(), err_str.clone());
+                }
+                enqueue_children(
+                    node_id,
+                    &outgoing,
+                    &mut indegree,
+                    &mut queue,
+                    &mut scheduled,
+                );
             }
         }
     }
@@ -330,6 +360,7 @@ fn enqueue_children<'a>(
 }
 
 fn run_node_with_controls(
+    wf_id: Option<&str>,
     node: &WorkflowNode,
     prev: &str,
     outputs: &HashMap<String, String>,
@@ -360,7 +391,7 @@ fn run_node_with_controls(
 
     let mut attempt = 0u64;
     loop {
-        match run_node_masked(node, prev, outputs, now_dt, opts) {
+        match run_node_masked(wf_id, node, prev, outputs, now_dt, opts) {
             Ok(ok) => return Ok(ok),
             Err(err) if attempt < retry_count => {
                 attempt += 1;
@@ -466,6 +497,7 @@ fn parse_loop_items(
 }
 
 fn run_node(
+    wf_id: Option<&str>,
     node: &WorkflowNode,
     prev: &str,
     outputs: &HashMap<String, String>,
@@ -768,6 +800,28 @@ fn run_node(
             let target = cfg_str(cfg, "target").map(|t| interpolate(t, prev, outputs, now_dt));
             let msg_tpl = cfg_str(cfg, "message").unwrap_or("{{prev}}");
             let msg = interpolate(msg_tpl, prev, outputs, now_dt);
+            let only_on_change = cfg
+                .get("only_on_change")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if only_on_change {
+                if let Some(wid) = wf_id {
+                    let hash =
+                        stable_hash_hex(&[channel_id, target.as_deref().unwrap_or(""), &msg]);
+                    let meta_key = format!("notify_hash:{wid}:{}", node.id);
+                    if opts.store.setting(&meta_key)?.as_deref() == Some(hash.as_str()) {
+                        return Ok((
+                            "[sem mudança desde o último envio; notificação suprimida]".into(),
+                            None,
+                        ));
+                    }
+                    let attachment = notify_attachment(cfg, prev, outputs, now_dt, opts)?;
+                    let res =
+                        channels::dispatch_with(&ch, target.as_deref(), &msg, attachment.as_ref())?;
+                    opts.store.set_setting(&meta_key, &hash)?;
+                    return Ok((res, None));
+                }
+            }
             let attachment = notify_attachment(cfg, prev, outputs, now_dt, opts)?;
             let res = channels::dispatch_with(&ch, target.as_deref(), &msg, attachment.as_ref())?;
             Ok((res, None))
@@ -872,9 +926,24 @@ fn mask_secrets(text: &str, values: &[String]) -> String {
     out
 }
 
+fn stable_hash_hex(parts: &[&str]) -> String {
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    let prime: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    for part in parts {
+        for b in part.as_bytes() {
+            h ^= u128::from(*b);
+            h = h.wrapping_mul(prime);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(prime);
+    }
+    format!("{h:032x}")
+}
+
 /// [`run_node`] com os segredos lidos no nó mascarados na saída e no erro —
 /// é isso que vai para log, histórico, eventos e resumo.
 fn run_node_masked(
+    wf_id: Option<&str>,
     node: &WorkflowNode,
     prev: &str,
     outputs: &HashMap<String, String>,
@@ -882,7 +951,7 @@ fn run_node_masked(
     opts: &RunOptions<'_>,
 ) -> Result<(String, Option<String>)> {
     SECRETS_SEEN.with(|s| *s.borrow_mut() = (Vec::new(), None));
-    let res = run_node(node, prev, outputs, now_dt, opts);
+    let res = run_node(wf_id, node, prev, outputs, now_dt, opts);
     let (seen, missing) = SECRETS_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
     if let Some(name) = missing {
         return Err(WorkflowError::Exec(format!(
@@ -951,7 +1020,7 @@ pub fn test_single_node(
 ) -> Result<String> {
     let now_dt = LocalDateTime::from_unix_secs(unix_secs(), opts.tz_offset_minutes);
     let outputs = HashMap::new();
-    let (out, branch) = run_node_masked(node, sample_input, &outputs, &now_dt, opts)?;
+    let (out, branch) = run_node_masked(None, node, sample_input, &outputs, &now_dt, opts)?;
     if let Some(scope) = dedup_scope(node, sample_input, &outputs, &now_dt) {
         let items: Vec<String> = out.lines().map(str::to_string).collect();
         opts.store.mark_items_seen(&scope, &items)?;
@@ -960,6 +1029,49 @@ pub fn test_single_node(
         Ok(format!("[branch={b}]\n{out}"))
     } else {
         Ok(out)
+    }
+}
+
+/// Tests one node inside a saved workflow with optional sample `prev` and
+/// `prior_outputs` (`{{node.<id>}}`) without recording a full workflow run.
+pub fn test_workflow_node(
+    wf: &Workflow,
+    node_id: &str,
+    sample_input: &str,
+    prior_outputs: HashMap<String, String>,
+    opts: &RunOptions<'_>,
+) -> Result<NodeRunLog> {
+    let node =
+        wf.nodes.iter().find(|n| n.id == node_id).ok_or_else(|| {
+            WorkflowError::Exec(format!("nó '{node_id}' não encontrado no workflow"))
+        })?;
+    let now_dt = LocalDateTime::from_unix_secs(unix_secs(), opts.tz_offset_minutes);
+    let t0 = Instant::now();
+    let res = run_node_masked(None, node, sample_input, &prior_outputs, &now_dt, opts);
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    match res {
+        Ok((out, branch)) => {
+            let output = match branch {
+                Some(b) => format!("[branch={b}]\n{out}"),
+                None => out,
+            };
+            Ok(NodeRunLog {
+                node_id: node.id.clone(),
+                label: node.label.clone(),
+                kind: node.kind,
+                status: "ok".into(),
+                output,
+                duration_ms,
+            })
+        }
+        Err(err) => Ok(NodeRunLog {
+            node_id: node.id.clone(),
+            label: node.label.clone(),
+            kind: node.kind,
+            status: "error".into(),
+            output: err.to_string(),
+            duration_ms,
+        }),
     }
 }
 
@@ -2180,5 +2292,110 @@ mod tests {
         // `{{prev}}` vira um nome sem barras (não sai de r/) e inexistente.
         assert_eq!(run.status, "error");
         assert!(run.summary.contains("nó 'p'"), "{}", run.summary);
+    }
+
+    #[test]
+    fn notify_only_on_change_suppresses_identical_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("w.db")).unwrap();
+        let ch = crate::model::ChannelConfig {
+            id: "local".into(),
+            name: "local".into(),
+            kind: crate::model::ChannelKind::DesktopNotify,
+            enabled: true,
+            config: json!({}),
+            updated_at_ms: 0,
+        };
+        store.save_channel(&ch).unwrap();
+        let wf = wf_of(
+            vec![
+                node("m", NodeKind::TriggerManual, json!({})),
+                node(
+                    "n",
+                    NodeKind::NotifyChannel,
+                    json!({"channel_id": "local", "message": "alerta {{prev}}", "only_on_change": true}),
+                ),
+            ],
+            vec![edge("m", "n")],
+        );
+        let mut opts1 = RunOptions {
+            store: &store,
+            data_root: dir.path(),
+            ai: &EchoAi,
+            trigger_source: "manual",
+            tz_offset_minutes: 0,
+            initial_input: None,
+            on_event: &mut |_| {},
+        };
+        let r1 = execute_workflow(&wf, &mut opts1).unwrap();
+        assert!(!r1.node_logs[1].output.contains("notificação suprimida"));
+
+        let r2 = execute_workflow(&wf, &mut opts1).unwrap();
+        assert!(
+            r2.node_logs[1].output.contains("notificação suprimida"),
+            "{:?}",
+            r2.node_logs
+        );
+    }
+
+    #[test]
+    fn error_branch_routes_failure_without_aborting_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("w.db")).unwrap();
+        let wf = wf_of(
+            vec![
+                node("m", NodeKind::TriggerManual, json!({})),
+                node("bad", NodeKind::Shell, json!({"command": ""})),
+                node(
+                    "ok_path",
+                    NodeKind::Transform,
+                    json!({"mode": "template", "template": "ok:{{prev}}"}),
+                ),
+                node(
+                    "fallback",
+                    NodeKind::Transform,
+                    json!({"mode": "template", "template": "recovered:{{prev}}"}),
+                ),
+            ],
+            vec![
+                edge("m", "bad"),
+                edge("bad", "ok_path"),
+                WorkflowEdge {
+                    id: "e-err".into(),
+                    from: "bad".into(),
+                    to: "fallback".into(),
+                    branch: Some("error".into()),
+                },
+            ],
+        );
+        let mut opts = RunOptions {
+            store: &store,
+            data_root: dir.path(),
+            ai: &EchoAi,
+            trigger_source: "manual",
+            tz_offset_minutes: 0,
+            initial_input: None,
+            on_event: &mut |_| {},
+        };
+        let run = execute_workflow(&wf, &mut opts).unwrap();
+        assert_eq!(run.status, "ok", "{:?}", run);
+        assert!(run.summary.starts_with("recovered:"), "{}", run.summary);
+        let ok_log = run
+            .node_logs
+            .iter()
+            .find(|l| l.node_id == "ok_path")
+            .unwrap();
+        assert_eq!(ok_log.status, "skipped");
+        let fb_log = run
+            .node_logs
+            .iter()
+            .find(|l| l.node_id == "fallback")
+            .unwrap();
+        assert_eq!(fb_log.status, "ok");
+
+        // Also test test_workflow_node on a single node without recording a run.
+        let single = test_workflow_node(&wf, "fallback", "boom", HashMap::new(), &opts).unwrap();
+        assert_eq!(single.status, "ok");
+        assert_eq!(single.output, "recovered:boom");
     }
 }

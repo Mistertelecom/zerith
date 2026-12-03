@@ -7,7 +7,7 @@
 //! - Inbound messages and inline-button callbacks fail closed unless the
 //!   sender/chat ID appears in `settings.gateway.telegram.allowed_chats`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,8 @@ use zerith_memory::{MemoryBackend, Scope, SqliteMemory};
 use zerith_providers::{Cancel, Client};
 use zerith_runtime::guards::Guards;
 use zerith_runtime::{
-    approval_channel_with_grants, run_agent_turn, AgentOptions, Approval, ApprovalSender, RunEvent,
-    SharedGrants, TurnContext,
+    approval_channel_with_grants, inbox_channel, run_agent_turn, AgentOptions, Approval,
+    ApprovalSender, InboxReceiver, InboxSender, RunEvent, SharedGrants, TurnContext,
 };
 use zerith_security::{redact, Policy};
 use zerith_sessions::{SessionSource, Store};
@@ -863,6 +863,96 @@ fn setup_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::E
 
 type PendingApprovals = Arc<Mutex<HashMap<(i64, u64), Pending>>>;
 
+struct ActiveTurn {
+    cancel: Cancel,
+    inbox: InboxSender,
+}
+
+enum BotCmd<'a> {
+    List,
+    Reset,
+    Set(&'a str),
+}
+
+fn parse_bot_cmd(text: &str) -> Option<BotCmd<'_>> {
+    let t = text.trim();
+    if t == "/bots" || t == "/bot" {
+        return Some(BotCmd::List);
+    }
+    let after = t.strip_prefix("/bot")?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = after.trim();
+    if rest.is_empty() {
+        Some(BotCmd::List)
+    } else if matches!(
+        rest.to_ascii_lowercase().as_str(),
+        "off" | "default" | "none" | "padrao" | "padrão"
+    ) {
+        Some(BotCmd::Reset)
+    } else {
+        Some(BotCmd::Set(rest.trim_start_matches('@')))
+    }
+}
+
+fn parse_run_cmd(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/run")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+fn resolve_workflow_query<'a>(
+    workflows: &'a [zerith_workflows::Workflow],
+    query: &str,
+) -> std::result::Result<&'a zerith_workflows::Workflow, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Informe o nome ou id do workflow (ex.: /run backup).".into());
+    }
+    if let Some(exact) = workflows.iter().find(|w| w.id == q) {
+        return Ok(exact);
+    }
+    let q_low = q.to_ascii_lowercase();
+    let exact_name: Vec<&zerith_workflows::Workflow> = workflows
+        .iter()
+        .filter(|w| w.name.to_ascii_lowercase() == q_low)
+        .collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0]);
+    }
+    let id_prefix: Vec<&zerith_workflows::Workflow> = workflows
+        .iter()
+        .filter(|w| w.id.to_ascii_lowercase().starts_with(&q_low))
+        .collect();
+    if id_prefix.len() == 1 {
+        return Ok(id_prefix[0]);
+    }
+    let name_sub: Vec<&zerith_workflows::Workflow> = workflows
+        .iter()
+        .filter(|w| w.name.to_ascii_lowercase().contains(&q_low))
+        .collect();
+    match name_sub.len() {
+        1 => Ok(name_sub[0]),
+        n if n > 1 => {
+            let names: Vec<&str> = name_sub.iter().take(5).map(|w| w.name.as_str()).collect();
+            Err(format!(
+                "Mais de um workflow corresponde a '{q}': {}. Seja mais específico ou use o id.",
+                names.join(", ")
+            ))
+        }
+        _ => Err(format!(
+            "Nenhum workflow encontrado para '{q}'. Use /workflows para listar."
+        )),
+    }
+}
+
+fn workflows_db_path(paths: &Paths) -> PathBuf {
+    paths.root().join("workflows.db")
+}
+
 fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut poll_secs: u64 = 25;
     let mut i = 0;
@@ -941,9 +1031,10 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
     );
 
     let mut chat_sessions: HashMap<i64, String> = HashMap::new();
+    let mut chat_bots: HashMap<i64, String> = HashMap::new();
     let grants_by_chat: Arc<Mutex<HashMap<i64, SharedGrants>>> = Default::default();
     let approvals: PendingApprovals = Default::default();
-    let busy_chats: Arc<Mutex<HashSet<i64>>> = Default::default();
+    let active_chats: Arc<Mutex<HashMap<i64, ActiveTurn>>> = Default::default();
 
     eprintln!(
         "zerith: Telegram gateway ativo (modelo={model}, workspace={}, chats={})",
@@ -1004,6 +1095,19 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
                 continue;
             };
 
+            if text == "/help" || text == "/start" {
+                let help = "Comandos disponíveis:\n\
+                    /new — inicia nova sessão\n\
+                    /status — mostra modelo, bot ativo e estado\n\
+                    /stop — cancela o turno em andamento neste chat\n\
+                    /bots — lista bots especialistas ativos\n\
+                    /bot <nome|off> — ativa um bot especialista (ou volta ao padrão)\n\
+                    /workflows — lista workflows globais\n\
+                    /run <nome|id> — executa um workflow sob demanda";
+                let _ = send_message(&send_agent, &token, chat_id, help);
+                continue;
+            }
+
             if text == "/new" || text == "/clear" {
                 let s = main_store
                     .create_session(&format!("Telegram ({chat_id})"), SessionSource::Native)?;
@@ -1015,17 +1119,37 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
                 continue;
             }
 
+            if text == "/stop" || text == "/cancel" {
+                let active = active_chats
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&chat_id).map(|a| a.cancel.clone()));
+                let reply = match active {
+                    Some(c) => {
+                        c.cancel();
+                        "Cancelando turno em andamento..."
+                    }
+                    None => "Nenhum turno em execução.",
+                };
+                let _ = send_message(&send_agent, &token, chat_id, reply);
+                continue;
+            }
+
             if text == "/status" {
                 let active_id = chat_sessions
                     .get(&chat_id)
                     .map(|s| s.chars().take(8).collect::<String>())
                     .unwrap_or_else(|| "nenhuma".into());
-                let busy = busy_chats
+                let busy = active_chats
                     .lock()
-                    .map(|b| b.contains(&chat_id))
+                    .map(|b| b.contains_key(&chat_id))
                     .unwrap_or(false);
+                let active_bot = chat_bots
+                    .get(&chat_id)
+                    .map(String::as_str)
+                    .unwrap_or("padrão");
                 let status_msg = format!(
-                    "Modelo: {model}\nWorkspace: {}\nSessão: {active_id}\nEstado: {}",
+                    "Modelo: {model}\nBot: {active_bot}\nWorkspace: {}\nSessão: {active_id}\nEstado: {}",
                     workspace.display(),
                     if busy { "executando" } else { "livre" }
                 );
@@ -1033,17 +1157,215 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
                 continue;
             }
 
-            {
-                let mut busy = busy_chats.lock().expect("busy lock");
-                if !busy.insert(chat_id) {
-                    let _ = send_message(
-                        &send_agent,
-                        &token,
-                        chat_id,
-                        "Já existe um turno em execução neste chat; aguarde concluir ou responda à aprovação pendente.",
-                    );
+            let plugin_agents: Vec<(String, PathBuf)> = contrib
+                .as_ref()
+                .map(|c| c.agents.clone())
+                .unwrap_or_default();
+
+            if let Some(cmd) = parse_bot_cmd(text) {
+                match cmd {
+                    BotCmd::List => {
+                        let bots = zerith_core::agents::list_with_extra(
+                            paths,
+                            Some(&workspace),
+                            &plugin_agents,
+                        );
+                        if bots.is_empty() {
+                            let _ = send_message(
+                                &send_agent,
+                                &token,
+                                chat_id,
+                                "Nenhum bot especialista habilitado encontrado.",
+                            );
+                        } else {
+                            let current = chat_bots.get(&chat_id).map(String::as_str);
+                            let lines: Vec<String> = bots
+                                .iter()
+                                .map(|b| {
+                                    let mark = if current == Some(b.name.as_str()) {
+                                        " [ativo]"
+                                    } else {
+                                        ""
+                                    };
+                                    let desc = if b.description.trim().is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" — {}", b.description.trim())
+                                    };
+                                    format!("• @{}{mark}{desc}", b.name)
+                                })
+                                .collect();
+                            let _ = send_message(
+                                &send_agent,
+                                &token,
+                                chat_id,
+                                &format!("Bots disponíveis:\n{}", lines.join("\n")),
+                            );
+                        }
+                    }
+                    BotCmd::Reset => {
+                        chat_bots.remove(&chat_id);
+                        let _ = send_message(
+                            &send_agent,
+                            &token,
+                            chat_id,
+                            "Bot resetado para o agente padrão.",
+                        );
+                    }
+                    BotCmd::Set(name) => {
+                        if let Some(bot) = zerith_core::agents::find_with_extra(
+                            paths,
+                            Some(&workspace),
+                            &plugin_agents,
+                            name,
+                        ) {
+                            let chosen = bot.name.clone();
+                            chat_bots.insert(chat_id, chosen.clone());
+                            let _ = send_message(
+                                &send_agent,
+                                &token,
+                                chat_id,
+                                &format!("Bot ativo neste chat: @{chosen}"),
+                            );
+                        } else {
+                            let _ = send_message(
+                                &send_agent,
+                                &token,
+                                chat_id,
+                                &format!("Bot '@{name}' não encontrado ou desabilitado. Use /bots para listar."),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if text == "/workflows" {
+                let reply = match zerith_workflows::Store::open(&workflows_db_path(paths)) {
+                    Ok(wf_store) => match wf_store.list_workflows() {
+                        Ok(list) if list.is_empty() => "Nenhum workflow cadastrado.".into(),
+                        Ok(list) => list
+                            .iter()
+                            .map(|w| {
+                                let state = if w.enabled { "ativo" } else { "pausado" };
+                                let last = w.last_status.as_deref().unwrap_or("nunca");
+                                let short_id: String = w.id.chars().take(8).collect();
+                                format!("• {} ({short_id}) — {state}, último: {last}", w.name)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(e) => format!("Erro ao listar workflows: {e}"),
+                    },
+                    Err(e) => format!("Erro ao abrir workflows.db: {e}"),
+                };
+                let _ = send_message(&send_agent, &token, chat_id, &reply);
+                continue;
+            }
+
+            if let Some(query) = parse_run_cmd(text) {
+                let wf_store = match zerith_workflows::Store::open(&workflows_db_path(paths)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = send_message(
+                            &send_agent,
+                            &token,
+                            chat_id,
+                            &format!("Erro ao abrir workflows.db: {e}"),
+                        );
+                        continue;
+                    }
+                };
+                let wfs = match wf_store.list_workflows() {
+                    Ok(list) => list,
+                    Err(e) => {
+                        let _ = send_message(
+                            &send_agent,
+                            &token,
+                            chat_id,
+                            &format!("Erro ao listar workflows: {e}"),
+                        );
+                        continue;
+                    }
+                };
+                let wf = match resolve_workflow_query(&wfs, query) {
+                    Ok(w) => w.clone(),
+                    Err(msg) => {
+                        let _ = send_message(&send_agent, &token, chat_id, &msg);
+                        continue;
+                    }
+                };
+                let _ = send_message(
+                    &send_agent,
+                    &token,
+                    chat_id,
+                    &format!("Executando workflow '{}'...", wf.name),
+                );
+                let worker_paths = paths.clone();
+                let worker_agent = send_agent.clone();
+                let worker_token = token.clone();
+                std::thread::spawn(move || {
+                    let result = (|| -> std::result::Result<String, String> {
+                        let store =
+                            zerith_workflows::Store::open(&workflows_db_path(&worker_paths))
+                                .map_err(|e| e.to_string())?;
+                        let ai =
+                            crate::daemon_workflows::DaemonAiExecutor::new(worker_paths.clone());
+                        let mut noop = |_| {};
+                        let mut opts = zerith_workflows::runner::RunOptions {
+                            store: &store,
+                            data_root: worker_paths.root(),
+                            ai: &ai,
+                            trigger_source: "telegram",
+                            tz_offset_minutes: zerith_workflows::local_offset_minutes(
+                                zerith_workflows::unix_secs(),
+                            ),
+                            initial_input: None,
+                            on_event: &mut noop,
+                        };
+                        let run = zerith_workflows::execute_workflow(&wf, &mut opts)
+                            .map_err(|e| e.to_string())?;
+                        let summary = if run.summary.trim().is_empty() {
+                            "(sem saída)".to_string()
+                        } else {
+                            run.summary
+                        };
+                        Ok(format!(
+                            "Workflow '{}' [{}]:\n{summary}",
+                            wf.name, run.status
+                        ))
+                    })();
+                    let msg = match result {
+                        Ok(ok) => ok,
+                        Err(err) => sanitize_err(&worker_token, err),
+                    };
+                    let _ = send_message(&worker_agent, &worker_token, chat_id, &msg);
+                });
+                continue;
+            }
+
+            if let Ok(map) = active_chats.lock() {
+                if let Some(active) = map.get(&chat_id) {
+                    let msg = if active.inbox.send(text.to_string()) {
+                        "Mensagem enviada ao turno em andamento."
+                    } else {
+                        "Turno está encerrando; envie novamente em instantes."
+                    };
+                    let _ = send_message(&send_agent, &token, chat_id, msg);
                     continue;
                 }
+            }
+
+            let chat_cancel = Cancel::default();
+            let (inbox_tx, inbox_rx) = inbox_channel();
+            {
+                let mut active = active_chats.lock().expect("active_chats lock");
+                active.insert(
+                    chat_id,
+                    ActiveTurn {
+                        cancel: chat_cancel.clone(),
+                        inbox: inbox_tx,
+                    },
+                );
             }
 
             let session_id = match chat_sessions.get(&chat_id) {
@@ -1059,6 +1381,7 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
                 let mut g = grants_by_chat.lock().expect("grants lock");
                 g.entry(chat_id).or_default().clone()
             };
+            let active_bot = chat_bots.get(&chat_id).cloned();
 
             let worker_paths = paths.clone();
             let worker_settings = settings.clone();
@@ -1069,8 +1392,7 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
             let worker_token = token.clone();
             let worker_agent = send_agent.clone();
             let worker_approvals = approvals.clone();
-            let worker_busy = busy_chats.clone();
-            let worker_cancel = cancel.clone();
+            let worker_active = active_chats.clone();
             let plugin_skills = contrib.as_ref().map(|c| c.skill_dirs()).unwrap_or_default();
             let plugin_mcp = contrib
                 .as_ref()
@@ -1091,8 +1413,11 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
                     agent: &worker_agent,
                     grants: chat_grants,
                     approvals: &worker_approvals,
-                    cancel: &worker_cancel,
+                    cancel: &chat_cancel,
+                    inbox: &inbox_rx,
+                    active_bot: active_bot.as_deref(),
                     plugin_skills,
+                    plugin_agents,
                     plugin_mcp,
                 });
                 if let Err(e) = res {
@@ -1104,13 +1429,19 @@ fn run_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Err
                         &format!("Erro: {clean}"),
                     );
                 }
-                if let Ok(mut b) = worker_busy.lock() {
+                if let Ok(mut b) = worker_active.lock() {
                     b.remove(&chat_id);
                 }
             });
         }
         if offset > prev_offset {
             save_offset(&main_store, offset);
+        }
+    }
+
+    if let Ok(map) = active_chats.lock() {
+        for active in map.values() {
+            active.cancel.cancel();
         }
     }
 
@@ -1213,7 +1544,10 @@ struct TelegramTurnArgs<'a> {
     grants: SharedGrants,
     approvals: &'a PendingApprovals,
     cancel: &'a Cancel,
+    inbox: &'a InboxReceiver,
+    active_bot: Option<&'a str>,
     plugin_skills: Vec<PathBuf>,
+    plugin_agents: Vec<(String, PathBuf)>,
     plugin_mcp: Vec<zerith_mcp::ServerConfig>,
 }
 
@@ -1240,6 +1574,24 @@ fn run_telegram_turn(t: TelegramTurnArgs<'_>) -> std::result::Result<(), String>
         tools.register(tool);
     }
 
+    let bot = t.active_bot.and_then(|name| {
+        zerith_core::agents::find_with_extra(t.paths, Some(t.workspace), &t.plugin_agents, name)
+    });
+    if let Some(b) = &bot {
+        if b.tools.is_some() || !b.disallowed_tools.is_empty() {
+            let all_names: Vec<String> = tools.specs().iter().map(|s| s.name.clone()).collect();
+            let all_refs: Vec<&str> = all_names.iter().map(String::as_str).collect();
+            let allowed_tools = b.effective_tools(&all_refs);
+            tools = tools.subset(|name| allowed_tools.iter().any(|k| k == name));
+        }
+    }
+    let effective_model = bot
+        .as_ref()
+        .and_then(|b| b.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(t.model);
+
     let mem_db = SqliteMemory::open(t.paths.db()).map_err(|e| e.to_string())?;
     let scope = Scope::workspace(t.workspace);
     let memory = (!t.settings.memory.paused).then_some(&mem_db as &dyn MemoryBackend);
@@ -1258,6 +1610,7 @@ fn run_telegram_turn(t: TelegramTurnArgs<'_>) -> std::result::Result<(), String>
         tools: Some(&tools),
         policy: Some(&policy),
         approvals: Some(&gate),
+        inbox: Some(t.inbox),
         middleware: vec![Box::new(guards)],
         spill_dir: Some(t.paths.root().join("spill")),
         dynamic_context: Some(TELEGRAM_MEDIA_HINT.to_string()),
@@ -1269,7 +1622,7 @@ fn run_telegram_turn(t: TelegramTurnArgs<'_>) -> std::result::Result<(), String>
         t.settings,
         t.client,
         t.session_id,
-        t.model,
+        effective_model,
         opts.history,
         t.cancel,
     );
@@ -1283,13 +1636,14 @@ fn run_telegram_turn(t: TelegramTurnArgs<'_>) -> std::result::Result<(), String>
             memory,
             scope: Some(&scope),
             skills: skills.as_ref(),
+            agent: bot.as_ref(),
             settings: Some(t.settings),
             project_dir: Some(t.workspace),
             ..TurnContext::default()
         },
         opts,
         t.session_id,
-        t.model,
+        effective_model,
         t.prompt,
         t.cancel,
         |e| {
@@ -1728,5 +2082,70 @@ mod tests {
         assert_eq!(load_offset(&store), 4219);
         save_offset(&store, 9900);
         assert_eq!(load_offset(&store), 9900);
+    }
+
+    #[test]
+    fn bot_and_run_command_parsers_handle_aliases_and_queries() {
+        assert!(matches!(parse_bot_cmd("/bots"), Some(BotCmd::List)));
+        assert!(matches!(parse_bot_cmd("/bot"), Some(BotCmd::List)));
+        assert!(matches!(parse_bot_cmd("/bot off"), Some(BotCmd::Reset)));
+        assert!(matches!(parse_bot_cmd("/bot default"), Some(BotCmd::Reset)));
+        assert!(matches!(
+            parse_bot_cmd("/bot @mikrotik-ops"),
+            Some(BotCmd::Set("mikrotik-ops"))
+        ));
+        assert!(parse_bot_cmd("/botico").is_none());
+
+        assert_eq!(parse_run_cmd("/run"), Some(""));
+        assert_eq!(parse_run_cmd("/run backup diario"), Some("backup diario"));
+        assert!(parse_run_cmd("/runner x").is_none());
+    }
+
+    #[test]
+    fn resolve_workflow_query_matches_id_prefix_and_name() {
+        use zerith_workflows::{Workflow, WorkflowAlert};
+        let mk = |id: &str, name: &str| Workflow {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            icon: "workflow".into(),
+            enabled: true,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            last_run_at_ms: None,
+            last_status: None,
+            bot_name: None,
+            alert: WorkflowAlert::default(),
+            run_on: None,
+        };
+        let wfs = vec![
+            mk("wf-1111-aaaa", "Backup OLT"),
+            mk("wf-2222-bbbb", "Auditoria BGP"),
+            mk("wf-3333-cccc", "Backup Diario"),
+        ];
+        assert_eq!(
+            resolve_workflow_query(&wfs, "wf-2222-bbbb").unwrap().name,
+            "Auditoria BGP"
+        );
+        assert_eq!(
+            resolve_workflow_query(&wfs, "wf-1111").unwrap().name,
+            "Backup OLT"
+        );
+        assert_eq!(
+            resolve_workflow_query(&wfs, "auditoria bgp").unwrap().id,
+            "wf-2222-bbbb"
+        );
+        assert_eq!(
+            resolve_workflow_query(&wfs, "olt").unwrap().name,
+            "Backup OLT"
+        );
+        assert!(resolve_workflow_query(&wfs, "backup")
+            .unwrap_err()
+            .contains("Mais de um"));
+        assert!(resolve_workflow_query(&wfs, "inexistente")
+            .unwrap_err()
+            .contains("Nenhum workflow"));
     }
 }

@@ -1,0 +1,685 @@
+//! Windows backend of `desktop_inspect`: windows of a process tree, capture
+//! of a window that is behind others (`PrintWindow`, no focus change), the UI
+//! Automation tree in one cross-process call, and the Windows OCR engine.
+//!
+//! Nothing here moves a window or takes the foreground except [`focus`],
+//! which is what `action: focus` asks for.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use image::{imageops, RgbaImage};
+use windows::core::{Interface, BOOL, HSTRING};
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Security::Cryptography::CryptographicBuffer;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    SRCCOPY,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindow, GA_ROOT, GW_OWNER, SW_RESTORE, WM_CLOSE,
+};
+
+use super::layout::{Node, Rect, Word};
+
+/// `PW_RENDERFULLCONTENT`: DirectComposition content too (Chromium, WPF,
+/// WinUI); without it those windows come out black.
+const PW_RENDERFULLCONTENT: u32 = 2;
+
+/// A top-level window, as the tool reports it.
+#[derive(Clone, Debug)]
+pub(crate) struct Win {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    /// Screen pixels, without the invisible resize border.
+    pub rect: RECT,
+    pub minimized: bool,
+    /// Not answering messages for 5 s (Windows' own "Not Responding").
+    pub hung: bool,
+    /// A `#32770` dialog (MessageBox, tkinter.messagebox, file pickers).
+    pub dialog: bool,
+    /// Its owner window, for a dialog or a tool window.
+    pub owner: isize,
+}
+
+fn h(w: isize) -> HWND {
+    HWND(w as *mut _)
+}
+
+fn text_of(f: impl FnOnce(&mut [u16]) -> i32) -> String {
+    let mut buf = [0u16; 512];
+    let n = f(&mut buf);
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+            .trim()
+            .to_string()
+    }
+}
+
+/// Logical-to-physical mismatches make every rectangle wrong on a 125%/150%
+/// screen: this thread asks for physical pixels before any measurement.
+pub(crate) fn dpi_aware() {
+    // SAFETY: per-thread setting, no pointers.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+fn cloaked(hwnd: HWND) -> bool {
+    let mut v: u32 = 0;
+    // SAFETY: `v` is a u32 out-parameter of the size passed.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut v as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && v != 0
+}
+
+fn frame(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    // SAFETY: `r` is a RECT out-parameter of the size passed.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok || r.right <= r.left {
+        // SAFETY: `r` is a valid RECT out-parameter.
+        let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    }
+    r
+}
+
+fn describe(hwnd: HWND) -> Win {
+    let mut pid = 0u32;
+    // SAFETY: plain queries on a window handle; buffers are local.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        Win {
+            hwnd: hwnd.0 as isize,
+            pid,
+            title: text_of(|b| GetWindowTextW(hwnd, b)),
+            dialog: text_of(|b| GetClassNameW(hwnd, b)) == "#32770",
+            rect: frame(hwnd),
+            minimized: IsIconic(hwnd).as_bool(),
+            hung: IsHungAppWindow(hwnd).as_bool(),
+            owner: GetWindow(hwnd, GW_OWNER).map_or(0, |o| o.0 as isize),
+        }
+    }
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: `lp` is the `&mut Vec<isize>` passed by `top_windows`.
+    let out = unsafe { &mut *(lp.0 as *mut Vec<isize>) };
+    out.push(hwnd.0 as isize);
+    BOOL(1)
+}
+
+/// Visible, uncloaked top-level windows, front to back (z-order).
+pub(crate) fn windows() -> Vec<Win> {
+    let mut all: Vec<isize> = Vec::new();
+    // SAFETY: `all` outlives the synchronous enumeration.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<isize> as isize));
+    }
+    all.into_iter()
+        .map(h)
+        .filter(|&w| {
+            // SAFETY: queries on handles just enumerated.
+            (unsafe { IsWindowVisible(w).as_bool() }) && !cloaked(w)
+        })
+        .map(describe)
+        .filter(|w| {
+            let (wd, ht) = (w.rect.right - w.rect.left, w.rect.bottom - w.rect.top);
+            (w.minimized || (wd > 1 && ht > 1)) && (!w.title.is_empty() || w.dialog)
+        })
+        .collect()
+}
+
+unsafe extern "system" fn collect_static(hwnd: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: `lp` is the `&mut Vec<String>` passed by `dialog_text`.
+    let out = unsafe { &mut *(lp.0 as *mut Vec<String>) };
+    // SAFETY: plain queries on a child window handle.
+    let (class, text) = unsafe {
+        (
+            text_of(|b| GetClassNameW(hwnd, b)),
+            text_of(|b| GetWindowTextW(hwnd, b)),
+        )
+    };
+    if class.eq_ignore_ascii_case("Static") && !text.is_empty() && !out.contains(&text) {
+        out.push(text);
+    }
+    BOOL(1)
+}
+
+/// The message of a `#32770` dialog (its `Static` children), read straight
+/// from the window: no OCR, no accessibility round trip.
+pub(crate) fn dialog_text(hwnd: isize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    // SAFETY: `lines` outlives the synchronous enumeration.
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(h(hwnd)),
+            Some(collect_static),
+            LPARAM(&mut lines as *mut Vec<String> as isize),
+        );
+    }
+    lines.join(" | ").chars().take(400).collect()
+}
+
+/// `pid` and every process it started, at any depth (a PyInstaller
+/// `--onefile` exe runs the real app as its child; `cmd /c start` too).
+pub(crate) fn process_tree(pid: u32) -> HashSet<u32> {
+    let mut tree = HashSet::from([pid]);
+    // SAFETY: snapshot handle closed below; the entry struct is sized.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return tree;
+    };
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    let mut e = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `e` is initialised with its size, as the API requires.
+    unsafe {
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                parents.push((e.th32ProcessID, e.th32ParentProcessID));
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    loop {
+        let before = tree.len();
+        for &(p, parent) in &parents {
+            if tree.contains(&parent) && p != parent {
+                tree.insert(p);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
+/// The exit code of `pid`, `None` while it runs (or when it is not ours to see).
+pub(crate) fn exit_code(pid: u32) -> Option<u32> {
+    // SAFETY: handle closed before returning.
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(p, &mut code).is_ok();
+        let _ = CloseHandle(p);
+        (ok && code != 259).then_some(code)
+    }
+}
+
+/// Full path of the executable of `pid`.
+pub(crate) fn exe_path(pid: u32) -> Option<String> {
+    // SAFETY: handle closed before returning; buffer sized by `len`.
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            p,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(p);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// The window is still there (a closed one leaves a stale handle).
+pub(crate) fn alive(hwnd: isize) -> bool {
+    // SAFETY: `IsWindow` accepts any value.
+    unsafe { IsWindow(Some(h(hwnd))).as_bool() }
+}
+
+pub(crate) fn foreground() -> isize {
+    // SAFETY: no arguments.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// The top-level window under a screen point (to tell what covers a target).
+pub(crate) fn root_of(hwnd: isize) -> isize {
+    // SAFETY: plain query.
+    unsafe { GetAncestor(h(hwnd), GA_ROOT).0 as isize }
+}
+
+/// Brings the window forward. Windows only lets the foreground process hand
+/// focus over, so it may flash in the taskbar instead; the caller re-checks.
+pub(crate) fn focus(hwnd: isize) -> bool {
+    let w = h(hwnd);
+    // SAFETY: plain window calls.
+    unsafe {
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(w);
+        let _ = SetForegroundWindow(w);
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    foreground() == hwnd
+}
+
+/// Asks the window to close, as its own X button does (the app may still ask
+/// "save changes?").
+pub(crate) fn close(hwnd: isize) -> bool {
+    // SAFETY: posting WM_CLOSE to a window handle.
+    unsafe { PostMessageW(Some(h(hwnd)), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+// --------------------------------------------------------------- capture
+
+/// A window's pixels, whatever covers it: `PrintWindow` renders it into our
+/// own bitmap. A minimized window has nothing to render (`None`).
+pub(crate) fn capture(win: &Win) -> Option<RgbaImage> {
+    if win.minimized {
+        return None;
+    }
+    let hwnd = h(win.hwnd);
+    let mut full = RECT::default();
+    // SAFETY: `full` is a RECT out-parameter.
+    unsafe { GetWindowRect(hwnd, &mut full).ok()? };
+    let (w, ht) = (full.right - full.left, full.bottom - full.top);
+    if w <= 0 || ht <= 0 || w > 16_384 || ht > 16_384 {
+        return None;
+    }
+    let img = render(w, ht, |dc| {
+        // SAFETY: `dc` is a valid memory DC holding a w×ht bitmap.
+        unsafe { PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() }
+    })?;
+    // `GetWindowRect` includes the invisible resize border; crop to the frame.
+    let (fx, fy) = (
+        (win.rect.left - full.left).clamp(0, w),
+        (win.rect.top - full.top).clamp(0, ht),
+    );
+    let (fw, fh) = (
+        (win.rect.right - win.rect.left).clamp(1, w - fx),
+        (win.rect.bottom - win.rect.top).clamp(1, ht - fy),
+    );
+    let img = imageops::crop_imm(&img, fx as u32, fy as u32, fw as u32, fh as u32).to_image();
+    // An app that ignores WM_PRINT gives back all black: worth no OCR.
+    (!is_blank(&img)).then_some(img)
+}
+
+/// The whole virtual screen (every monitor), as on screen right now.
+pub(crate) fn capture_screen(r: RECT) -> Option<RgbaImage> {
+    let (w, ht) = (r.right - r.left, r.bottom - r.top);
+    render(w, ht, |dc| {
+        // SAFETY: screen DC released below; `dc` holds a w×ht bitmap.
+        unsafe {
+            let screen = GetDC(None);
+            let ok = BitBlt(dc, 0, 0, w, ht, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+            ReleaseDC(None, screen);
+            ok
+        }
+    })
+}
+
+/// A 32-bit top-down DIB of `w`×`ht`, filled by `draw`, as RGBA.
+fn render(
+    w: i32,
+    ht: i32,
+    draw: impl FnOnce(windows::Win32::Graphics::Gdi::HDC) -> bool,
+) -> Option<RgbaImage> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -ht,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: GDI objects created here are released on every path; `bits`
+    // points to w*ht*4 bytes owned by the DIB section until DeleteObject.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old = SelectObject(dc, HGDIOBJ(bmp.0));
+        let ok = draw(dc);
+        let _ = GdiFlush();
+        let out = (ok && !bits.is_null()).then(|| {
+            let src = std::slice::from_raw_parts(bits as *const u8, (w * ht * 4) as usize);
+            let mut px = Vec::with_capacity(src.len());
+            for [b, g, r, _] in src.as_chunks::<4>().0 {
+                px.extend_from_slice(&[*r, *g, *b, 255]);
+            }
+            px
+        });
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(dc);
+        RgbaImage::from_raw(w as u32, ht as u32, out?)
+    }
+}
+
+fn is_blank(img: &RgbaImage) -> bool {
+    let first = img.get_pixel(0, 0);
+    let step = (img.width() * img.height() / 4096).max(1) as usize;
+    img.pixels().step_by(step).all(|p| p == first)
+}
+
+// --------------------------------------------------------- UI Automation
+
+/// Elements read per window: past this the app is a huge grid, and the
+/// rest would cost seconds and bury the answer.
+pub(crate) const MAX_NODES: usize = 1500;
+
+struct Uia {
+    auto: IUIAutomation,
+    request: IUIAutomationCacheRequest,
+}
+
+thread_local! {
+    static UIA: std::cell::RefCell<Option<Uia>> = const { std::cell::RefCell::new(None) };
+}
+
+fn uia_new() -> windows::core::Result<Uia> {
+    // SAFETY: COM on this thread (MTA: UIA wants no message pump on the
+    // client side); every interface below is reference-counted.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let auto: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        // A hung app must not hang the tool: give up on it after 2 s.
+        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+            let _ = a2.SetConnectionTimeout(2000);
+            let _ = a2.SetTransactionTimeout(4000);
+        }
+        let request = auto.CreateCacheRequest()?;
+        for p in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_RangeValueValuePropertyId,
+            UIA_RangeValueMinimumPropertyId,
+            UIA_RangeValueMaximumPropertyId,
+            UIA_LegacyIAccessibleValuePropertyId,
+        ] {
+            request.AddProperty(p)?;
+        }
+        request.SetTreeScope(TreeScope_Subtree)?;
+        request.SetTreeFilter(&auto.ControlViewCondition()?)?;
+        // Cached properties only: no live element is kept, so nothing calls
+        // back into the app after the one bulk fetch.
+        request.SetAutomationElementMode(AutomationElementMode_None)?;
+        Ok(Uia { auto, request })
+    }
+}
+
+fn with_uia<T>(f: impl FnOnce(&Uia) -> windows::core::Result<T>) -> windows::core::Result<T> {
+    UIA.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(uia_new()?);
+        }
+        f(slot.as_ref().expect("set above"))
+    })
+}
+
+fn prop(e: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<VARIANT> {
+    // SAFETY: cached read; `true` returns VT_EMPTY for "not supported".
+    let v = unsafe { e.GetCachedPropertyValueEx(id, true) }.ok()?;
+    (!v.is_empty()).then_some(v)
+}
+
+fn v_str(v: &VARIANT) -> Option<String> {
+    // SAFETY: the union field read matches the `vt` tag checked first.
+    unsafe {
+        let inner = &v.Anonymous.Anonymous;
+        (inner.vt == VT_BSTR).then(|| inner.Anonymous.bstrVal.to_string())
+    }
+}
+
+fn v_i32(v: &VARIANT) -> Option<i32> {
+    // SAFETY: as above.
+    unsafe {
+        let inner = &v.Anonymous.Anonymous;
+        (inner.vt == VT_I4).then_some(inner.Anonymous.lVal)
+    }
+}
+
+fn v_bool(v: &VARIANT) -> Option<bool> {
+    // SAFETY: as above.
+    unsafe {
+        let inner = &v.Anonymous.Anonymous;
+        (inner.vt == VT_BOOL).then_some(inner.Anonymous.boolVal.0 != 0)
+    }
+}
+
+fn v_f64(v: &VARIANT) -> Option<f64> {
+    // SAFETY: as above.
+    unsafe {
+        let inner = &v.Anonymous.Anonymous;
+        (inner.vt == VT_R8).then_some(inner.Anonymous.dblVal)
+    }
+}
+
+/// The window's UI Automation tree, pre-order, boxes relative to `origin`
+/// (the window's top-left corner). The whole subtree comes back in a single
+/// cross-process request (a cache request with `TreeScope_Subtree`): about
+/// 50x faster than walking element by element, and the app is asked once.
+pub(crate) fn tree(hwnd: isize, origin: (i32, i32)) -> windows::core::Result<(Vec<Node>, bool)> {
+    with_uia(|u| {
+        // SAFETY: COM calls on interfaces owned by this thread.
+        let root = unsafe { u.auto.ElementFromHandleBuildCache(h(hwnd), &u.request)? };
+        let mut out = Vec::new();
+        let mut truncated = false;
+        let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
+        while let Some((e, depth)) = stack.pop() {
+            if out.len() >= MAX_NODES {
+                truncated = true;
+                break;
+            }
+            // SAFETY: cached reads.
+            let kids = unsafe { e.GetCachedChildren() }.ok();
+            let n_kids = kids
+                .as_ref()
+                .and_then(|k| unsafe { k.Length() }.ok())
+                .unwrap_or(0)
+                .max(0);
+            let r = unsafe { e.CachedBoundingRectangle() }.unwrap_or_default();
+            let range = match (
+                prop(&e, UIA_RangeValueValuePropertyId).and_then(|v| v_f64(&v)),
+                prop(&e, UIA_RangeValueMinimumPropertyId).and_then(|v| v_f64(&v)),
+                prop(&e, UIA_RangeValueMaximumPropertyId).and_then(|v| v_f64(&v)),
+            ) {
+                (Some(v), Some(lo), Some(hi)) => Some((v, lo, hi)),
+                _ => None,
+            };
+            let value = prop(&e, UIA_ValueValuePropertyId)
+                .and_then(|v| v_str(&v))
+                .or_else(|| prop(&e, UIA_LegacyIAccessibleValuePropertyId).and_then(|v| v_str(&v)))
+                .filter(|s| !s.is_empty());
+            out.push(Node {
+                ctype: prop(&e, UIA_ControlTypePropertyId)
+                    .and_then(|v| v_i32(&v))
+                    .unwrap_or(0),
+                name: prop(&e, UIA_NamePropertyId)
+                    .and_then(|v| v_str(&v))
+                    .unwrap_or_default(),
+                value,
+                rect: Rect::new(
+                    (r.left - origin.0) as f32,
+                    (r.top - origin.1) as f32,
+                    (r.right - r.left) as f32,
+                    (r.bottom - r.top) as f32,
+                ),
+                offscreen: prop(&e, UIA_IsOffscreenPropertyId)
+                    .and_then(|v| v_bool(&v))
+                    .unwrap_or(false),
+                enabled: prop(&e, UIA_IsEnabledPropertyId)
+                    .and_then(|v| v_bool(&v))
+                    .unwrap_or(true),
+                focused: prop(&e, UIA_HasKeyboardFocusPropertyId)
+                    .and_then(|v| v_bool(&v))
+                    .unwrap_or(false),
+                password: prop(&e, UIA_IsPasswordPropertyId)
+                    .and_then(|v| v_bool(&v))
+                    .unwrap_or(false),
+                toggle: prop(&e, UIA_ToggleToggleStatePropertyId).and_then(|v| v_i32(&v)),
+                selected: prop(&e, UIA_SelectionItemIsSelectedPropertyId).and_then(|v| v_bool(&v)),
+                expand: prop(&e, UIA_ExpandCollapseExpandCollapseStatePropertyId)
+                    .and_then(|v| v_i32(&v)),
+                range,
+                depth,
+                children: n_kids as usize,
+            });
+            if let Some(k) = kids {
+                // Reverse push: children come out in document order.
+                for i in (0..n_kids).rev() {
+                    if let Ok(c) = unsafe { k.GetElement(i) } {
+                        stack.push((c, depth + 1));
+                    }
+                }
+            }
+        }
+        Ok((out, truncated))
+    })
+}
+
+// ------------------------------------------------------------------- OCR
+
+/// The OCR engine for a BCP-47 tag (`pt-BR`), or the user's profile
+/// languages; cached per thread and language.
+fn engine(lang: Option<&str>) -> windows::core::Result<OcrEngine> {
+    thread_local! {
+        static ENGINES: std::cell::RefCell<HashMap<String, OcrEngine>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let key = lang.unwrap_or("").to_string();
+    ENGINES.with(|m| {
+        if let Some(e) = m.borrow().get(&key) {
+            return Ok(e.clone());
+        }
+        let e = match lang {
+            Some(tag) => {
+                OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(tag))?)?
+            }
+            None => OcrEngine::TryCreateFromUserProfileLanguages()?,
+        };
+        m.borrow_mut().insert(key, e.clone());
+        Ok(e)
+    })
+}
+
+/// The words OCR finds in `img`, boxes in `img` pixels divided by `scale`
+/// (the caller upscaled by that much).
+pub(crate) fn ocr(
+    img: &RgbaImage,
+    scale: f32,
+    lang: Option<&str>,
+) -> windows::core::Result<Vec<Word>> {
+    let eng = engine(lang)?;
+    let max = OcrEngine::MaxImageDimension().unwrap_or(10_000);
+    if img.width() > max || img.height() > max {
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8007_0057u32 as i32),
+            "image larger than the OCR engine accepts",
+        ));
+    }
+    // BGRA, as SoftwareBitmap wants it.
+    let mut bgra = img.as_raw().clone();
+    for p in bgra.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    let buf = CryptographicBuffer::CreateFromByteArray(&bgra)?;
+    let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &buf,
+        BitmapPixelFormat::Bgra8,
+        img.width() as i32,
+        img.height() as i32,
+        BitmapAlphaMode::Premultiplied,
+    )?;
+    let result = eng.RecognizeAsync(&bmp)?.join()?;
+    let mut words = Vec::new();
+    for (li, line) in result.Lines()?.into_iter().enumerate() {
+        for w in line.Words()? {
+            let r = w.BoundingRect()?;
+            words.push(Word {
+                rect: Rect::new(r.X / scale, r.Y / scale, r.Width / scale, r.Height / scale),
+                text: w.Text()?.to_string(),
+                line: li,
+            });
+        }
+    }
+    Ok(words)
+}
+
+/// Waits up to `limit` for `cond`, checking every 100 ms.
+pub(crate) fn wait_for<T>(limit: Duration, mut cond: impl FnMut() -> Option<T>) -> Option<T> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(v) = cond() {
+            return Some(v);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

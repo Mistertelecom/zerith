@@ -41,9 +41,36 @@ ast-grep-language = { version = "0.51.3", default-features = false, features = [
 # Apache-2.0), with the ntc-templates in `ntc-templates/` (see build.rs).
 textfsm-core = "0.3.1"
 
+# `desktop_inspect`: upscaling for OCR and PNG screenshots (already in
+# Cargo.lock through zerith-providers).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [target.'cfg(windows)'.dependencies]
 # ConPTY for `terminal_*` (already in Cargo.lock through zerith-security).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }
+# `desktop_inspect`: UI Automation, background window capture and the
+# Windows OCR engine (already in Cargo.lock through Tauri).
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -5707,6 +5707,7 @@ version = "0.4.33"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",
+ "image",
  "pdf-extract",
  "regex",
  "serde",
@@ -5725,6 +5726,7 @@ dependencies = [
  "tree-sitter-typescript",
  "ureq",
  "walkdir",
+ "windows",
  "windows-sys 0.61.2",
  "zerith-core",
  "zerith-memory",

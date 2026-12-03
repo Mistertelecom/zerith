@@ -445,6 +445,27 @@ impl Jobs {
         kill_in(&self.jobs, id)
     }
 
+    /// Every process of job `id` still alive, the ones it detached included
+    /// (they stay in its Job Object); empty once it is over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn pids(&self, id: &str) -> Vec<u32> {
+        let Ok(mut jobs) = self.jobs.lock() else {
+            return Vec::new();
+        };
+        match find(&mut jobs, id) {
+            Ok(j) => {
+                let _ = refresh(j);
+                let root = j.jailed.child.id();
+                let mut p = j.jailed.process_ids();
+                if j.exit.is_some() {
+                    p.retain(|&x| x != root);
+                }
+                p
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// This registry's jobs, running or not yet collected, one per line.
     pub fn list(&self) -> Result<String> {
         let mut to_join = Vec::new();

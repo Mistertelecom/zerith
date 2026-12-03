@@ -265,7 +265,7 @@ pub(crate) fn run(
     let out_pipe = child.child.stdout.take();
     let err_pipe = child.child.stderr.take();
 
-    let (status, stdout, stderr, served) = std::thread::scope(|s| {
+    let (status, stdout, stderr, served, orphans) = std::thread::scope(|s| {
         let out_h = s.spawn(move || read_all(out_pipe));
         let err_h = s.spawn(move || read_all(err_pipe));
         let tok = tok.as_str();
@@ -320,6 +320,13 @@ pub(crate) fn run(
                 break Ok(st);
             }
         };
+        // Processes the script started and left running (a GUI opened with
+        // `subprocess.Popen`): they die with the job below.
+        let orphans = child
+            .process_ids()
+            .into_iter()
+            .filter(|&p| p != child.child.id())
+            .count();
         // Drop `rx` before joining `accept` so any in-flight connection handler
         // waiting on `rrx.recv()` unblocks cleanly instead of stalling shutdown.
         drop(rx);
@@ -328,7 +335,7 @@ pub(crate) fn run(
         let _ = accept.join();
         let stdout = out_h.join().unwrap_or_default();
         let stderr = err_h.join().unwrap_or_default();
-        (status, stdout, stderr, served)
+        (status, stdout, stderr, served, orphans)
     });
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -361,6 +368,11 @@ pub(crate) fn run(
         }
     };
     text.push_str(&format!("\n[{served} chamada(s) de ferramenta]"));
+    if orphans > 0 {
+        text.push_str(&format!(
+            "\n[{orphans} process(es) this script started were still running and were killed when it ended: a window opened with subprocess.Popen closes right away. To open an app, use desktop_inspect action=launch (or shell with run_in_background: true) once.]"
+        ));
+    }
     Outcome {
         ok,
         output: text.trim_start().to_string(),

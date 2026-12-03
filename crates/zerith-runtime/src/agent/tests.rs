@@ -428,6 +428,28 @@ mod approval_grant_tests {
             );
         }
     }
+
+    #[test]
+    fn bot_and_workflow_test_node_gating_unlock_on_natural_prompts() {
+        for prompt in [
+            "crie um bot especialista em mikrotik",
+            "quero criar bot para atendimento noc",
+            "edite ou crie um novo bot de monitoramento",
+        ] {
+            assert!(
+                should_include_tool_schema("create_agent", prompt),
+                "expected create_agent unlocked for: {prompt}"
+            );
+        }
+        assert!(!should_include_tool_schema(
+            "create_agent",
+            "liste os arquivos da pasta src"
+        ));
+        assert!(should_include_tool_schema(
+            "workflow_test_node",
+            "teste apenas um no do workflow de monitoramento"
+        ));
+    }
 }
 
 #[cfg(test)]

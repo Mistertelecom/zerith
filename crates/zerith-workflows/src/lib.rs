@@ -16,7 +16,9 @@ pub use model::{
     ChannelConfig, ChannelKind, DaemonStatus, NextRun, NodeEvent, NodeKind, NodeRunLog, Workflow,
     WorkflowAlert, WorkflowEdge, WorkflowNode, WorkflowRun,
 };
-pub use runner::{execute_workflow, test_single_node, AiExecutor, NoopAiExecutor, RunOptions};
+pub use runner::{
+    execute_workflow, test_single_node, test_workflow_node, AiExecutor, NoopAiExecutor, RunOptions,
+};
 pub use schedule::{CronSchedule, LocalDateTime};
 pub use store::{random_token, starter_templates, Store};
 

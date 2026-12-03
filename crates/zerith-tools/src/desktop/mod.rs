@@ -990,7 +990,10 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
                 "expected at least one password node in UIA tree"
             );
             assert!(
-                nodes.iter().filter(|n| n.password).all(|n| n.value.is_none()),
+                nodes
+                    .iter()
+                    .filter(|n| n.password)
+                    .all(|n| n.value.is_none()),
                 "password node leaked value into Node.value"
             );
             println!("{}\n{:?}\n{ms} ms", r.text, r.notes);
@@ -1054,7 +1057,10 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
                 "expected at least one password node in UIA tree"
             );
             assert!(
-                nodes.iter().filter(|n| n.password).all(|n| n.value.is_none()),
+                nodes
+                    .iter()
+                    .filter(|n| n.password)
+                    .all(|n| n.value.is_none()),
                 "password node leaked value into Node.value"
             );
             println!(
@@ -1200,7 +1206,11 @@ r.mainloop()
             println!("{}\n{:?}", r.text, r.notes);
             assert_eq!(fg_after, fg, "reading must not change foreground");
             for bad in ["Err0:1", "Protocol0-1", "Nive1-2", "1-0utubro", "2.1nfo"] {
-                assert!(!r.text.contains(bad), "corrupted OCR {bad:?} in:\n{}", r.text);
+                assert!(
+                    !r.text.contains(bad),
+                    "corrupted OCR {bad:?} in:\n{}",
+                    r.text
+                );
             }
             for want in ["172.40.40.2", "gpon1/2"] {
                 assert!(r.text.contains(want), "missing {want:?} in:\n{}", r.text);

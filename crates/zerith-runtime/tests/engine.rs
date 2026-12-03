@@ -2031,13 +2031,21 @@ fn shell_exe_inspection_does_not_trigger_desktop_relaunch_warning() {
     let pol = Policy::new(preset("workspace-write").unwrap(), Mode::Bypass, dir.path());
     let reg = Registry::new();
     let fake = serve(vec![
-        calls(&[("s1", "shell", json!({"command": "ls -la dist/Parks-ONT.exe"}))]),
+        calls(&[(
+            "s1",
+            "shell",
+            json!({"command": "ls -la dist/Parks-ONT.exe"}),
+        )]),
         calls(&[(
             "s2",
             "shell",
             json!({"command": "cp dist/Parks-ONT.exe dist/Parks-ONT-copy.exe"}),
         )]),
-        calls(&[("s3", "shell", json!({"command": "rm dist/Parks-ONT-copy.exe"}))]),
+        calls(&[(
+            "s3",
+            "shell",
+            json!({"command": "rm dist/Parks-ONT-copy.exe"}),
+        )]),
         calls(&[("s4", "shell", json!({"command": "ls dist/Parks-ONT.exe"}))]),
         text("verificado"),
     ]);
@@ -2071,7 +2079,10 @@ fn shell_exe_inspection_does_not_trigger_desktop_relaunch_warning() {
         .collect();
     assert_eq!(tool_outputs.len(), 4, "{tool_outputs:?}");
     for out in tool_outputs {
-        assert!(!out.contains("[Desktop]"), "unexpected desktop warning: {out}");
+        assert!(
+            !out.contains("[Desktop]"),
+            "unexpected desktop warning: {out}"
+        );
         assert!(
             !out.contains("has been started"),
             "unexpected launch counter warning: {out}"

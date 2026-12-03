@@ -10,15 +10,20 @@ import {
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  Copy,
+  Cpu,
   KeyRound,
+  MoreHorizontal,
   Network,
   Pencil,
   Plus,
   RefreshCw,
   Route,
+  Router,
   Search,
   SearchX,
   Server,
+  Shield,
   Trash2,
   X,
 } from "lucide-react";
@@ -26,6 +31,58 @@ import { api, type ClientGroup, type DeviceForm, type DeviceRow } from "../lib/a
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
 
 const NO_CLIENT = "Sem cliente";
+
+const VENDOR_LABELS: Record<string, string> = {
+  cisco_ios: "Cisco IOS",
+  cisco_iosxe: "Cisco IOS-XE",
+  cisco_nxos: "Cisco NX-OS",
+  cisco_xr: "Cisco IOS-XR",
+  huawei_vrp: "Huawei VRP",
+  huawei_olt: "Huawei OLT",
+  zte_olt: "ZTE OLT",
+  fiberhome_olt: "FiberHome OLT",
+  parks_olt: "Parks OLT",
+  vsol_olt: "VSOL OLT",
+  datacom: "Datacom",
+  datacom_dmos: "Datacom DmOS",
+  datacom_dmswitch: "Datacom DmSwitch",
+  vyos: "VyOS",
+  arista_eos: "Arista EOS",
+  proxmox: "Proxmox",
+  juniper_junos: "Juniper Junos",
+  mikrotik_router_os: "MikroTik",
+  fortinet_forti_os: "FortiOS",
+  ubiquiti_airos: "Ubiquiti airOS",
+  ubiquiti_unifi: "Ubiquiti UniFi",
+  linux: "Linux",
+  generic: "Genérico",
+};
+
+function vendorLabel(v: string): string {
+  return VENDOR_LABELS[v] ?? v.replace(/_/g, " ");
+}
+
+function roleIcon(role: string) {
+  switch (role) {
+    case "firewall":
+      return Shield;
+    case "server":
+    case "lab":
+      return Server;
+    case "border":
+    case "core":
+    case "bng":
+    case "olt":
+      return Router;
+    case "switch":
+    case "access":
+    case "distribution":
+    case "cpe":
+      return Cpu;
+    default:
+      return Network;
+  }
+}
 
 function matches(d: DeviceRow, client: string, q: string): boolean {
   if (!q) return true;
@@ -53,7 +110,7 @@ function SecretBadge({ d }: { d: DeviceRow }) {
       title={`Entrada do cofre: ${d.secret_ref}`}
     >
       <KeyRound size={11} strokeWidth={2} />
-      {d.secret_set ? "senha no cofre" : "senha ausente"}
+      {d.secret_set ? "Cofre" : "Sem senha"}
     </span>
   );
 }
@@ -237,27 +294,48 @@ function PasswordForm(props: {
 function DeviceLine(props: {
   d: DeviceRow;
   client: string | null;
+  menuOpen: boolean;
+  onToggleMenu: () => void;
+  onCloseMenu: () => void;
   onSaved: (msg: string) => void;
   onError: (msg: string) => void;
   onEdit: () => void;
 }) {
-  const { d } = props;
-  const [editing, setEditing] = useState(false);
+  const { d, menuOpen } = props;
+  const [editingPass, setEditingPass] = useState(false);
+  const Icon = roleIcon(d.role);
+  const addr = access(d);
+
   return (
-    <div className="inv-device-wrap">
+    <div className={"inv-device-wrap" + (menuOpen ? " menu-open" : "")}>
       <div className="inv-device">
-        <div className="inv-device-main">
-          <strong>{d.name}</strong>
-          <span className="inv-meta">
-            {d.vendor}
-            {d.role ? ` · ${d.role}` : ""}
-            {d.site ? ` · ${d.site}` : ""}
-          </span>
-          {d.description ? <span className="pn-hint">{d.description}</span> : null}
+        <div className="inv-device-left">
+          <div className="inv-device-ico" aria-hidden="true">
+            <Icon size={16} strokeWidth={1.8} />
+            {d.secret_set !== null ? (
+              <span className={"inv-dot " + (d.secret_set ? "ok" : "warn")} />
+            ) : null}
+          </div>
+          <div className="inv-device-main">
+            <div className="inv-name-row">
+              <strong>{d.name}</strong>
+              <span className="inv-chip">{vendorLabel(d.vendor)}</span>
+              {d.role ? <span className="inv-chip">{d.role}</span> : null}
+              {d.site ? <span className="inv-site">{d.site}</span> : null}
+              {d.tags.map((tag) => (
+                <span key={tag} className="inv-tag">
+                  #{tag}
+                </span>
+              ))}
+            </div>
+            {d.description ? <span className="inv-desc">{d.description}</span> : null}
+          </div>
         </div>
-        <div className="inv-device-side">
-          <code className="inv-access">{access(d)}</code>
-          <span className="inv-badges">
+        <div className="inv-device-right">
+          <code className="inv-access" title="Endereço de acesso">
+            {addr}
+          </code>
+          <div className="inv-badges">
             {d.jump_host ? (
               <span className="badge" title="O SSH passa por este salto">
                 <Route size={11} strokeWidth={2} /> via {d.jump_host}
@@ -265,47 +343,100 @@ function DeviceLine(props: {
             ) : null}
             {d.vpn ? <span className="badge">VPN {d.vpn}</span> : null}
             <SecretBadge d={d} />
-            <button className="btn btn-sm btn-ghost inv-pass-btn" title="Editar o equipamento" onClick={props.onEdit}>
-              <Pencil size={12} strokeWidth={2} /> Editar
-            </button>
-            <button
-              className="btn btn-sm btn-ghost inv-pass-btn"
-              title="Remover do inventário (a senha fica no cofre)"
-              onClick={async () => {
-                if (!window.confirm(`Remover ${d.name} do inventário? A senha continua no cofre.`)) return;
-                try {
-                  await api.inventoryRemove(props.client, d.name);
-                  props.onSaved(`${d.name} removido do inventário.`);
-                } catch (e) {
-                  props.onError(String(e));
-                }
-              }}
-            >
-              <Trash2 size={12} strokeWidth={2} /> Remover
-            </button>
-            {d.secret_ref ? (
-              <button
-                className="btn btn-sm btn-ghost inv-pass-btn"
-                aria-expanded={editing}
-                title={`Grava na entrada do cofre "${d.secret_ref}"`}
-                onClick={() => setEditing((v) => !v)}
-              >
-                <Pencil size={12} strokeWidth={2} /> {d.secret_set ? "Trocar senha" : "Definir senha"}
-              </button>
+          </div>
+          <div className="inv-menu-anchor">
+            {menuOpen ? (
+              <div className="inv-menu-pop" role="menu" aria-label={`Ações de ${d.name}`}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="inv-menu-item"
+                  onClick={() => {
+                    props.onCloseMenu();
+                    props.onEdit();
+                  }}
+                >
+                  <Pencil size={13} strokeWidth={2} />
+                  <span>Editar</span>
+                </button>
+                {d.secret_ref ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="inv-menu-item"
+                    title={`Grava na entrada do cofre "${d.secret_ref}"`}
+                    onClick={() => {
+                      props.onCloseMenu();
+                      setEditingPass((v) => !v);
+                    }}
+                  >
+                    <KeyRound size={13} strokeWidth={2} />
+                    <span>{d.secret_set ? "Trocar senha" : "Definir senha"}</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="inv-menu-item"
+                  title="Copiar endereço de acesso"
+                  onClick={() => {
+                    props.onCloseMenu();
+                    if (navigator.clipboard?.writeText) {
+                      void navigator.clipboard
+                        .writeText(addr)
+                        .then(() => props.onSaved(`Acesso de ${d.name} copiado.`))
+                        .catch(() => props.onError("Não foi possível copiar para a área de transferência."));
+                    }
+                  }}
+                >
+                  <Copy size={13} strokeWidth={2} />
+                  <span>Copiar</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="inv-menu-item danger"
+                  title="Remover do inventário (a senha continua no cofre)"
+                  onClick={async () => {
+                    props.onCloseMenu();
+                    if (!window.confirm(`Remover ${d.name} do inventário? A senha continua no cofre.`)) return;
+                    try {
+                      await api.inventoryRemove(props.client, d.name);
+                      props.onSaved(`${d.name} removido do inventário.`);
+                    } catch (e) {
+                      props.onError(String(e));
+                    }
+                  }}
+                >
+                  <Trash2 size={13} strokeWidth={2} />
+                  <span>Remover</span>
+                </button>
+              </div>
             ) : null}
-          </span>
+            <button
+              type="button"
+              className={"icon-btn inv-kebab" + (menuOpen ? " on" : "")}
+              aria-label={`Ações para ${d.name}`}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              title="Opções do equipamento"
+              onClick={props.onToggleMenu}
+            >
+              <MoreHorizontal size={16} strokeWidth={2} />
+            </button>
+          </div>
         </div>
       </div>
-      {editing ? (
+      {editingPass ? (
         <PasswordForm
           d={d}
           client={props.client}
           onDone={(msg) => {
-            setEditing(false);
+            setEditingPass(false);
             props.onSaved(msg);
           }}
           onError={props.onError}
-          onCancel={() => setEditing(false)}
+          onCancel={() => setEditingPass(false)}
         />
       ) : null}
     </div>
@@ -316,9 +447,11 @@ export function InventoryTab() {
   const [groups, setGroups] = useState<ClientGroup[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [onlyMissing, setOnlyMissing] = useState(false);
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [editor, setEditor] = useState<DeviceForm | null>(null);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
 
   const load = useCallback(() => {
     setError(null);
@@ -329,15 +462,40 @@ export function InventoryTab() {
   }, []);
   useEffect(load, [load]);
 
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.(".inv-menu-anchor")) {
+        setOpenMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openMenu]);
+
   const shown = useMemo(() => {
     if (!groups) return [];
     return groups
       .map((g) => {
         const name = g.client ?? NO_CLIENT;
-        return { name, client: g.client, devices: g.devices.filter((d) => matches(d, name, query.trim())) };
+        return {
+          name,
+          client: g.client,
+          devices: g.devices.filter(
+            (d) => matches(d, name, query.trim()) && (!onlyMissing || d.secret_set === false),
+          ),
+        };
       })
       .filter((g) => g.devices.length);
-  }, [groups, query]);
+  }, [groups, query, onlyMissing]);
 
   if (!groups && error)
     return (
@@ -408,6 +566,16 @@ export function InventoryTab() {
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
+        {missing > 0 ? (
+          <button
+            type="button"
+            className={"btn btn-sm " + (onlyMissing ? "btn-primary" : "btn-ghost")}
+            onClick={() => setOnlyMissing((v) => !v)}
+            title="Filtrar equipamentos sem senha no cofre"
+          >
+            <KeyRound size={13} strokeWidth={2} /> Só sem senha ({missing})
+          </button>
+        ) : null}
         <span className="pn-spacer" />
         <button className="btn btn-sm" onClick={load}>
           <RefreshCw size={14} strokeWidth={2} /> Recarregar
@@ -419,7 +587,7 @@ export function InventoryTab() {
 
       {editor ? (
         <DeviceEditor
-          key={editor.previous ? editor.previous.join("/") : "novo"}
+          key={editor.previous ? editor.previous.join("/") : `novo-${editor.client ?? ""}`}
           initial={editor}
           onCancel={() => setEditor(null)}
           onError={setError}
@@ -438,42 +606,66 @@ export function InventoryTab() {
           text='Peça ao agente: "cadastre no inventário o roteador X do cliente Y". Ele grava em inventory.toml e a senha vai para o cofre.'
         />
       ) : shown.length === 0 ? (
-        <EmptyState icon={SearchX} title="Nada encontrado" text="Nenhum equipamento casa com a busca." />
+        <EmptyState icon={SearchX} title="Nada encontrado" text="Nenhum equipamento casa com o filtro atual." />
       ) : (
         shown.map((g) => {
-          const open = !closed.has(g.name) || !!query.trim();
+          const open = !closed.has(g.name) || !!query.trim() || onlyMissing;
+          const missingInGroup = g.devices.filter((d) => d.secret_set === false).length;
+          const desc =
+            `${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}` +
+            (missingInGroup > 0 ? ` · ${missingInGroup} sem senha` : "");
           return (
             <Card
               key={g.name}
               title={g.name}
               icon={Building2}
-              description={`${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}`}
+              description={desc}
               actions={
-                <button
-                  className="icon-btn"
-                  aria-label={open ? `Recolher ${g.name}` : `Expandir ${g.name}`}
-                  aria-expanded={open}
-                  onClick={() => toggle(g.name)}
-                >
-                  {open ? <ChevronDown size={16} strokeWidth={2} /> : <ChevronRight size={16} strokeWidth={2} />}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={`Adicionar equipamento em ${g.name}`}
+                    aria-label={`Adicionar equipamento em ${g.name}`}
+                    onClick={() => setEditor(emptyForm(g.client))}
+                  >
+                    <Plus size={15} strokeWidth={2} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={open ? `Recolher ${g.name}` : `Expandir ${g.name}`}
+                    aria-expanded={open}
+                    onClick={() => toggle(g.name)}
+                  >
+                    {open ? <ChevronDown size={16} strokeWidth={2} /> : <ChevronRight size={16} strokeWidth={2} />}
+                  </button>
+                </>
               }
             >
-              {open
-                ? g.devices.map((d) => (
-                    <DeviceLine
-                      key={`${g.name}/${d.name}`}
-                      d={d}
-                      client={g.client}
-                      onSaved={(msg) => {
-                        setNotice(msg);
-                        load();
-                      }}
-                      onError={setError}
-                      onEdit={() => setEditor(formOf(d, g.client))}
-                    />
-                  ))
-                : null}
+              {open ? (
+                <div className="inv-list">
+                  {g.devices.map((d) => {
+                    const key = `${g.name}/${d.name}`;
+                    return (
+                      <DeviceLine
+                        key={key}
+                        d={d}
+                        client={g.client}
+                        menuOpen={openMenu === key}
+                        onToggleMenu={() => setOpenMenu((cur) => (cur === key ? null : key))}
+                        onCloseMenu={() => setOpenMenu(null)}
+                        onSaved={(msg) => {
+                          setNotice(msg);
+                          load();
+                        }}
+                        onError={setError}
+                        onEdit={() => setEditor(formOf(d, g.client))}
+                      />
+                    );
+                  })}
+                </div>
+              ) : null}
             </Card>
           );
         })

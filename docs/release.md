@@ -1,7 +1,9 @@
 # Release, instalação e desinstalação
 
-Nada aqui foi publicado: este documento descreve o caminho pretendido e o que
-já existe. Onde não há evidência, está dito.
+Este documento descreve os artefatos publicados pelo workflow
+`.github/workflows/zerith-release.yml`, o fluxo de instalação/atualização e o
+que ainda falta para assinatura de SO. Onde não há evidência executada, está
+dito.
 
 ## O que sai no pacote
 
@@ -117,9 +119,8 @@ de parede).
 A janela não usa polling. Ela acorda por evento do turno (`AppHandle::update`)
 e por clique; um turno em voo roda em thread própria e termina sozinho.
 
-## O que falta para uma release de verdade
+## O que falta para assinatura de SO e desktop multiplataforma
 
-1. Executar a matriz em CI uma vez (o workflow existe, nunca rodou).
-2. Assinatura de código (Windows Authenticode, notarização macOS).
-3. Instaladores com entrada de menu e desinstalador.
-4. Rodar a UI em Linux e macOS de verdade (só o build é verificado hoje).
+1. Assinatura de código do sistema operacional (Windows Authenticode e notarização macOS).
+2. Instaladores desktop (`zerith-desktop`) com entrada de menu e pacote nativo para Linux e macOS.
+3. Rodar testes manuais da UI em Linux e macOS de verdade (em CI e localmente hoje o app desktop roda em Windows; Linux/macOS verificam build/CLI).

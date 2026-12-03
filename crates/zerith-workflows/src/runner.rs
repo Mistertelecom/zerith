@@ -1235,6 +1235,12 @@ enum CommandWait {
 }
 
 fn wait_command_raw(mut c: Command, timeout: Duration) -> Result<CommandWait> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = c.spawn()?;
     let stdout_reader = spawn_pipe_reader(child.stdout.take());
     let stderr_reader = spawn_pipe_reader(child.stderr.take());

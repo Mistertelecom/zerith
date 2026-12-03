@@ -194,6 +194,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -203,15 +205,28 @@ jobs:
           {
             echo "## Zerith ${GITHUB_REF_NAME}"
             echo
+            prev="$(git tag --list 'zerith-v*' --sort=-v:refname | grep -Fxv "${GITHUB_REF_NAME}" | head -n 1 || true)"
+            if [ -n "$prev" ]; then
+              changes="$(git log --no-merges --pretty=format:'- %s (%h)' "${prev}..${GITHUB_REF_NAME}" | grep -vE '^- chore\(release\): bump version' || true)"
+              if [ -n "$changes" ]; then
+                echo "### O que mudou desde \`${prev}\`"
+                echo
+                echo "$changes"
+                echo
+              fi
+            fi
             echo "Arquivos portáteis do CLI e, no Windows, o instalador do app desktop Tauri 2 (\`Zerith_<versão>_x64-setup.exe\`)."
             echo "O Zerith instalado avisa sozinho quando esta versão for **publicada** (rascunho não aparece para ele) e valida automaticamente tanto o \`.sha256\` quanto a assinatura criptográfica Ed25519 (\`.sig\`)."
             echo
             echo "**Sem certificado Authenticode/notarização de SO**:"
             echo "o Windows SmartScreen e o Gatekeeper do macOS ainda podem avisar na primeira execução manual. Para atualizações dentro do app, o instalador é verificado por assinatura Ed25519 com chave pública embutida."
             echo
-            echo "Limitações conhecidas: veja \`docs/aceite.md\`, copiado abaixo."
+            echo "<details>"
+            echo "<summary>Limitações conhecidas e critérios de aceite (docs/aceite.md)</summary>"
             echo
             cat docs/aceite.md
+            echo
+            echo "</details>"
           } > RELEASE_NOTES.md
       - name: Create the GitHub release
         env:

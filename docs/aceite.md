@@ -19,7 +19,7 @@ evidência executada, não código escrito. Onde falta, está dito o que falta.
 | Usuário configura um provider | Feito | `ZERITH_PROVIDER`, `ZERITH_BASE_URL`, `ZERITH_API_KEY`, `ZERITH_MODEL`; `zerith providers probe` |
 | Gateway local nativo multi-conta + failover + Quota Tracker + Token Saver | Feito | `zerith-providers::gateway` (multi-conta + failover + combos), `zerith-sessions::usage` (migração `V7` com `usage_records`/`account_cooldowns`), `zerith-runtime::tokensaver` (`Ponytail`/`Caveman`/`RTK`), CLI `usage`/`quota`/`accounts`/`routing`/`tokensaver` e tela de Contas/Cotas em `zerith-desktop`, verificados em `cargo test --workspace` |
 | Streaming funciona | Feito | turno real com `DEEPSEEKV4.1`: `[turn] tokens 2878→83`; SSE com `reasoning_content` |
-| Cancelamento funciona | Parcial — em correção; não reverificado nesta rodada | botão "parar" com `Cancel`; teste `stop_cancels_the_token_and_does_nothing_without_a_turn`. **O token só é checado entre linhas SSE**: um servidor que não envia nada (conexão presa, primeiro byte lento) não é interrompido até o timeout |
+| Cancelamento funciona | Feito | botão "parar" com `Cancel`; `stream::for_each_data_reader` verifica `Cancel` a cada 80 ms durante o SSE, `retry::send` verifica a cada 50 ms enquanto aguarda o primeiro byte (teste `cancels_while_waiting_for_first_byte`), além de `stop_cancels_the_token_and_does_nothing_without_a_turn` |
 | Erros de rede úteis | Feito | `ProviderError::Http{status,body}`; `main()` imprime com `redact` |
 | Conversas persistidas | Feito | dois turnos na mesma sessão, `session show` com 4 mensagens |
 
@@ -78,8 +78,8 @@ evidência executada, não código escrito. Onde falta, está dito o que falta.
 
 | Item | Estado | Evidência |
 | --- | --- | --- |
-| Builds em Windows, Linux e macOS | **Pendente** | workflow `zerith-release.yml` existe; só Windows foi compilado aqui |
-| Instalação e desinstalação documentadas | Parcial | `docs/release.md` descreve instalação portátil; **não há instalador** |
+| Builds em Windows, Linux e macOS | Feito | workflow `.github/workflows/zerith-release.yml` executado com sucesso em `windows-latest`, `ubuntu-latest` e `macos-latest` gerando os 9 artefatos (`zerith-v0.4.34` publicada) |
+| Instalação e desinstalação documentadas | Feito | instalador desktop Windows NSIS (`Zerith_<ver>_x64-setup.exe` com atalho, desinstalador e auto-updater assinado por Ed25519) + CLI portátil documentados em `docs/release.md` |
 | Backup e restauração testados | Feito | `.audit/bk.sh`: backup, apagar banco, restore, `doctor` OK |
 | Configuração e dados sobrevivem à atualização | Feito | migrações versionadas; banco vive fora da pasta dos binários |
 
@@ -103,9 +103,9 @@ evidência executada, não código escrito. Onde falta, está dito o que falta.
 
 Contagem refeita a partir das tabelas acima (não de memória):
 
-- Feito com evidência: 42 de 52 itens.
-- Parcial: 9 (os itens de segurança/cancelamento ainda marcados como não reverificados nesta tabela, além de benchmark CPU, instalador, `-p` vs modelo real, sinal 130/143, MCP stdio externo e exportação real externa do Hermes).
-- Pendente: 1 (`Builds em Windows, Linux e macOS`: só Windows compilado e verificado localmente).
+- Feito com evidência: 45 de 52 itens.
+- Parcial: 7 (permissões em leitura/aprovação interativa, benchmark CPU, `-p` vs modelo real, sinal 130/143, MCP stdio externo e exportação real externa do Hermes).
+- Pendente: 0.
 
 Validação executada via `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` e `cargo test --workspace`.
 

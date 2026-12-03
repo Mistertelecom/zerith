@@ -49,8 +49,9 @@ Toda tela funcional deve cobrir os 4 estados:
 - **Testes automatizados de GUI:**
   - Sempre injete/mocke hosts de rede para `127.0.0.1` e **mocke diálogos modais bloqueantes** (`messagebox.showerror`, `askyesno`, `QMessageBox`) para o teste nunca congelar esperando clique humano.
   - Rode testes de GUI com `timeout_secs` curto (`20`–`30`s) e **sem** `| tail`.
-  - Se uma janela Desktop travar ou você precisar conferir o que está na tela do PC, use `desktop_inspect{action: "windows"}` (lista janelas e textos de diálogos modais `#32770` em texto puro) ou `desktop_inspect{action: "screenshot", title: "..."}` (captura PNG analisado por visão).
-  - Para abrir a janela de verdade para o usuário usar, execute com `shell{run_in_background: true}` uma única vez.
+  - To see a desktop window, use `desktop_inspect{action: "read", title: "..."}`: the window's text in reading order (fields, values, checkboxes, table rows, dialogs), with no vision model and without bringing the window forward. Screenshots only when the question is about looks (layout, colors).
+  - To open the app for the user (or to check it starts), use `desktop_inspect{action: "launch", command: "..."}` once: it waits for the window and reads it, and reports the copy already open instead of starting another. Never start it through `execute_code`/`subprocess.Popen`: the process is killed when the script ends.
+  - The user works on this same desktop: no global keystrokes (Win+D, Alt+Tab), no `taskkill /IM` of an app they may have open, no `focus` unless asked. Close only the window you opened (`desktop_inspect{action: "close"}` or `process kill` of its job).
 
 ## 4. Verificação visual obrigatória em interfaces Web
 1. Suba o dev server com `shell{run_in_background: true}` (se ainda não estiver rodando).

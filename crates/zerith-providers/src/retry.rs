@@ -5,6 +5,7 @@
 //! wraps `send`, never the stream loop.
 
 use crate::{Cancel, ProviderError, Result};
+use std::sync::mpsc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,17 +100,56 @@ fn sleep(d: Duration, cancel: &Cancel) -> Result<()> {
     }
 }
 
-pub(crate) fn send(
+/// Runs one blocking HTTP call on a worker thread and polls `cancel` every
+/// 50 ms while waiting for the response headers/first byte so a stalled
+/// endpoint can be cancelled immediately instead of blocking until timeout.
+fn run_attempt<F>(
+    cancel: &Cancel,
+    call: F,
+) -> Result<std::result::Result<ureq::Response, ureq::Error>>
+where
+    F: FnOnce() -> std::result::Result<ureq::Response, ureq::Error> + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(call());
+    });
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(res) => {
+                if cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
+                return Ok(res);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ProviderError::Transport(
+                    "request worker exited unexpectedly".into(),
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn send<F>(
     policy: &RetryPolicy,
     cancel: &Cancel,
-    mut attempt_fn: impl FnMut() -> std::result::Result<ureq::Response, ureq::Error>,
-) -> Result<ureq::Response> {
+    mut build: impl FnMut() -> F,
+) -> Result<ureq::Response>
+where
+    F: FnOnce() -> std::result::Result<ureq::Response, ureq::Error> + Send + 'static,
+{
     let mut attempt = 0;
     loop {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let err = match attempt_fn() {
+        let call = build();
+        let err = match run_attempt(cancel, call)? {
             Ok(r) => return Ok(r),
             Err(e) => e,
         };
@@ -211,11 +251,62 @@ mod tests {
                 max_retry_after_ms: 10,
             };
             let r = send(&fast, &Cancel::default(), || {
-                agent.post(&url).send_string("{\"a\":1}")
+                let agent = agent.clone();
+                let url = url.clone();
+                move || agent.post(&url).send_string("{\"a\":1}")
             });
             assert!(matches!(r, Err(ProviderError::Transport(_))), "{silent}");
             std::thread::sleep(Duration::from_millis(50));
             assert_eq!(hits.load(Ordering::SeqCst), 1, "silent={silent}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn cancels_while_waiting_for_first_byte() {
+        use std::io::{BufRead, BufReader, Read};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            if let Ok((s, _)) = l.accept() {
+                let mut r = BufReader::new(s);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = r.read_exact(&mut vec![0; len]);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let cancel = Cancel::default();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_bg.cancel();
+        });
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_secs(5))
+            .build();
+        let start = std::time::Instant::now();
+        let r = send(&RetryPolicy::none(), &cancel, || {
+            let agent = agent.clone();
+            let url = url.clone();
+            move || agent.post(&url).send_string("{\"a\":1}")
+        });
+        let elapsed = start.elapsed();
+        drop(server);
+        assert!(matches!(r, Err(ProviderError::Cancelled)), "{r:?}");
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "cancellation took too long: {elapsed:?}"
+        );
     }
 }

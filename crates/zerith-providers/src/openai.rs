@@ -220,10 +220,13 @@ impl Client {
     #[allow(clippy::result_large_err)]
     pub(crate) fn post(&self, path: &str, body: &Value, cancel: &Cancel) -> Result<ureq::Response> {
         let url = crate::bili::url(&self.cfg, self.endpoint(path));
+        let payload = std::sync::Arc::new(serde_json::to_vec(body)?);
         retry::send(&self.retry, cancel, || {
-            self.routed(self.authored(self.agent.post(&url)))
-                .set("Content-Type", "application/json")
-                .send_json(body)
+            let req = self
+                .routed(self.authored(self.agent.post(&url)))
+                .set("Content-Type", "application/json");
+            let payload = std::sync::Arc::clone(&payload);
+            move || req.send_bytes(&payload)
         })
     }
 
@@ -250,6 +253,7 @@ impl Client {
             None => extra.to_string(),
         };
         let url = crate::bili::url(&self.cfg, self.endpoint(path));
+        let payload = std::sync::Arc::new(serde_json::to_vec(body)?);
         retry::send(&self.retry, cancel, || {
             let req = self
                 .routed(self.authored(self.agent.post(&url)))
@@ -260,7 +264,8 @@ impl Client {
             } else {
                 req
             };
-            req.send_json(body)
+            let payload = std::sync::Arc::clone(&payload);
+            move || req.send_bytes(&payload)
         })
     }
 
@@ -282,11 +287,14 @@ impl Client {
         cancel: &Cancel,
     ) -> Result<ureq::Response> {
         let url = crate::bili::url(&self.cfg, self.endpoint(path));
+        let payload = std::sync::Arc::new(serde_json::to_vec(body)?);
         retry::send(&self.retry, cancel, || {
-            self.routed(self.authored(self.agent.post(&url)))
+            let req = self
+                .routed(self.authored(self.agent.post(&url)))
                 .set("Content-Type", "application/json")
-                .set("Accept", "text/event-stream")
-                .send_json(body)
+                .set("Accept", "text/event-stream");
+            let payload = std::sync::Arc::clone(&payload);
+            move || req.send_bytes(&payload)
         })
     }
 

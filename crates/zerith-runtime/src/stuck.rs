@@ -91,6 +91,103 @@ pub(crate) struct Stuck {
     /// Test commands that passed since the last edit: the same one failing
     /// next, with nothing changed in between, is a flaky test.
     passed_tests: std::collections::HashSet<Sig>,
+    /// Times each desktop program was started this turn, by any tool.
+    launches: HashMap<String, u8>,
+    /// Desktop-hostile calls already warned about this turn.
+    desktop_warned: HashSet<&'static str>,
+}
+
+/// Interpreters and shells: starting one is not starting "the app".
+const RUNNERS: &[&str] = &[
+    "python",
+    "python3",
+    "pythonw",
+    "py",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "node",
+    "java",
+    "javaw",
+    "start",
+    "cargo",
+    "npm",
+    "npx",
+    "timeout",
+    "cd",
+];
+
+/// The desktop programs a call starts: `./dist/App.exe`, `start "" App.exe`,
+/// `subprocess.Popen([r"...\App.exe"])`, `desktop_inspect launch`. Lowercase
+/// file names; build tools and test runners are not programs to open.
+fn launched_programs(name: &str, args: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+    let text = match name {
+        "desktop_inspect" if v["action"] == "launch" => v["command"].as_str().unwrap_or(""),
+        "shell" => v["command"].as_str().unwrap_or(""),
+        "execute_code" => v["code"].as_str().unwrap_or(""),
+        _ => return Vec::new(),
+    };
+    let low = text.to_ascii_lowercase();
+    if name == "shell"
+        && (low.contains("pyinstaller") || low.contains("unittest") || low.contains("pytest"))
+    {
+        return Vec::new();
+    }
+    if name == "execute_code"
+        && !(low.contains("popen") || low.contains("startfile") || low.contains("subprocess.run"))
+    {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let split = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '&' | '|'
+            )
+    };
+    for tok in low.split(split) {
+        let file = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        if let Some(stem) = file.strip_suffix(".exe") {
+            if !stem.is_empty() && !RUNNERS.contains(&stem) && !out.iter().any(|o| o == file) {
+                out.push(file.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A call that acts on the whole desktop the user is working on.
+fn desktop_hostile(name: &str, args: &str) -> Option<(&'static str, &'static str)> {
+    if !matches!(name, "shell" | "execute_code") {
+        return None;
+    }
+    let low = args.to_ascii_lowercase();
+    if [
+        "keybd_event",
+        "sendinput",
+        "sendkeys",
+        "pyautogui",
+        "sendwait",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        return Some((
+            "keys",
+            "[Desktop] This call sends global keystrokes. The user is working on this same desktop: Win+D, Alt+Tab and typed keys land in whatever window they have in front (it minimized every window in an earlier session). Read windows with desktop_inspect read, which works behind other windows.",
+        ));
+    }
+    if low.contains("taskkill") && low.contains("/im") {
+        return Some((
+            "taskkill",
+            "[Desktop] `taskkill /IM` ends every copy of that program, the one the user has open included. End only what you started: process kill with its job id, or desktop_inspect close with its pid.",
+        ));
+    }
+    None
 }
 
 /// A shell line that runs a test suite.
@@ -206,6 +303,20 @@ impl Stuck {
             }
         } else {
             self.poll_streak = 0;
+        }
+        if let Some((key, msg)) = desktop_hostile(name, args) {
+            if self.desktop_warned.insert(key) {
+                out.push(msg.to_string());
+            }
+        }
+        for prog in launched_programs(name, args) {
+            let n = self.launches.entry(prog.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+            if *n >= 3 {
+                out.push(format!(
+                    "[Desktop] `{prog}` has been started {n}x this turn. Every start opens a window on the user's screen and the last ones may still be open. Use the copy already running (desktop_inspect read/windows), and test without a window (unit tests, a smoke mode) instead of reopening it."
+                ));
+            }
         }
         if ok {
             self.fails.remove(&s);
@@ -356,6 +467,58 @@ fn similar(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_app_started_three_times_by_any_tool_warns() {
+        let mut s = Stuck::default();
+        let bg = r#"{"command":"cd /c/app && ./dist/Parks-ONT.exe","run_in_background":true}"#;
+        let popen = serde_json::json!({
+            "code": "import subprocess\np = subprocess.Popen([r\"C:\\app\\dist\\Parks-ONT.exe\"])"
+        })
+        .to_string();
+        let popen = popen.as_str();
+        let launch = r#"{"action":"launch","command":"./dist/Parks-ONT.exe"}"#;
+        assert!(s.observe("shell", bg, true).is_empty());
+        assert!(s.observe("execute_code", popen, true).is_empty());
+        let w = s.observe("desktop_inspect", launch, true);
+        assert!(
+            w.iter()
+                .any(|m| m.contains("`parks-ont.exe` has been started 3x")),
+            "{w:?}"
+        );
+        // Building it or running its tests is not opening it.
+        let mut s = Stuck::default();
+        for _ in 0..4 {
+            let w = s.observe("shell", r#"{"command":"python -m PyInstaller --name Parks-ONT parks_app.py && ls dist/Parks-ONT.exe"}"#, true);
+            assert!(w.iter().all(|m| !m.contains("[Desktop]")), "{w:?}");
+        }
+        assert!(launched_programs("shell", r#"{"command":"python app.py"}"#).is_empty());
+    }
+
+    #[test]
+    fn global_keys_and_taskkill_by_name_warn_once() {
+        let mut s = Stuck::default();
+        let keys = serde_json::json!({
+            "code": "import ctypes\nu = ctypes.windll.user32\nu.keybd_event(0x5B, 0, 0, 0)"
+        })
+        .to_string();
+        let keys = keys.as_str();
+        let w = s.observe("execute_code", keys, true);
+        assert!(w.iter().any(|m| m.contains("global keystrokes")), "{w:?}");
+        assert!(s
+            .observe("execute_code", keys, true)
+            .iter()
+            .all(|m| !m.contains("global keystrokes")));
+        let kill = r#"{"command":"MSYS_NO_PATHCONV=1 taskkill /F /IM Parks-ONT.exe"}"#;
+        assert!(s
+            .observe("shell", kill, true)
+            .iter()
+            .any(|m| m.contains("taskkill /IM")));
+        assert!(s
+            .observe("shell", r#"{"command":"taskkill /PID 123"}"#, true)
+            .iter()
+            .all(|m| !m.contains("[Desktop]")));
+    }
 
     #[test]
     fn a_test_that_passed_then_fails_unchanged_is_flagged_as_flaky() {

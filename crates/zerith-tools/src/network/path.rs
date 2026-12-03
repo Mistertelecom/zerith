@@ -1,0 +1,860 @@
+use super::*;
+
+pub fn discover_local_serial_ports() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_PnPEntity | Where-Object { $_.Name -match '\\(COM\\d+\\)' } | ForEach-Object { $_.Name }",
+            ])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let l = line.trim();
+                if let Some(start) = l.rfind("(COM") {
+                    if let Some(end) = l[start..].find(')') {
+                        let com = l[start + 1..start + end].trim().to_string();
+                        if !found.iter().any(|(c, _)| c == &com) {
+                            found.push((com, l.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            if let Ok(out) = std::process::Command::new("powershell")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[System.IO.Ports.SerialPort]::GetPortNames()",
+                ])
+                .output()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let com = line.trim();
+                    if com.starts_with("COM") && !found.iter().any(|(c, _)| c == com) {
+                        found.push((com.to_string(), "Porta Serial Windows".into()));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("ttyUSB")
+                    || name.starts_with("ttyACM")
+                    || name.starts_with("cu.usb")
+                    || name.starts_with("tty.usb")
+                {
+                    found.push((
+                        format!("/dev/{name}"),
+                        "Adaptador USB-Serial Console".into(),
+                    ));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+pub(super) fn serial_ports(_args: &Value, _ctx: &CallCtx<'_>, _exec: &Exec<'_>) -> Result<String> {
+    let ports = discover_local_serial_ports();
+    if ports.is_empty() {
+        return Ok(
+            "Nenhuma porta serial/console detectada no momento (conecte o cabo USB-Serial FTDI/CH340/PL2303 e tente novamente).".into(),
+        );
+    }
+    let mut lines = vec!["## Portas Seriais / Console Detectadas".to_string()];
+    for (port, desc) in ports {
+        lines.push(format!(
+            "- **`{port}`** — {desc} (conectar com `net_connect(transport=\"serial\", serial_port=\"{port}\", baud_rate=9600)`)"
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub(super) const SCP_ASKPASS_ENV: &str = "ZERITH_SCP_PASSWORD";
+
+pub(super) struct AskPassScript(std::path::PathBuf);
+
+impl AskPassScript {
+    fn create() -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let (ext, body) = if cfg!(windows) {
+            (
+                "cmd",
+                format!(
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!{SCP_ASKPASS_ENV}!\r\n"
+                ),
+            )
+        } else {
+            (
+                "sh",
+                format!("#!/bin/sh\nprintf '%s\\n' \"${{{SCP_ASKPASS_ENV}}}\"\n"),
+            )
+        };
+        let path = std::env::temp_dir().join(format!(
+            "zerith-scp-askpass-{}-{n}.{ext}",
+            std::process::id()
+        ));
+        std::fs::write(&path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self(path))
+    }
+
+    fn apply_env(&self, cmd: &mut std::process::Command, password: &str) {
+        cmd.env("SSH_ASKPASS", &self.0)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env(SCP_ASKPASS_ENV, password);
+        if std::env::var_os("DISPLAY").is_none() {
+            cmd.env("DISPLAY", ":0");
+        }
+    }
+}
+
+impl Drop for AskPassScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub(super) fn run_command_cancellable(
+    cmd: &mut std::process::Command,
+    exec: &Exec<'_>,
+) -> std::result::Result<std::process::Output, ToolError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    exec.check()?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(ToolError::Io)?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = err_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = loop {
+        if exec.cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(ToolError::Cancelled);
+        }
+        if std::time::Instant::now() >= exec.deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(ToolError::Timeout(exec.timeout));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(ToolError::Io(e));
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(super) fn build_scp_args_with(
+    dev: &DeviceEntry,
+    direction: &str,
+    local_path: &Path,
+    remote_path: &str,
+    batch_mode: bool,
+    legacy_scp: bool,
+) -> std::result::Result<Vec<String>, String> {
+    validate_ssh_token("host", &dev.host)?;
+    let user = if dev.user.trim().is_empty() {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "root".into())
+    } else {
+        dev.user.trim().to_string()
+    };
+    validate_ssh_token("user", &user)?;
+    let rem_trimmed = remote_path.trim();
+    if rem_trimmed.is_empty() || rem_trimmed.chars().any(|c| c.is_control()) {
+        return Err("remote_path inválido".into());
+    }
+
+    let mut args = vec!["-r".to_string()];
+    if legacy_scp {
+        args.push("-O".to_string());
+    }
+    args.extend([
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=15".to_string(),
+    ]);
+    if batch_mode {
+        args.push("-o".to_string());
+        args.push("BatchMode=yes".to_string());
+    }
+    if dev.port != 22 && dev.port != 0 {
+        args.push("-P".to_string());
+        args.push(dev.port.to_string());
+    }
+    if let Some(id_file) = dev
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let validated = validate_identity_file(id_file)?;
+        args.push("-i".to_string());
+        args.push(validated);
+    }
+    if let Some(jump) = dev
+        .jump_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_ssh_token("jump_host", jump)?;
+        args.push("-J".to_string());
+        args.push(jump.to_string());
+    }
+    if dev.legacy_ssh {
+        args.extend(legacy_ssh_options());
+    }
+    let remote_spec = format!("{user}@{}:{rem_trimmed}", dev.host.trim());
+    let local_str = local_path.to_string_lossy().into_owned();
+    match direction.trim().to_ascii_lowercase().as_str() {
+        "upload" | "up" | "put" | "push" => {
+            args.push(local_str);
+            args.push(remote_spec);
+            Ok(args)
+        }
+        "download" | "down" | "get" | "pull" => {
+            args.push(remote_spec);
+            args.push(local_str);
+            Ok(args)
+        }
+        other => Err(format!(
+            "direction inválido `{other}` (use `upload` ou `download`)"
+        )),
+    }
+}
+
+pub fn build_scp_args(
+    dev: &DeviceEntry,
+    direction: &str,
+    local_path: &Path,
+    remote_path: &str,
+) -> std::result::Result<Vec<String>, String> {
+    build_scp_args_with(dev, direction, local_path, remote_path, false, false)
+}
+
+pub(super) fn should_retry_scp_legacy_protocol(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("subsystem request failed")
+        || low.contains("connection closed")
+        || low.contains("sftp-server")
+        || low.contains("protocol error")
+        || low.contains("received message too long")
+}
+
+pub(super) fn scp_rejected_legacy_flag(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("unknown option")
+        || low.contains("illegal option")
+        || low.contains("invalid option")
+        || low.contains("bad option")
+}
+
+pub(super) fn run_scp_once(
+    scp_args: &[String],
+    askpass: Option<(&AskPassScript, &str)>,
+    exec: &Exec<'_>,
+) -> Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("scp");
+    cmd.args(scp_args);
+    if let Some((script, pw)) = askpass {
+        script.apply_env(&mut cmd, pw);
+    }
+    run_command_cancellable(&mut cmd, exec).map_err(|e| match e {
+        ToolError::Cancelled | ToolError::Timeout(_) => e,
+        other => ToolError::Failed(format!("falha ao executar `scp`: {other}")),
+    })
+}
+
+pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let direction = str_arg(args, "direction")?;
+    let local_raw = str_arg(args, "local_path")?;
+    let remote_raw = str_arg(args, "remote_path")?;
+    let local_path = ctx.resolve(local_raw);
+
+    let dir_lower = direction.trim().to_ascii_lowercase();
+    let is_download = matches!(dir_lower.as_str(), "download" | "down" | "get" | "pull");
+    let is_upload = matches!(dir_lower.as_str(), "upload" | "up" | "put" | "push");
+    if is_download {
+        match ctx
+            .policy
+            .check_tool("write_file", &Action::Write(local_path.clone()))
+        {
+            zerith_security::Verdict::Allow => {}
+            zerith_security::Verdict::Deny(r) => return Err(ToolError::Denied(r)),
+            zerith_security::Verdict::Ask(r) => {
+                return Err(ToolError::Denied(format!("aprovação necessária: {r}")))
+            }
+        }
+        exec.host.before_write(&local_path)?;
+    } else if is_upload {
+        match ctx
+            .policy
+            .check_tool("read_file", &Action::Read(local_path.clone()))
+        {
+            zerith_security::Verdict::Allow => {}
+            zerith_security::Verdict::Deny(r) => return Err(ToolError::Denied(r)),
+            zerith_security::Verdict::Ask(r) => {
+                return Err(ToolError::Denied(format!("aprovação necessária: {r}")))
+            }
+        }
+    } else {
+        return Err(ToolError::BadArguments(format!(
+            "direction inválido `{direction}` (use `upload` ou `download`)"
+        )));
+    }
+
+    let dev = resolve_connect_device(args, ctx)?;
+    let root = zerith_core::Paths::resolve().root().to_path_buf();
+    let auto_vpn = args["auto_vpn"].as_bool().unwrap_or(true);
+    let mut vpn_note = String::new();
+    if auto_vpn {
+        if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+            let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root)
+                .map_err(ToolError::Failed)?;
+            vpn_note = format!("[VPN: {msg}]\n");
+        }
+    }
+
+    if is_download {
+        if let Some(parent) = local_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    } else if !local_path.exists() {
+        return Err(ToolError::Failed(format!(
+            "local_path não existe para upload: {}",
+            local_path.display()
+        )));
+    }
+
+    let password: Option<String> = if let Some(pw) = opt_str(args, "password") {
+        zerith_core::secrets::remember_known(pw);
+        Some(pw.to_string())
+    } else if let Some(secret_name) = dev.secret_ref.as_deref() {
+        let val = zerith_core::secrets::get_secret(secret_name).map_err(|e| {
+            ToolError::Failed(format!(
+                "segredo `{secret_name}` não encontrado no cofre ({e}); peça: zerith secret set {secret_name}"
+            ))
+        })?;
+        Some(val)
+    } else {
+        None
+    };
+
+    let askpass = match password.as_deref() {
+        Some(_) => Some(AskPassScript::create().map_err(|e| {
+            ToolError::Failed(format!(
+                "falha ao preparar askpass temporário para `scp`: {e}"
+            ))
+        })?),
+        None => None,
+    };
+    let batch_mode = password.is_none();
+    let ask_ref = askpass.as_ref().zip(password.as_deref());
+
+    let scp_args = build_scp_args_with(&dev, direction, &local_path, remote_raw, batch_mode, false)
+        .map_err(ToolError::BadArguments)?;
+    let started = std::time::Instant::now();
+    let mut out = run_scp_once(&scp_args, ask_ref, exec)?;
+    let mut used_legacy_scp = false;
+    if !out.status.success() {
+        let first_stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if should_retry_scp_legacy_protocol(&first_stderr) {
+            let legacy_args =
+                build_scp_args_with(&dev, direction, &local_path, remote_raw, batch_mode, true)
+                    .map_err(ToolError::BadArguments)?;
+            let retry_out = run_scp_once(&legacy_args, ask_ref, exec)?;
+            if retry_out.status.success() {
+                out = retry_out;
+                used_legacy_scp = true;
+            } else {
+                let retry_stderr = String::from_utf8_lossy(&retry_out.stderr)
+                    .trim()
+                    .to_string();
+                if !scp_rejected_legacy_flag(&retry_stderr) {
+                    out = retry_out;
+                }
+            }
+        }
+    }
+    let elapsed_ms = started.elapsed().as_millis();
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ToolError::Failed(format!(
+            "scp falhou ({}): {}",
+            out.status,
+            if stderr.is_empty() {
+                "verifique chave SSH ou permissão no destino".into()
+            } else {
+                stderr
+            }
+        )));
+    }
+    let size_bytes = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+    let legacy_note = if used_legacy_scp {
+        "\n- **Protocolo:** SCP legado (`-O`, fallback após erro SFTP)"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{vpn_note}## Net Transfer ({})\n- **Dispositivo:** `{}` ({})\n- **Local:** `{}` ({} bytes)\n- **Remoto:** `{}`{legacy_note}\n- **Tempo:** {} ms",
+        direction.to_ascii_uppercase(),
+        dev.display_qualified_name(),
+        dev.host,
+        local_path.display(),
+        size_bytes,
+        remote_raw,
+        elapsed_ms
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RttStats {
+    pub sent: usize,
+    pub received: usize,
+    pub loss_pct: f64,
+    pub min_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+    pub jitter_ms: f64,
+}
+
+pub fn compute_rtt_jitter_stats(sent: usize, samples_ms: &[f64]) -> RttStats {
+    let received = samples_ms.len();
+    let loss_pct = if sent == 0 {
+        0.0
+    } else {
+        ((sent.saturating_sub(received)) as f64 / sent as f64) * 100.0
+    };
+    if samples_ms.is_empty() {
+        return RttStats {
+            sent,
+            received: 0,
+            loss_pct,
+            min_ms: 0.0,
+            avg_ms: 0.0,
+            max_ms: 0.0,
+            jitter_ms: 0.0,
+        };
+    }
+    let mut min_ms = f64::MAX;
+    let mut max_ms = 0.0f64;
+    let mut sum = 0.0f64;
+    let mut diff_sum = 0.0f64;
+    for (i, &v) in samples_ms.iter().enumerate() {
+        if v < min_ms {
+            min_ms = v;
+        }
+        if v > max_ms {
+            max_ms = v;
+        }
+        sum += v;
+        if i > 0 {
+            diff_sum += (v - samples_ms[i - 1]).abs();
+        }
+    }
+    let avg_ms = sum / received as f64;
+    let jitter_ms = if received > 1 {
+        diff_sum / (received - 1) as f64
+    } else {
+        0.0
+    };
+    RttStats {
+        sent,
+        received,
+        loss_pct,
+        min_ms,
+        avg_ms,
+        max_ms,
+        jitter_ms,
+    }
+}
+
+pub fn parse_ping_output(stdout: &str, expected_count: usize) -> Option<RttStats> {
+    static SAMPLE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static LOSS_UNIX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static LOSS_WIN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SUMMARY_UNIX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SUMMARY_WIN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+    let sample_re = SAMPLE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:time|tempo)\s*([=<])\s*([0-9]+(?:[.,][0-9]+)?)\s*ms").unwrap()
+    });
+    let loss_unix_re = LOSS_UNIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received,\s+([0-9]+(?:[.,][0-9]+)?)%\s+packet loss").unwrap()
+    });
+    let loss_win_re = LOSS_WIN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:Sent|Enviados)\s*=\s*(\d+),\s*(?:Received|Recebidos)\s*=\s*(\d+),\s*(?:Lost|Perdidos)\s*=\s*\d+\s*\(\s*([0-9]+(?:[.,][0-9]+)?)%").unwrap()
+    });
+    let summary_unix_re = SUMMARY_UNIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:rtt|round-trip)\s+min/avg/max(?:/(?:mdev|stddev))?\s*=\s*([0-9]+(?:[.,][0-9]+)?)/([0-9]+(?:[.,][0-9]+)?)/([0-9]+(?:[.,][0-9]+)?)(?:/([0-9]+(?:[.,][0-9]+)?))?\s*ms").unwrap()
+    });
+    let summary_win_re =
+        SUMMARY_WIN_RE.get_or_init(|| Regex::new(r"(?i)M[íi]nimo|Minimum").unwrap());
+    let _ = summary_win_re;
+
+    let parse_num = |s: &str| -> Option<f64> { s.replace(',', ".").parse::<f64>().ok() };
+
+    let mut samples = Vec::new();
+    for cap in sample_re.captures_iter(stdout) {
+        let op = cap.get(1).map(|m| m.as_str()).unwrap_or("=");
+        if let Some(val) = cap.get(2).and_then(|m| parse_num(m.as_str())) {
+            samples.push(if op == "<" && val <= 1.0 { 0.5 } else { val });
+        }
+    }
+
+    let (sent, received, loss_pct_opt) = if let Some(c) = loss_unix_re.captures(stdout) {
+        (
+            c.get(1)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(expected_count),
+            c.get(2)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(samples.len()),
+            c.get(3).and_then(|m| parse_num(m.as_str())),
+        )
+    } else if let Some(c) = loss_win_re.captures(stdout) {
+        (
+            c.get(1)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(expected_count),
+            c.get(2)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(samples.len()),
+            c.get(3).and_then(|m| parse_num(m.as_str())),
+        )
+    } else {
+        (expected_count.max(samples.len()), samples.len(), None)
+    };
+
+    static WIN_RTT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let win_rtt_re = WIN_RTT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:Minimum|M[íi]nimo)\s*=\s*([0-9]+(?:[.,][0-9]+)?)\s*ms,\s*(?:Maximum|M[áa]ximo)\s*=\s*([0-9]+(?:[.,][0-9]+)?)\s*ms,\s*(?:Average|M[ée]dia)\s*=\s*([0-9]+(?:[.,][0-9]+)?)\s*ms").unwrap()
+    });
+
+    let summary_rtt = if let Some(c) = summary_unix_re.captures(stdout) {
+        Some((
+            c.get(1).and_then(|m| parse_num(m.as_str()))?,
+            c.get(3).and_then(|m| parse_num(m.as_str()))?,
+            c.get(2).and_then(|m| parse_num(m.as_str()))?,
+            c.get(4).and_then(|m| parse_num(m.as_str())),
+        ))
+    } else if let Some(c) = win_rtt_re.captures(stdout) {
+        Some((
+            c.get(1).and_then(|m| parse_num(m.as_str()))?,
+            c.get(2).and_then(|m| parse_num(m.as_str()))?,
+            c.get(3).and_then(|m| parse_num(m.as_str()))?,
+            None,
+        ))
+    } else {
+        None
+    };
+
+    if received == 0 && samples.is_empty() && summary_rtt.is_none() {
+        return None;
+    }
+
+    let loss_pct = loss_pct_opt.unwrap_or_else(|| {
+        if sent == 0 {
+            0.0
+        } else {
+            ((sent.saturating_sub(received)) as f64 / sent as f64) * 100.0
+        }
+    });
+
+    if !samples.is_empty() {
+        let mut stats = compute_rtt_jitter_stats(sent, &samples);
+        stats.received = received.max(samples.len());
+        stats.loss_pct = loss_pct;
+        if let Some((min_s, max_s, avg_s, mdev_s)) = summary_rtt {
+            stats.min_ms = min_s;
+            stats.max_ms = max_s;
+            stats.avg_ms = avg_s;
+            if stats.jitter_ms == 0.0 {
+                if let Some(j) = mdev_s {
+                    stats.jitter_ms = j;
+                }
+            }
+        }
+        return Some(stats);
+    }
+
+    summary_rtt.map(|(min_ms, max_ms, avg_ms, mdev_opt)| RttStats {
+        sent,
+        received,
+        loss_pct,
+        min_ms,
+        avg_ms,
+        max_ms,
+        jitter_ms: mdev_opt.unwrap_or_else(|| {
+            if received > 1 {
+                (max_ms - min_ms) / 2.0
+            } else {
+                0.0
+            }
+        }),
+    })
+}
+
+pub(super) fn measure_icmp_rtt(
+    host: &str,
+    count: usize,
+    exec: &Exec<'_>,
+) -> Result<Option<RttStats>> {
+    let count_str = count.to_string();
+    let mut cmd = std::process::Command::new("ping");
+    if cfg!(windows) {
+        cmd.args(["-n", &count_str, "-w", "1200", host]);
+    } else if cfg!(target_os = "macos") {
+        cmd.args(["-c", &count_str, "-i", "0.2", "-W", "1200", host]);
+    } else {
+        cmd.args(["-c", &count_str, "-i", "0.2", "-W", "1", host]);
+    }
+    let out = match run_command_cancellable(&mut cmd, exec) {
+        Ok(o) => o,
+        Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
+        Err(ToolError::Timeout(_)) | Err(_) => return Ok(None),
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(parse_ping_output(&text, count).filter(|s| s.received > 0))
+}
+
+pub(super) fn ping_with_df_mtu(host: &str, total_ip_mtu: u16, exec: &Exec<'_>) -> Result<bool> {
+    exec.check()?;
+    let payload = total_ip_mtu.saturating_sub(28);
+    let payload_str = payload.to_string();
+    let mut cmd = std::process::Command::new("ping");
+    if cfg!(windows) {
+        cmd.args(["-n", "1", "-w", "900", "-f", "-l", &payload_str, host]);
+    } else if cfg!(target_os = "macos") {
+        cmd.args(["-c", "1", "-W", "900", "-D", "-s", &payload_str, host]);
+    } else {
+        cmd.args(["-c", "1", "-W", "1", "-M", "do", "-s", &payload_str, host]);
+    }
+    let res = match run_command_cancellable(&mut cmd, exec) {
+        Ok(r) => r,
+        Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
+        Err(_) => return Ok(false),
+    };
+    if !res.status.success() {
+        return Ok(false);
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    )
+    .to_ascii_lowercase();
+    Ok(!combined.contains("fragment")
+        && !combined.contains("frag needed")
+        && !combined.contains("too long")
+        && !combined.contains("100% loss")
+        && !combined.contains("100% packet loss")
+        && !combined.contains("100.0% packet loss")
+        && !combined.contains("100% de perda"))
+}
+
+pub fn binary_search_mtu<F>(mut probe: F) -> Result<Option<u16>>
+where
+    F: FnMut(u16) -> Result<bool>,
+{
+    if !probe(1280)? {
+        return Ok(None);
+    }
+    if probe(1500)? {
+        return Ok(Some(1500));
+    }
+    let mut lo: u16 = 1280;
+    let mut hi: u16 = 1499;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if probe(mid)? {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(Some(lo))
+}
+
+pub(super) fn mtu_profile_label(mtu: u16) -> &'static str {
+    match mtu {
+        1500 => "Ethernet Padrão (1500) — sem encapsulamento redutor",
+        1492 => "PPPoE (1492) — overhead de 8 bytes PPPoE",
+        1450..=1499 => "VLAN / MPLS / QinQ / PPPoE",
+        1420..=1449 => "WireGuard VPN / Túnel (1420–1449)",
+        1400..=1419 => "IPsec / L2TP / VXLAN (1400–1419)",
+        _ => "GRE + IPsec / Túnel Restrito (1280–1399)",
+    }
+}
+
+pub(super) fn discover_path_mtu(
+    host: &str,
+    exec: &Exec<'_>,
+) -> Result<Option<(u16, &'static str)>> {
+    Ok(binary_search_mtu(|mtu| ping_with_df_mtu(host, mtu, exec))?
+        .map(|mtu| (mtu, mtu_profile_label(mtu))))
+}
+
+pub(super) fn net_path(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Instant;
+
+    let root = zerith_core::Paths::resolve().root().to_path_buf();
+    let (target_host, target_port, label_prefix) = if opt_str(args, "device").is_some() {
+        let dev = resolve_connect_device(args, ctx)?;
+        if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root);
+        }
+        (
+            dev.host.clone(),
+            args["port"].as_u64().map(|p| p as u16).unwrap_or(dev.port),
+            format!("{} ({})", dev.display_qualified_name(), dev.host),
+        )
+    } else {
+        let h = str_arg(args, "host")?.trim().to_string();
+        let p = args["port"].as_u64().unwrap_or(22).min(65535) as u16;
+        (h.clone(), p, h)
+    };
+    validate_ssh_token("host", &target_host).map_err(ToolError::BadArguments)?;
+
+    let count = args["count"].as_u64().unwrap_or(4).clamp(1, 10) as usize;
+    let discover_mtu = args["discover_mtu"].as_bool().unwrap_or(true);
+    let run_trace = args["traceroute"].as_bool().unwrap_or(false);
+
+    // 1. Measure RTT, loss & jitter via ICMP ping first; fall back to TCP connect if ICMP fails/is blocked.
+    exec.check()?;
+    let icmp_stats = measure_icmp_rtt(&target_host, count, exec)?;
+    let (proto_label, stats) = if let Some(icmp) = icmp_stats {
+        ("ICMP".to_string(), icmp)
+    } else {
+        let mut samples_ms = Vec::with_capacity(count);
+        if let Some(addr) = (target_host.as_str(), target_port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        {
+            for i in 0..count {
+                exec.check()?;
+                let started = Instant::now();
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).is_ok() {
+                    samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                if i + 1 < count {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        }
+        (
+            format!("TCP/{target_port} — fallback ICMP indisponível"),
+            compute_rtt_jitter_stats(count, &samples_ms),
+        )
+    };
+
+    let mut lines = vec![format!("## Net Path Diagnostics — `{label_prefix}`")];
+    lines.push(format!(
+        "- **Latência & Jitter ({proto_label}):** enviados={}, recebidos={}, perda=`{:.0}%` · min=`{:.1} ms` · avg=`{:.1} ms` · max=`{:.1} ms` · **jitter=`{:.1} ms`**",
+        stats.sent, stats.received, stats.loss_pct, stats.min_ms, stats.avg_ms, stats.max_ms, stats.jitter_ms
+    ));
+
+    // 2. Automatic Path MTU Discovery (Binary Search 1280..=1500 with Don't-Fragment ICMP)
+    if discover_mtu {
+        exec.check()?;
+        match discover_path_mtu(&target_host, exec)? {
+            Some((mtu, profile)) => {
+                let mss = mtu.saturating_sub(40);
+                lines.push(format!(
+                    "- **Path MTU Descoberto (DF=1):** **`{mtu} bytes`** ({profile}) · TCP MSS recomendado: `ip tcp adjust-mss {mss}`"
+                ));
+            }
+            None => {
+                lines.push(
+                    "- **Path MTU (DF=1):** ICMP bloqueado ou indisponível no caminho (use TCP MSS clamping preventivo `1380` se houver suspeita de blackhole em túnel)".into(),
+                );
+            }
+        }
+    }
+
+    // 3. Optional Traceroute
+    if run_trace {
+        exec.check()?;
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("tracert");
+            c.args(["-d", "-h", "15", "-w", "800", &target_host]);
+            c
+        } else {
+            let mut c = std::process::Command::new("traceroute");
+            c.args(["-n", "-m", "15", "-w", "1", &target_host]);
+            c
+        };
+        if let Ok(out) = run_command_cancellable(&mut cmd, exec) {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                lines.push(format!("\n### Traceroute\n```text\n{text}\n```"));
+            }
+        }
+    }
+
+    Ok(lines.join("\n"))
+}

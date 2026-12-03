@@ -157,8 +157,9 @@ fn shell_tokens(part: &str) -> Vec<String> {
 }
 
 fn is_env_assign(tok: &str) -> bool {
-    tok.split_once('=')
-        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    tok.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 fn command_exe(part: &str) -> Option<String> {

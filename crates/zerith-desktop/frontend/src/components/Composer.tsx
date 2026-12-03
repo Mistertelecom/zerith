@@ -42,6 +42,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api } from "../lib/api";
 import { tr, useLang } from "../lib/i18n";
 import { measurePillPopover } from "./FolderPill";
+import { askConfirm } from "./ConfirmDialog";
 import { Logo } from "./ui";
 
 /// An attachment waiting to go with the next message: images, videos, or any
@@ -811,17 +812,20 @@ export const Composer = memo(function Composer(props: {
                 e.preventDefault();
                 const i = props.modes.findIndex(([v]) => v === props.mode);
                 const next = props.modes[(i + 1) % props.modes.length][0];
-                if (
-                  next === "bypass" &&
-                  !window.confirm(
-                    tr(
+                if (next === "bypass") {
+                  void askConfirm({
+                    title: tr(lang, "Ativar modo Bypass", "Enable Bypass mode"),
+                    message: tr(
                       lang,
                       "Ativar Bypass? O assistente vai rodar ferramentas sem pedir aprovação.",
                       "Enable Bypass? The assistant will run tools without asking.",
                     ),
-                  )
-                )
+                    confirmLabel: tr(lang, "Ativar Bypass", "Enable Bypass"),
+                  }).then((ok) => {
+                    if (ok) props.onMode(next);
+                  });
                   return;
+                }
                 props.onMode(next);
                 return;
               }

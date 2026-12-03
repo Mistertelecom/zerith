@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ExternalLink, FilePen, Undo2 } from "lucide-react";
 import { api, changesApi, type FileChange } from "../lib/api";
 import { tr, useLang } from "../lib/i18n";
+import { askConfirm } from "./ConfirmDialog";
 import { FileLangBadge } from "./Transcript";
 
 // Per answer, for the whole window session: a remount (switching
@@ -188,17 +189,21 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
     const pick = only ? [only] : files;
     const list = pick.map((f) => `• ${f.rel} — ${UNDO_EFFECT[f.status]}`).join("\n");
     const ask = only ? "Desfazer a alteração deste arquivo?" : "Desfazer as alterações desta resposta?";
-    if (!window.confirm(`${ask}\n\n${list}\n\nA conversa continua como está.`)) return;
+    if (!(await askConfirm({ title: "Desfazer alterações", message: `${ask}\n\n${list}\n\nA conversa continua como está.`, confirmLabel: "Desfazer", danger: true }))) return;
     setBusy(true);
     setError(null);
     try {
       let r = await changesApi.undo(sessionId, messageId, false, only?.path);
       if (!r.done) {
-        const again = window.confirm(
-          "Estes arquivos mudaram depois desta resposta:\n\n" +
+        const again = await askConfirm({
+          title: "Conflito ao desfazer",
+          message:
+            "Estes arquivos mudaram depois desta resposta:\n\n" +
             r.conflicts.map((c) => "• " + c).join("\n") +
             "\n\nDesfazer mesmo assim apaga essas mudanças mais novas. Continuar?",
-        );
+          confirmLabel: "Desfazer mesmo assim",
+          danger: true,
+        });
         if (!again) {
           setError("Nada foi desfeito: " + r.conflicts.join(", ") + " mudou depois desta resposta.");
           return;

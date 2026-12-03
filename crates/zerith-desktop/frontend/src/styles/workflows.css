@@ -1,5 +1,39 @@
 /* Zerith Workflows: OpenMausBot-inspired full-screen infinite SVG visual studio */
 
+:root {
+  --wf-c-trigger_cron: #fbbf24;
+  --wf-c-trigger_manual: #fbbf24;
+  --wf-c-trigger_webhook: #f59e0b;
+  --wf-c-shell: #34d399;
+  --wf-c-ssh_command: #22d3ee;
+  --wf-c-http_request: #38bdf8;
+  --wf-c-zabbix: #f87171;
+  --wf-c-transform: #a5b4fc;
+  --wf-c-condition: #fdba74;
+  --wf-c-ai_agent: #c4b5fd;
+  --wf-c-delay: #cbd5e1;
+  --wf-c-loop: #60a5fa;
+  --wf-c-notify_channel: #2dd4bf;
+  --wf-c-save_file: #cbd5e1;
+}
+
+:root[data-theme="light"] {
+  --wf-c-trigger_cron: #b45309;
+  --wf-c-trigger_manual: #b45309;
+  --wf-c-trigger_webhook: #b45309;
+  --wf-c-shell: #047857;
+  --wf-c-ssh_command: #0e7490;
+  --wf-c-http_request: #0369a1;
+  --wf-c-zabbix: #b91c1c;
+  --wf-c-transform: #4338ca;
+  --wf-c-condition: #c2410c;
+  --wf-c-ai_agent: #6d28d9;
+  --wf-c-delay: #475569;
+  --wf-c-loop: #1d4ed8;
+  --wf-c-notify_channel: #0f766e;
+  --wf-c-save_file: #334155;
+}
+
 .wf-backdrop {
   position: fixed;
   inset: var(--titlebar-h) 0 0 0;
@@ -342,6 +376,12 @@
   stroke-opacity: 0.8;
 }
 
+.wf-edge-line.branch-error {
+  stroke: var(--danger);
+  stroke-opacity: 0.9;
+  stroke-dasharray: 5 4;
+}
+
 .wf-edge-line.running,
 .wf-edge-draft {
   fill: none;
@@ -362,11 +402,19 @@
   stroke-width: 1px;
 }
 
+.wf-edge-badge-bg.branch-error {
+  stroke: var(--danger);
+}
+
 .wf-edge-badge-txt {
   fill: var(--label-secondary);
   font-size: 10px;
   font-weight: 600;
   font-family: var(--font);
+}
+
+.wf-edge-badge-txt.branch-error {
+  fill: var(--danger-text);
 }
 
 @keyframes wf-dash {
@@ -587,6 +635,11 @@
   color: #cbd5e1;
 }
 
+.wf-node-head.kind-zabbix {
+  background: linear-gradient(90deg, rgba(220, 38, 38, 0.22), rgba(220, 38, 38, 0.05));
+  color: #f87171;
+}
+
 :root[data-theme="light"] .wf-node-head.kind-trigger_cron,
 :root[data-theme="light"] .wf-node-head.kind-trigger_manual,
 :root[data-theme="light"] .wf-node-head.kind-trigger_webhook {
@@ -633,6 +686,49 @@
   background: linear-gradient(90deg, rgba(100, 116, 139, 0.14), rgba(100, 116, 139, 0.04));
   color: #334155;
 }
+:root[data-theme="light"] .wf-node-head.kind-zabbix {
+  background: linear-gradient(90deg, rgba(220, 38, 38, 0.14), rgba(220, 38, 38, 0.04));
+  color: #b91c1c;
+}
+
+.wf-ai-spark {
+  color: var(--wf-c-ai_agent);
+  flex-shrink: 0;
+}
+
+.wf-kind-ico.kind-trigger_cron { color: var(--wf-c-trigger_cron); }
+.wf-kind-ico.kind-trigger_manual { color: var(--wf-c-trigger_manual); }
+.wf-kind-ico.kind-trigger_webhook { color: var(--wf-c-trigger_webhook); }
+.wf-kind-ico.kind-shell { color: var(--wf-c-shell); }
+.wf-kind-ico.kind-ssh_command { color: var(--wf-c-ssh_command); }
+.wf-kind-ico.kind-http_request { color: var(--wf-c-http_request); }
+.wf-kind-ico.kind-zabbix { color: var(--wf-c-zabbix); }
+.wf-kind-ico.kind-transform { color: var(--wf-c-transform); }
+.wf-kind-ico.kind-condition { color: var(--wf-c-condition); }
+.wf-kind-ico.kind-ai_agent { color: var(--wf-c-ai_agent); }
+.wf-kind-ico.kind-delay { color: var(--wf-c-delay); }
+.wf-kind-ico.kind-loop { color: var(--wf-c-loop); }
+.wf-kind-ico.kind-notify_channel { color: var(--wf-c-notify_channel); }
+.wf-kind-ico.kind-save_file { color: var(--wf-c-save_file); }
+
+.wf-minimap-edge {
+  stroke: var(--line-strong);
+  stroke-width: 1.2;
+}
+.wf-minimap-node.kind-trigger_cron { fill: var(--wf-c-trigger_cron); }
+.wf-minimap-node.kind-trigger_manual { fill: var(--wf-c-trigger_manual); }
+.wf-minimap-node.kind-trigger_webhook { fill: var(--wf-c-trigger_webhook); }
+.wf-minimap-node.kind-shell { fill: var(--wf-c-shell); }
+.wf-minimap-node.kind-ssh_command { fill: var(--wf-c-ssh_command); }
+.wf-minimap-node.kind-http_request { fill: var(--wf-c-http_request); }
+.wf-minimap-node.kind-zabbix { fill: var(--wf-c-zabbix); }
+.wf-minimap-node.kind-transform { fill: var(--wf-c-transform); }
+.wf-minimap-node.kind-condition { fill: var(--wf-c-condition); }
+.wf-minimap-node.kind-ai_agent { fill: var(--wf-c-ai_agent); }
+.wf-minimap-node.kind-delay { fill: var(--wf-c-delay); }
+.wf-minimap-node.kind-loop { fill: var(--wf-c-loop); }
+.wf-minimap-node.kind-notify_channel { fill: var(--wf-c-notify_channel); }
+.wf-minimap-node.kind-save_file { fill: var(--wf-c-save_file); }
 
 .wf-node-dur {
   margin-left: auto;
@@ -709,6 +805,18 @@
   right: -7px;
   top: 56px;
   border-color: var(--warn);
+}
+
+.wf-port.out-error {
+  right: -7px;
+  top: 68px;
+  border-color: var(--danger);
+}
+
+.wf-port.out-error:hover,
+.wf-port.out-error.connecting {
+  border-color: var(--danger);
+  background: var(--danger);
 }
 
 .wf-quick-add {

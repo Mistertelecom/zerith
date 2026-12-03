@@ -22,7 +22,8 @@ import {
   X,
 } from "lucide-react";
 import { api, onOAuthUrl, type HermesMcp, type McpServer, type SetupImport } from "../lib/api";
-import { Card, EmptyState, Segmented, Switch } from "./ui";
+import { askConfirm } from "./ConfirmDialog";
+import { Card, EmptyState, RowMenu, Segmented, Switch, type RowMenuItem } from "./ui";
 import { importLine } from "./Skills";
 
 type Tested = { tools: { name: string; description: string }[] } | { error: string };
@@ -165,6 +166,7 @@ export function McpTab() {
   const [loggingIn, setLoggingIn] = useState<string | null>(null);
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
 
   const load = useCallback(() => {
     api
@@ -518,66 +520,77 @@ export function McpTab() {
                       )}
                     </span>
                     <span className="pn-actions">
-                      {s.oauth && !s.connected ? (
-                        <button
-                          className="btn btn-primary btn-sm"
-                          aria-label={`Entrar em ${s.name}`}
-                          disabled={loggingIn !== null}
-                          onClick={() => void login(s.name)}
-                        >
-                          <LogIn size={14} strokeWidth={2} /> Entrar
-                        </button>
-                      ) : null}
-                      {s.oauth && s.connected ? (
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          aria-label={`Sair de ${s.name}`}
-                          disabled={busy || loggingIn !== null}
-                          onClick={() => void act(() => api.mcpOauthLogout(s.name))}
-                        >
-                          <LogOut size={14} strokeWidth={2} /> Sair
-                        </button>
-                      ) : null}
-                      <button
-                        className="icon-btn sm"
-                        title="Testar (lista as ferramentas)"
-                        aria-label={`Testar ${s.name}`}
-                        disabled={testing !== null}
-                        onClick={() => test(s.name)}
-                      >
-                        {testing === s.name ? <span className="spinner" /> : <FlaskConical size={14} strokeWidth={2} />}
-                      </button>
-                      {s.approved ? null : (
-                        <button
-                          className="icon-btn sm"
-                          title="Aprovar"
-                          aria-label={`Aprovar ${s.name}`}
-                          disabled={busy}
-                          onClick={() => void act(() => api.mcpApprove(s.name))}
-                        >
-                          <ShieldCheck size={14} strokeWidth={2} />
-                        </button>
-                      )}
-                      {s.project ? null : (
-                        <button
-                          className="icon-btn sm"
-                          title="Remover"
-                          aria-label={`Remover ${s.name}`}
-                          disabled={busy}
-                          onClick={() => {
-                            // also drops its login from the vault: ask first
-                            if (window.confirm(`Remover o servidor ${s.name}? O login salvo dele também é apagado.`))
-                              void act(() => api.mcpRemove(s.name));
-                          }}
-                        >
-                          <Trash2 size={14} strokeWidth={2} />
-                        </button>
-                      )}
                       <Switch
                         label={`Ativar ${s.name}`}
                         checked={s.enabled}
                         disabled={busy}
                         onChange={(v) => void act(() => api.mcpToggle(s.name, v))}
+                      />
+                      <RowMenu
+                        open={openMenu === s.name}
+                        onToggle={() => setOpenMenu((cur) => (cur === s.name ? null : s.name))}
+                        onClose={() => setOpenMenu(null)}
+                        label={`Opções de ${s.name}`}
+                        items={[
+                          ...(s.oauth && !s.connected
+                            ? [
+                                {
+                                  label: "Entrar",
+                                  icon: LogIn,
+                                  disabled: loggingIn !== null,
+                                  onClick: () => void login(s.name),
+                                },
+                              ]
+                            : []),
+                          ...(s.oauth && s.connected
+                            ? [
+                                {
+                                  label: "Sair",
+                                  icon: LogOut,
+                                  disabled: busy || loggingIn !== null,
+                                  onClick: () => void act(() => api.mcpOauthLogout(s.name)),
+                                },
+                              ]
+                            : []),
+                          {
+                            label: "Testar",
+                            icon: FlaskConical,
+                            title: "Testar (lista as ferramentas)",
+                            disabled: testing !== null,
+                            busy: testing === s.name,
+                            onClick: () => test(s.name),
+                          },
+                          ...(s.approved
+                            ? []
+                            : [
+                                {
+                                  label: "Aprovar",
+                                  icon: ShieldCheck,
+                                  disabled: busy,
+                                  onClick: () => void act(() => api.mcpApprove(s.name)),
+                                },
+                              ]),
+                          ...(s.project
+                            ? []
+                            : [
+                                {
+                                  label: "Remover",
+                                  icon: Trash2,
+                                  danger: true,
+                                  disabled: busy,
+                                  onClick: () => {
+                                    void askConfirm({
+                                      title: "Remover servidor MCP",
+                                      message: `Remover o servidor ${s.name}? O login salvo dele também é apagado.`,
+                                      confirmLabel: "Remover",
+                                      danger: true,
+                                    }).then((ok) => {
+                                      if (ok) void act(() => api.mcpRemove(s.name));
+                                    });
+                                  },
+                                },
+                              ]),
+                        ] as RowMenuItem[]}
                       />
                     </span>
                   </div>

@@ -930,9 +930,58 @@ button.pn-tile:hover .pn-tile-cta {
   background: var(--hover);
   color: var(--label-primary);
 }
-.inv-menu-item.danger:hover {
+.inv-menu-item.danger:hover,
+.row-menu-item.danger:hover {
   background: var(--danger-soft);
   color: var(--danger-text);
+}
+.row-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.row-menu-kebab.on {
+  background: var(--active);
+  color: var(--label-primary);
+}
+.row-menu-pop {
+  position: absolute;
+  right: calc(100% + 6px);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: var(--layer-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-2);
+  white-space: nowrap;
+  animation: inv-pop 0.12s var(--ease);
+}
+.row-menu-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--r-xs);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  color: var(--label-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.row-menu-item:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--label-primary);
+}
+.row-menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 @media (max-width: 780px) {
   .inv-device {
@@ -944,6 +993,14 @@ button.pn-tile:hover .pn-tile-cta {
     justify-content: space-between;
     flex-wrap: wrap;
     padding-left: 46px;
+  }
+}
+@media (max-width: 560px) {
+  .inv-menu-pop,
+  .row-menu-pop {
+    flex-wrap: wrap;
+    max-width: calc(100vw - 88px);
+    white-space: normal;
   }
 }
 .inv-pass {

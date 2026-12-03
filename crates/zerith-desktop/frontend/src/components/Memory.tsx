@@ -23,6 +23,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api, type CuratePlan, type Fact, type FactKind } from "../lib/api";
+import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Row, Stat, Switch } from "./ui";
 
 const KINDS: [FactKind, string, LucideIcon, string][] = [
@@ -202,7 +203,7 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
           <span>{error}</span>
-          <button className="btn btn-sm" onClick={load}>
+          <button type="button" className="btn btn-sm" onClick={load}>
             <RefreshCw size={14} strokeWidth={2} /> Tentar de novo
           </button>
         </div>
@@ -223,7 +224,7 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
           <span>{error}</span>
-          <button className="icon-btn" aria-label="Fechar aviso" onClick={() => setError(null)}>
+          <button type="button" className="icon-btn" aria-label="Fechar aviso" onClick={() => setError(null)}>
             <X size={14} strokeWidth={2} />
           </button>
         </div>
@@ -276,13 +277,14 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
           </span>
         )}
         <span className="pn-spacer" />
-        <button className="btn btn-sm" disabled={curating} onClick={() => void review()}>
+        <button type="button" className="btn btn-sm" disabled={curating} onClick={() => void review()}>
           <Sparkles size={14} strokeWidth={2} /> Revisar memória
         </button>
-        <button className="btn btn-sm" onClick={() => void importHermes()}>
+        <button type="button" className="btn btn-sm" onClick={() => void importHermes()}>
           <Import size={14} strokeWidth={2} /> Importar do Hermes
         </button>
         <button
+          type="button"
           className={"btn btn-sm " + (adding ? "btn-ghost" : "btn-primary")}
           onClick={() => setAdding((v) => !v)}
         >
@@ -305,10 +307,10 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
           description="Plano proposto. Nada muda até você aplicar; fundir e arquivar são reversíveis e nada é apagado."
           actions={
             <>
-              <button className="btn btn-sm btn-ghost" disabled={curating} onClick={() => setPlan(null)}>
+              <button type="button" className="btn btn-sm btn-ghost" disabled={curating} onClick={() => setPlan(null)}>
                 <X size={14} strokeWidth={2} /> Descartar
               </button>
-              <button className="btn btn-sm btn-primary" disabled={curating} onClick={() => void applyPlan()}>
+              <button type="button" className="btn btn-sm btn-primary" disabled={curating} onClick={() => void applyPlan()}>
                 <Check size={14} strokeWidth={2} /> Aplicar
               </button>
             </>
@@ -363,7 +365,7 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
                 }
               }}
             />
-            <button className="btn btn-primary btn-sm" onClick={() => void addFact()}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => void addFact()}>
               <Check size={14} strokeWidth={2} /> Salvar
             </button>
           </div>
@@ -411,10 +413,10 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
                       }
                     }}
                   />
-                  <button className="btn btn-primary btn-sm" onClick={() => void save()}>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void save()}>
                     <Check size={14} strokeWidth={2} /> Salvar
                   </button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}>
                     <X size={14} strokeWidth={2} /> Cancelar
                   </button>
                 </div>
@@ -434,6 +436,7 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
                   </span>
                   <span className="pn-actions">
                     <button
+                      type="button"
                       className="icon-btn sm"
                       title="Editar"
                       aria-label="Editar fato"
@@ -442,13 +445,20 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
                       <Pencil size={14} strokeWidth={2} />
                     </button>
                     <button
+                      type="button"
                       className="icon-btn sm danger"
                       title="Apagar"
                       aria-label="Apagar fato"
-                      onClick={() => {
-                        if (window.confirm(`Apagar este fato da memória?
-
-"${f.text}"`)) void forget(f.id);
+                      onClick={async () => {
+                        if (
+                          await askConfirm({
+                            title: "Apagar fato",
+                            message: `Apagar este fato da memória?\n\n"${f.text}"`,
+                            confirmLabel: "Apagar",
+                            danger: true,
+                          })
+                        )
+                          void forget(f.id);
                       }}
                     >
                       <Trash2 size={14} strokeWidth={2} />

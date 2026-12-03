@@ -72,6 +72,7 @@ function run(cmd, args, opts = {}) {
   return execFileSync(cmd, args, {
     cwd: ROOT,
     encoding: "utf8",
+    maxBuffer: opts.maxBuffer ?? 32 * 1024 * 1024,
     stdio: opts.capture ? ["ignore", "pipe", "pipe"] : "inherit",
   });
 }
@@ -179,7 +180,7 @@ function cmdRelease(version, flags) {
     return;
   }
 
-  run(cargoBin(), ["metadata", "--format-version", "1"], { capture: true });
+  run(cargoBin(), ["update", "--workspace"], { capture: true });
   checkVersions();
 
   if (!flags.skipChecks) {

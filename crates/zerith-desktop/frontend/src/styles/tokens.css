@@ -205,25 +205,3 @@
 
   color-scheme: light;
 }
-
-/* Legacy names the pre-redesign CSS still reads. Every surface file drops
-   them as it is rewritten; delete this block once `grep -E "var\(--(canvas|
-   chrome|surface|muted|layer2|layer3|selected|content|secondary|muted-text|
-   faint|primary|primary-press|inverted)\)" src` comes back empty. */
-:root {
-  --canvas: var(--bg-chrome);
-  --chrome: var(--bg-chrome);
-  --surface: var(--bg-base);
-  --muted: var(--layer-1);
-  --layer2: var(--layer-2);
-  --layer3: var(--layer-3);
-  --selected: var(--accent-soft);
-  --content: var(--label-primary);
-  --secondary: var(--label-secondary);
-  --muted-text: var(--label-tertiary);
-  --faint: var(--label-caption);
-  --primary: var(--label-primary);
-  --primary-press: var(--label-secondary);
-  --inverted: var(--bg-base);
-  --fs-large: var(--fs-h2);
-}

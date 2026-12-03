@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { CircleAlert, CircleCheck, type LucideIcon } from "lucide-react";
+import { useEffect, type ReactNode } from "react";
+import { CircleAlert, CircleCheck, MoreHorizontal, type LucideIcon } from "lucide-react";
 import type { ProbeView } from "../lib/api";
 
 // Provider marks. First choice: LobeHub's monochrome SVGs (assets/brand, MIT),
@@ -276,6 +276,86 @@ export function ProbeResult({ probe }: { probe: ProbeView | null }) {
           <span className="probe-detail">{probe.detail}</span>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+export interface RowMenuItem {
+  label: string;
+  icon: LucideIcon;
+  onClick: () => void;
+  danger?: boolean;
+  disabled?: boolean;
+  busy?: boolean;
+  title?: string;
+}
+
+/** Compact 3-dot trigger with a horizontal contextual menu beside the dots. */
+export function RowMenu(props: {
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  label: string;
+  items: RowMenuItem[];
+}) {
+  const { open, onClose } = props;
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.(".row-menu-anchor")) onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, onClose]);
+
+  if (props.items.length === 0) return null;
+
+  return (
+    <div className="row-menu-anchor">
+      {open ? (
+        <div className="row-menu-pop" role="menu" aria-label={props.label}>
+          {props.items.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.label}
+                type="button"
+                role="menuitem"
+                className={"row-menu-item" + (item.danger ? " danger" : "")}
+                disabled={item.disabled}
+                title={item.title ?? item.label}
+                onClick={() => {
+                  onClose();
+                  item.onClick();
+                }}
+              >
+                {item.busy ? <span className="spinner" /> : <Icon size={13} strokeWidth={2} />}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+      <button
+        type="button"
+        className={"icon-btn sm row-menu-kebab" + (open ? " on" : "")}
+        aria-label={props.label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title="Opções"
+        onClick={props.onToggle}
+      >
+        <MoreHorizontal size={15} strokeWidth={2} />
+      </button>
     </div>
   );
 }

@@ -293,9 +293,9 @@ button.item-row {
 .item-row.provider {
   grid-template-columns: 30px minmax(0, 1fr) auto 16px;
 }
-/* columns: place | logo | text | state | quota | switch | actions */
+/* columns: place | logo | text | state | quota | switch | menu */
 .item-row.account {
-  grid-template-columns: 22px 30px minmax(0, 1fr) 128px 124px 36px 86px;
+  grid-template-columns: 22px 30px minmax(0, 1fr) 128px 124px 36px 32px;
 }
 .cell {
   display: flex;
@@ -1197,7 +1197,7 @@ button.item-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .item-row.account {
-    grid-template-columns: 22px 30px minmax(0, 1fr) auto 36px 86px;
+    grid-template-columns: 22px 30px minmax(0, 1fr) auto 36px 32px;
   }
   .item-row.account .quota {
     display: none;
@@ -1273,6 +1273,20 @@ button.item-row {
 .quota-use.hot {
   color: var(--danger-text);
   font-weight: 600;
+}
+.quota-reauth-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--danger-text);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.quota-reauth-link:hover {
+  opacity: 0.85;
 }
 
 /* A second subscription of the same CLI arrives pasted, not by browser */

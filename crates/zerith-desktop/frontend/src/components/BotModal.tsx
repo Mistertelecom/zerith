@@ -3,6 +3,7 @@ import { Copy, Save, Trash2, X } from "lucide-react";
 import { api, type AgentView } from "../lib/api";
 import { tr, useLang } from "../lib/i18n";
 import { BOT_EMBLEMS, BotEmblem, emblemForAgent } from "./BotEmblem";
+import { askConfirm } from "./ConfirmDialog";
 
 const TOOL_PRESETS: {
   id: string;
@@ -222,9 +223,16 @@ export function BotModal(props: {
     if (!props.editing) return;
     const botName = props.editing.name;
     if (
-      !window.confirm(
-        tr(lang, `Excluir o bot @${botName}? Isso não pode ser desfeito.`, `Delete bot @${botName}? This cannot be undone.`),
-      )
+      !(await askConfirm({
+        title: tr(lang, "Excluir bot", "Delete bot"),
+        message: tr(
+          lang,
+          `Excluir o bot @${botName}? Isso não pode ser desfeito.`,
+          `Delete bot @${botName}? This cannot be undone.`,
+        ),
+        confirmLabel: tr(lang, "Excluir", "Delete"),
+        danger: true,
+      }))
     )
       return;
     setSaving(true);
@@ -356,74 +364,73 @@ export function BotModal(props: {
             />
           </label>
 
-          <div className="bot-modal-grid">
-            <label className="bot-field">
-              <span>{tr(lang, "Prompts rápidos (1 por linha)", "Quick prompts (1 per line)")}</span>
-              <textarea
-                rows={3}
-                value={quickPromptsText}
-                onChange={(e) => setQuickPromptsText(e.target.value)}
-                placeholder={tr(
-                  lang,
-                  "Auditar interfaces e latência\nResumir logs críticos",
-                  "Audit interfaces and latency\nSummarize critical logs",
-                )}
-              />
-            </label>
-            <div className="bot-field">
-              <span>{tr(lang, "Permitir só ferramentas (opcional)", "Allow only tools (optional)")}</span>
-              <div className="bot-tool-presets" role="group" aria-label={tr(lang, "Presets de ferramentas", "Tool presets")}>
-                {TOOL_PRESETS.map((preset) => {
-                  const active =
-                    preset.tools.length === 0
-                      ? selectedTools.length === 0
-                      : selectedTools.length === preset.tools.length &&
-                        preset.tools.every((t) => selectedToolSet.has(t));
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={"bot-tool-chip preset" + (active ? " on" : "")}
-                      onClick={() => applyToolPreset(preset.tools)}
-                    >
-                      {tr(lang, preset.labelPt, preset.labelEn)}
-                    </button>
-                  );
-                })}
-              </div>
-              <textarea
-                rows={2}
-                value={tools}
-                onChange={(e) => setTools(e.target.value)}
-                placeholder={tr(
-                  lang,
-                  "Vazio = todas as ferramentas\nEx: read_file, grep, shell, workflow_run",
-                  "Empty = all tools\ne.g. read_file, grep, shell, workflow_run",
-                )}
-              />
-              <div className="bot-tool-groups">
-                {TOOL_GROUPS.map((grp) => (
-                  <div key={grp.labelPt} className="bot-tool-group">
-                    <span className="bot-tool-group-lbl">{tr(lang, grp.labelPt, grp.labelEn)}</span>
-                    <div className="bot-tool-chips">
-                      {grp.tools.map((toolName) => {
-                        const on = selectedToolSet.has(toolName);
-                        return (
-                          <button
-                            key={toolName}
-                            type="button"
-                            className={"bot-tool-chip" + (on ? " on" : "")}
-                            aria-pressed={on}
-                            onClick={() => toggleTool(toolName)}
-                          >
-                            {toolName}
-                          </button>
-                        );
-                      })}
-                    </div>
+          <label className="bot-field">
+            <span>{tr(lang, "Prompts rápidos (1 por linha)", "Quick prompts (1 per line)")}</span>
+            <textarea
+              rows={2}
+              value={quickPromptsText}
+              onChange={(e) => setQuickPromptsText(e.target.value)}
+              placeholder={tr(
+                lang,
+                "Auditar interfaces e latência\nResumir logs críticos",
+                "Audit interfaces and latency\nSummarize critical logs",
+              )}
+            />
+          </label>
+
+          <div className="bot-field">
+            <span>{tr(lang, "Permitir só ferramentas (opcional)", "Allow only tools (optional)")}</span>
+            <div className="bot-tool-presets" role="group" aria-label={tr(lang, "Presets de ferramentas", "Tool presets")}>
+              {TOOL_PRESETS.map((preset) => {
+                const active =
+                  preset.tools.length === 0
+                    ? selectedTools.length === 0
+                    : selectedTools.length === preset.tools.length &&
+                      preset.tools.every((t) => selectedToolSet.has(t));
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={"bot-tool-chip preset" + (active ? " on" : "")}
+                    onClick={() => applyToolPreset(preset.tools)}
+                  >
+                    {tr(lang, preset.labelPt, preset.labelEn)}
+                  </button>
+                );
+              })}
+            </div>
+            <textarea
+              rows={2}
+              value={tools}
+              onChange={(e) => setTools(e.target.value)}
+              placeholder={tr(
+                lang,
+                "Vazio = todas as ferramentas\nEx: read_file, grep, shell, workflow_run",
+                "Empty = all tools\ne.g. read_file, grep, shell, workflow_run",
+              )}
+            />
+            <div className="bot-tool-groups">
+              {TOOL_GROUPS.map((grp) => (
+                <div key={grp.labelPt} className="bot-tool-group">
+                  <span className="bot-tool-group-lbl">{tr(lang, grp.labelPt, grp.labelEn)}</span>
+                  <div className="bot-tool-chips">
+                    {grp.tools.map((toolName) => {
+                      const on = selectedToolSet.has(toolName);
+                      return (
+                        <button
+                          key={toolName}
+                          type="button"
+                          className={"bot-tool-chip" + (on ? " on" : "")}
+                          aria-pressed={on}
+                          onClick={() => toggleTool(toolName)}
+                        >
+                          {toolName}
+                        </button>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
+                </div>
+              ))}
             </div>
           </div>
 

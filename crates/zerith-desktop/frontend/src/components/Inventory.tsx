@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { api, type ClientGroup, type DeviceForm, type DeviceRow } from "../lib/api";
+import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
 
 const NO_CLIENT = "Sem cliente";
@@ -399,7 +400,15 @@ function DeviceLine(props: {
                   title="Remover do inventário (a senha continua no cofre)"
                   onClick={async () => {
                     props.onCloseMenu();
-                    if (!window.confirm(`Remover ${d.name} do inventário? A senha continua no cofre.`)) return;
+                    if (
+                      !(await askConfirm({
+                        title: "Remover equipamento",
+                        message: `Remover ${d.name} do inventário? A senha continua no cofre.`,
+                        confirmLabel: "Remover",
+                        danger: true,
+                      }))
+                    )
+                      return;
                     try {
                       await api.inventoryRemove(props.client, d.name);
                       props.onSaved(`${d.name} removido do inventário.`);

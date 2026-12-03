@@ -8,7 +8,8 @@ import {
   type ServerEntry,
   type ServerStatus,
 } from "../lib/api";
-import { Card, EmptyState } from "./ui";
+import { askConfirm } from "./ConfirmDialog";
+import { Card, EmptyState, RowMenu } from "./ui";
 
 const DOT: Record<ServerColor, [string, string]> = {
   green: ["ok", "Online"],
@@ -195,6 +196,7 @@ export function ServersTab() {
   const [adding, setAdding] = useState(false);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
 
   const put = (st: ServerStatus) => setStatus((m) => ({ ...m, [st.id]: st }));
 
@@ -244,7 +246,15 @@ export function ServersTab() {
   };
 
   const remove = async (s: ServerEntry) => {
-    if (!window.confirm(`Remover "${s.name}"? O token sai do cofre; os workflows no servidor continuam lá.`)) return;
+    if (
+      !(await askConfirm({
+        title: "Remover servidor",
+        message: `Remover "${s.name}"? O token sai do cofre; os workflows no servidor continuam lá.`,
+        confirmLabel: "Remover",
+        danger: true,
+      }))
+    )
+      return;
     try {
       await serversApi.remove(s.id);
       await load();
@@ -351,17 +361,27 @@ export function ServersTab() {
                     </span>
                   </span>
                   <span className="pn-actions">
-                    <button
-                      className="btn btn-sm"
-                      aria-label={`Testar ${s.name}`}
-                      disabled={busy !== null}
-                      onClick={() => void test(s.id)}
-                    >
-                      {busy === s.id ? <span className="spinner" /> : <FlaskConical size={14} strokeWidth={2} />} Testar
-                    </button>
-                    <button className="icon-btn" aria-label={`Remover ${s.name}`} onClick={() => void remove(s)}>
-                      <Trash2 size={14} strokeWidth={2} />
-                    </button>
+                    <RowMenu
+                      open={openMenu === s.id}
+                      onToggle={() => setOpenMenu((cur) => (cur === s.id ? null : s.id))}
+                      onClose={() => setOpenMenu(null)}
+                      label={`Opções de ${s.name}`}
+                      items={[
+                        {
+                          label: "Testar",
+                          icon: FlaskConical,
+                          disabled: busy !== null,
+                          busy: busy === s.id,
+                          onClick: () => void test(s.id),
+                        },
+                        {
+                          label: "Remover",
+                          icon: Trash2,
+                          danger: true,
+                          onClick: () => void remove(s),
+                        },
+                      ]}
+                    />
                   </span>
                 </div>
               );

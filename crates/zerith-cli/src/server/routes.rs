@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use zerith_core::secrets::{SecretError, SecretStore};
 use zerith_workflows::remote::{Health, PutWorkflow, RunStarted};
 use zerith_workflows::{
-    execute_workflow, local_offset_minutes, now_ms, unix_secs, NodeEvent, RunOptions, Workflow,
-    WorkflowRun,
+    execute_workflow, local_offset_minutes, now_ms, unix_secs, NodeEvent, RunOptions, Store,
+    Workflow, WorkflowRun,
 };
 
 use super::{auth, events, http::Request, Ctx};
@@ -253,33 +253,10 @@ fn run_wf(ctx: &Arc<Ctx>, id: &str, req: &Request) -> Result<Resp, Resp> {
     }
 }
 
-/// `Store` não tem busca de run por id (e o arquivo é de outro agente), então
-/// lê direto da tabela `workflow_runs`, com as mesmas colunas de `list_runs`.
-pub fn get_run(root: &Path, run_id: &str) -> rusqlite::Result<Option<WorkflowRun>> {
-    use rusqlite::OptionalExtension;
-    let conn = rusqlite::Connection::open_with_flags(
-        root.join("workflows.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    conn.query_row(
-        "SELECT id, workflow_id, trigger_source, status, started_at_ms, finished_at_ms, summary, node_logs_json
-         FROM workflow_runs WHERE id = ?1",
-        [run_id],
-        |r| {
-            let logs: String = r.get(7)?;
-            Ok(WorkflowRun {
-                id: r.get(0)?,
-                workflow_id: r.get(1)?,
-                trigger_source: r.get(2)?,
-                status: r.get(3)?,
-                started_at_ms: r.get(4)?,
-                finished_at_ms: r.get(5)?,
-                summary: r.get(6)?,
-                node_logs: serde_json::from_str(&logs).unwrap_or_default(),
-            })
-        },
-    )
-    .optional()
+/// Mantida pública por compatibilidade, delegando ao `Store` com `busy_timeout`.
+pub fn get_run(root: &Path, run_id: &str) -> zerith_workflows::Result<Option<WorkflowRun>> {
+    let store = Store::open(&root.join("workflows.db"))?;
+    store.get_run(run_id)
 }
 
 // ------------------------------------------------------------ segredos

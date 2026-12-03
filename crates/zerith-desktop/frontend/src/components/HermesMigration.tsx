@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CircleAlert, CircleCheck, Import, KeyRound, RefreshCw } from "lucide-react";
 import { api, type MigrationItem, type MigrationOpts, type MigrationPlan } from "../lib/api";
+import { askConfirm } from "./ConfirmDialog";
 import { Card } from "./ui";
 
 /** Tipos do plano, na ordem do backend (`hermes_migrate::KINDS`). */
@@ -71,8 +72,15 @@ export function HermesMigration(props: { onDone?: () => void }) {
 
   const pending = (plan?.items ?? []).some((i) => kinds.has(i.kind) && i.status !== "skipped");
 
-  const apply = () => {
-    if (!window.confirm("Aplicar a migração do Hermes? Um backup dos dados do Zerith é feito antes.")) return;
+  const apply = async () => {
+    if (
+      !(await askConfirm({
+        title: "Migrar dados do Hermes",
+        message: "Aplicar a migração do Hermes? Um backup dos dados do Zerith é feito antes.",
+        confirmLabel: "Aplicar migração",
+      }))
+    )
+      return;
     setBusy(true);
     api
       .migrationApply(opts())

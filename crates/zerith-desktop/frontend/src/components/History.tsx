@@ -18,7 +18,8 @@ import {
 } from "lucide-react";
 import { api, type ReportView, type SessionRow, type SourceView } from "../lib/api";
 import { HermesMigration } from "./HermesMigration";
-import { Card, EmptyState, Logo, Segmented, Stat } from "./ui";
+import { askConfirm } from "./ConfirmDialog";
+import { Card, EmptyState, Logo, RowMenu, Segmented, Stat } from "./ui";
 
 const when = (ts: number) => {
   const d = new Date(ts < 1e12 ? ts * 1000 : ts);
@@ -43,6 +44,7 @@ export function HistoryTab() {
   const [source, setSource] = useState<SourceView | null>(null);
   const [report, setReport] = useState<ReportView | null>(null);
   const [busy, setBusy] = useState(false);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
 
   const load = useCallback(() => {
     api
@@ -201,46 +203,51 @@ export function HistoryTab() {
                   ) : null}
                 </span>
                 <span className="pn-actions">
-                  <button
-                    className="icon-btn sm"
-                    title="Exportar"
-                    aria-label={`Exportar ${r.title}`}
-                    onClick={() =>
-                      void api
-                        .exportSession(r.id)
-                        .then((p) => setNotice(`Exportado em ${p}`))
-                        .catch((e) => setError(String(e)))
-                    }
-                  >
-                    <Download size={14} strokeWidth={2} />
-                  </button>
-                  <button
-                    className="icon-btn sm"
-                    title={r.archived ? "Restaurar" : "Arquivar"}
-                    aria-label={`${r.archived ? "Restaurar" : "Arquivar"} ${r.title}`}
-                    onClick={() =>
-                      void api
-                        .setArchived(r.id, !r.archived)
-                        .then(() => load())
-                        .catch((e) => setError(String(e)))
-                    }
-                  >
-                    {r.archived ? <ArchiveRestore size={14} strokeWidth={2} /> : <Archive size={14} strokeWidth={2} />}
-                  </button>
-                  <button
-                    className="icon-btn sm danger"
-                    title="Excluir"
-                    aria-label={`Excluir ${r.title}`}
-                    onClick={() => {
-                      if (!window.confirm(`Excluir a conversa "${r.title}"? Isso não pode ser desfeito.`)) return;
-                      void api
-                        .deleteSession(r.id)
-                        .then(() => load())
-                        .catch((e) => setError(String(e)));
-                    }}
-                  >
-                    <Trash2 size={14} strokeWidth={2} />
-                  </button>
+                  <RowMenu
+                    open={openMenu === r.id}
+                    onToggle={() => setOpenMenu((cur) => (cur === r.id ? null : r.id))}
+                    onClose={() => setOpenMenu(null)}
+                    label={`Opções de ${r.title}`}
+                    items={[
+                      {
+                        label: "Exportar",
+                        icon: Download,
+                        onClick: () =>
+                          void api
+                            .exportSession(r.id)
+                            .then((p) => setNotice(`Exportado em ${p}`))
+                            .catch((e) => setError(String(e))),
+                      },
+                      {
+                        label: r.archived ? "Restaurar" : "Arquivar",
+                        icon: r.archived ? ArchiveRestore : Archive,
+                        onClick: () =>
+                          void api
+                            .setArchived(r.id, !r.archived)
+                            .then(() => load())
+                            .catch((e) => setError(String(e))),
+                      },
+                      {
+                        label: "Excluir",
+                        icon: Trash2,
+                        danger: true,
+                        onClick: () => {
+                          void askConfirm({
+                            title: "Excluir conversa",
+                            message: `Excluir a conversa "${r.title}"? Isso não pode ser desfeito.`,
+                            confirmLabel: "Excluir",
+                            danger: true,
+                          }).then((ok) => {
+                            if (!ok) return;
+                            void api
+                              .deleteSession(r.id)
+                              .then(() => load())
+                              .catch((e) => setError(String(e)));
+                          });
+                        },
+                      },
+                    ]}
+                  />
                 </span>
               </div>
             ))}

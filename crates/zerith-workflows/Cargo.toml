@@ -22,6 +22,8 @@ toml.workspace = true
 # `insecure_tls` do nó zabbix (certificado próprio); mesma versão/feature que
 # o ureq já usa (sem crate nova na árvore).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Token criptográfico para webhooks (já presente no Cargo.lock via rustls/ring/rand).
+getrandom = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

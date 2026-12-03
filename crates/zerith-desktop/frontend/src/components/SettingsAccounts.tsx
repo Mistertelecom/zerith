@@ -49,7 +49,8 @@ import {
   normalizeModelList,
   type ModelChoice,
 } from "../lib/accountModels";
-import { Card, EmptyState, Logo, Stat, Switch, Field, ProbeResult } from "./ui";
+import { askConfirm } from "./ConfirmDialog";
+import { Card, EmptyState, Logo, RowMenu, Stat, Switch, Field, ProbeResult } from "./ui";
 import { fmt, compact, nameOf, host, isOauth } from "./settingsFmt";
 import { CostCard } from "./SessionCost";
 
@@ -223,6 +224,7 @@ function resetsAt(w: QuotaWindow): string {
 export function AccountsTab(p: {
   accounts: Account[];
   presets: Preset[];
+  quotas?: Record<string, Quota | string>;
   onSave: (a: AccountForm) => Promise<boolean>;
   onDelete: (id: string) => void;
   onLogin: (tool: string, account: string) => void;
@@ -231,7 +233,7 @@ export function AccountsTab(p: {
   onImport9: (tool: string, account: string) => void;
 }) {
   const [oauth, setOauth] = useState<Record<string, OAuthState>>({});
-  const [quotas, setQuotas] = useState<Record<string, Quota>>({});
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [sheet, setSheet] = useState<{
     entry: CatalogEntry;
     edit?: Account;
@@ -255,7 +257,8 @@ export function AccountsTab(p: {
     setSheet({ entry: entryFor(a), edit: a, focusModels });
 
   // The pill reads the cofre, so it refreshes whenever the list changes
-  // (a login just landed, an account was saved).
+  // (a login just landed, an account was saved). Quotas live in Settings so
+  // switching between Contas and Cotas never duplicates API calls.
   useEffect(() => {
     let live = true;
     for (const a of p.accounts)
@@ -264,13 +267,6 @@ export function AccountsTab(p: {
           .oauthStatus(a.id)
           .then((s) => live && setOauth((o) => ({ ...o, [a.id]: s })))
           .catch(() => live && setOauth((o) => ({ ...o, [a.id]: null })));
-        // the plan answers with how much of the window is gone (9router's usage page)
-        if (a.oauth_tool !== "antigravity" && a.provider !== "antigravity") {
-          void api
-            .accountQuota(a.id)
-            .then((q) => live && setQuotas((m) => ({ ...m, [a.id]: q })))
-            .catch(() => undefined);
-        }
       }
     return () => {
       live = false;
@@ -294,7 +290,52 @@ export function AccountsTab(p: {
           <div className="item-list">
             {ordered.map((a, i) => {
               const e = entryOf(a);
-              const quota = quotas[a.id];
+              const rawQuota = p.quotas?.[a.id];
+              const quota =
+                typeof rawQuota === "object" && rawQuota !== null
+                  ? rawQuota
+                  : undefined;
+              const loginLost =
+                typeof rawQuota === "string" && rawQuota.includes(LOGIN_LOST);
+              const rowMenuItems = [
+                ...(loginLost && a.oauth_tool
+                  ? [
+                      {
+                        label: "Entrar de novo",
+                        icon: LogIn,
+                        onClick: () =>
+                          p.onLogin(a.oauth_tool as string, a.id),
+                      },
+                    ]
+                  : []),
+                {
+                  label: a.enabled_models?.length
+                    ? `Modelos (${a.enabled_models.length})`
+                    : "Modelos no chat",
+                  icon: ListChecks,
+                  onClick: () => edit(a, true),
+                },
+                {
+                  label: "Editar",
+                  icon: Pencil,
+                  onClick: () => edit(a),
+                },
+                {
+                  label: "Excluir",
+                  icon: Trash2,
+                  danger: true,
+                  onClick: () => {
+                    void askConfirm({
+                      title: "Excluir conta",
+                      message: `Excluir a conta ${a.label ?? a.id}? A chave salva dela também é apagada.`,
+                      confirmLabel: "Excluir",
+                      danger: true,
+                    }).then((ok) => {
+                      if (ok) p.onDelete(a.id);
+                    });
+                  },
+                },
+              ];
               return (
                 <div
                   key={a.id}
@@ -384,12 +425,40 @@ export function AccountsTab(p: {
                             </>
                           ) : null}
                         </>
+                      ) : loginLost ? (
+                        <>
+                          <span className="sep">·</span>
+                          <span className="quota-use hot">
+                            Sessão expirada no provedor
+                          </span>
+                          {a.oauth_tool ? (
+                            <>
+                              <span className="sep">·</span>
+                              <button
+                                type="button"
+                                className="quota-reauth-link"
+                                onClick={() =>
+                                  p.onLogin(a.oauth_tool as string, a.id)
+                                }
+                              >
+                                Entrar de novo
+                              </button>
+                            </>
+                          ) : null}
+                        </>
                       ) : null}
                     </span>
                   </span>
                   <span className="cell">
                     {isOauth(a) ? (
-                      <OAuthPill state={oauth[a.id]} />
+                      loginLost ? (
+                        <span className="badge danger" title={String(rawQuota)}>
+                          <span className="dot danger" />
+                          reconectar
+                        </span>
+                      ) : (
+                        <OAuthPill state={oauth[a.id]} />
+                      )
                     ) : (
                       <AuthBadge
                         auth={e?.auth === "local" ? "local" : "apikey"}
@@ -419,35 +488,17 @@ export function AccountsTab(p: {
                     }
                   />
                   <span className="item-actions">
-                    <button
-                      className={
-                        "icon-btn sm" + (a.enabled_models?.length ? " on" : "")
+                    <RowMenu
+                      open={openMenuId === a.id}
+                      onToggle={() =>
+                        setOpenMenuId((cur) => (cur === a.id ? null : a.id))
                       }
-                      title="Escolher modelos visíveis no chat"
-                      aria-label={"Modelos de " + a.id}
-                      onClick={() => edit(a, true)}
-                    >
-                      <ListChecks size={14} strokeWidth={2} />
-                    </button>
-                    <button
-                      className="icon-btn sm"
-                      title="Editar conta"
-                      aria-label={"Editar " + a.id}
-                      onClick={() => edit(a)}
-                    >
-                      <Pencil size={14} strokeWidth={2} />
-                    </button>
-                    <button
-                      className="icon-btn sm danger"
-                      title="Excluir conta"
-                      aria-label={"Excluir " + a.id}
-                      onClick={() => {
-                        if (window.confirm(`Excluir a conta ${a.label ?? a.id}? A chave salva dela também é apagada.`))
-                          p.onDelete(a.id);
-                      }}
-                    >
-                      <Trash2 size={14} strokeWidth={2} />
-                    </button>
+                      onClose={() =>
+                        setOpenMenuId((cur) => (cur === a.id ? null : cur))
+                      }
+                      label={"Opções de " + (a.label ?? a.id)}
+                      items={rowMenuItems}
+                    />
                   </span>
                 </div>
               );
@@ -476,6 +527,7 @@ export function AccountsTab(p: {
           >
             {FILTERS.map(([f, label]) => (
               <button
+                type="button"
                 key={f}
                 className={"hub-chip" + (f === filter ? " on" : "")}
                 aria-pressed={f === filter}
@@ -519,6 +571,7 @@ export function AccountsTab(p: {
                   );
                   return (
                     <button
+                      type="button"
                       key={e.id}
                       className={"hub-tile" + (n ? " on" : "")}
                       data-entry={e.id}
@@ -565,6 +618,7 @@ export function AccountsTab(p: {
                 })}
                 {withCustom ? (
                   <button
+                    type="button"
                     className="hub-tile custom"
                     data-entry="custom"
                     onClick={() => setSheet({ entry: CUSTOM })}
@@ -599,6 +653,7 @@ export function AccountsTab(p: {
             }
           >
             <button
+              type="button"
               className="btn btn-sm"
               onClick={() => setSheet({ entry: CUSTOM })}
             >
@@ -955,6 +1010,7 @@ function ConnectSheet(p: {
           </div>
           <AuthBadge auth={e.auth} />
           <button
+            type="button"
             className="icon-btn"
             onClick={close}
             title="Fechar"
@@ -975,6 +1031,7 @@ function ConnectSheet(p: {
                   <span className="spacer" />
                   {tool ? (
                     <button
+                      type="button"
                       className={
                         "btn btn-sm" +
                         (p.oauth[a.id]?.minutes === 0 ? " btn-primary" : "")
@@ -986,6 +1043,7 @@ function ConnectSheet(p: {
                     </button>
                   ) : null}
                   <button
+                    type="button"
                     className="icon-btn sm"
                     title="Editar conta"
                     aria-label={"Editar " + a.id}
@@ -1012,6 +1070,7 @@ function ConnectSheet(p: {
                 hint="Nome desta conexão no Zerith; um ID novo cria uma segunda conta."
               />
               <button
+                type="button"
                 data-first
                 className={
                   "btn btn-lg sheet-cta" + (linked.length ? "" : " btn-primary")
@@ -1030,6 +1089,7 @@ function ConnectSheet(p: {
               </button>
               {/* 9router's way for Claude: take the CLI's saved token, no browser */}
               <button
+                type="button"
                 className="btn"
                 disabled={!form.id.trim()}
                 onClick={() => tool && p.onImport(tool, form.id.trim())}
@@ -1037,6 +1097,7 @@ function ConnectSheet(p: {
                 <LogIn size={16} strokeWidth={1.75} /> Importar do CLI
               </button>
               <button
+                type="button"
                 className="btn"
                 disabled={!form.id.trim()}
                 onClick={() =>
@@ -1060,6 +1121,7 @@ function ConnectSheet(p: {
                   onChange={(ev) => setPasted(ev.target.value)}
                 />
                 <button
+                  type="button"
                   className="btn btn-sm"
                   disabled={!form.id.trim() || !pasted.trim()}
                   onClick={() =>
@@ -1479,16 +1541,17 @@ function ConnectSheet(p: {
             </a>
           ) : null}
           <span className="spacer" />
-          <button className="btn" onClick={close}>
+          <button type="button" className="btn" onClick={close}>
             Cancelar
           </button>
           {p.edit && tool ? (
-            <button className="btn" onClick={() => login(p.edit!.id)}>
+            <button type="button" className="btn" onClick={() => login(p.edit!.id)}>
               <RefreshCw size={16} strokeWidth={1.75} /> Renovar login
             </button>
           ) : null}
           {oauthNew || (tool && p.edit) ? null : (
             <button
+              type="button"
               className="btn"
               disabled={testing || !form.provider.trim() || !urlOk}
               onClick={() => void test()}
@@ -1503,6 +1566,7 @@ function ConnectSheet(p: {
           )}
           {oauthNew ? null : (
             <button
+              type="button"
               className="btn btn-primary"
               disabled={!ready || saving}
               onClick={() => void save()}
@@ -1626,7 +1690,7 @@ export function QuotaTab(p: {
           Lido direto do plano de cada assinatura. Contas por chave de API não
           têm cota de plano.
         </span>
-        <button className="btn btn-sm" disabled={p.busy} onClick={p.onRefresh}>
+        <button type="button" className="btn btn-sm" disabled={p.busy} onClick={p.onRefresh}>
           {p.busy ? (
             <span className="spinner" />
           ) : (
@@ -1670,6 +1734,7 @@ export function QuotaTab(p: {
                   : q}
                 {q.includes(LOGIN_LOST) && p.onLogin && a.oauth_tool ? (
                   <button
+                    type="button"
                     className="btn btn-sm"
                     onClick={() => p.onLogin?.(a.oauth_tool as string, a.id)}
                   >

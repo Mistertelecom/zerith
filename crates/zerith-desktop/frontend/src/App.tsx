@@ -64,6 +64,7 @@ import { titleOf } from "./lib/title";
 import { TitleBar, type AppView } from "./components/TitleBar";
 import { BotEmblem, emblemForAgent } from "./components/BotEmblem";
 import { BotModal } from "./components/BotModal";
+import { askConfirm, ConfirmHost } from "./components/ConfirmDialog";
 import { SessionCost } from "./components/SessionCost";
 import { AppVersion } from "./components/Update";
 import { FolderPill } from "./components/FolderPill";
@@ -89,13 +90,15 @@ const HISTORY_PAGE = 400;
 
 /** Bypass asks nothing at all: stepping into it takes an explicit yes. */
 const confirmBypass = (lang: Parameters<typeof tr>[0]) =>
-  window.confirm(
-    tr(
+  askConfirm({
+    title: tr(lang, "Ativar modo Bypass", "Enable Bypass mode"),
+    message: tr(
       lang,
       "Ativar Bypass? O assistente vai rodar ferramentas sem pedir aprovação.",
       "Enable Bypass? The assistant will run tools without asking.",
     ),
-  );
+    confirmLabel: tr(lang, "Ativar Bypass", "Enable Bypass"),
+  });
 
 // Only for a core older than the `window` field on usage events.
 function estimateContextWindow(model: string): number {
@@ -1194,7 +1197,7 @@ export default function App() {
         const epoch = bumpSessionEpoch(sid);
         api
           .checkpoints(sid)
-          .then((cps) => {
+          .then(async (cps) => {
             if (
               selectedRef.current !== sid ||
               epoch !== sessionEpochRef.current[sid] ||
@@ -1205,13 +1208,16 @@ export default function App() {
             if (!cps.length)
               return setStatus("Nenhum ponto de restauração nesta conversa");
             if (
-              !window.confirm(
-                tr(
+              !(await askConfirm({
+                title: tr(lang, "Rebobinar conversa", "Rewind conversation"),
+                message: tr(
                   lang,
                   "Rebobinar para o último ponto de restauração? Arquivos e mensagens depois dele serão desfeitos.",
                   "Rewind to the last checkpoint? Files and messages after it will be undone.",
                 ),
-              )
+                confirmLabel: tr(lang, "Rebobinar", "Rewind"),
+                danger: true,
+              }))
             )
               return;
             return api.rewind(sid).then((r) => {
@@ -1258,7 +1264,10 @@ export default function App() {
       if (name === "mode") {
         const i = MODES.findIndex(([v]) => v === mode);
         const next = MODES[(i + 1) % MODES.length][0];
-        if (next === "bypass" && !confirmBypass(lang)) return;
+        if (next === "bypass") {
+          void confirmBypass(lang).then((ok) => ok && setMode(next));
+          return;
+        }
         setMode(next);
         return;
       }
@@ -1612,27 +1621,36 @@ export default function App() {
   );
 
   const handleSwitchView = useCallback((v: AppView) => {
+    const commitSwitch = () => {
+      if (v !== "workflows") workflowsDirtyRef.current = false;
+      setActiveView(v);
+      if (v === "bots") {
+        void api.agentsList().then(setAgents).catch(() => undefined);
+        void workflowsApi.list().then(setWorkflowsList).catch(() => undefined);
+      } else if (v === "chat") {
+        void workflowsApi.list().then(setWorkflowsList).catch(() => undefined);
+      }
+    };
     if (
       activeView === "workflows" &&
       v !== "workflows" &&
-      workflowsDirtyRef.current &&
-      !window.confirm(
-        tr(
+      workflowsDirtyRef.current
+    ) {
+      void askConfirm({
+        title: tr(lang, "Alterações não salvas", "Unsaved changes"),
+        message: tr(
           lang,
           "Há alterações não salvas no workflow. Sair mesmo assim?",
           "The workflow has unsaved changes. Leave anyway?",
         ),
-      )
-    )
+        confirmLabel: tr(lang, "Sair mesmo assim", "Leave anyway"),
+        danger: true,
+      }).then((ok) => {
+        if (ok) commitSwitch();
+      });
       return;
-    if (v !== "workflows") workflowsDirtyRef.current = false;
-    setActiveView(v);
-    if (v === "bots") {
-      void api.agentsList().then(setAgents).catch(() => undefined);
-      void workflowsApi.list().then(setWorkflowsList).catch(() => undefined);
-    } else if (v === "chat") {
-      void workflowsApi.list().then(setWorkflowsList).catch(() => undefined);
     }
+    commitSwitch();
   }, [activeView, lang]);
 
   const runBotWorkflow = useCallback(async (wf: Workflow) => {
@@ -1841,29 +1859,31 @@ export default function App() {
       const title =
         sessionsRef.current.find((s) => s.id === id)?.title ||
         tr(lang, "esta conversa", "this chat");
-      if (
-        !window.confirm(
-          tr(
-            lang,
-            `Excluir "${title}"? Não dá para desfazer.`,
-            `Delete "${title}"? This cannot be undone.`,
-          ),
-        )
-      )
-        return;
-      void api
-        .deleteSession(id)
-        .then(() => {
-          cleanupSessionState(id);
-          sessionsRef.current = sessionsRef.current.filter((s) => s.id !== id);
-          setSessions((prev) => prev.filter((s) => s.id !== id));
-          setPinnedSessions((prev) => prev.filter((x) => x !== id));
-          if (selectedRef.current === id) {
-            setSelected(null);
-            setMessages([]);
-          }
-        })
-        .catch((e) => setStatus(String(e)));
+      void askConfirm({
+        title: tr(lang, "Excluir conversa", "Delete conversation"),
+        message: tr(
+          lang,
+          `Excluir "${title}"? Não dá para desfazer.`,
+          `Delete "${title}"? This cannot be undone.`,
+        ),
+        confirmLabel: tr(lang, "Excluir", "Delete"),
+        danger: true,
+      }).then((ok) => {
+        if (!ok) return;
+        void api
+          .deleteSession(id)
+          .then(() => {
+            cleanupSessionState(id);
+            sessionsRef.current = sessionsRef.current.filter((s) => s.id !== id);
+            setSessions((prev) => prev.filter((s) => s.id !== id));
+            setPinnedSessions((prev) => prev.filter((x) => x !== id));
+            if (selectedRef.current === id) {
+              setSelected(null);
+              setMessages([]);
+            }
+          })
+          .catch((e) => setStatus(String(e)));
+      });
     },
     [cleanupSessionState, lang],
   );
@@ -2628,6 +2648,7 @@ export default function App() {
             }
           }}
         />
+        <ConfirmHost />
       </div>
     </div>
   );

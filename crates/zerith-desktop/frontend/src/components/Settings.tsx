@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, lazy, Suspense } from "react";
+import { useCallback, useEffect, useRef, useState, lazy, Suspense } from "react";
 import {
   api,
   onOAuthUrl,
@@ -336,31 +336,45 @@ export function Settings({
       .catch((e) => setNotice({ ok: false, text: String(e) }));
   }, [tab]);
 
+  const quotaBusyRef = useRef(false);
+  const lastQuotaAtRef = useRef(0);
+
   const loadQuotas = useCallback(async () => {
+    if (quotaBusyRef.current) return;
+    quotaBusyRef.current = true;
     setQuotaBusy(true);
-    const list = await api.accounts().catch(() => [] as Account[]);
-    setAccounts(list);
-    await Promise.all(
-      list
-        .filter(
-          (a) =>
-            a.enabled &&
-            isOauth(a) &&
-            a.oauth_tool !== "antigravity" &&
-            a.provider !== "antigravity",
-        )
-        .map((a) =>
-          api
-            .accountQuota(a.id)
-            .then((q) => setQuotas((m) => ({ ...m, [a.id]: q })))
-            .catch((e) => setQuotas((m) => ({ ...m, [a.id]: String(e) }))),
-        ),
-    );
-    setQuotaBusy(false);
+    try {
+      const list = await api.accounts().catch(() => [] as Account[]);
+      setAccounts(list);
+      await Promise.all(
+        list
+          .filter(
+            (a) =>
+              a.enabled &&
+              isOauth(a) &&
+              a.oauth_tool !== "antigravity" &&
+              a.provider !== "antigravity",
+          )
+          .map((a) =>
+            api
+              .accountQuota(a.id)
+              .then((q) => setQuotas((m) => ({ ...m, [a.id]: q })))
+              .catch((e) => setQuotas((m) => ({ ...m, [a.id]: String(e) }))),
+          ),
+      );
+      lastQuotaAtRef.current = Date.now();
+    } finally {
+      quotaBusyRef.current = false;
+      setQuotaBusy(false);
+    }
   }, []);
 
   useEffect(() => {
-    if (tab === "Cotas") void loadQuotas();
+    if (tab === "Cotas") {
+      if (Date.now() - lastQuotaAtRef.current > 15_000) void loadQuotas();
+    } else if (tab === "Contas" && lastQuotaAtRef.current === 0) {
+      void loadQuotas();
+    }
   }, [tab, loadQuotas]);
 
   const pick = (p: ProviderView) => {
@@ -559,6 +573,7 @@ export function Settings({
                 <AccountsTab
                   accounts={accounts}
                   presets={presets}
+                  quotas={quotas}
                   onSave={saveAccount}
                   onDelete={async (id) => {
                     try {
@@ -567,7 +582,9 @@ export function Settings({
                       setNotice({ ok: false, text: String(e) });
                     }
                   }}
-                  onLogin={login}
+                  onLogin={(tool, account) =>
+                    void login(tool, account).then(() => loadQuotas())
+                  }
                   onImport={loginFromCli}
                   onImportPasted={loginFromPasted}
                   onImport9={loginFrom9router}

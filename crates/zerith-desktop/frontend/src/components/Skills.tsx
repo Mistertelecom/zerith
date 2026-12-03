@@ -44,6 +44,7 @@ import {
   type RemoteSkill,
   type SkillView,
 } from "../lib/api";
+import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Logo, Switch } from "./ui";
 
 const TABS = ["Instaladas", "Catálogo", "Plugins"] as const;
@@ -278,6 +279,7 @@ export function SkillsTab() {
         <div className="segmented" role="group" aria-label="Seção de skills">
           {TABS.map((t) => (
             <button
+              type="button"
               key={t}
               className={"seg" + (t === tab ? " on" : "")}
               aria-pressed={t === tab}
@@ -291,10 +293,10 @@ export function SkillsTab() {
         <span className="pn-spacer" />
         {tab === "Instaladas" ? (
           <>
-            <button className="btn btn-sm" aria-expanded={showHermes} onClick={() => setShowHermes((v) => !v)}>
+            <button type="button" className="btn btn-sm" aria-expanded={showHermes} onClick={() => setShowHermes((v) => !v)}>
               <Import size={14} strokeWidth={2} /> Importar do Hermes
             </button>
-            <button className="btn btn-sm" aria-expanded={showFolder} onClick={() => setShowFolder((v) => !v)}>
+            <button type="button" className="btn btn-sm" aria-expanded={showFolder} onClick={() => setShowFolder((v) => !v)}>
               <FolderInput size={14} strokeWidth={2} /> Instalar de uma pasta…
             </button>
           </>
@@ -304,7 +306,7 @@ export function SkillsTab() {
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
           <span>{error}</span>
-          <button className="icon-btn" aria-label="Fechar aviso" onClick={() => setError(null)}>
+          <button type="button" className="icon-btn" aria-label="Fechar aviso" onClick={() => setError(null)}>
             <X size={14} strokeWidth={2} />
           </button>
         </div>
@@ -313,7 +315,7 @@ export function SkillsTab() {
         <div className="toast" role="status">
           <CircleCheck size={16} strokeWidth={1.75} />
           <span>{notice}</span>
-          <button className="icon-btn" aria-label="Fechar aviso" onClick={() => setNotice(null)}>
+          <button type="button" className="icon-btn" aria-label="Fechar aviso" onClick={() => setNotice(null)}>
             <X size={14} strokeWidth={2} />
           </button>
         </div>
@@ -338,6 +340,7 @@ export function SkillsTab() {
                   />
                 </label>
                 <button
+                  type="button"
                   className="btn btn-primary"
                   disabled={busy || !from.trim()}
                   onClick={() =>
@@ -369,6 +372,7 @@ export function SkillsTab() {
               </span>
               {offDefaults.length ? (
                 <button
+                  type="button"
                   className="btn btn-primary btn-sm"
                   disabled={busy}
                   onClick={() =>
@@ -393,7 +397,7 @@ export function SkillsTab() {
           {skills?.length === 0 ? (
             <div className="card">
               <EmptyState icon={Puzzle} title="Nenhuma skill" text="Instale pelo Catálogo com um clique.">
-                <button className="btn btn-primary btn-sm" onClick={() => setTab("Catálogo")}>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setTab("Catálogo")}>
                   <Package size={14} strokeWidth={2} /> Abrir catálogo
                 </button>
               </EmptyState>
@@ -421,6 +425,7 @@ export function SkillsTab() {
                         return (
                           <div key={name} className={"list-row pn-skill-row" + (here ? " on" : "") + (on ? "" : " dim")}>
                             <button
+                              type="button"
                               className="pn-row-main"
                               aria-current={here ? "true" : undefined}
                               onClick={() => setSelected(name)}
@@ -456,11 +461,18 @@ export function SkillsTab() {
                 busy={busy}
                 onToggle={(v) => void act(() => api.skillToggle(current.installed.name, v))}
                 onRemove={() => {
-                  if (!window.confirm(`Remover a skill ${current.installed.name}?`)) return;
-                  void act(async () => {
-                    const list = await api.skillRemove(current.installed.name);
-                    setSelected(null);
-                    return list;
+                  void askConfirm({
+                    title: "Remover skill",
+                    message: `Remover a skill ${current.installed.name}?`,
+                    confirmLabel: "Remover",
+                    danger: true,
+                  }).then((ok) => {
+                    if (!ok) return;
+                    void act(async () => {
+                      const list = await api.skillRemove(current.installed.name);
+                      setSelected(null);
+                      return list;
+                    });
                   });
                 }}
               />
@@ -473,7 +485,7 @@ export function SkillsTab() {
         <>
           <div className="pn-toolbar">
             {repo ? (
-              <button className="btn btn-sm btn-ghost" onClick={() => setRepo(null)}>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRepo(null)}>
                 <ArrowLeft size={14} strokeWidth={2} /> Repositórios
               </button>
             ) : null}
@@ -525,6 +537,7 @@ export function SkillsTab() {
                 </div>
                 <div className="pn-actions">
                   <button
+                    type="button"
                     className="icon-btn"
                     title="Atualizar a lista"
                     aria-label="Atualizar a lista"
@@ -591,7 +604,7 @@ export function SkillsTab() {
                     title="Catálogo indisponível"
                     text="Não consegui falar com o GitHub agora. Tente de novo em alguns minutos."
                   >
-                    <button className="btn btn-sm" onClick={() => loadCatalog(true)}>
+                    <button type="button" className="btn btn-sm" onClick={() => loadCatalog(true)}>
                       <RefreshCw size={14} strokeWidth={2} /> Tentar de novo
                     </button>
                   </EmptyState>
@@ -613,6 +626,7 @@ export function SkillsTab() {
                     const loaded = remote[e.repo];
                     return (
                       <button
+                        type="button"
                         key={e.repo}
                         className="pn-tile"
                         aria-label={`Abrir ${e.repo}`}
@@ -670,7 +684,7 @@ export function SkillsTab() {
                 title="Não consegui carregar os plugins"
                 text="Falha ao ler as lojas e plugins configurados."
               >
-                <button className="btn btn-sm" onClick={loadPlugins}>
+                <button type="button" className="btn btn-sm" onClick={loadPlugins}>
                   <RefreshCw size={14} strokeWidth={2} /> Tentar de novo
                 </button>
               </EmptyState>
@@ -701,6 +715,7 @@ export function SkillsTab() {
                         {installed ? (
                           hasUpdate ? (
                             <button
+                              type="button"
                               className="btn btn-sm"
                               disabled={pluginBusy !== null}
                               title={`Atualizar de v${installed.version} para v${o.version}`}
@@ -722,6 +737,7 @@ export function SkillsTab() {
                           )
                         ) : (
                           <button
+                            type="button"
                             className="btn btn-sm btn-primary"
                             disabled={pluginBusy !== null}
                             onClick={() =>
@@ -752,6 +768,7 @@ export function SkillsTab() {
                 />
               </label>
               <button
+                type="button"
                 className="btn"
                 disabled={pluginBusy !== null || !marketSrc.trim()}
                 onClick={() =>
@@ -815,6 +832,7 @@ export function SkillsTab() {
                         {offer ? (
                           hasUpdate ? (
                             <button
+                              type="button"
                               className="btn btn-sm"
                               disabled={pluginBusy !== null}
                               title={`Atualizar ${p.name} de v${p.version} para v${offer.version}`}
@@ -831,6 +849,7 @@ export function SkillsTab() {
                             </button>
                           ) : (
                             <button
+                              type="button"
                               className="btn-icon"
                               aria-label={`Atualizar ${p.name}`}
                               title={`Baixar a versão mais recente de ${p.name} (${spec})`}
@@ -849,6 +868,7 @@ export function SkillsTab() {
                         ) : null}
                         {p.runsCode ? (
                           <button
+                            type="button"
                             className="btn-icon"
                             disabled={pluginBusy !== null}
                             aria-label={p.trusted ? `Bloquear programas de ${p.name}` : `Liberar programas de ${p.name}`}
@@ -873,13 +893,20 @@ export function SkillsTab() {
                           onChange={(on) => void plugin(on ? "enable" : "disable", p.name)}
                         />
                         <button
+                          type="button"
                           className="btn-icon"
                           aria-label={`Remover ${p.name}`}
                           title="Remover"
                           disabled={pluginBusy !== null}
                           onClick={() => {
-                            if (window.confirm(`Remover o plugin ${p.name}?`))
-                              void plugin("remove", p.name, `${p.name} removido.`);
+                            void askConfirm({
+                              title: "Remover plugin",
+                              message: `Remover o plugin ${p.name}?`,
+                              confirmLabel: "Remover",
+                              danger: true,
+                            }).then((ok) => {
+                              if (ok) void plugin("remove", p.name, `${p.name} removido.`);
+                            });
                           }}
                         >
                           <Trash2 size={14} strokeWidth={2} />
@@ -961,7 +988,7 @@ function HermesSkills(props: { onImported: (list: SkillView[]) => void; onClose:
           : "Lendo a pasta de skills do Hermes…"
       }
       actions={
-        <button className="icon-btn" aria-label="Fechar importação" title="Fechar" onClick={props.onClose}>
+        <button type="button" className="icon-btn" aria-label="Fechar importação" title="Fechar" onClick={props.onClose}>
           <X size={16} strokeWidth={1.75} />
         </button>
       }
@@ -998,7 +1025,7 @@ function HermesSkills(props: { onImported: (list: SkillView[]) => void; onClose:
               />
               Selecionar todos
             </label>
-            <button className="btn btn-primary btn-sm" disabled={busy || picked.size === 0} onClick={() => void run()}>
+            <button type="button" className="btn btn-primary btn-sm" disabled={busy || picked.size === 0} onClick={() => void run()}>
               {busy ? <span className="spinner" /> : <Download size={14} strokeWidth={2} />}
               {busy ? "Importando…" : `Importar ${picked.size || ""}`.trim()}
             </button>
@@ -1113,7 +1140,7 @@ function SkillTile(props: {
                 <span className="dot ok" /> Ativa
               </span>
             ) : (
-              <button className="btn btn-sm" disabled={props.disabled} onClick={() => props.onEnable(view.installed.name)}>
+              <button type="button" className="btn btn-sm" disabled={props.disabled} onClick={() => props.onEnable(view.installed.name)}>
                 <Power size={14} strokeWidth={2} /> Ativar
               </button>
             )}
@@ -1121,7 +1148,7 @@ function SkillTile(props: {
         ) : (
           <>
             <span className="pn-spacer" />
-            <button className="btn btn-primary btn-sm" disabled={props.disabled} onClick={props.onInstall}>
+            <button type="button" className="btn btn-primary btn-sm" disabled={props.disabled} onClick={props.onInstall}>
               {props.installing ? <span className="spinner" /> : <Download size={14} strokeWidth={2} />}
               {props.installing ? "Instalando…" : "Instalar"}
             </button>
@@ -1229,7 +1256,7 @@ function SkillDetail(props: {
       </div>
 
       <div className="pn-detail-foot">
-        <button className="btn btn-danger btn-sm" disabled={busy} onClick={props.onRemove}>
+        <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={props.onRemove}>
           <Trash2 size={14} strokeWidth={2} /> Remover
         </button>
       </div>

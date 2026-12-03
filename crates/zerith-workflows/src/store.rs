@@ -168,11 +168,44 @@ impl Store {
 
     pub fn delete_workflow(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| WorkflowError::Lock)?;
+        let deleted_nodes_raw: Option<String> = conn
+            .query_row(
+                "SELECT nodes_json FROM workflows WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let candidate_scopes = deleted_nodes_raw
+            .as_deref()
+            .map(static_dedup_scopes_from_json)
+            .unwrap_or_default();
+
         conn.execute(
             "DELETE FROM workflow_runs WHERE workflow_id = ?1",
             params![id],
         )?;
+        let meta_pattern = format!("notify_hash:{}:%", escape_like(id));
+        conn.execute(
+            "DELETE FROM workflow_meta WHERE key LIKE ?1 ESCAPE '\\'",
+            params![meta_pattern],
+        )?;
         conn.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
+
+        if !candidate_scopes.is_empty() {
+            let mut stmt = conn.prepare("SELECT nodes_json FROM workflows")?;
+            let remaining_rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut live_scopes = std::collections::HashSet::new();
+            for row in remaining_rows {
+                for scope in static_dedup_scopes_from_json(&row?) {
+                    live_scopes.insert(scope);
+                }
+            }
+            for scope in candidate_scopes {
+                if !live_scopes.contains(&scope) {
+                    conn.execute("DELETE FROM workflow_seen WHERE scope = ?1", params![scope])?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -313,6 +346,19 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_run(&self, run_id: &str) -> Result<Option<WorkflowRun>> {
+        let conn = self.conn.lock().map_err(|_| WorkflowError::Lock)?;
+        conn.query_row(
+            "SELECT id, workflow_id, trigger_source, status, started_at_ms, finished_at_ms, summary, node_logs_json
+             FROM workflow_runs
+             WHERE id = ?1",
+            params![run_id],
+            row_to_run,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Valor de configuração do servidor de workflows (tabela `workflow_meta`),
     /// ex. `workflows.default_alert_channel`, `workflows.tz_offset_minutes`.
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
@@ -404,18 +450,53 @@ impl Store {
     }
 }
 
-/// 128-bit hex token from std's OS-seeded SipHash keys (no extra dependency).
+/// 128-bit hex token from the OS CSPRNG.
 pub fn random_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let part = || {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
-        h.write_i64(now_ms());
-        h.finish()
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable for webhook token generation");
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn static_dedup_scopes_from_json(nodes_json: &str) -> Vec<String> {
+    let Ok(nodes) = serde_json::from_str::<Vec<WorkflowNode>>(nodes_json) else {
+        return Vec::new();
     };
-    format!("{:016x}{:016x}", part(), part())
+    nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::Transform
+                && n.config.get("mode").and_then(|v| v.as_str()) == Some("dedup_lines")
+        })
+        .filter_map(|n| {
+            let pat = n
+                .config
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match pat {
+                Some(p) if p.contains("{{") => None,
+                Some(p) => Some(p.to_string()),
+                None => Some(format!("node:{}", n.id)),
+            }
+        })
+        .collect()
 }
 
 /// Webhook triggers always carry a secret: an empty one is replaced by a
@@ -1252,5 +1333,124 @@ mod tests {
         store.delete_workflow("custom-1").unwrap();
         store.seed_defaults().unwrap();
         assert!(store.list_workflows().unwrap().is_empty());
+    }
+
+    #[test]
+    fn random_token_is_32_hex_chars_and_unique() {
+        let a = random_token();
+        let b = random_token();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn get_run_returns_recorded_run_and_none_for_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("runs.db")).unwrap();
+        assert!(store.get_run("missing-run").unwrap().is_none());
+
+        store.record_run_start("run-1", "wf-1", "manual").unwrap();
+        store
+            .record_run_finish("run-1", "wf-1", "ok", "all good", &[])
+            .unwrap();
+
+        let got = store.get_run("run-1").unwrap().expect("run should exist");
+        assert_eq!(got.id, "run-1");
+        assert_eq!(got.workflow_id, "wf-1");
+        assert_eq!(got.status, "ok");
+        assert_eq!(got.summary, "all good");
+    }
+
+    #[test]
+    fn delete_workflow_cleans_meta_and_unreferenced_seen_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cleanup.db")).unwrap();
+
+        let make_wf = |id: &str, scope: &str, node_id: &str| Workflow {
+            alert: Default::default(),
+            run_on: None,
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            icon: "workflow".into(),
+            enabled: false,
+            nodes: vec![WorkflowNode {
+                id: node_id.into(),
+                kind: NodeKind::Transform,
+                label: "Dedup".into(),
+                x: 0.0,
+                y: 0.0,
+                config: json!({ "mode": "dedup_lines", "pattern": scope }),
+            }],
+            edges: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_run_at_ms: None,
+            last_status: None,
+            bot_name: None,
+        };
+
+        store
+            .save_workflow(&make_wf("wf_a", "shared-scope", "n1"))
+            .unwrap();
+        store
+            .save_workflow(&make_wf("wf_b", "shared-scope", "n1"))
+            .unwrap();
+        store
+            .save_workflow(&make_wf("wf_c", "exclusive-scope", "n2"))
+            .unwrap();
+
+        store
+            .mark_items_seen("shared-scope", &["item1".into()])
+            .unwrap();
+        store
+            .mark_items_seen("exclusive-scope", &["item2".into()])
+            .unwrap();
+        store.set_setting("notify_hash:wf_c:n9", "abc").unwrap();
+        store
+            .set_setting("notify_hash:wf_c_other:n9", "def")
+            .unwrap();
+        store.set_setting("notify_hash:wf_a:n9", "ghi").unwrap();
+        store.set_setting("daemon_status", "{}").unwrap();
+
+        // Deleting wf_c should clean its notify_hash and exclusive-scope, keeping wf_c_other.
+        store.delete_workflow("wf_c").unwrap();
+        assert_eq!(store.setting("notify_hash:wf_c:n9").unwrap(), None);
+        assert_eq!(
+            store
+                .setting("notify_hash:wf_c_other:n9")
+                .unwrap()
+                .as_deref(),
+            Some("def")
+        );
+        assert_eq!(
+            store.setting("daemon_status").unwrap().as_deref(),
+            Some("{}")
+        );
+        assert_eq!(
+            store
+                .unseen_items("exclusive-scope", &["item2".into()])
+                .unwrap(),
+            vec!["item2".to_string()]
+        );
+
+        // Deleting wf_a keeps shared-scope because wf_b still references it.
+        store.delete_workflow("wf_a").unwrap();
+        assert!(store
+            .unseen_items("shared-scope", &["item1".into()])
+            .unwrap()
+            .is_empty());
+
+        // Deleting wf_b now cleans shared-scope too.
+        store.delete_workflow("wf_b").unwrap();
+        assert_eq!(
+            store
+                .unseen_items("shared-scope", &["item1".into()])
+                .unwrap(),
+            vec!["item1".to_string()]
+        );
     }
 }

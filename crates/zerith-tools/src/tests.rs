@@ -344,6 +344,12 @@ fn only_read_only_tools_are_concurrency_safe() {
     assert!(!r.concurrency_safe("net_api", &json!({"method": "POST"})));
     assert!(r.concurrency_safe("net_zabbix", &json!({"action": "problems"})));
     assert!(!r.concurrency_safe("net_zabbix", &json!({"action": "ack"})));
+    assert!(r.concurrency_safe("desktop_inspect", &json!({"action": "windows"})));
+    assert!(r.concurrency_safe("desktop_inspect", &json!({"action": "read"})));
+    assert!(!r.concurrency_safe("desktop_inspect", &json!({"action": "launch"})));
+    assert!(!r.concurrency_safe("desktop_inspect", &json!({"action": "screenshot"})));
+    assert!(!r.concurrency_safe("desktop_inspect", &json!({"action": "close"})));
+    assert!(!r.concurrency_safe("desktop_inspect", &json!({})));
     assert!(r.uses_memory("memory_recall") && r.uses_memory("memory") && !r.uses_memory("grep"));
 }
 

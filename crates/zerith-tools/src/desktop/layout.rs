@@ -509,8 +509,16 @@ fn fix_word(chars: &mut [char]) -> usize {
             let to = if digit(prev) && digit(next) {
                 look_alike(chars[i])
             } else if (numeric && ((digit(prev) && edge(next)) || (edge(prev) && digit(next))))
-                || (prev.is_some_and(is_sep) && digit(at(i.checked_sub(2))))
-                || (next.is_some_and(is_sep) && digit(at(Some(i + 2))))
+                || (prev.is_some_and(is_sep)
+                    && digit(at(i.checked_sub(2)))
+                    && (edge(next) || digit(next)))
+                || (next.is_some_and(is_sep)
+                    && digit(at(Some(i + 2)))
+                    && (edge(prev)
+                        || digit(prev)
+                        || (next == Some('/')
+                            && prev.is_some_and(|p| p.is_lowercase())
+                            && chars[i].is_uppercase())))
             {
                 strong(chars[i])
             } else {
@@ -628,8 +636,25 @@ mod tests {
         assert_eq!(fixed("1O2"), "102");
         assert_eq!(fixed("gponI/2"), "gpon1/2");
         assert_eq!(fixed("1/O"), "1/0");
-        // Names with one digit, and plain words, stay as they are.
-        for s in ["I2C", "2D", "O2", "OLT", "Iog:", "I/O", "e-mail", "status"] {
+        assert_eq!(fixed("O/1"), "0/1");
+        // Names with one digit, and plain words (even beside a separator + digit), stay as they are.
+        for s in [
+            "I2C",
+            "2D",
+            "O2",
+            "OLT",
+            "Iog:",
+            "I/O",
+            "e-mail",
+            "status",
+            "Erro:1",
+            "Protocolo-1",
+            "Nivel-2",
+            "1-Outubro",
+            "2.Info",
+            "arquivo/1",
+            "painel/1",
+        ] {
             assert_eq!(fixed(s), s);
         }
     }

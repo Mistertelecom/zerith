@@ -982,8 +982,17 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
             let r = read_window(&w, "auto", None);
             let ms = t0.elapsed().as_millis();
             let fg_after = win::foreground();
+            let (nodes, _) = win::tree(w.hwnd, (w.rect.left, w.rect.top)).unwrap();
             let _ = child.kill();
             let _ = child.wait();
+            assert!(
+                nodes.iter().any(|n| n.password),
+                "expected at least one password node in UIA tree"
+            );
+            assert!(
+                nodes.iter().filter(|n| n.password).all(|n| n.value.is_none()),
+                "password node leaked value into Node.value"
+            );
             println!("{}\n{:?}\n{ms} ms", r.text, r.notes);
             assert_eq!(
                 fg_after, fg,
@@ -1037,8 +1046,17 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
             let r = read_window(&w, "auto", None);
             let ms = t0.elapsed().as_millis();
             let fg_after = win::foreground();
+            let (nodes, _) = win::tree(w.hwnd, (w.rect.left, w.rect.top)).unwrap();
             let _ = child.kill();
             let _ = child.wait();
+            assert!(
+                nodes.iter().any(|n| n.password),
+                "expected at least one password node in UIA tree"
+            );
+            assert!(
+                nodes.iter().filter(|n| n.password).all(|n| n.value.is_none()),
+                "password node leaked value into Node.value"
+            );
             println!(
                 "{}
 {:?} uia={} ocr={}
@@ -1151,6 +1169,59 @@ for i in range(4): tv.insert("", "end", values=(f"HWTC0000{i}", f"gpon1/{i+1}"))
 tv.grid(row=2, column=0, columnspan=4, pady=8, sticky="nsew")
 t = tk.Text(f, height=4); t.insert("1.0", "log: conectado em 172.40.40.2\nlog: 19 ONTs pendentes"); t.grid(row=3, column=0, columnspan=4, sticky="ew")
 ttk.Label(f, text="status: pronto").grid(row=4, column=0, sticky="w")
+r.after(60000, r.destroy)
+r.mainloop()
+"#;
+
+        #[test]
+        #[ignore = "opens a real window"]
+        fn ocr_keeps_portuguese_words_beside_digits_intact_in_real_window() {
+            win::dpi_aware();
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("zpt.py");
+            std::fs::write(&script, PT_WORDS_DEMO).unwrap();
+            let mut child = std::process::Command::new("python")
+                .arg(&script)
+                .spawn()
+                .expect("python on PATH");
+            let t = Target {
+                title: Some("zpt ocr".into()),
+                pids: None,
+                pid: None,
+            };
+            let w = win::wait_for(Duration::from_secs(15), || find(&t).into_iter().next())
+                .expect("the window opens");
+            std::thread::sleep(Duration::from_millis(500));
+            let fg = win::foreground();
+            let r = read_window(&w, "auto", None);
+            let fg_after = win::foreground();
+            let _ = child.kill();
+            let _ = child.wait();
+            println!("{}\n{:?}", r.text, r.notes);
+            assert_eq!(fg_after, fg, "reading must not change foreground");
+            for bad in ["Err0:1", "Protocol0-1", "Nive1-2", "1-0utubro", "2.1nfo"] {
+                assert!(!r.text.contains(bad), "corrupted OCR {bad:?} in:\n{}", r.text);
+            }
+            for want in ["172.40.40.2", "gpon1/2"] {
+                assert!(r.text.contains(want), "missing {want:?} in:\n{}", r.text);
+            }
+        }
+
+        const PT_WORDS_DEMO: &str = r#"
+import tkinter as tk
+from tkinter import ttk
+r = tk.Tk(); r.title("ZPT OCR teste"); r.geometry("520x320+60+60")
+f = ttk.Frame(r, padding=10); f.pack(fill="both", expand=True)
+for i, txt in enumerate([
+    "Erro:1",
+    "Protocolo-1",
+    "Nivel-2",
+    "1-Outubro",
+    "2.Info",
+    "172.40.40.2",
+    "gpon1/2",
+]):
+    ttk.Label(f, text=txt).grid(row=i, column=0, sticky="w", pady=2)
 r.after(60000, r.destroy)
 r.mainloop()
 "#;

@@ -336,8 +336,8 @@ pub(crate) fn capture(win: &Win) -> Option<RgbaImage> {
     })?;
     // `GetWindowRect` includes the invisible resize border; crop to the frame.
     let (fx, fy) = (
-        (win.rect.left - full.left).clamp(0, w),
-        (win.rect.top - full.top).clamp(0, ht),
+        (win.rect.left - full.left).clamp(0, w - 1),
+        (win.rect.top - full.top).clamp(0, ht - 1),
     );
     let (fw, fh) = (
         (win.rect.right - win.rect.left).clamp(1, w - fx),
@@ -351,6 +351,9 @@ pub(crate) fn capture(win: &Win) -> Option<RgbaImage> {
 /// The whole virtual screen (every monitor), as on screen right now.
 pub(crate) fn capture_screen(r: RECT) -> Option<RgbaImage> {
     let (w, ht) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || ht <= 0 || w > 16_384 || ht > 16_384 {
+        return None;
+    }
     render(w, ht, |dc| {
         // SAFETY: screen DC released below; `dc` holds a w×ht bitmap.
         unsafe {
@@ -551,10 +554,19 @@ pub(crate) fn tree(hwnd: isize, origin: (i32, i32)) -> windows::core::Result<(Ve
                 (Some(v), Some(lo), Some(hi)) => Some((v, lo, hi)),
                 _ => None,
             };
-            let value = prop(&e, UIA_ValueValuePropertyId)
-                .and_then(|v| v_str(&v))
-                .or_else(|| prop(&e, UIA_LegacyIAccessibleValuePropertyId).and_then(|v| v_str(&v)))
-                .filter(|s| !s.is_empty());
+            let password = prop(&e, UIA_IsPasswordPropertyId)
+                .and_then(|v| v_bool(&v))
+                .unwrap_or(false);
+            let value = if password {
+                None
+            } else {
+                prop(&e, UIA_ValueValuePropertyId)
+                    .and_then(|v| v_str(&v))
+                    .or_else(|| {
+                        prop(&e, UIA_LegacyIAccessibleValuePropertyId).and_then(|v| v_str(&v))
+                    })
+                    .filter(|s| !s.is_empty())
+            };
             out.push(Node {
                 ctype: prop(&e, UIA_ControlTypePropertyId)
                     .and_then(|v| v_i32(&v))
@@ -578,9 +590,7 @@ pub(crate) fn tree(hwnd: isize, origin: (i32, i32)) -> windows::core::Result<(Ve
                 focused: prop(&e, UIA_HasKeyboardFocusPropertyId)
                     .and_then(|v| v_bool(&v))
                     .unwrap_or(false),
-                password: prop(&e, UIA_IsPasswordPropertyId)
-                    .and_then(|v| v_bool(&v))
-                    .unwrap_or(false),
+                password,
                 toggle: prop(&e, UIA_ToggleToggleStatePropertyId).and_then(|v| v_i32(&v)),
                 selected: prop(&e, UIA_SelectionItemIsSelectedPropertyId).and_then(|v| v_bool(&v)),
                 expand: prop(&e, UIA_ExpandCollapseExpandCollapseStatePropertyId)

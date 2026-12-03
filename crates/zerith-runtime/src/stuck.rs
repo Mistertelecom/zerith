@@ -119,9 +119,86 @@ const RUNNERS: &[&str] = &[
     "cd",
 ];
 
+fn exe_file(tok: &str) -> Option<String> {
+    let clean = tok.trim_matches(|c| matches!(c, '"' | '\''));
+    let file = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    let stem = file.strip_suffix(".exe")?;
+    (!stem.is_empty() && !RUNNERS.contains(&stem)).then(|| file.to_string())
+}
+
+fn shell_tokens(part: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in part.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_env_assign(tok: &str) -> bool {
+    tok.split_once('=')
+        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn command_exe(part: &str) -> Option<String> {
+    let toks = shell_tokens(part);
+    let mut i = 0;
+    while i < toks.len() && (toks[i] == "&" || is_env_assign(&toks[i])) {
+        i += 1;
+    }
+    let cmd = toks.get(i)?;
+    let cmd_name = cmd
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    if cmd_name == "start" {
+        i += 1;
+        while i < toks.len() && toks[i].starts_with('/') {
+            if toks[i] == "/d" {
+                i += 1;
+            }
+            i += 1;
+        }
+        if let Some(tok) = toks.get(i) {
+            if (tok.starts_with('"') || tok.starts_with('\''))
+                && exe_file(tok).is_none()
+                && i + 1 < toks.len()
+            {
+                i += 1;
+            }
+        }
+    } else if cmd_name == "call" {
+        i += 1;
+    }
+    toks.get(i).and_then(|t| exe_file(t))
+}
+
 /// The desktop programs a call starts: `./dist/App.exe`, `start "" App.exe`,
 /// `subprocess.Popen([r"...\App.exe"])`, `desktop_inspect launch`. Lowercase
-/// file names; build tools and test runners are not programs to open.
+/// file names; build tools, test runners, and read-only commands are not
+/// programs to open.
 fn launched_programs(name: &str, args: &str) -> Vec<String> {
     let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
     let text = match name {
@@ -131,17 +208,28 @@ fn launched_programs(name: &str, args: &str) -> Vec<String> {
         _ => return Vec::new(),
     };
     let low = text.to_ascii_lowercase();
-    if name == "shell"
-        && (low.contains("pyinstaller") || low.contains("unittest") || low.contains("pytest"))
-    {
-        return Vec::new();
-    }
-    if name == "execute_code"
-        && !(low.contains("popen") || low.contains("startfile") || low.contains("subprocess.run"))
-    {
-        return Vec::new();
-    }
     let mut out: Vec<String> = Vec::new();
+    if matches!(name, "shell" | "desktop_inspect") {
+        if name == "shell"
+            && (zerith_core::shellparse::all_read_only(text)
+                || low.contains("pyinstaller")
+                || low.contains("unittest")
+                || low.contains("pytest"))
+        {
+            return out;
+        }
+        for part in zerith_core::shellparse::analyze(&low).inner {
+            if let Some(file) = command_exe(&part) {
+                if !out.contains(&file) {
+                    out.push(file);
+                }
+            }
+        }
+        return out;
+    }
+    if !(low.contains("popen") || low.contains("startfile") || low.contains("subprocess.run")) {
+        return out;
+    }
     let split = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -150,10 +238,9 @@ fn launched_programs(name: &str, args: &str) -> Vec<String> {
             )
     };
     for tok in low.split(split) {
-        let file = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
-        if let Some(stem) = file.strip_suffix(".exe") {
-            if !stem.is_empty() && !RUNNERS.contains(&stem) && !out.iter().any(|o| o == file) {
-                out.push(file.to_string());
+        if let Some(file) = exe_file(tok) {
+            if !out.contains(&file) {
+                out.push(file);
             }
         }
     }
@@ -493,6 +580,27 @@ mod tests {
             assert!(w.iter().all(|m| !m.contains("[Desktop]")), "{w:?}");
         }
         assert!(launched_programs("shell", r#"{"command":"python app.py"}"#).is_empty());
+        // Inspecting, hashing, copying, or removing an .exe is not starting it.
+        for cmd in [
+            r#"{"command":"ls -la dist/Parks-ONT.exe"}"#,
+            r#"{"command":"sha256sum dist/Parks-ONT.exe"}"#,
+            r#"{"command":"cp target/release/Parks-ONT.exe bundled-tools/Parks-ONT.exe"}"#,
+            r#"{"command":"rm dist/Parks-ONT.exe"}"#,
+            r#"{"command":"tasklist | grep Parks-ONT.exe"}"#,
+        ] {
+            assert!(launched_programs("shell", cmd).is_empty(), "{cmd}");
+        }
+        assert_eq!(
+            launched_programs(
+                "shell",
+                r#"{"command":"start \"\" \"C:\\app\\Parks-ONT.exe\""}"#
+            ),
+            ["parks-ont.exe"]
+        );
+        assert_eq!(
+            launched_programs("shell", r#"{"command":"FOO=1 ./dist/Parks-ONT.exe"}"#),
+            ["parks-ont.exe"]
+        );
     }
 
     #[test]

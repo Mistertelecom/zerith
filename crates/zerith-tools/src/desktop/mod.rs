@@ -26,80 +26,106 @@ mod layout;
 #[cfg(windows)]
 mod win;
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
 
-use crate::fntool::{make_with, opt_str, str_arg};
-use crate::{CallCtx, Exec, Permission, Result, Tool};
+use crate::fntool::{opt_str, str_arg};
+use crate::{CallCtx, Exec, Permission, Result, Tool, ToolSpec};
+
+struct DesktopInspect {
+    spec: ToolSpec,
+}
+
+impl Tool for DesktopInspect {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn action(&self, args: &Value, ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Action>> {
+        action(args, ctx)
+    }
+
+    fn run(&self, args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+        run(args, ctx, exec)
+    }
+
+    fn concurrency_safe(&self, args: &Value) -> bool {
+        matches!(args["action"].as_str(), Some("windows" | "read"))
+    }
+}
 
 pub(crate) fn all() -> Vec<Box<dyn Tool>> {
-    vec![make_with(
-        "desktop_inspect",
-        "Look at and drive desktop app windows (Windows) without a vision model and without disturbing the user, who is working on this same desktop. \
+    vec![Box::new(DesktopInspect {
+        spec: ToolSpec {
+            name: "desktop_inspect".into(),
+            description: "Look at and drive desktop app windows (Windows) without a vision model and without disturbing the user, who is working on this same desktop. \
 `read` returns what a window shows as text in reading order: control names, field values, checkbox/radio state, list and table rows, dialogs, status text. It merges the accessibility tree with OCR of a capture taken behind other windows, and never brings the window forward: prefer it over screenshots. \
 `windows` lists visible windows (dialogs, hung and minimized marked). \
 `launch` starts an app as a background job and waits for its window (reports the one already open instead of starting a second copy). \
 `wait` waits for a window or text to show up or go away. \
 `screenshot` returns a PNG of one window for a model with vision. \
 `focus` and `close` only when the user asks. \
-Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app the user may be using.",
-        json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["windows", "read", "launch", "wait", "screenshot", "focus", "close"]
+Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app the user may be using.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["windows", "read", "launch", "wait", "screenshot", "focus", "close"]
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "case-insensitive substring of the window title"
+                    },
+                    "pid": {
+                        "type": "integer",
+                        "description": "process id; its child processes count too (a PyInstaller exe runs the app as a child)"
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "launch: the command line that starts the app"
+                    },
+                    "new_instance": {
+                        "type": "boolean",
+                        "description": "launch: start another copy even if one is already open"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "wait: text that must appear in the window (case-insensitive)"
+                    },
+                    "gone": {
+                        "type": "boolean",
+                        "description": "wait: wait for the window or text to disappear instead"
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "launch/wait: how long to wait, default 20, max 120"
+                    },
+                    "ocr": {
+                        "type": "string",
+                        "enum": ["auto", "always", "never"],
+                        "description": "read: OCR where the accessibility tree has no text (auto, default), on everything (always), or never"
+                    },
+                    "lang": {
+                        "type": "string",
+                        "description": "read: OCR language tag (pt-BR, en-US); default: the user's languages"
+                    },
+                    "screen": {
+                        "type": "boolean",
+                        "description": "screenshot: the whole screen (all monitors) instead of one window"
+                    }
                 },
-                "title": {
-                    "type": "string",
-                    "description": "case-insensitive substring of the window title"
-                },
-                "pid": {
-                    "type": "integer",
-                    "description": "process id; its child processes count too (a PyInstaller exe runs the app as a child)"
-                },
-                "command": {
-                    "type": "string",
-                    "description": "launch: the command line that starts the app"
-                },
-                "new_instance": {
-                    "type": "boolean",
-                    "description": "launch: start another copy even if one is already open"
-                },
-                "text": {
-                    "type": "string",
-                    "description": "wait: text that must appear in the window (case-insensitive)"
-                },
-                "gone": {
-                    "type": "boolean",
-                    "description": "wait: wait for the window or text to disappear instead"
-                },
-                "timeout_secs": {
-                    "type": "integer",
-                    "description": "launch/wait: how long to wait, default 20, max 120"
-                },
-                "ocr": {
-                    "type": "string",
-                    "enum": ["auto", "always", "never"],
-                    "description": "read: OCR where the accessibility tree has no text (auto, default), on everything (always), or never"
-                },
-                "lang": {
-                    "type": "string",
-                    "description": "read: OCR language tag (pt-BR, en-US); default: the user's languages"
-                },
-                "screen": {
-                    "type": "boolean",
-                    "description": "screenshot: the whole screen (all monitors) instead of one window"
-                }
-            },
-            "required": ["action"]
-        }),
-        "windows: one line per window; read: the window's text with its controls; launch/wait: the window found and its text; screenshot: PNG path and image marker",
-        Permission::Read,
-        150,
-        false,
-        action,
-        run,
-    )]
+                "required": ["action"]
+            }),
+            returns: "windows: one line per window; read: the window's text with its controls; launch/wait: the window found and its text; screenshot: PNG path and image marker",
+            permission: Permission::Read,
+            timeout: Duration::from_secs(150),
+            cancellable: true,
+            local: true,
+            source: "built-in".into(),
+        },
+    })]
 }
 
 /// `launch` runs a program and `close` ends someone's window: both go

@@ -1220,6 +1220,7 @@ fn turn_body(
             }),
         );
         let mut chat_msgs = hist.chat();
+        retire_old_tool_images(&mut chat_msgs, KEEP_TOOL_IMAGES);
         if !active_supports_vision {
             // Prevent text-only providers (e.g. DeepSeek) from rejecting user
             // messages that reference local images with HTTP 400.
@@ -2405,6 +2406,34 @@ fn steer(
         );
     }
     Ok(msgs.len())
+}
+
+/// Screenshots a tool attached that still go to the model as images; older
+/// ones go as a line naming the file.
+const KEEP_TOOL_IMAGES: usize = 2;
+
+/// Every request re-sent every screenshot of the turn: the Parks ONT session
+/// carried 16 (3 MB each) on each of its 42 steps. Only the last `keep`
+/// image messages a tool produced stay images; earlier ones become text, so
+/// the provider no longer loads them. Images the user attached are kept.
+fn retire_old_tool_images(msgs: &mut [ChatMessage], keep: usize) {
+    let marker = zerith_tools::IMAGE_MARKER;
+    let mut seen = 0;
+    for m in msgs.iter_mut().rev() {
+        if m.role != zerith_providers::Role::User || !m.content.starts_with(marker) {
+            continue;
+        }
+        seen += 1;
+        if seen > keep {
+            let path = m
+                .content
+                .split_once("](<")
+                .and_then(|(_, r)| r.strip_suffix(">)"))
+                .unwrap_or("");
+            m.content = format!("[older screenshot, no longer attached: {path}]");
+            m.synthetic = true;
+        }
+    }
 }
 
 /// The message that makes the provider attach a `view_image` result: only
@@ -3880,6 +3909,30 @@ mod approval_grant_tests {
             "one line only"
         );
         assert_eq!(image_message(&format!("{m} x: ![imagem](<a<b.png>)")), None);
+    }
+
+    /// The last two tool screenshots stay images; older ones become a line,
+    /// and an image the user attached is never touched.
+    #[test]
+    fn only_the_latest_tool_screenshots_stay_attached() {
+        let m = zerith_tools::IMAGE_MARKER;
+        let shot = |n: u8| ChatMessage::user(format!("{m} ![imagem](<C:/s/{n}.png>)"));
+        let mut msgs = vec![
+            ChatMessage::user("veja ![print](<C:/u/meu.png>)"),
+            shot(1),
+            shot(2),
+            ChatMessage::synthetic_user("ok"),
+            shot(3),
+        ];
+        retire_old_tool_images(&mut msgs, 2);
+        assert_eq!(msgs[0].content, "veja ![print](<C:/u/meu.png>)");
+        assert_eq!(
+            msgs[1].content,
+            "[older screenshot, no longer attached: C:/s/1.png]"
+        );
+        assert!(msgs[1].synthetic);
+        assert!(msgs[2].content.starts_with(m) && !msgs[2].synthetic);
+        assert!(msgs[4].content.starts_with(m));
     }
 
     /// `monitor` runs a shell command: the grant the user gave `shell` for

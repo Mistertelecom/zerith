@@ -342,7 +342,13 @@ export function Settings({
     setAccounts(list);
     await Promise.all(
       list
-        .filter((a) => a.enabled && isOauth(a))
+        .filter(
+          (a) =>
+            a.enabled &&
+            isOauth(a) &&
+            a.oauth_tool !== "antigravity" &&
+            a.provider !== "antigravity",
+        )
         .map((a) =>
           api
             .accountQuota(a.id)

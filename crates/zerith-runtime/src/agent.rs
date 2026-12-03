@@ -3565,6 +3565,12 @@ pub(crate) fn should_include_tool_schema(name: &str, context_lower: &str) -> boo
             "messagebox",
             "travou",
             "interface",
+            ".exe",
+            "pyinstaller",
+            "programa",
+            "aplicativo",
+            "abra o",
+            "abrir o",
         ]
         .iter()
         .any(|kw| context_lower.contains(kw));

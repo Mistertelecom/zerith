@@ -485,10 +485,20 @@ pub fn oauth_import_9router(root: &Path, tool: OAuthTool, account: &str) -> Resu
     connect_account(root, tool, account, &cred)
 }
 
+fn is_antigravity_account(account: &str) -> bool {
+    matches!(
+        zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account),
+        Ok(Some(c)) if c.tool == OAuthTool::Antigravity
+    )
+}
+
 /// Plan quota for an OAuth account, refreshing the token when it went stale.
 pub fn account_quota(account: &str) -> Result<zerith_providers::oauth::Quota, String> {
+    if is_antigravity_account(account) {
+        return Ok(zerith_providers::oauth::Quota::default());
+    }
     let cred = zerith_runtime::fresh_oauth(account)?;
-    zerith_providers::oauth::fetch_quota(cred.tool, &cred.access_token).map_err(|e| e.to_string())
+    zerith_providers::oauth::fetch_quota_for(&cred).map_err(|e| e.to_string())
 }
 
 /// The live model list of an OAuth account (Antigravity publishes one).

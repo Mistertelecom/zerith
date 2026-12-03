@@ -265,10 +265,12 @@ export function AccountsTab(p: {
           .then((s) => live && setOauth((o) => ({ ...o, [a.id]: s })))
           .catch(() => live && setOauth((o) => ({ ...o, [a.id]: null })));
         // the plan answers with how much of the window is gone (9router's usage page)
-        void api
-          .accountQuota(a.id)
-          .then((q) => live && setQuotas((m) => ({ ...m, [a.id]: q })))
-          .catch(() => undefined);
+        if (a.oauth_tool !== "antigravity" && a.provider !== "antigravity") {
+          void api
+            .accountQuota(a.id)
+            .then((q) => live && setQuotas((m) => ({ ...m, [a.id]: q })))
+            .catch(() => undefined);
+        }
       }
     return () => {
       live = false;
@@ -1608,7 +1610,13 @@ export function QuotaTab(p: {
   onLogin?: (tool: string, account: string) => void;
 }) {
   const subs = p.accounts
-    .filter((a) => a.enabled && isOauth(a))
+    .filter(
+      (a) =>
+        a.enabled &&
+        isOauth(a) &&
+        a.oauth_tool !== "antigravity" &&
+        a.provider !== "antigravity",
+    )
     .sort((a, b) => a.priority - b.priority);
   const keys = p.accounts.filter((a) => a.enabled && !isOauth(a));
   return (
@@ -1631,7 +1639,7 @@ export function QuotaTab(p: {
         <EmptyState
           icon={Gauge}
           title="Nenhuma assinatura conectada"
-          text="Conecte Claude Code, Codex ou Antigravity em Contas."
+          text="Conecte Claude Code ou Codex em Contas."
         />
       ) : null}
       {subs.map((a) => {

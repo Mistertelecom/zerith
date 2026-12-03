@@ -627,11 +627,10 @@ fn parse_token(body: &str, enc: Encoding) -> Result<OAuthCredential> {
     })
 }
 
-/// The ChatGPT account a Codex token response's `id_token` names. The JWT is
-/// only decoded, not verified: it came straight from the token endpoint over
-/// TLS, and the claim is only routing info for the `chatgpt-account-id` header.
-fn chatgpt_account_id(v: &serde_json::Value) -> Option<String> {
-    let payload = v["id_token"].as_str()?.split('.').nth(1)?;
+/// Extracts `chatgpt_account_id` from a JWT (`id_token` or `access_token`)
+/// without verifying signature; the claim is only routing info for headers.
+fn jwt_chatgpt_account_id(jwt: &str) -> Option<String> {
+    let payload = jwt.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .ok()?;
@@ -641,6 +640,11 @@ fn chatgpt_account_id(v: &serde_json::Value) -> Option<String> {
         .or_else(|| claims.get("chatgpt_account_id"))
         .and_then(|a| a.as_str())
         .map(str::to_string)
+}
+
+/// The ChatGPT account a Codex token response's `id_token` names.
+fn chatgpt_account_id(v: &serde_json::Value) -> Option<String> {
+    jwt_chatgpt_account_id(v["id_token"].as_str()?)
 }
 
 /// For a credential imported from a CLI's file: that file again, when the CLI
@@ -712,88 +716,6 @@ fn browser_command(url: &str) -> std::process::Command {
     let mut c = std::process::Command::new(program);
     c.args(lead).arg(url);
     c
-}
-
-/// Antigravity: `groups[].buckets[]`, each with a `window` (`5h` / `weekly`),
-/// a `remainingFraction` (1 = untouched) and an ISO `resetTime`.
-fn parse_antigravity_quota(body: &str) -> Quota {
-    let mut q = Quota::default();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
-        return q;
-    };
-    let groups = v
-        .get("groups")
-        .or_else(|| v.get("quotaSummary").and_then(|s| s.get("groups")))
-        .and_then(|g| g.as_array());
-    let Some(groups) = groups else { return q };
-    for group in groups {
-        if let Some(name) = group["displayName"].as_str() {
-            q.plan.get_or_insert_with(|| name.to_string());
-        }
-        let Some(buckets) = group["buckets"].as_array() else {
-            continue;
-        };
-        for b in buckets {
-            let window = b["window"].as_str().unwrap_or("").to_ascii_lowercase();
-            let remaining = b["remainingFraction"].as_f64().unwrap_or(1.0);
-            let entry = QuotaWindow {
-                utilization: ((1.0 - remaining) * 100.0).max(0.0),
-                resets_at: b["resetTime"].as_str().map(str::to_string),
-                resets_at_epoch: None,
-            };
-            // the group ("Claude and GPT models") is the section title; the
-            // bar itself only says which window, so it never truncates
-            let group_name = group["displayName"].as_str().unwrap_or("Plano");
-            let label = match window.as_str() {
-                "5h" => "Sessão (5 h)".to_string(),
-                "weekly" => "Semanal".to_string(),
-                _ => b["displayName"].as_str().unwrap_or("Limite").to_string(),
-            };
-            q.buckets.push(bucket(group_name, label, &entry));
-            match window.as_str() {
-                "5h" => q.five_hour.get_or_insert(entry),
-                "weekly" => q.seven_day.get_or_insert(entry),
-                _ => continue,
-            };
-        }
-    }
-    // session before week, as Claude and Codex show them (sort is stable)
-    q.buckets.sort_by_key(|b| b.label != "Sessão (5 h)");
-    q
-}
-
-/// `fetchAvailableModels`: `models.<id>.quotaInfo.{remainingFraction, resetTime}`.
-/// Internal/unnamed entries (`chat_20706`, `tab_*`) are not something a user
-/// picks, so they are left out, as 9router does.
-fn parse_antigravity_models(body: &str) -> Vec<QuotaBucket> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
-    };
-    let Some(models) = v.get("models").and_then(|m| m.as_object()) else {
-        return Vec::new();
-    };
-    let mut out: Vec<QuotaBucket> = models
-        .iter()
-        .filter(|(id, m)| !m["isInternal"].as_bool().unwrap_or(false) && !id.contains("disabled"))
-        .filter_map(|(_, m)| {
-            let name = m["displayName"].as_str()?;
-            let qi = m.get("quotaInfo")?;
-            let remaining = qi["remainingFraction"].as_f64().unwrap_or(1.0);
-            Some(QuotaBucket {
-                group: "Modelos".into(),
-                label: name.to_string(), // id stays out: it only truncated the bar
-                window: QuotaWindow {
-                    utilization: ((1.0 - remaining) * 100.0).max(0.0),
-                    resets_at: qi["resetTime"].as_str().map(str::to_string),
-                    resets_at_epoch: None,
-                },
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a.label.cmp(&b.label));
-    // `-tiered-high` carries the same name (and limit) as `-high`
-    out.dedup_by(|a, b| a.label == b.label);
-    out
 }
 
 /// One `v1internal` call. The `daily` host is the one that lists Gemini 4
@@ -1001,38 +923,63 @@ fn bucket(group: &str, label: impl Into<String>, window: &QuotaWindow) -> QuotaB
     }
 }
 
-/// Reads the plan quota for an OAuth credential: Claude and Codex usage
-/// endpoints, Antigravity's quota summary plus one bar per model.
+/// Reads the plan quota for a stored OAuth credential (using `account_id`
+/// for Codex headers when present). Antigravity quota polling is disabled.
+pub fn fetch_quota_for(cred: &OAuthCredential) -> Result<Quota> {
+    fetch_quota_with(cred.tool, &cred.access_token, cred.account_id.as_deref())
+}
+
+/// Reads the plan quota for an OAuth credential (`tool` + `access_token`).
 pub fn fetch_quota(tool: OAuthTool, access_token: &str) -> Result<Quota> {
-    let get = |url: &str| -> Result<String> {
-        read_body(
-            agent()
-                .get(url)
-                .set("Authorization", &format!("Bearer {access_token}"))
-                .set("anthropic-beta", "oauth-2025-04-20")
-                .set("Accept", "application/json")
-                .call(),
-        )
+    fetch_quota_with(tool, access_token, None)
+}
+
+fn fetch_quota_with(
+    tool: OAuthTool,
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Result<Quota> {
+    let map_unauth = |e: OAuthError| match e {
+        OAuthError::Http(401, _) => OAuthError::LoginLost,
+        other => other,
     };
     match tool {
         OAuthTool::ClaudeCode => {
-            let usage = get("https://api.anthropic.com/api/oauth/usage")?;
+            let get_claude = |url: &str| -> Result<String> {
+                read_body(
+                    agent()
+                        .get(url)
+                        .set("Authorization", &format!("Bearer {access_token}"))
+                        .set("anthropic-beta", "oauth-2025-04-20")
+                        .set("Accept", "application/json")
+                        .call(),
+                )
+            };
+            let usage =
+                get_claude("https://api.anthropic.com/api/oauth/usage").map_err(map_unauth)?;
             // the profile is only a label; a failure there must not lose the numbers
-            let profile = get("https://api.anthropic.com/api/oauth/profile").ok();
+            let profile = get_claude("https://api.anthropic.com/api/oauth/profile").ok();
             Ok(parse_claude_quota(&usage, profile.as_deref()))
         }
-        OAuthTool::Codex => Ok(parse_codex_quota(&get(
-            "https://chatgpt.com/backend-api/wham/usage",
-        )?)),
-        OAuthTool::Antigravity => {
-            let post = |method: &str| antigravity_post(access_token, method);
-            let mut q = parse_antigravity_quota(&post("retrieveUserQuotaSummary")?);
-            // per-model limits (9router's long list); a failure keeps the summary
-            if let Ok(models) = post("fetchAvailableModels") {
-                q.buckets.extend(parse_antigravity_models(&models));
+        OAuthTool::Codex => {
+            let resolved_acct = account_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| jwt_chatgpt_account_id(access_token));
+            let mut req = agent()
+                .get("https://chatgpt.com/backend-api/wham/usage")
+                .set("Authorization", &format!("Bearer {access_token}"))
+                .set("Accept", "application/json")
+                .set("originator", "codex_cli_rs")
+                .set("User-Agent", "codex_cli_rs");
+            if let Some(id) = resolved_acct.as_deref() {
+                req = req.set("chatgpt-account-id", id);
             }
-            Ok(q)
+            let body = read_body(req.call()).map_err(map_unauth)?;
+            Ok(parse_codex_quota(&body))
         }
+        OAuthTool::Antigravity => Ok(Quota::default()),
     }
 }
 
@@ -1297,31 +1244,9 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_quota_turns_remaining_fraction_into_used_percent() {
-        let body = r#"{"groups":[{"displayName":"Claude and GPT models","buckets":[
-            {"bucketId":"3p-weekly","window":"weekly","resetTime":"2026-11-22T20:03:15Z","remainingFraction":0.997662},
-            {"bucketId":"3p-5h","window":"5h","resetTime":"2026-11-18T03:53:46Z","remainingFraction":1}]}]}"#;
-        let q = parse_antigravity_quota(body);
-        assert_eq!(q.plan.as_deref(), Some("Claude and GPT models"));
-        assert!((q.seven_day.clone().unwrap().utilization - 0.2338).abs() < 0.001);
-        assert_eq!(q.five_hour.unwrap().utilization, 0.0);
-        assert_eq!(
-            q.seven_day.unwrap().resets_at.as_deref(),
-            Some("2026-11-22T20:03:15Z")
-        );
-    }
-
-    #[test]
-    fn antigravity_models_become_named_bars_and_internal_ones_are_skipped() {
-        let body = r#"{"models":{
-            "claude-sonnet-5-5-high":{"displayName":"Claude Sonnet 5.5 (High)","quotaInfo":{"remainingFraction":0.25,"resetTime":"2026-11-18T04:13:22Z"}},
-            "chat_20706":{"quotaInfo":{"remainingFraction":1}},
-            "x":{"displayName":"Interno","isInternal":true,"quotaInfo":{"remainingFraction":1}}}}"#;
-        let b = parse_antigravity_models(body);
-        assert_eq!(b.len(), 1);
-        assert_eq!(b[0].group, "Modelos");
-        assert_eq!(b[0].window.utilization, 75.0);
-        assert!(b[0].label.starts_with("Claude Sonnet 5.5 (High)"));
+    fn antigravity_quota_makes_no_requests_and_returns_empty() {
+        let q = fetch_quota(OAuthTool::Antigravity, "unused-token").unwrap();
+        assert_eq!(q, Quota::default());
     }
 
     #[test]
@@ -1344,6 +1269,15 @@ mod tests {
             ids,
             ["gemini-4-hydrogen-high", "gpt-oss-120b-medium", "a-model"]
         );
+    }
+
+    #[test]
+    fn jwt_chatgpt_account_id_extracts_claim() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-123"}}"#);
+        let token = format!("{header}.{payload}.sig");
+        assert_eq!(jwt_chatgpt_account_id(&token).as_deref(), Some("acct-123"));
     }
 
     #[test]

@@ -6,6 +6,7 @@ import {
   Gauge,
   Loader,
   MessageSquare,
+  Network,
   Pencil,
   Pin,
   PinOff,
@@ -75,6 +76,7 @@ export const Sidebar = memo(function Sidebar(props: {
   onSettings: () => void;
   onQuotas: () => void;
   onWorkflows?: () => void;
+  onInventory?: () => void;
   view?: AppView;
   agents?: AgentView[];
   activeBot?: string | null;
@@ -585,6 +587,12 @@ export const Sidebar = memo(function Sidebar(props: {
               : tr(lang, "ativa", "active")}
           </span>
         </button>
+        {props.onInventory ? (
+          <button className="list-row side-foot-row" onClick={props.onInventory}>
+            <Network size={16} strokeWidth={1.75} />
+            <span className="side-row-title">{tr(lang, "Inventário", "Inventory")}</span>
+          </button>
+        ) : null}
         {props.onWorkflows ? (
           <button className="list-row side-foot-row" onClick={props.onWorkflows}>
             <Workflow size={16} strokeWidth={1.75} />

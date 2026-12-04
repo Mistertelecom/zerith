@@ -1099,7 +1099,7 @@ const ROUTEROS_LOGIN_OPTS: &str = "+cet511w4098h";
 /// The name typed at login: RouterOS over ssh/telnet gets
 /// [`ROUTEROS_LOGIN_OPTS`] unless the user already carries `+` options.
 /// Only on the wire: the inventory and the vault keep the plain user.
-fn login_user(dev: &DeviceEntry, user: &str) -> String {
+pub fn login_user(dev: &DeviceEntry, user: &str) -> String {
     if dev.vendor == Vendor::MikrotikRouterOs
         && dev.transport != DeviceTransport::Serial
         && !user.contains('+')
@@ -1212,8 +1212,9 @@ fn swapped_device(dev: &DeviceEntry, banner: &str) -> Option<(Vendor, String)> {
     ))
 }
 
-/// Builds a strict, flag-injection-free `ssh` invocation for [`DeviceEntry`].
-pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, String> {
+/// Builds strict, flag-injection-free `ssh` arguments for [`DeviceEntry`]
+/// (without the leading `"ssh"` binary and without shell quoting).
+pub fn build_ssh_args(dev: &DeviceEntry) -> std::result::Result<Vec<String>, String> {
     validate_ssh_token("host", &dev.host)?;
     let user = if dev.user.trim().is_empty() {
         std::env::var("USER")
@@ -1224,7 +1225,6 @@ pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, Strin
     };
     validate_ssh_token("user", &user)?;
     let mut parts = vec![
-        "ssh".to_string(),
         "-tt".to_string(),
         "-o".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
@@ -1245,11 +1245,7 @@ pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, Strin
     {
         let validated = validate_identity_file(id_file)?;
         parts.push("-i".to_string());
-        if validated.contains(char::is_whitespace) {
-            parts.push(format!("\"{validated}\""));
-        } else {
-            parts.push(validated);
-        }
+        parts.push(validated);
         // Only this key, not every key the agent holds: five offered keys
         // trip "Too many authentication failures" before the password.
         parts.push("-o".to_string());
@@ -1269,6 +1265,21 @@ pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, Strin
         parts.extend(legacy_ssh_options());
     }
     parts.push(format!("{}@{}", login_user(dev, &user), dev.host.trim()));
+    Ok(parts)
+}
+
+/// Builds a strict, flag-injection-free `ssh` invocation for [`DeviceEntry`].
+pub fn build_ssh_command(dev: &DeviceEntry) -> std::result::Result<String, String> {
+    let args = build_ssh_args(dev)?;
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push("ssh".to_string());
+    for a in args {
+        if a.contains(char::is_whitespace) {
+            parts.push(format!("\"{a}\""));
+        } else {
+            parts.push(a);
+        }
+    }
     Ok(parts.join(" "))
 }
 
@@ -2040,7 +2051,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
              `action`: `list` (padrão; filtros `client`, `site`, `vpn`, `tag`, `vendor`, `role`, `query`), \
              `upsert` (cadastra ou atualiza; `password` vai para o cofre de segredos), \
              `upsert_client` (define usuário, jump_host, VPN e senha padrão no cofre para todo o cliente), \
-             `remove`, `save_vpn` (grava o `.conf` WireGuard do cliente em `~/.zerith/vpn/<vpn>.conf`). \
+             `remove`, `save_vpn` (grava o `.conf` WireGuard em `~/.zerith/vpn/<vpn>.conf`). \
+             Sempre respeite o `name` escolhido pelo usuário (não troque pelo `hostname_real`). \
              Use antes de conectar, para achar host, usuário e VPN.",
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn"},
@@ -2404,9 +2416,14 @@ pub fn system_wireguard_tunnels() -> Vec<SystemTunnel> {
                   $ip = (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; \
                   $r = (Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.DestinationPrefix }) -join ','; \
                   '{0}|{1}|{2}' -f $a.Name, $ip, $r }";
-        std::process::Command::new("powershell")
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps])
-            .output()
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -2548,10 +2565,14 @@ fn reach_note(dev: &DeviceEntry) -> Option<String> {
 
 pub fn detect_active_wireguard_tunnels() -> Vec<String> {
     let mut active = Vec::new();
-    if let Ok(out) = std::process::Command::new("wg")
-        .args(["show", "interfaces"])
-        .output()
+    let mut wg_cmd = std::process::Command::new("wg");
+    wg_cmd.args(["show", "interfaces"]);
+    #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        wg_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = wg_cmd.output() {
         if out.status.success() {
             for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
                 if !tok.is_empty() && !active.iter().any(|x: &String| x.eq_ignore_ascii_case(tok)) {
@@ -3836,6 +3857,7 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
     if filtered.is_empty() {
         return Ok("nenhum dispositivo encontrado no inventário (use `net_inventory` com `action: \"upsert\"` para a IA cadastrar automaticamente)".into());
     }
+    let observed_states = state::load_device_states(&root);
     let mut out = Vec::with_capacity(filtered.len() + client_profiles.len());
     for prof in &client_profiles {
         if let Some(cf) = &client_f {
@@ -3907,6 +3929,22 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
         }
         if !d.tags.is_empty() {
             meta.push(format!("tags=[{}]", d.tags.join(",")));
+        }
+        if let Some(st) = observed_states.get(&d.composite_key()) {
+            if let Some(reach) = st.last_reachable {
+                meta.push(format!(
+                    "status={}",
+                    if reach { "online" } else { "offline" }
+                ));
+            }
+            if let Some(ref hn) = st.observed_hostname {
+                if !hn.eq_ignore_ascii_case(&d.name) {
+                    meta.push(format!("hostname_real={hn}"));
+                }
+            }
+            if let Some(ref os) = st.detected_os {
+                meta.push(format!("os={os}"));
+            }
         }
         out.push(format!(
             "- **{}** ({})",
@@ -4052,7 +4090,7 @@ fn net_vpn(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
     }
 }
 
-fn banner_requests_username(text: &str) -> bool {
+pub fn banner_requests_username(text: &str) -> bool {
     let tail = text
         .lines()
         .rev()
@@ -4067,7 +4105,7 @@ fn banner_requests_username(text: &str) -> bool {
         || tail.ends_with("login as:")
 }
 
-fn banner_requests_password(text: &str) -> bool {
+pub fn banner_requests_password(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let tail = lower
         .lines()
@@ -4551,6 +4589,19 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         (false, true) => "conectou e a sessão caiu",
         (false, false) => "NÃO conectou",
     };
+    let obs_hostname = state::extract_hostname_from_output(&banner, dev.vendor);
+    let obs_os = state::extract_os_from_output(&banner, None);
+    state::record_device_observation(
+        &root,
+        &dev.composite_key(),
+        state::DeviceObservation {
+            observed_hostname: obs_hostname,
+            detected_os: obs_os,
+            last_reachable: Some(alive && logged_in),
+            last_rtt_ms: None,
+            last_detail: Some(format!("net_connect ({state})")),
+        },
+    );
     Ok(format!(
         "{vpn_status_note}{device_note}{id} {state} {}{}\n{banner}",
         connect_summary(&dev),
@@ -4879,6 +4930,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
 mod diff;
 mod path;
 mod probe;
+pub mod state;
 #[cfg(test)]
 mod tests;
 
@@ -4893,3 +4945,8 @@ pub use probe::{
     expand_subnet_or_range, fingerprint_probed_host, probe_hosts_tcp, probe_hosts_tcp_with_cancel,
 };
 use probe::{net_backup, net_broadcast, net_probe};
+pub use state::{
+    evaluate_client_vpn_status, extract_hostname_from_output, extract_os_from_output,
+    load_device_states, record_device_observation, ClientVpnStatus, DeviceObservation,
+    DeviceObservedState,
+};

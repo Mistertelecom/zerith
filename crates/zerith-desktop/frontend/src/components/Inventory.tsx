@@ -26,8 +26,10 @@ import {
   SearchX,
   Server,
   Shield,
+  Terminal,
   Trash2,
   Upload,
+  Wifi,
   X,
 } from "lucide-react";
 import {
@@ -36,6 +38,7 @@ import {
   type DeviceForm,
   type DeviceProbeResult,
   type DeviceRow,
+  type ZabbixPreset,
 } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
@@ -96,7 +99,19 @@ function roleIcon(role: string) {
 
 function matches(d: DeviceRow, client: string, q: string): boolean {
   if (!q) return true;
-  const hay = [client, d.name, d.host, d.site, d.vendor, d.role, d.description, d.jump_host, ...d.tags]
+  const hay = [
+    client,
+    d.name,
+    d.observed_hostname,
+    d.detected_os,
+    d.host,
+    d.site,
+    d.vendor,
+    d.role,
+    d.description,
+    d.jump_host,
+    ...d.tags,
+  ]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
@@ -106,31 +121,24 @@ function matches(d: DeviceRow, client: string, q: string): boolean {
     .every((w) => hay.includes(w));
 }
 
-function access(d: DeviceRow): string {
-  const port = d.transport === "ssh" && d.port !== 22 ? `:${d.port}` : d.transport === "telnet" && d.port !== 23 ? `:${d.port}` : "";
-  const who = d.user ? `${d.user}@` : "";
-  return `${d.transport} ${who}${d.host}${port}`;
+function formatAge(unixSecs: number | null | undefined): string {
+  if (!unixSecs) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+  if (diff < 60) return "agora";
+  if (diff < 3600) return `há ${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `há ${Math.floor(diff / 3600)}h`;
+  return `há ${Math.floor(diff / 86400)}d`;
 }
 
-function SecretBadge({ d }: { d: DeviceRow }) {
-  if (d.secret_set === null && !d.secret_inherited) return <span className="badge">sem senha</span>;
-  const label = d.secret_inherited
-    ? "Cofre (cliente)"
-    : d.secret_set
-      ? "Cofre"
-      : "Sem senha";
-  const tip = d.secret_inherited
-    ? "Usando a senha padrão do cliente no cofre"
-    : `Entrada do cofre: ${d.secret_ref ?? ""}`;
-  return (
-    <span
-      className={"badge" + (d.secret_set ? " ok" : " warn")}
-      title={tip}
-    >
-      <KeyRound size={11} strokeWidth={2} />
-      {label}
-    </span>
-  );
+function access(d: DeviceRow): string {
+  const port =
+    d.transport === "ssh" && d.port !== 22
+      ? `:${d.port}`
+      : d.transport === "telnet" && d.port !== 23
+        ? `:${d.port}`
+        : "";
+  const who = d.user ? `${d.user}@` : "";
+  return `${who}${d.host}${port}`;
 }
 
 function deviceKey(client: string | null, name: string): string {
@@ -424,6 +432,7 @@ function ClientDefaultsForm(props: {
   const clientName = props.group.client ?? "";
   const [user, setUser] = useState(props.group.default_user ?? "");
   const [jumpHost, setJumpHost] = useState(props.group.default_jump_host ?? "");
+  const [vpn, setVpn] = useState(props.group.default_vpn ?? "");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -440,6 +449,7 @@ function ClientDefaultsForm(props: {
         clientName,
         user.trim() || null,
         jumpHost.trim() || null,
+        vpn.trim() || "",
         pwArg,
       );
       setPassword("");
@@ -476,6 +486,12 @@ function ClientDefaultsForm(props: {
           placeholder="usuario@ip (opcional)"
           onChange={setJumpHost}
         />
+        <Field
+          label="VPN padrão (WireGuard)"
+          value={vpn}
+          placeholder="ex.: wg-cliente (opcional)"
+          onChange={setVpn}
+        />
         <label className="field">
           <span className="field-label">
             Senha padrão no cofre{" "}
@@ -497,7 +513,7 @@ function ClientDefaultsForm(props: {
       </div>
       <div className="inv-form-foot">
         <span className="pn-hint" style={{ margin: 0 }}>
-          Equipamentos deste cliente sem usuário, jump ou senha própria herdam estes padrões.
+          Equipamentos deste cliente sem usuário, jump, VPN ou senha própria herdam estes padrões.
         </span>
         <span className="pn-spacer" />
         {props.group.default_secret_set ? (
@@ -531,13 +547,39 @@ function ImportPanel(props: {
   onError: (msg: string) => void;
   onClose: () => void;
 }) {
-  const [mode, setMode] = useState<"ssh" | "csv">("csv");
+  const [mode, setMode] = useState<"zabbix" | "ssh" | "csv">("zabbix");
   const [raw, setRaw] = useState("");
   const [defaultClient, setDefaultClient] = useState("");
   const [defaultVendor, setDefaultVendor] = useState("mikrotik_router_os");
   const [sshItems, setSshItems] = useState<DeviceForm[]>([]);
+  const [zabbixItems, setZabbixItems] = useState<DeviceForm[]>([]);
+  const [selectedIdx, setSelectedIdx] = useState<Set<number>>(new Set());
+  const [zbxUrl, setZbxUrl] = useState("");
+  const [zbxToken, setZbxToken] = useState("");
+  const [zbxSecret, setZbxSecret] = useState("zabbix_api_token");
+  const [zbxAuthMode, setZbxAuthMode] = useState<"header" | "body">("header");
+  const [zbxInsecure, setZbxInsecure] = useState(false);
+  const [zbxGroupFilter, setZbxGroupFilter] = useState("");
+  const [zbxSaveSecret, setZbxSaveSecret] = useState(true);
+  const [presets, setPresets] = useState<ZabbixPreset[]>([]);
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void api
+      .inventoryZabbixPresets()
+      .then((list) => {
+        setPresets(list);
+        if (list.length > 0) {
+          const p = list[0];
+          setZbxUrl((cur) => cur || p.url);
+          if (p.token_secret) setZbxSecret(p.token_secret);
+          setZbxAuthMode(p.auth_mode === "body" ? "body" : "header");
+          setZbxInsecure(p.insecure_tls);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   const loadSshConfig = async () => {
     setBusy(true);
@@ -552,19 +594,58 @@ function ImportPanel(props: {
     }
   };
 
+  const fetchZabbixHosts = async () => {
+    if (!zbxUrl.trim()) {
+      props.onError("Informe a URL do Zabbix.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const items = await api.inventoryImportZabbix({
+        url: zbxUrl.trim(),
+        token: zbxToken.trim() || null,
+        tokenSecret: zbxSecret.trim() || null,
+        saveSecretName: zbxToken.trim() && zbxSaveSecret ? zbxSecret.trim() || "zabbix_api_token" : null,
+        authMode: zbxAuthMode,
+        insecureTls: zbxInsecure,
+        groupFilter: zbxGroupFilter.trim() || null,
+      });
+      setZabbixItems(items);
+      setSelectedIdx(new Set(items.map((_, i) => i)));
+      if (zbxToken.trim() && zbxSaveSecret) {
+        setZbxToken("");
+      }
+      if (items.length === 0) {
+        props.onError("Nenhum host habilitado retornado pelo Zabbix para esse filtro.");
+      }
+    } catch (e) {
+      props.onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const candidates = useMemo(() => {
     const clientVal = defaultClient.trim() || null;
+    if (mode === "zabbix") {
+      return zabbixItems.map((it) => ({ ...it, client: clientVal ?? it.client }));
+    }
     if (mode === "ssh") {
       return sshItems.map((it) => ({ ...it, client: clientVal ?? it.client }));
     }
     return parseBatchLines(raw, clientVal, defaultVendor);
-  }, [mode, sshItems, raw, defaultClient, defaultVendor]);
+  }, [mode, zabbixItems, sshItems, raw, defaultClient, defaultVendor]);
+
+  const toImport = useMemo(() => {
+    if (mode !== "zabbix") return candidates;
+    return candidates.filter((_, idx) => selectedIdx.has(idx));
+  }, [mode, candidates, selectedIdx]);
 
   const runImport = async () => {
-    if (!candidates.length) return;
+    if (!toImport.length) return;
     setBusy(true);
     try {
-      const res = await api.inventoryImportBatch(candidates, overwrite);
+      const res = await api.inventoryImportBatch(toImport, overwrite);
       const parts = [
         `${res.added} adicionado(s)`,
         res.updated ? `${res.updated} atualizado(s)` : null,
@@ -600,10 +681,10 @@ function ImportPanel(props: {
         <div className="inv-import-tabs">
           <button
             type="button"
-            className={"btn btn-sm " + (mode === "csv" ? "btn-primary" : "btn-ghost")}
-            onClick={() => setMode("csv")}
+            className={"btn btn-sm " + (mode === "zabbix" ? "btn-primary" : "btn-ghost")}
+            onClick={() => setMode("zabbix")}
           >
-            Colar CSV / Lista
+            Zabbix
           </button>
           <button
             type="button"
@@ -615,43 +696,134 @@ function ImportPanel(props: {
           >
             ~/.ssh/config
           </button>
+          <button
+            type="button"
+            className={"btn btn-sm " + (mode === "csv" ? "btn-primary" : "btn-ghost")}
+            onClick={() => setMode("csv")}
+          >
+            CSV / Lista
+          </button>
         </div>
 
-        <div className="inv-grid">
-          <Field
-            label="Cliente padrão (opcional)"
-            value={defaultClient}
-            placeholder="ex.: AcmeNet"
-            onChange={setDefaultClient}
-          />
-          {mode === "csv" ? (
-            <label className="field">
-              <span className="field-label">Fabricante padrão</span>
-              <select
-                className="input"
-                value={defaultVendor}
-                onChange={(e) => setDefaultVendor(e.target.value)}
-              >
-                {VENDORS.map((v) => (
-                  <option key={v} value={v}>
-                    {vendorLabel(v)}
-                  </option>
+        {mode === "zabbix" ? (
+          <>
+            {presets.length > 0 ? (
+              <div className="inv-presets-row">
+                <span className="inv-desc">Configuração salva:</span>
+                {presets.map((p, i) => (
+                  <button
+                    key={`${p.url}-${i}`}
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      setZbxUrl(p.url);
+                      if (p.token_secret) setZbxSecret(p.token_secret);
+                      setZbxAuthMode(p.auth_mode === "body" ? "body" : "header");
+                      setZbxInsecure(p.insecure_tls);
+                    }}
+                  >
+                    {p.workflow_name}
+                  </button>
                 ))}
-              </select>
-            </label>
-          ) : (
-            <div style={{ display: "flex", alignItems: "flex-end" }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busy}
-                onClick={() => void loadSshConfig()}
-              >
-                <RefreshCw size={13} strokeWidth={2} /> Ler ~/.ssh/config
-              </button>
+              </div>
+            ) : null}
+            <div className="inv-grid">
+              <Field
+                label="URL do Zabbix"
+                value={zbxUrl}
+                placeholder="https://zabbix.seudominio.com.br"
+                onChange={setZbxUrl}
+              />
+              <Field
+                label="Entrada do token no cofre"
+                value={zbxSecret}
+                placeholder="zabbix_api_token"
+                onChange={setZbxSecret}
+              />
+              <label className="field">
+                <span className="field-label">Token da API (opcional se já no cofre)</span>
+                <input
+                  className="input"
+                  type="password"
+                  autoComplete="new-password"
+                  value={zbxToken}
+                  placeholder="Usar cofre ou colar novo token"
+                  onChange={(e) => setZbxToken(e.target.value)}
+                />
+              </label>
+              <Field
+                label="Filtrar grupo no Zabbix (opcional)"
+                value={zbxGroupFilter}
+                placeholder="ex.: ClienteX"
+                onChange={setZbxGroupFilter}
+              />
+              <Field
+                label="Forçar cliente (opcional)"
+                value={defaultClient}
+                placeholder="Vazio = usa grupo do Zabbix"
+                onChange={setDefaultClient}
+              />
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !zbxUrl.trim()}
+                  onClick={() => void fetchZabbixHosts()}
+                >
+                  <RefreshCw size={13} strokeWidth={2} className={busy ? "inv-spin" : ""} /> Buscar hosts
+                </button>
+              </div>
             </div>
-          )}
-        </div>
+            <div className="inv-presets-row">
+              <label className="inv-switch">
+                <Switch label="TLS próprio" checked={zbxInsecure} onChange={setZbxInsecure} />
+                <span>Aceitar certificado TLS próprio</span>
+              </label>
+              {zbxToken.trim() ? (
+                <label className="inv-switch">
+                  <Switch label="Salvar token no cofre" checked={zbxSaveSecret} onChange={setZbxSaveSecret} />
+                  <span>Salvar token no cofre</span>
+                </label>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <div className="inv-grid">
+            <Field
+              label="Cliente padrão (opcional)"
+              value={defaultClient}
+              placeholder="ex.: AcmeNet"
+              onChange={setDefaultClient}
+            />
+            {mode === "csv" ? (
+              <label className="field">
+                <span className="field-label">Fabricante padrão</span>
+                <select
+                  className="input"
+                  value={defaultVendor}
+                  onChange={(e) => setDefaultVendor(e.target.value)}
+                >
+                  {VENDORS.map((v) => (
+                    <option key={v} value={v}>
+                      {vendorLabel(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <div style={{ display: "flex", alignItems: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => void loadSshConfig()}
+                >
+                  <RefreshCw size={13} strokeWidth={2} /> Ler ~/.ssh/config
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {mode === "csv" ? (
           <label className="field">
@@ -669,11 +841,49 @@ function ImportPanel(props: {
 
         {candidates.length > 0 ? (
           <div className="inv-import-list">
+            {mode === "zabbix" ? (
+              <div className="inv-import-row" style={{ borderBottom: "1px solid var(--line-faint)", paddingBottom: 6 }}>
+                <span className="inv-desc">
+                  {selectedIdx.size} de {candidates.length} selecionado(s)
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setSelectedIdx(new Set(candidates.map((_, i) => i)))}
+                  >
+                    Marcar todos
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setSelectedIdx(new Set())}
+                  >
+                    Limpar
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {candidates.map((c, idx) => {
               const dup = props.existingKeys.has(deviceKey(c.client, c.name));
+              const checked = mode !== "zabbix" || selectedIdx.has(idx);
               return (
-                <div key={`${c.name}-${idx}`} className="inv-import-row">
+                <label key={`${c.name}-${idx}`} className="inv-import-row" style={{ cursor: mode === "zabbix" ? "pointer" : undefined }}>
                   <div className="inv-import-meta">
+                    {mode === "zabbix" ? (
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedIdx((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(idx)) next.delete(idx);
+                            else next.add(idx);
+                            return next;
+                          })
+                        }
+                      />
+                    ) : null}
                     <strong>{c.client ? `${c.client}/${c.name}` : c.name}</strong>
                     <code>
                       {c.user ? `${c.user}@` : ""}
@@ -685,7 +895,7 @@ function ImportPanel(props: {
                   <span className={"badge" + (dup ? " warn" : " ok")}>
                     {dup ? "Já existe" : "Novo"}
                   </span>
-                </div>
+                </label>
               );
             })}
           </div>
@@ -698,7 +908,7 @@ function ImportPanel(props: {
               checked={overwrite}
               onChange={setOverwrite}
             />
-            <span>Sobrescrever existentes (mantém senhas do cofre)</span>
+            <span>Sobrescrever existentes (mantém nomes personalizados se desligado)</span>
           </label>
           <span className="pn-spacer" />
           <button
@@ -711,10 +921,10 @@ function ImportPanel(props: {
           <button
             type="button"
             className="btn btn-sm btn-primary"
-            disabled={busy || candidates.length === 0}
+            disabled={busy || toImport.length === 0}
             onClick={() => void runImport()}
           >
-            <Upload size={14} strokeWidth={2} /> Importar {candidates.length}
+            <Upload size={14} strokeWidth={2} /> Importar {toImport.length}
           </button>
         </div>
       </div>
@@ -728,7 +938,9 @@ function DeviceLine(props: {
   menuOpen: boolean;
   probe?: DeviceProbeResult;
   testing?: boolean;
+  connecting?: boolean;
   onTest: () => void;
+  onConnect: () => void;
   onOpenInChat?: () => void;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
@@ -736,63 +948,94 @@ function DeviceLine(props: {
   onError: (msg: string) => void;
   onEdit: () => void;
 }) {
-  const { d, menuOpen, probe, testing } = props;
+  const { d, menuOpen, probe, testing, connecting } = props;
   const [editingPass, setEditingPass] = useState(false);
   const Icon = roleIcon(d.role);
   const addr = access(d);
+
+  const reachable = probe ? probe.reachable : d.last_reachable ?? null;
+  const rttMs = probe ? probe.rtt_ms : d.last_rtt_ms ?? null;
+  const age = probe ? "agora" : formatAge(d.last_seen_at);
+  const showHostname =
+    d.observed_hostname &&
+    d.observed_hostname.trim().toLowerCase() !== d.name.trim().toLowerCase()
+      ? d.observed_hostname
+      : null;
+
+  const statusTone = testing ? "testing" : reachable === true ? "ok" : reachable === false ? "bad" : "unknown";
+  const statusTip = testing
+    ? "Testando alcance TCP/SSH..."
+    : reachable === true
+      ? `Online${rttMs != null ? ` · ${rttMs} ms` : ""}${age ? ` (${age})` : ""}${d.detected_os ? ` · ${d.detected_os}` : ""}`
+      : reachable === false
+        ? `Offline${age ? ` (${age})` : ""}${probe?.detail || d.last_detail ? ` · ${probe?.detail ?? d.last_detail}` : ""}`
+        : "Sem checagem recente — clique em Testar ou conecte no equipamento";
+
+  const subParts = [d.detected_os, d.site, d.description].filter(Boolean);
 
   return (
     <div className={"inv-device-wrap" + (menuOpen ? " menu-open" : "")}>
       <div className="inv-device">
         <div className="inv-device-left">
-          <div className="inv-device-ico" aria-hidden="true">
+          <div className="inv-device-ico" title={statusTip}>
             <Icon size={16} strokeWidth={1.8} />
-            {d.secret_set !== null || d.secret_inherited ? (
-              <span className={"inv-dot " + (d.secret_set ? "ok" : "warn")} />
-            ) : null}
+            <span className={"inv-dot " + statusTone} />
           </div>
           <div className="inv-device-main">
             <div className="inv-name-row">
               <strong>{d.name}</strong>
-              <span className="inv-chip">{vendorLabel(d.vendor)}</span>
-              {d.role ? <span className="inv-chip">{d.role}</span> : null}
-              {d.site ? <span className="inv-site">{d.site}</span> : null}
-              {d.tags.map((tag) => (
-                <span key={tag} className="inv-tag">
-                  #{tag}
+              {showHostname ? (
+                <span
+                  className="inv-real-host"
+                  title={`Hostname real coletado: ${showHostname} (nome personalizado preservado)`}
+                >
+                  · {showHostname}
                 </span>
-              ))}
+              ) : null}
+              <span className="inv-chip">{vendorLabel(d.vendor)}</span>
+              {d.transport !== "ssh" ? (
+                <span className="inv-chip">{d.transport.toUpperCase()}</span>
+              ) : null}
+              {testing ? (
+                <span className="inv-rtt">testando…</span>
+              ) : reachable === true && rttMs != null ? (
+                <span className="inv-rtt ok">{rttMs} ms</span>
+              ) : reachable === false ? (
+                <span className="inv-rtt bad">offline</span>
+              ) : null}
             </div>
-            {d.description ? <span className="inv-desc">{d.description}</span> : null}
+            {subParts.length > 0 ? (
+              <span className="inv-desc">{subParts.join(" · ")}</span>
+            ) : null}
           </div>
         </div>
         <div className="inv-device-right">
-          <code className="inv-access" title="Endereço de acesso">
+          {d.jump_host ? (
+            <span className="inv-jump-ico" title={`Salto SSH via ${d.jump_host}`}>
+              <Route size={13} strokeWidth={2} />
+            </span>
+          ) : null}
+          {d.secret_set === false ? (
+            <span
+              className="inv-secret-warn"
+              title={`Sem senha no cofre (${d.secret_ref ?? "nenhuma"})`}
+            >
+              <KeyRound size={13} strokeWidth={2} />
+            </span>
+          ) : null}
+          <code className="inv-access" title={`Endereço (${d.transport}): ${addr}`}>
             {addr}
           </code>
-          <div className="inv-badges">
-            {testing ? (
-              <span className="badge">
-                <span className="spinner" /> testando…
-              </span>
-            ) : probe ? (
-              <span
-                className={"inv-probe " + (probe.reachable ? "ok" : "bad")}
-                title={probe.detail}
-              >
-                {probe.reachable
-                  ? `online · ${probe.rtt_ms ?? 0}ms`
-                  : "offline"}
-              </span>
-            ) : null}
-            {d.jump_host ? (
-              <span className="badge" title="O SSH passa por este salto">
-                <Route size={11} strokeWidth={2} /> via {d.jump_host}
-              </span>
-            ) : null}
-            {d.vpn ? <span className="badge">VPN {d.vpn}</span> : null}
-            <SecretBadge d={d} />
-          </div>
+          <button
+            type="button"
+            className="btn btn-sm inv-connect-btn"
+            disabled={connecting}
+            title={`Abrir terminal conectado em ${d.name}`}
+            onClick={props.onConnect}
+          >
+            <Terminal size={13} strokeWidth={2} />
+            <span>{connecting ? "Abrindo…" : "Conectar"}</span>
+          </button>
           <div className="inv-menu-anchor">
             {menuOpen ? (
               <div className="inv-menu-pop" role="menu" aria-label={`Ações de ${d.name}`}>
@@ -930,7 +1173,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [groups, setGroups] = useState<ClientGroup[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [onlyMissing, setOnlyMissing] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<"all" | "online" | "offline" | "missing">("all");
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [editor, setEditor] = useState<DeviceForm | null>(null);
@@ -938,7 +1181,20 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [defaultsClient, setDefaultsClient] = useState<string | null>(null);
   const [probes, setProbes] = useState<Record<string, DeviceProbeResult>>({});
   const [testingKeys, setTestingKeys] = useState<Set<string>>(new Set());
+  const [connectingKey, setConnectingKey] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+
+  const openTerminal = async (client: string | null, name: string, trackKey: string) => {
+    setConnectingKey(trackKey);
+    try {
+      const msg = await api.inventoryOpenTerminal(client, name);
+      setNotice(msg);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setConnectingKey(null);
+    }
+  };
 
   const runProbe = async (client: string | null, name: string | null, trackKey: string) => {
     setTestingKeys((prev) => new Set(prev).add(trackKey));
@@ -959,6 +1215,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             : `Teste de conexão: ${up}/${results.length} online.`,
         );
       }
+      load();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -1000,6 +1257,10 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
 
   const shown = useMemo(() => {
     if (!groups) return [];
+    const effectiveReach = (d: DeviceRow, client: string | null) => {
+      const p = probes[deviceKey(client, d.name)];
+      return p ? p.reachable : d.last_reachable ?? null;
+    };
     return groups
       .map((g) => {
         const name = g.client ?? NO_CLIENT;
@@ -1008,15 +1269,23 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           client: g.client,
           default_user: g.default_user,
           default_jump_host: g.default_jump_host,
+          default_vpn: g.default_vpn,
           default_secret_ref: g.default_secret_ref,
           default_secret_set: g.default_secret_set,
-          devices: g.devices.filter(
-            (d) => matches(d, name, query.trim()) && (!onlyMissing || d.secret_set === false),
-          ),
+          vpn_status: g.vpn_status,
+          allDevices: g.devices,
+          devices: g.devices.filter((d) => {
+            if (!matches(d, name, query.trim())) return false;
+            const r = effectiveReach(d, g.client);
+            if (statusFilter === "online") return r === true;
+            if (statusFilter === "offline") return r === false;
+            if (statusFilter === "missing") return d.secret_set === false;
+            return true;
+          }),
         };
       })
       .filter((g) => g.devices.length);
-  }, [groups, query, onlyMissing]);
+  }, [groups, query, statusFilter, probes]);
 
   const existingKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -1047,7 +1316,26 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
 
   const total = groups.reduce((n, g) => n + g.devices.length, 0);
   const missing = groups.reduce((n, g) => n + g.devices.filter((d) => d.secret_set === false).length, 0);
+  const onlineCount = groups.reduce(
+    (n, g) =>
+      n +
+      g.devices.filter((d) => {
+        const p = probes[deviceKey(g.client, d.name)];
+        return (p ? p.reachable : d.last_reachable) === true;
+      }).length,
+    0,
+  );
+  const offlineCount = groups.reduce(
+    (n, g) =>
+      n +
+      g.devices.filter((d) => {
+        const p = probes[deviceKey(g.client, d.name)];
+        return (p ? p.reachable : d.last_reachable) === false;
+      }).length,
+    0,
+  );
   const clients = groups.filter((g) => g.client).length;
+  const testingAll = testingKeys.has("*");
   const toggle = (name: string) =>
     setClosed((prev) => {
       const next = new Set(prev);
@@ -1079,7 +1367,12 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
       <div className="pn-stats">
         <Stat icon={Server} value={String(total)} label="Equipamentos" tone="accent" />
         <Stat icon={Building2} value={String(clients)} label="Clientes" />
-        <Stat icon={KeyRound} value={String(missing)} label="Sem senha no cofre" tone={missing ? undefined : "ok"} />
+        <Stat
+          icon={Wifi}
+          value={`${onlineCount}/${total}`}
+          label="Online (checados)"
+          tone={offlineCount > 0 ? undefined : onlineCount > 0 ? "ok" : undefined}
+        />
       </div>
 
       <div className="pn-toolbar">
@@ -1090,30 +1383,50 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           <input
             className="input"
             value={query}
-            placeholder="Buscar por cliente, nome, IP, fabricante ou tag"
+            placeholder="Buscar cliente, nome, hostname, IP, fabricante ou OS"
             aria-label="Buscar no inventário"
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        {missing > 0 ? (
+        <div className="inv-filter-pills" role="group" aria-label="Filtrar por estado">
+          {(
+            [
+              ["all", `Todos (${total})`],
+              ["online", `Online (${onlineCount})`],
+              ["offline", `Offline (${offlineCount})`],
+              ...(missing > 0 ? ([["missing", `Sem senha (${missing})`]] as const) : []),
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={"btn btn-sm " + (statusFilter === id ? "btn-primary" : "btn-ghost")}
+              onClick={() => setStatusFilter(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="pn-spacer" />
+        {total > 0 ? (
           <button
             type="button"
-            className={"btn btn-sm " + (onlyMissing ? "btn-primary" : "btn-ghost")}
-            onClick={() => setOnlyMissing((v) => !v)}
-            title="Filtrar equipamentos sem senha no cofre"
+            className="btn btn-sm"
+            disabled={testingAll}
+            onClick={() => void runProbe(null, null, "*")}
+            title="Testa alcance TCP/SSH de todos os equipamentos"
           >
-            <KeyRound size={13} strokeWidth={2} /> Só sem senha ({missing})
+            <Activity size={14} strokeWidth={2} className={testingAll ? "inv-spin" : ""} /> Testar tudo
           </button>
         ) : null}
-        <span className="pn-spacer" />
         <button type="button" className="btn btn-sm" onClick={() => setImportOpen((v) => !v)}>
           <Upload size={14} strokeWidth={2} /> Importar
         </button>
-        <button type="button" className="btn btn-sm" onClick={load}>
-          <RefreshCw size={14} strokeWidth={2} /> Recarregar
+        <button type="button" className="btn btn-sm" onClick={load} title="Recarregar inventário">
+          <RefreshCw size={14} strokeWidth={2} />
         </button>
         <button type="button" className="btn btn-sm btn-primary" onClick={() => setEditor(emptyForm(null))}>
-          <Plus size={14} strokeWidth={2} /> Novo equipamento
+          <Plus size={14} strokeWidth={2} /> Novo
         </button>
       </div>
 
@@ -1154,14 +1467,18 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
         <EmptyState icon={SearchX} title="Nada encontrado" text="Nenhum equipamento casa com o filtro atual." />
       ) : (
         shown.map((g) => {
-          const open = !closed.has(g.name) || !!query.trim() || onlyMissing;
-          const missingInGroup = g.devices.filter((d) => d.secret_set === false).length;
+          const open = !closed.has(g.name) || !!query.trim() || statusFilter !== "all";
+          const groupOnline = g.allDevices.filter((d) => {
+            const p = probes[deviceKey(g.client, d.name)];
+            return (p ? p.reachable : d.last_reachable) === true;
+          }).length;
           const desc =
             `${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}` +
-            (missingInGroup > 0 ? ` · ${missingInGroup} sem senha` : "") +
-            (g.default_secret_set ? " · senha padrão ativa" : "");
-          const groupTesting = testingKeys.has(`${g.name}::*`);
+            (groupOnline > 0 ? ` · ${groupOnline} online` : "") +
+            (g.default_secret_set ? " · senha padrão" : "");
+          const groupTesting = testingKeys.has(`${g.name}::*`) || testingAll;
           const defaultsOpen = g.client !== null && defaultsClient === g.name;
+          const vpn = g.vpn_status;
           return (
             <Card
               key={g.name}
@@ -1170,13 +1487,26 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
               description={desc}
               actions={
                 <>
+                  {vpn && vpn.state !== "direct" ? (
+                    <span
+                      className={"inv-vpn-pill " + vpn.state}
+                      title={
+                        vpn.routes.length > 0
+                          ? `${vpn.summary} — Rotas: ${vpn.routes.join(", ")}`
+                          : vpn.summary
+                      }
+                    >
+                      <Wifi size={12} strokeWidth={2} />
+                      <span>{vpn.summary}</span>
+                    </span>
+                  ) : null}
                   {g.client ? (
                     <>
                       <button
                         type="button"
-                        className={"icon-btn" + (g.default_secret_set || g.default_user || g.default_jump_host ? " on" : "")}
-                        title={`Credencial padrão de ${g.name}`}
-                        aria-label={`Credencial padrão de ${g.name}`}
+                        className={"icon-btn" + (g.default_secret_set || g.default_user || g.default_jump_host || g.default_vpn ? " on" : "")}
+                        title={`Credenciais, jump e VPN padrão de ${g.name}`}
+                        aria-label={`Padrões de ${g.name}`}
                         onClick={() => setDefaultsClient((cur) => (cur === g.name ? null : g.name))}
                       >
                         <KeyRound size={15} strokeWidth={2} />
@@ -1240,7 +1570,9 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                         menuOpen={openMenu === key}
                         probe={probes[pKey]}
                         testing={testingKeys.has(pKey) || groupTesting}
+                        connecting={connectingKey === pKey}
                         onTest={() => void runProbe(g.client, d.name, pKey)}
+                        onConnect={() => void openTerminal(g.client, d.name, pKey)}
                         onOpenInChat={
                           props.onOpenInChat
                             ? () =>

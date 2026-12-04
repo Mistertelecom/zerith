@@ -1404,6 +1404,34 @@ pub(super) fn backup_one_terminal_inner(
     let vendor = snap.vendor.as_deref().and_then(Vendor::parse);
     let (latest_path, history_path, diff_summary) = write_validated_backup(&dir, &cfg_out, vendor)?;
 
+    if let Some(dev_full) = snap.device.as_deref().filter(|s| !s.trim().is_empty()) {
+        let dev_name = dev_full.rsplit('/').next().unwrap_or(dev_full).trim();
+        if !dev_name.is_empty() {
+            let root = zerith_core::Paths::resolve().root().to_path_buf();
+            let c_part = snap
+                .client
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let key = format!("{c_part}::{}", dev_name.to_ascii_lowercase());
+            let v_resolved = vendor.unwrap_or(Vendor::Generic);
+            super::state::record_device_observation(
+                &root,
+                &key,
+                super::state::DeviceObservation {
+                    observed_hostname: super::state::extract_hostname_from_output(
+                        &cfg_out, v_resolved,
+                    ),
+                    detected_os: super::state::extract_os_from_output(&cfg_out, None),
+                    last_reachable: Some(true),
+                    last_rtt_ms: None,
+                    last_detail: Some(format!("backup ok ({})", cmd)),
+                },
+            );
+        }
+    }
+
     Ok(format!(
         "### Backup `{}` ({})\n- **Arquivo salvo:** `{}` ({} bytes)\n- **Histórico:** `{}`\n\n{}",
         snap.device.as_deref().unwrap_or(&snap.id),

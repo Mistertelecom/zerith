@@ -66,6 +66,33 @@ pub struct Settings {
     pub web_search: WebSearchSettings,
     #[serde(default, skip_serializing_if = "CodingSettings::is_default")]
     pub coding: CodingSettings,
+    #[serde(default, skip_serializing_if = "NetworkSettings::is_default")]
+    pub network: NetworkSettings,
+}
+
+/// `[network]`: network inventory & device backup preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// Empty or unset means `<data root>/backups`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backups_dir: Option<String>,
+}
+
+impl NetworkSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Where device configuration backups go: `backups_dir`, or `<root>/backups`.
+    pub fn resolve_backups_dir(&self, root: &Path) -> PathBuf {
+        self.backups_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("backups"))
+    }
 }
 
 /// `[coding]`: opções de fluxo de programação (ex.: auto-formatação pós-edição).
@@ -1676,6 +1703,32 @@ mod tests {
         let l = Settings::load_with_env(&paths, None, |_| None);
         assert_eq!(l.errors.len(), 1);
         assert!(!l.settings.media.image.configured());
+    }
+
+    #[test]
+    fn network_backups_dir_defaults_and_round_trips() {
+        let dir = scratch();
+        let paths = Paths::with_root(dir.path().join("data"));
+        let d = Settings::default();
+        assert_eq!(
+            d.network.resolve_backups_dir(paths.root()),
+            paths.root().join("backups")
+        );
+        Settings::save_user(&paths, |s| s.ui.reduced_motion = true).unwrap();
+        assert!(!std::fs::read_to_string(paths.settings())
+            .unwrap()
+            .contains("[network]"));
+
+        Settings::save_user(&paths, |s| {
+            s.network.backups_dir = Some("F:\\BACKUP ZERITH\\equipamentos".into());
+        })
+        .unwrap();
+        let l = Settings::load_with_env(&paths, None, |_| None);
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        assert_eq!(
+            l.settings.network.resolve_backups_dir(paths.root()),
+            PathBuf::from("F:\\BACKUP ZERITH\\equipamentos")
+        );
     }
 
     #[test]

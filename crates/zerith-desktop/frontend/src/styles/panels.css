@@ -2760,3 +2760,165 @@ button.pn-tile:hover .pn-tile-cta {
   margin-bottom: 10px;
   min-width: 0;
 }
+
+/* ---- Inventory Mode Bar & Backups Center ---- */
+
+.inv-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.inv-mode-bar .btn {
+  gap: 6px;
+}
+.inv-bk-wrap {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.inv-bk-location-card {
+  padding: 14px 16px;
+}
+.inv-bk-location-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  min-width: 0;
+}
+.inv-bk-location-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.inv-bk-ico {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--layer-2);
+  border: 1px solid var(--line);
+  color: var(--label-primary);
+  flex: none;
+}
+.inv-bk-location-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.inv-bk-path-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.inv-bk-path-main,
+.inv-bk-dev-path,
+.inv-bk-client-path {
+  font-family: var(--mono);
+  font-size: var(--fs-caption);
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--layer-2);
+  border: 1px solid var(--line-faint);
+  color: var(--label-primary);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.inv-bk-client-path {
+  color: var(--label-secondary);
+}
+.inv-bk-location-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inv-bk-list {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.inv-bk-dev {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--layer-2);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.inv-bk-dev-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.inv-bk-dev-id {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.inv-bk-dev-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.inv-bk-dev-where {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.inv-bk-versions {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--line);
+  min-width: 0;
+}
+.inv-bk-ver-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--r-xs);
+  background: var(--layer-1);
+  border: 1px solid var(--line-faint);
+  min-width: 0;
+}
+.inv-bk-viewer {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  min-width: 0;
+}
+.inv-bk-viewer-search {
+  flex: 1 1 220px;
+  min-width: 180px;
+  height: 28px;
+  font-size: var(--fs-small);
+}
+.inv-bk-code-box {
+  margin: 0;
+  max-height: 420px;
+}

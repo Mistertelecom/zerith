@@ -16,6 +16,7 @@ import {
   CircleCheck,
   Copy,
   Cpu,
+  FolderOpen,
   Gauge,
   GitCompare,
   Globe,
@@ -64,6 +65,7 @@ import {
   type ZabbixPreset,
 } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
+import { BackupsCenter } from "./InventoryBackups";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
 import { VendorLogo, detectVendorBrand, inferVendorId, type VendorBrand } from "./VendorLogo";
 
@@ -2313,6 +2315,17 @@ function DeviceLiveDashboard(props: {
               <button
                 type="button"
                 className="btn btn-sm"
+                onClick={() =>
+                  void api
+                    .inventoryBackupReveal(backupRes?.saved_path ?? diffRes?.previous_path ?? null)
+                    .catch((e) => setBackupErr(String(e)))
+                }
+              >
+                <FolderOpen size={12} strokeWidth={2} /> Abrir pasta
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
                 disabled={diffLoading || backupLoading}
                 onClick={runDiffNow}
               >
@@ -2685,6 +2698,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [fleetLoading, setFleetLoading] = useState<Set<string>>(new Set());
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
+  const [invView, setInvView] = useState<"devices" | "backups">("devices");
   const [editor, setEditor] = useState<DeviceForm | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [defaultsClient, setDefaultsClient] = useState<string | null>(null);
@@ -3077,6 +3091,47 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
         />
       ) : (
       <div className="page pn">
+      <div className="inv-mode-bar">
+        <div className="inv-filter-pills" role="tablist" aria-label="Área do Inventário">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={invView === "devices"}
+            className={"btn btn-sm " + (invView === "devices" ? "btn-primary" : "btn-ghost")}
+            onClick={() => setInvView("devices")}
+          >
+            <Server size={13} strokeWidth={2} />
+            <span>Equipamentos ({total})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={invView === "backups"}
+            className={"btn btn-sm " + (invView === "backups" ? "btn-primary" : "btn-ghost")}
+            onClick={() => setInvView("backups")}
+          >
+            <Archive size={13} strokeWidth={2} />
+            <span>Central de Backups</span>
+          </button>
+        </div>
+      </div>
+
+      {invView === "backups" ? (
+        <BackupsCenter
+          onOpenDevicePanel={(c, n) => {
+            const hit = allFlatDevices.find(
+              (it) =>
+                (it.client ?? "").trim().toLowerCase() === (c ?? "").trim().toLowerCase() &&
+                it.row.name.trim().toLowerCase() === n.trim().toLowerCase(),
+            );
+            if (hit) {
+              setInvView("devices");
+              selectDevice(hit.client, hit.row);
+            }
+          }}
+        />
+      ) : (
+      <>
       {error ? (
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
@@ -3554,6 +3609,8 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             </section>
           );
         })
+      )}
+      </>
       )}
       </div>
       )}

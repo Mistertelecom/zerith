@@ -1410,7 +1410,7 @@ pub async fn inventory_open_terminal(
             for (term, title_flag) in candidates {
                 let mut cmd = std::process::Command::new(term);
                 if *term == "gnome-terminal" {
-                    cmd.args(title_flag)
+                    cmd.args(*title_flag)
                         .arg(&title)
                         .args(["--", "sh", "-c", &shell_line]);
                 } else if *term == "konsole" {

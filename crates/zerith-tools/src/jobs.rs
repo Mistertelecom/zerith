@@ -251,6 +251,11 @@ pub fn sessions_with_monitor_news() -> Vec<String> {
             }
         }
     }
+    for s in crate::terminal::sessions_with_terminal_crash_news() {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
     out
 }
 
@@ -268,6 +273,7 @@ pub fn take_monitor_notices(session: &str) -> Vec<String> {
             out.extend(Jobs { jobs: table }.monitor_notices());
         }
     }
+    out.extend(crate::terminal::take_terminal_crash_notices(session));
     out
 }
 

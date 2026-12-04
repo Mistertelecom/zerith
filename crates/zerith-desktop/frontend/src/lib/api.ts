@@ -312,6 +312,7 @@ export interface DeviceRow {
   secret_ref: string | null;
   /** null: nenhuma entrada do cofre nomeada. */
   secret_set: boolean | null;
+  secret_inherited?: boolean;
 }
 
 /** O formulário de equipamento; a senha vai à parte, para o cofre. */
@@ -333,9 +334,54 @@ export interface DeviceForm {
   previous: [string | null, string] | null;
 }
 
+export interface GitFileRow {
+  path: string;
+  status: string;
+}
+
+export interface GitStatusView {
+  branch: string;
+  ahead: number;
+  behind: number;
+  staged: GitFileRow[];
+  unstaged: GitFileRow[];
+  untracked: GitFileRow[];
+}
+
+export interface CheckpointItem {
+  turn: number;
+  createdAt: number;
+  files: number;
+  messagesAfter: number;
+  codeRestored: boolean;
+  preview: string;
+}
+
 export interface ClientGroup {
   client: string | null;
+  default_user?: string | null;
+  default_jump_host?: string | null;
+  default_secret_ref?: string | null;
+  default_secret_set?: boolean;
   devices: DeviceRow[];
+}
+
+export interface DeviceProbeResult {
+  client: string | null;
+  name: string;
+  host: string;
+  port: number;
+  reachable: boolean;
+  rtt_ms: number | null;
+  banner: string | null;
+  detail: string;
+}
+
+export interface ImportSummary {
+  added: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
 }
 
 export interface Fact {
@@ -774,9 +820,27 @@ export const api = {
   /** Grava a senha na entrada do cofre que o próprio equipamento indica; "" apaga. */
   inventorySetPassword: (client: string | null, name: string, password: string) =>
     invoke<void>("inventory_set_password", { client, name, password }),
+  inventorySetClientDefaults: (
+    client: string,
+    user: string | null,
+    jumpHost: string | null,
+    password: string | null,
+  ) =>
+    invoke<void>("inventory_set_client_defaults", {
+      client,
+      user,
+      jumpHost,
+      password,
+    }),
   inventorySave: (device: DeviceForm) => invoke<void>("inventory_save", { device }),
   inventoryRemove: (client: string | null, name: string) =>
     invoke<boolean>("inventory_remove", { client, name }),
+  inventoryTest: (client: string | null, name: string | null) =>
+    invoke<DeviceProbeResult[]>("inventory_test", { client, name }),
+  inventoryImportSshConfig: () =>
+    invoke<DeviceForm[]>("inventory_import_ssh_config"),
+  inventoryImportBatch: (devices: DeviceForm[], overwrite: boolean) =>
+    invoke<ImportSummary>("inventory_import_batch", { devices, overwrite }),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>
@@ -833,6 +897,15 @@ export const api = {
   /** An http(s)/mailto link, in the system browser (the webview opens none). */
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   gitBranch: (path: string) => invoke<string | null>("git_branch", { path }),
+  gitStatus: (path: string) => invoke<GitStatusView>("git_status", { path }),
+  gitFileDiff: (path: string, file: string, staged: boolean) =>
+    invoke<string>("git_file_diff", { path, file, staged }),
+  gitStage: (path: string, files: string[], unstage: boolean) =>
+    invoke<void>("git_stage", { path, files, unstage }),
+  gitDiscard: (path: string, file: string, untracked: boolean) =>
+    invoke<void>("git_discard", { path, file, untracked }),
+  gitCommit: (path: string, message: string) =>
+    invoke<string>("git_commit", { path, message }),
   openInEditor: (path: string, sessionId?: string | null, line?: number) =>
     invoke<void>("open_in_editor", { path, sessionId: sessionId ?? null, line: line ?? null }),
   /** An attached image (data URL) saved under `<root>/attachments`; returns its path. */
@@ -842,8 +915,12 @@ export const api = {
     invoke<string>("save_file_attachment", { name, data }),
   checkpoints: (sessionId: string) =>
     invoke<number[]>("checkpoints", { sessionId }),
+  checkpointsDetail: (sessionId: string) =>
+    invoke<CheckpointItem[]>("checkpoints_detail", { sessionId }),
   rewind: (sessionId: string) =>
     invoke<{ turn: number; text: string }>("rewind", { sessionId }),
+  rewindTo: (sessionId: string, turn: number, mode: "code" | "both" | "conversation") =>
+    invoke<{ turn: number; text: string }>("rewind_to", { sessionId, turn, mode }),
   compact: (sessionId: string, model: string) =>
     invoke<number>("compact", { sessionId, model }),
   tokenSaver: () => invoke<SaverView>("token_saver"),

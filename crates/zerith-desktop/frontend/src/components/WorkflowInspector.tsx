@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Copy,
   Play,
@@ -10,11 +10,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  api,
   channelsApi,
   type AgentView,
   type ChannelConfig,
   type ChannelGroup,
   type ChannelKind,
+  type ClientGroup,
   type Workflow,
   type WorkflowNode,
 } from "../lib/api";
@@ -57,6 +59,18 @@ export function NodeInspector(props: {
   const cfg = node.config ?? {};
   const setCfg = (patch: Record<string, unknown>) =>
     props.onChange({ ...node, config: { ...cfg, ...patch } });
+  const [invGroups, setInvGroups] = useState<ClientGroup[]>([]);
+  useEffect(() => {
+    if (node.kind !== "ssh_command") return;
+    let alive = true;
+    void api
+      .inventoryList()
+      .then((list) => alive && setInvGroups(list))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [node.kind]);
   const webhookSlug = String(cfg.slug || props.workflowId);
   const webhookUrl = `${props.webhookBase}${webhookSlug}`;
   const supportsRetry = [
@@ -265,10 +279,27 @@ export function NodeInspector(props: {
           <div className="wf-field">
             <label>{tr(lang, "Equipamento do inventário (cliente/nome)", "Inventory device (client/name)")}</label>
             <input
+              list="wf-inv-devices"
               value={String(cfg.device ?? "")}
               placeholder={tr(lang, "opcional: preenche host, porta, usuário e senha", "optional: fills host, port, user and password")}
               onChange={(e) => setCfg({ device: e.target.value })}
             />
+            {invGroups.length > 0 ? (
+              <datalist id="wf-inv-devices">
+                {invGroups.flatMap((g) =>
+                  g.devices.map((d) => {
+                    const qualified = g.client ? `${g.client}/${d.name}` : d.name;
+                    return (
+                      <option
+                        key={qualified}
+                        value={qualified}
+                        label={`${d.vendor} · ${d.host}:${d.port}`}
+                      />
+                    );
+                  }),
+                )}
+              </datalist>
+            ) : null}
           </div>
           <div className="wf-field">
             <label>{tr(lang, "Segredo com a senha (sem chave)", "Password secret (no key)")}</label>

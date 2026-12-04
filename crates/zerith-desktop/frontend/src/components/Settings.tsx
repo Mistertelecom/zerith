@@ -266,11 +266,13 @@ export function Settings({
   onClose,
   general,
   open = "Geral",
+  onOpenInChat,
 }: {
   onClose: () => void;
   general: GeneralProps;
   /** The tab to land on; a command can open its own. */
   open?: Tab;
+  onOpenInChat?: (prompt: string) => void;
 }) {
   const lang = useLang();
   const [tab, setTab] = useState<Tab>(open);
@@ -642,7 +644,7 @@ export function Settings({
               {tab === "Memória" ? (
                 <MemoryTab paused={general.memoryPaused} onPause={general.onMemory} />
               ) : null}
-              {tab === "Inventário" ? <InventoryTab /> : null}
+              {tab === "Inventário" ? <InventoryTab onOpenInChat={onOpenInChat} /> : null}
               {tab === "Skills" ? <SkillsTab /> : null}
               {tab === "MCP" ? <McpTab /> : null}
               {tab === "Mídia" ? <MediaTab /> : null}

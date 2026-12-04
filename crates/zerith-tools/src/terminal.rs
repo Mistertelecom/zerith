@@ -112,6 +112,8 @@ struct TermMeta {
     prompt: Arc<Mutex<Option<(String, Regex)>>>,
     /// Last non-empty line a read handed back (see [`live_device_session`]).
     last_line: Arc<Mutex<String>>,
+    /// Prevents reporting a manual close or reporting the same non-zero exit twice.
+    crash_reported: Arc<AtomicBool>,
 }
 
 pub(crate) struct Term {
@@ -548,7 +550,13 @@ pub fn close_terminal(id: &str) -> std::result::Result<(), String> {
         }
         gone
     };
-    let removed = lock().remove(id);
+    let removed = {
+        let mut t = lock();
+        if let Some(term) = t.get(id) {
+            term.meta.crash_reported.store(true, Ordering::SeqCst);
+        }
+        t.remove(id)
+    };
     if let Some(term) = removed {
         drop(term);
         notify_changed();
@@ -557,6 +565,7 @@ pub fn close_terminal(id: &str) -> std::result::Result<(), String> {
     // If currently in flight inside send/batch, mark dead so it drops on return.
     if let Ok(m) = meta_table().lock() {
         if let Some(meta) = m.get(id) {
+            meta.crash_reported.store(true, Ordering::SeqCst);
             meta.alive.store(false, Ordering::SeqCst);
             if let Ok(mut w) = meta.input.lock() {
                 let _ = w.write_all(b"\x03\nexit\n");
@@ -577,6 +586,9 @@ pub fn close_terminal(id: &str) -> std::result::Result<(), String> {
 pub fn close_all_terminals() {
     let drained: Vec<Term> = {
         let mut t = lock();
+        for term in t.values() {
+            term.meta.crash_reported.store(true, Ordering::SeqCst);
+        }
         t.drain().map(|(_, term)| term).collect()
     };
     let had_drained = !drained.is_empty();
@@ -588,6 +600,7 @@ pub fn close_all_terminals() {
         .unwrap_or_default();
     let had_in_flight = !in_flight.is_empty();
     for meta in in_flight {
+        meta.crash_reported.store(true, Ordering::SeqCst);
         meta.alive.store(false, Ordering::SeqCst);
         if let Ok(mut w) = meta.input.lock() {
             let _ = w.write_all(b"\x03\nexit\n");
@@ -739,10 +752,134 @@ fn expect(args: &Value) -> Result<Option<Regex>> {
         .transpose()
 }
 
+fn crash_notices_table() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static C: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn format_terminal_crash_notice(term: &Term, code: i32) -> String {
+    let raw: Vec<u8> = term
+        .buf
+        .lock()
+        .map(|b| {
+            let start = b.len().saturating_sub(16_384);
+            b.range(start..).copied().collect()
+        })
+        .unwrap_or_default();
+    let mut text = clean(&raw);
+    for s in &term.secrets {
+        if !s.is_empty() {
+            text = text.replace(s.as_str(), "[segredo]");
+        }
+    }
+    for s in zerith_core::secrets::known_secrets() {
+        if !s.is_empty() {
+            text = text.replace(&s, "[segredo]");
+        }
+    }
+
+    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut tail: Vec<&str> = Vec::new();
+    let mut chars = 0usize;
+    for l in non_empty.iter().rev().take(crate::jobs::MONITOR_LINES) {
+        if chars + l.len() > crate::jobs::MONITOR_CHARS {
+            break;
+        }
+        chars += l.len() + 1;
+        tail.push(l);
+    }
+    tail.reverse();
+
+    let label = term
+        .meta
+        .device
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&term.meta.command);
+    let short: String = label.chars().take(80).collect();
+    let mut out = format!(
+        "[Terminal {}: {short}] encerrou com erro (exit {code}).",
+        term.meta.id
+    );
+    if tail.is_empty() {
+        out.push_str(" Sem saída capturada.");
+    } else {
+        out.push_str(" Últimas linhas:\n");
+        out.push_str(&tail.join("\n"));
+    }
+    out
+}
+
+fn capture_terminal_crashes(t: &mut HashMap<String, Term>) {
+    let mut queued: Vec<(String, String)> = Vec::new();
+    for term in t.values() {
+        let Some(session) = term.owner.as_deref() else {
+            continue;
+        };
+        if term.meta.crash_reported.load(Ordering::SeqCst) {
+            continue;
+        }
+        let Some(code) = term.proc.exit_code() else {
+            continue;
+        };
+        if term
+            .meta
+            .crash_reported
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            continue;
+        }
+        if code != 0 {
+            queued.push((
+                session.to_string(),
+                format_terminal_crash_notice(term, code),
+            ));
+        }
+    }
+    if !queued.is_empty() {
+        if let Ok(mut map) = crash_notices_table().lock() {
+            for (session, msg) in queued {
+                map.entry(session).or_default().push(msg);
+            }
+        }
+    }
+}
+
+/// Sessions that have at least one unconsumed terminal crash notice.
+pub(crate) fn sessions_with_terminal_crash_news() -> Vec<String> {
+    {
+        let mut t = lock();
+        capture_terminal_crashes(&mut t);
+    }
+    crash_notices_table()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| (!v.is_empty()).then(|| k.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Drains automatic crash notices for `session` (once per terminal failure).
+pub(crate) fn take_terminal_crash_notices(session: &str) -> Vec<String> {
+    {
+        let mut t = lock();
+        capture_terminal_crashes(&mut t);
+    }
+    crash_notices_table()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(session))
+        .unwrap_or_default()
+}
+
 fn reap() {
     let mut dropped = Vec::new();
     {
         let mut t = lock();
+        capture_terminal_crashes(&mut t);
         let dead: Vec<String> = t
             .iter()
             .filter_map(|(id, term)| {
@@ -917,6 +1054,7 @@ pub(crate) fn open_with_meta(
         busy,
         prompt: Arc::default(),
         last_line: Arc::default(),
+        crash_reported: Arc::default(),
     };
     if let Ok(mut m) = meta_table().lock() {
         m.insert(id.clone(), meta.clone());
@@ -2050,6 +2188,17 @@ impl Proc {
         }
     }
 
+    fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Os(p) => p.exit_code(),
+            Self::Socket { alive, .. } => (!alive.load(Ordering::SeqCst)).then_some(-1),
+            Self::Child { child, .. } => child.lock().ok().and_then(|mut c| match c.try_wait() {
+                Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+                _ => None,
+            }),
+        }
+    }
+
     fn kill(&mut self) {
         match self {
             Self::Os(p) => p.kill(),
@@ -2475,6 +2624,25 @@ impl OsProc {
         !self.process.is_null() && unsafe { WaitForSingleObject(self.process, 0) } == WAIT_TIMEOUT
     }
 
+    fn exit_code(&self) -> Option<i32> {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        if self.process.is_null() {
+            return None;
+        }
+        unsafe {
+            if WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT {
+                return None;
+            }
+            let mut code: u32 = 1;
+            if GetExitCodeProcess(self.process, &mut code) != 0 {
+                Some(code as i32)
+            } else {
+                Some(-1)
+            }
+        }
+    }
+
     fn kill(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Console::ClosePseudoConsole;
@@ -2628,6 +2796,14 @@ impl OsProc {
     fn alive(&self) -> bool {
         let mut child = self.0.lock().unwrap_or_else(|e| e.into_inner());
         matches!(child.try_wait(), Ok(None))
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        let mut child = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match child.try_wait() {
+            Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+            _ => None,
+        }
     }
 
     fn kill(&mut self) {
@@ -3088,5 +3264,111 @@ mod tests {
             std::fs::read_to_string(ws.join("ok.txt")).unwrap().trim(),
             "aprovado"
         );
+    }
+
+    #[cfg(not(windows))]
+    struct TestServices;
+
+    #[cfg(not(windows))]
+    impl crate::host::Services for TestServices {
+        fn agent(
+            &self,
+            _: &str,
+            _: crate::host::AgentRequest,
+            _: &zerith_providers::Cancel,
+            _: Instant,
+            _: crate::host::EventSink,
+        ) -> std::result::Result<String, String> {
+            Err("unused".into())
+        }
+        fn agent_result(&self, _: &str, _: &str) -> std::result::Result<String, String> {
+            Err("unused".into())
+        }
+        fn tasks(&self, _: &str, _: &str, _: &Value) -> std::result::Result<String, String> {
+            Err("unused".into())
+        }
+        fn skill(&self, _: &str) -> std::result::Result<crate::host::SkillLoad, String> {
+            Err("unused".into())
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn crashed_terminal_auto_reports_error_once_while_manual_close_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let pol = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::Default,
+            dir.path(),
+        );
+        let cancel = zerith_providers::Cancel::default();
+        let session_id = format!("sess-term-crash-{}", std::process::id());
+        let host = crate::Host::default();
+        host.bind(&session_id, Arc::new(TestServices));
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(10),
+            timeout: Duration::from_secs(10),
+            host: &host,
+        };
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &pol,
+            memory: None,
+            scope: None,
+        };
+
+        // 1. Terminal opens cleanly, waits briefly, then exits with code 42.
+        let out = open(
+            &json!({
+                "command": "sh -c 'echo ready; sleep 0.35; echo fatal_boom >&2; exit 42'",
+                "expect": "ready",
+                "timeout_secs": 5
+            }),
+            &ctx,
+            &exec,
+        )
+        .unwrap();
+        let id = out.split_whitespace().next().unwrap().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::sessions_with_monitor_news().contains(&session_id) {
+            if Instant::now() >= deadline {
+                panic!("expected terminal crash notice for {session_id}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let notices = crate::take_monitor_notices(&session_id);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("exit 42"), "{}", notices[0]);
+        assert!(notices[0].contains("fatal_boom"), "{}", notices[0]);
+        // Consumed once.
+        assert!(crate::take_monitor_notices(&session_id).is_empty());
+        let _ = close_terminal(&id);
+
+        // 2. Manual close never triggers a crash notice even if process stops abnormally.
+        let session_manual = format!("sess-term-manual-{}", std::process::id());
+        let host_m = crate::Host::default();
+        host_m.bind(&session_manual, Arc::new(TestServices));
+        let exec_m = Exec {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(10),
+            timeout: Duration::from_secs(10),
+            host: &host_m,
+        };
+        let out_m = open(
+            &json!({
+                "command": "sh -c 'echo ready2; sleep 5'",
+                "expect": "ready2",
+                "timeout_secs": 5
+            }),
+            &ctx,
+            &exec_m,
+        )
+        .unwrap();
+        let id_m = out_m.split_whitespace().next().unwrap().to_string();
+        close_terminal(&id_m).unwrap();
+        assert!(!crate::sessions_with_monitor_news().contains(&session_manual));
+        assert!(crate::take_monitor_notices(&session_manual).is_empty());
     }
 }

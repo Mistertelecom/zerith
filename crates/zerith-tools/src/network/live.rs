@@ -1143,6 +1143,19 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
     }
 }
 
+fn tcp_reachable_quickly(host: &str, port: u16, timeout: Duration) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_via_ssh(
     dev: &DeviceEntry,
     client_profile: Option<&ClientProfile>,
@@ -1155,6 +1168,28 @@ fn collect_via_ssh(
     }
 
     let mut work_dev = dev.clone();
+    let has_jump = work_dev
+        .jump_host
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_jump {
+        let eff_port = if work_dev.port == 0 {
+            match work_dev.transport {
+                DeviceTransport::Telnet => 23,
+                _ => 22,
+            }
+        } else {
+            work_dev.port
+        };
+        if !tcp_reachable_quickly(work_dev.host.trim(), eff_port, Duration::from_millis(1800)) {
+            res.warnings.push(format!(
+                "{}:{} não respondeu TCP em 1.8s.",
+                work_dev.host.trim(),
+                eff_port
+            ));
+            return res;
+        }
+    }
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let client_profiles = match client_profile {
         Some(p) => vec![p.clone()],
@@ -1195,12 +1230,14 @@ fn collect_via_ssh(
         secrets.push(epw.clone());
     }
 
+    let open_timeout = Duration::from_secs(if has_jump { 12 } else { 6 });
+    let total_budget = Duration::from_secs(if has_jump { 24 } else { 16 });
     let host_binding = Host::default();
-    let deadline = Instant::now() + Duration::from_secs(11);
+    let deadline = Instant::now() + total_budget;
     let exec = Exec {
         cancel,
         deadline,
-        timeout: Duration::from_secs(11),
+        timeout: total_budget,
         host: &host_binding,
     };
 
@@ -1219,7 +1256,7 @@ fn collect_via_ssh(
                 command: cmd,
                 cwd,
                 expect: re.as_ref(),
-                timeout_dur: Duration::from_secs(6),
+                timeout_dur: open_timeout,
                 auto_page: true,
                 secrets: sec,
                 vendor: Some(d.vendor.as_str().into()),
@@ -1301,10 +1338,29 @@ fn collect_via_ssh(
     let logged_in =
         alive && !banner_requests_username(&banner) && !banner_requests_password(&banner);
     if !logged_in {
-        res.warnings.push(
-            "Sessão SSH/Telnet não autenticou para o resumo ao vivo (verifique cofre/chave/salto)."
-                .into(),
-        );
+        let mut detail = banner
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        for sec in &secrets {
+            if !sec.is_empty() {
+                detail = detail.replace(sec, "***");
+            }
+        }
+        if detail.chars().count() > 120 {
+            detail = detail.chars().take(117).collect::<String>() + "...";
+        }
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" Última linha: \"{detail}\"")
+        };
+        res.warnings.push(format!(
+            "Sessão SSH/Telnet não autenticou para o resumo ao vivo (verifique cofre/chave/salto).{suffix}"
+        ));
         return res;
     }
 
@@ -1410,14 +1466,7 @@ fn collect_via_ssh(
         Some(out)
     };
 
-    // 1. Internet latency from the router itself (`1.1.1.1`)
-    if let Some(ping_out) = run_ro(spec.ping_cmd, 4) {
-        if let Some(inet) = parse_router_ping(work_dev.vendor, &ping_out) {
-            res.internet = Some(inet);
-        }
-    }
-
-    // 2. Interfaces & descriptions/IPs
+    // 1. Interfaces & descriptions/IPs (fast essential state first)
     let if_out = run_ro(spec.if_cmd, 4).unwrap_or_default();
     let desc_out = spec
         .if_desc_cmd
@@ -1427,19 +1476,19 @@ fn collect_via_ssh(
         res.interfaces = parse_interfaces(work_dev.vendor, &if_out, &desc_out);
     }
 
-    // 3. Default routes (0.0.0.0/0 uplinks)
+    // 2. Default routes (0.0.0.0/0 uplinks)
     if let Some(route_out) = run_ro(spec.route_cmd, 3) {
         res.default_routes = parse_default_routes(work_dev.vendor, &route_out);
     }
 
-    // 4. BGP summary + received prefixes (if supported)
+    // 3. BGP summary + received prefixes (if supported)
     if let Some(bgp_cmd) = spec.bgp_cmd {
         if let Some(bgp_out) = run_ro(bgp_cmd, 4) {
             res.bgp = parse_bgp_summary(work_dev.vendor, &bgp_out);
         }
     }
 
-    // 5. Inspect existing read-only SNMP communities without mutating anything
+    // 4. Inspect existing read-only SNMP communities without mutating anything
     if let Some(snmp_cmd) = spec.snmp_cmd {
         if let Some(snmp_out) = run_ro(snmp_cmd, 3) {
             if let Some(comm) = extract_existing_ro_community(work_dev.vendor, &snmp_out) {
@@ -1447,6 +1496,14 @@ fn collect_via_ssh(
             } else if !has_cli_error_text(&snmp_out) {
                 res.snmp_checked_empty = true;
             }
+        }
+    }
+
+    // 5. Internet latency from the router itself (`1.1.1.1`) last so slow pings
+    //    cannot exhaust the budget before interfaces/uplinks/BGP are collected.
+    if let Some(ping_out) = run_ro(spec.ping_cmd, 4) {
+        if let Some(inet) = parse_router_ping(work_dev.vendor, &ping_out) {
+            res.internet = Some(inet);
         }
     }
 
@@ -1836,7 +1893,7 @@ fn normalize_iface_key(name: &str) -> String {
 }
 
 pub(crate) fn parse_default_routes(_vendor: Vendor, output: &str) -> Vec<DefaultRouteEntry> {
-    let mut routes = Vec::new();
+    let mut routes: Vec<DefaultRouteEntry> = Vec::new();
     let re_via = Regex::new(r"(?i)(?:via|next-hop|to|from)\s+(\d{1,3}(?:\.\d{1,3}){3})").ok();
     let re_gw_kv = Regex::new(r"(?i)gateway=([^\s,]+)").ok();
     let re_iface = Regex::new(r"(?i)(?:dev|via\s+\S+,?\s*|interface=)\s*([A-Za-z0-9_./:-]+)").ok();
@@ -1847,9 +1904,41 @@ pub(crate) fn parse_default_routes(_vendor: Vendor, output: &str) -> Vec<Default
             continue;
         }
         let low = l.to_ascii_lowercase();
-        let mentions_default =
-            l.contains("0.0.0.0") || low.starts_with("default ") || l.contains('*');
+        let is_nexthop_line = low.starts_with("nexthop ");
+        let mentions_default = l.contains("0.0.0.0")
+            || low.starts_with("default ")
+            || l.contains('*')
+            || is_nexthop_line;
         if !mentions_default {
+            continue;
+        }
+        if is_nexthop_line {
+            let mut toks = l.split_whitespace();
+            let _ = toks.next(); // "nexthop"
+            let gw = toks
+                .next()
+                .map(|t| t.trim_end_matches(',').to_string())
+                .filter(|t| {
+                    t.split('.').count() == 4 && t.split('.').all(|p| p.parse::<u8>().is_ok())
+                });
+            let iface = toks
+                .next()
+                .filter(|w| !w.starts_with('(') && w.parse::<std::net::Ipv4Addr>().is_err())
+                .map(str::to_string);
+            if let Some(gw_ip) = gw {
+                if let Some(existing) = routes
+                    .iter_mut()
+                    .find(|r| r.gateway.as_deref() == Some(gw_ip.as_str()) && r.interface.is_none())
+                {
+                    existing.interface = iface;
+                } else {
+                    routes.push(DefaultRouteEntry {
+                        gateway: Some(gw_ip),
+                        interface: iface,
+                        if_index: None,
+                    });
+                }
+            }
             continue;
         }
         // Cisco: "*   1.2.10.1, from 1.2.10.1, via GigabitEthernet0/0/0"
@@ -2583,6 +2672,23 @@ Gi0/0/2                        up             up       LAN CLIENTES";
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].severity, "danger");
         assert!(alerts[0].title.contains("GigabitEthernet0/0/1"));
+    }
+
+    #[test]
+    fn parses_cisco_iosxe_nexthop_lines_into_existing_default_route() {
+        let route = "\
+Routing entry for 0.0.0.0/0, supernet
+  Known via \"static\", distance 1, metric 0, candidate default path
+  Routing Descriptor Blocks:
+  * 10.170.1.97
+      nexthop 10.170.1.97 TenGigabitEthernet0/0/0.2025";
+        let routes = parse_default_routes(Vendor::CiscoIosXe, route);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].gateway.as_deref(), Some("10.170.1.97"));
+        assert_eq!(
+            routes[0].interface.as_deref(),
+            Some("TenGigabitEthernet0/0/0.2025")
+        );
     }
 
     #[test]

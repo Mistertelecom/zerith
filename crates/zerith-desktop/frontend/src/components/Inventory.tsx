@@ -51,6 +51,21 @@ import { VendorLogo, detectVendorBrand, inferVendorId } from "./VendorLogo";
 
 const NO_CLIENT = "Sem cliente";
 
+function clientInitials(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "?";
+  const parts = trimmed.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  const token = parts[0] ?? trimmed;
+  const uppers = token.match(/[A-Z]/g);
+  if (uppers && uppers.length >= 2) {
+    return (uppers[0] + uppers[1]).toUpperCase();
+  }
+  return token.slice(0, 2).toUpperCase() || "?";
+}
+
 const VENDOR_LABELS: Record<string, string> = {
   cisco_ios: "Cisco IOS",
   cisco_iosxe: "Cisco IOS-XE",
@@ -2411,21 +2426,57 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             const p = probes[deviceKey(g.client, d.name)];
             return (p ? p.reachable : d.last_reachable) === true;
           }).length;
-          const desc =
-            `${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}` +
-            (groupOnline > 0 ? ` · ${groupOnline} online` : "") +
-            (g.default_secret_set ? " · senha padrão" : "");
+          const groupOffline = g.allDevices.filter((d) => {
+            const p = probes[deviceKey(g.client, d.name)];
+            return (p ? p.reachable : d.last_reachable) === false;
+          }).length;
           const groupTesting = testingKeys.has(`${g.name}::*`) || testingAll;
           const defaultsOpen = g.client !== null && defaultsClient === g.name;
           const vpn = g.vpn_status;
+          const deviceCountLabel = `${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}`;
           return (
-            <Card
-              key={g.name}
-              title={g.name}
-              icon={Building2}
-              description={desc}
-              actions={
-                <>
+            <section key={g.name} className={"card inv-group" + (open || defaultsOpen ? " is-open" : "")}>
+              <header className="inv-group-head">
+                <button
+                  type="button"
+                  className="inv-group-toggle"
+                  aria-expanded={open}
+                  onClick={() => toggle(g.name)}
+                >
+                  <span className={"inv-client-avatar" + (g.client ? "" : " is-generic")} aria-hidden="true">
+                    {g.client ? clientInitials(g.name) : <Server size={16} strokeWidth={1.75} />}
+                  </span>
+                  <div className="inv-group-heading">
+                    <div className="inv-group-title-row">
+                      <h3>{g.name}</h3>
+                      <span className="inv-group-count">{deviceCountLabel}</span>
+                    </div>
+                    <div className="inv-group-meta">
+                      {groupOnline > 0 ? (
+                        <span className="inv-group-pill ok">
+                          <span className="inv-group-dot ok" />
+                          {groupOnline} online
+                        </span>
+                      ) : null}
+                      {groupOffline > 0 ? (
+                        <span className="inv-group-pill bad">
+                          <span className="inv-group-dot bad" />
+                          {groupOffline} offline
+                        </span>
+                      ) : null}
+                      {groupOnline === 0 && groupOffline === 0 ? (
+                        <span className="inv-group-pill muted">sem checagem</span>
+                      ) : null}
+                      {g.default_secret_set ? (
+                        <span className="inv-group-pill muted">
+                          <KeyRound size={11} strokeWidth={2} />
+                          senha padrão
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                </button>
+                <div className="card-extra inv-group-actions">
                   {vpn && vpn.state !== "direct" ? (
                     <span
                       className={"inv-vpn-pill " + vpn.state}
@@ -2480,63 +2531,66 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                   >
                     {open ? <ChevronDown size={16} strokeWidth={2} /> : <ChevronRight size={16} strokeWidth={2} />}
                   </button>
-                </>
-              }
-            >
-              {defaultsOpen ? (
-                <ClientDefaultsForm
-                  group={g}
-                  onCancel={() => setDefaultsClient(null)}
-                  onError={setError}
-                  onDone={(msg) => {
-                    setDefaultsClient(null);
-                    setNotice(msg);
-                    load();
-                  }}
-                />
-              ) : null}
-              {open ? (
-                <div className="inv-list">
-                  {g.devices.map((d) => {
-                    const key = `${g.name}/${d.name}`;
-                    const pKey = deviceKey(g.client, d.name);
-                    const qualified = g.client ? `${g.client}/${d.name}` : d.name;
-                    const isSelected = selectedKey === pKey;
-                    return (
-                      <DeviceLine
-                        key={key}
-                        d={d}
-                        client={g.client}
-                        selected={isSelected}
-                        menuOpen={openMenu === key}
-                        probe={probes[pKey]}
-                        testing={testingKeys.has(pKey) || groupTesting}
-                        connecting={connectingKey === pKey}
-                        onSelect={() => selectDevice(g.client, d)}
-                        onTest={() => void runProbe(g.client, d.name, pKey)}
-                        onConnect={() => void openTerminal(g.client, d.name, pKey)}
-                        onOpenInChat={
-                          props.onOpenInChat
-                            ? () =>
-                                props.onOpenInChat?.(
-                                  `Conecte no equipamento \`${qualified}\` (${d.vendor}, ${d.host}:${d.port}) e me dê um diagnóstico rápido.`,
-                                )
-                            : undefined
-                        }
-                        onToggleMenu={() => setOpenMenu((cur) => (cur === key ? null : key))}
-                        onCloseMenu={() => setOpenMenu(null)}
-                        onSaved={(msg) => {
-                          setNotice(msg);
-                          load();
-                        }}
-                        onError={setError}
-                        onEdit={() => setEditor(formOf(d, g.client))}
-                      />
-                    );
-                  })}
+                </div>
+              </header>
+              {defaultsOpen || open ? (
+                <div className="card-rows inv-group-body">
+                  {defaultsOpen ? (
+                    <ClientDefaultsForm
+                      group={g}
+                      onCancel={() => setDefaultsClient(null)}
+                      onError={setError}
+                      onDone={(msg) => {
+                        setDefaultsClient(null);
+                        setNotice(msg);
+                        load();
+                      }}
+                    />
+                  ) : null}
+                  {open ? (
+                    <div className="inv-list">
+                      {g.devices.map((d) => {
+                        const key = `${g.name}/${d.name}`;
+                        const pKey = deviceKey(g.client, d.name);
+                        const qualified = g.client ? `${g.client}/${d.name}` : d.name;
+                        const isSelected = selectedKey === pKey;
+                        return (
+                          <DeviceLine
+                            key={key}
+                            d={d}
+                            client={g.client}
+                            selected={isSelected}
+                            menuOpen={openMenu === key}
+                            probe={probes[pKey]}
+                            testing={testingKeys.has(pKey) || groupTesting}
+                            connecting={connectingKey === pKey}
+                            onSelect={() => selectDevice(g.client, d)}
+                            onTest={() => void runProbe(g.client, d.name, pKey)}
+                            onConnect={() => void openTerminal(g.client, d.name, pKey)}
+                            onOpenInChat={
+                              props.onOpenInChat
+                                ? () =>
+                                    props.onOpenInChat?.(
+                                      `Conecte no equipamento \`${qualified}\` (${d.vendor}, ${d.host}:${d.port}) e me dê um diagnóstico rápido.`,
+                                    )
+                                : undefined
+                            }
+                            onToggleMenu={() => setOpenMenu((cur) => (cur === key ? null : key))}
+                            onCloseMenu={() => setOpenMenu(null)}
+                            onSaved={(msg) => {
+                              setNotice(msg);
+                              load();
+                            }}
+                            onError={setError}
+                            onEdit={() => setEditor(formOf(d, g.client))}
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
-            </Card>
+            </section>
           );
         })
       )}

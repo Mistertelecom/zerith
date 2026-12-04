@@ -313,6 +313,23 @@ export interface DeviceRow {
   /** null: nenhuma entrada do cofre nomeada. */
   secret_set: boolean | null;
   secret_inherited?: boolean;
+  observed_hostname?: string | null;
+  detected_os?: string | null;
+  last_reachable?: boolean | null;
+  last_seen_at?: number | null;
+  last_rtt_ms?: number | null;
+  last_detail?: string | null;
+}
+
+export interface ClientVpnStatus {
+  vpn_name: string | null;
+  state: "up" | "down" | "routed" | "unrouted" | "direct" | string;
+  tunnel: string | null;
+  routes: string[];
+  routed_devices: number;
+  total_ip_devices: number;
+  profile_saved: boolean;
+  summary: string;
 }
 
 /** O formulário de equipamento; a senha vai à parte, para o cofre. */
@@ -361,9 +378,19 @@ export interface ClientGroup {
   client: string | null;
   default_user?: string | null;
   default_jump_host?: string | null;
+  default_vpn?: string | null;
   default_secret_ref?: string | null;
   default_secret_set?: boolean;
+  vpn_status?: ClientVpnStatus;
   devices: DeviceRow[];
+}
+
+export interface ZabbixPreset {
+  workflow_name: string;
+  url: string;
+  token_secret: string | null;
+  auth_mode: string;
+  insecure_tls: boolean;
 }
 
 export interface DeviceProbeResult {
@@ -824,12 +851,14 @@ export const api = {
     client: string,
     user: string | null,
     jumpHost: string | null,
+    vpn: string | null,
     password: string | null,
   ) =>
     invoke<void>("inventory_set_client_defaults", {
       client,
       user,
       jumpHost,
+      vpn,
       password,
     }),
   inventorySave: (device: DeviceForm) => invoke<void>("inventory_save", { device }),
@@ -839,8 +868,21 @@ export const api = {
     invoke<DeviceProbeResult[]>("inventory_test", { client, name }),
   inventoryImportSshConfig: () =>
     invoke<DeviceForm[]>("inventory_import_ssh_config"),
+  inventoryZabbixPresets: () =>
+    invoke<ZabbixPreset[]>("inventory_zabbix_presets"),
+  inventoryImportZabbix: (params: {
+    url: string;
+    token: string | null;
+    tokenSecret: string | null;
+    saveSecretName: string | null;
+    authMode: string | null;
+    insecureTls: boolean;
+    groupFilter: string | null;
+  }) => invoke<DeviceForm[]>("inventory_import_zabbix", params),
   inventoryImportBatch: (devices: DeviceForm[], overwrite: boolean) =>
     invoke<ImportSummary>("inventory_import_batch", { devices, overwrite }),
+  inventoryOpenTerminal: (client: string | null, name: string) =>
+    invoke<string>("inventory_open_terminal", { client, name }),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>

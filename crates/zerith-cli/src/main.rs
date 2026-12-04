@@ -116,6 +116,7 @@ usage:
   zerith gateway telegram setup --token <tok|-> --chats <id1,id2> [--model M] [--workspace dir]
   zerith gateway telegram run [--poll-secs N]
   zerith remote list|add <alias> <ssh://...|docker://...>|exec <alvo> [--] <cmd...>
+  zerith connect <equipamento> [--client C] [--host H] [--port P] [--user U] [--transport ssh|telnet|serial]
   zerith media show|models|set|key|generate   (imagem e vídeo; veja `zerith media`)
   zerith config show | get <chave> | set <chave> <valor> | unset <chave>
   zerith secret set <name> [value] [--multiline] | get <name> | delete <name> | list | backend
@@ -142,6 +143,9 @@ fn home_dir() -> std::path::PathBuf {
 }
 
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(res) = cmds::maybe_serve_askpass() {
+        return res;
+    }
     let Some(cmd) = args.first().map(String::as_str) else {
         println!("{}", usage());
         return Ok(());
@@ -174,6 +178,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("backup", _) => backup(&paths, args)?,
         ("restore", _) => restore(&paths, args)?,
         ("doctor", _) => cmds::doctor(&paths, args)?,
+        ("connect", _) => cmds::connect_cmd(&paths, args)?,
         ("session", Some("list")) => {
             let limit = flag_usize(args, "--limit").unwrap_or(50);
             let store = Store::open(paths.db())?;

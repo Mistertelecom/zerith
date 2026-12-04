@@ -3,6 +3,8 @@
 //! Read-only and secret-free: a row says which vault entry holds a device's
 //! password and whether that entry is filled, never its value.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use tauri::State;
 use zerith_core::secrets::{Configured, SecretStore};
@@ -29,6 +31,13 @@ pub struct DeviceRow {
     pub secret_ref: Option<String>,
     pub secret_set: Option<bool>,
     pub secret_inherited: bool,
+    /// Passively observed device details (never overrides user-chosen `name`).
+    pub observed_hostname: Option<String>,
+    pub detected_os: Option<String>,
+    pub last_reachable: Option<bool>,
+    pub last_seen_at: Option<i64>,
+    pub last_rtt_ms: Option<u64>,
+    pub last_detail: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -37,8 +46,10 @@ pub struct ClientGroup {
     pub client: Option<String>,
     pub default_user: Option<String>,
     pub default_jump_host: Option<String>,
+    pub default_vpn: Option<String>,
     pub default_secret_ref: Option<String>,
     pub default_secret_set: bool,
+    pub vpn_status: zerith_tools::network::ClientVpnStatus,
     pub devices: Vec<DeviceRow>,
 }
 
@@ -62,16 +73,37 @@ pub struct ImportSummary {
     pub errors: Vec<String>,
 }
 
+#[derive(Serialize, Debug, Clone)]
+pub struct ZabbixPreset {
+    pub workflow_name: String,
+    pub url: String,
+    pub token_secret: Option<String>,
+    pub auth_mode: String,
+    pub insecure_tls: bool,
+}
+
 /// Whether the vault entry `name` holds a value. The value is read only to
 /// test that it exists and is dropped here; it never leaves this function.
 fn vault_has(store: &dyn SecretStore, name: &str) -> bool {
     store.get(name).is_ok()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn group(
     devices: Vec<zerith_tools::network::DeviceEntry>,
     clients: Vec<zerith_tools::network::ClientProfile>,
     store: &dyn SecretStore,
+) -> Vec<ClientGroup> {
+    group_with_state(devices, clients, store, &BTreeMap::new(), &[], &[])
+}
+
+fn group_with_state(
+    devices: Vec<zerith_tools::network::DeviceEntry>,
+    clients: Vec<zerith_tools::network::ClientProfile>,
+    store: &dyn SecretStore,
+    states: &BTreeMap<String, zerith_tools::network::DeviceObservedState>,
+    tunnels: &[zerith_tools::network::SystemTunnel],
+    vpn_profiles: &[zerith_tools::network::WireGuardProfile],
 ) -> Vec<ClientGroup> {
     let profile_for = |client_name: Option<&str>| {
         let c = client_name?.trim();
@@ -82,7 +114,14 @@ fn group(
             .iter()
             .find(|p| p.name.trim().eq_ignore_ascii_case(c))
     };
-    let mut groups: Vec<ClientGroup> = Vec::new();
+    struct Bucket<'a> {
+        client: Option<String>,
+        prof: Option<&'a zerith_tools::network::ClientProfile>,
+        client_secret_set: bool,
+        entries: Vec<zerith_tools::network::DeviceEntry>,
+        rows: Vec<DeviceRow>,
+    }
+    let mut buckets: Vec<Bucket<'_>> = Vec::new();
     for d in devices {
         let prof = profile_for(d.client.as_deref());
         let client_secret_set = prof
@@ -94,42 +133,74 @@ fn group(
             (_, true) => (Some(true), true),
             (own, false) => (own, false),
         };
+        let obs = states.get(&d.composite_key());
         let row = DeviceRow {
-            name: d.name,
-            site: d.site,
-            host: d.host,
+            name: d.name.clone(),
+            site: d.site.clone(),
+            host: d.host.clone(),
             port: d.port,
-            user: d.user,
+            user: d.user.clone(),
             vendor: d.vendor.as_str().to_string(),
             role: d.role.as_str().to_string(),
             transport: d.transport.as_str().to_string(),
-            jump_host: d.jump_host,
+            jump_host: d.jump_host.clone(),
             legacy_ssh: d.legacy_ssh,
-            vpn: d.vpn,
-            tags: d.tags,
-            description: d.description,
-            secret_ref: d.secret_ref,
+            vpn: d.vpn.clone(),
+            tags: d.tags.clone(),
+            description: d.description.clone(),
+            secret_ref: d.secret_ref.clone(),
             secret_set,
             secret_inherited,
+            observed_hostname: obs.and_then(|o| o.observed_hostname.clone()),
+            detected_os: obs.and_then(|o| o.detected_os.clone()),
+            last_reachable: obs.and_then(|o| o.last_reachable),
+            last_seen_at: obs.and_then(|o| o.last_seen_at),
+            last_rtt_ms: obs.and_then(|o| o.last_rtt_ms),
+            last_detail: obs.and_then(|o| o.last_detail.clone()),
         };
         // "Alphan" and "alphan" are one client: grouped case-insensitively,
         // shown with the first spelling met.
         let key = d.client.as_deref().map(str::to_lowercase);
-        match groups
+        match buckets
             .iter_mut()
             .find(|g| g.client.as_deref().map(str::to_lowercase) == key)
         {
-            Some(g) => g.devices.push(row),
-            None => groups.push(ClientGroup {
-                client: d.client,
-                default_user: prof.and_then(|p| p.user.clone()),
-                default_jump_host: prof.and_then(|p| p.jump_host.clone()),
-                default_secret_ref: prof.and_then(|p| p.secret_ref.clone()),
-                default_secret_set: client_secret_set,
-                devices: vec![row],
+            Some(b) => {
+                b.entries.push(d);
+                b.rows.push(row);
+            }
+            None => buckets.push(Bucket {
+                client: d.client.clone(),
+                prof,
+                client_secret_set,
+                entries: vec![d],
+                rows: vec![row],
             }),
         }
     }
+    let mut groups: Vec<ClientGroup> = buckets
+        .into_iter()
+        .map(|mut b| {
+            b.rows.sort_by_key(|d| d.name.to_lowercase());
+            let default_vpn = b.prof.and_then(|p| p.vpn.clone());
+            let vpn_status = zerith_tools::network::evaluate_client_vpn_status(
+                default_vpn.as_deref(),
+                &b.entries,
+                tunnels,
+                vpn_profiles,
+            );
+            ClientGroup {
+                client: b.client,
+                default_user: b.prof.and_then(|p| p.user.clone()),
+                default_jump_host: b.prof.and_then(|p| p.jump_host.clone()),
+                default_vpn,
+                default_secret_ref: b.prof.and_then(|p| p.secret_ref.clone()),
+                default_secret_set: b.client_secret_set,
+                vpn_status,
+                devices: b.rows,
+            }
+        })
+        .collect();
     // Named clients A-Z, the unassigned group last; devices A-Z inside.
     groups.sort_by(|a, b| match (&a.client, &b.client) {
         (Some(x), Some(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
@@ -137,9 +208,6 @@ fn group(
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     });
-    for g in &mut groups {
-        g.devices.sort_by_key(|d| d.name.to_lowercase());
-    }
     groups
 }
 
@@ -152,7 +220,17 @@ pub async fn inventory_list(state: State<'_, AppState>) -> Result<Vec<ClientGrou
         let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
         let clients = zerith_tools::network::load_client_profiles(&here, Some(&root))?;
         let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
-        Ok(group(devices, clients, &Configured))
+        let states = zerith_tools::network::load_device_states(&root);
+        let tunnels = zerith_tools::network::system_wireguard_tunnels();
+        let vpn_profiles = zerith_tools::network::list_wireguard_profiles(&here, Some(&root));
+        Ok(group_with_state(
+            devices,
+            clients,
+            &Configured,
+            &states,
+            &tunnels,
+            &vpn_profiles,
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -349,13 +427,14 @@ pub async fn inventory_set_password(
     .map_err(|e| e.to_string())?
 }
 
-/// Configures default user, jump host, and vault password for an entire client.
+/// Configures default user, jump host, VPN, and vault password for an entire client.
 #[tauri::command]
 pub async fn inventory_set_client_defaults(
     state: State<'_, AppState>,
     client: String,
     user: Option<String>,
     jump_host: Option<String>,
+    vpn: Option<String>,
     password: Option<String>,
 ) -> Result<(), String> {
     let root = state.root().to_path_buf();
@@ -386,12 +465,16 @@ pub async fn inventory_set_client_defaults(
             }
         }
 
+        let resolved_vpn = match vpn {
+            Some(v) => blank_none(Some(v)),
+            None => existing.and_then(|p| p.vpn),
+        };
         let profile = zerith_tools::network::ClientProfile {
             name: trimmed,
             user: blank_none(user),
             secret_ref: Some(secret_name),
             jump_host: blank_none(jump_host),
-            vpn: existing.and_then(|p| p.vpn),
+            vpn: resolved_vpn,
         };
         zerith_tools::network::upsert_client_profile(&root.join("inventory.toml"), profile)
     })
@@ -548,14 +631,39 @@ pub async fn inventory_test(
         }
         let mut results = Vec::with_capacity(targets.len());
         for chunk in targets.chunks(16) {
-            let mut batch: Vec<_> = std::thread::scope(|scope| {
+            let batch: Vec<_> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|dev| scope.spawn(move || probe_device_sync(dev)))
+                    .map(|dev| {
+                        scope.spawn(move || {
+                            let res = probe_device_sync(dev);
+                            (dev, res)
+                        })
+                    })
                     .collect();
                 handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
-            results.append(&mut batch);
+            for (dev, res) in batch {
+                let os = res
+                    .banner
+                    .as_deref()
+                    .and_then(|b| zerith_tools::network::extract_os_from_output(b, Some(b)));
+                let hn = res.banner.as_deref().and_then(|b| {
+                    zerith_tools::network::extract_hostname_from_output(b, dev.vendor)
+                });
+                zerith_tools::network::record_device_observation(
+                    &root,
+                    &dev.composite_key(),
+                    zerith_tools::network::DeviceObservation {
+                        observed_hostname: hn,
+                        detected_os: os,
+                        last_reachable: Some(res.reachable),
+                        last_rtt_ms: res.rtt_ms,
+                        last_detail: Some(res.detail.clone()),
+                    },
+                );
+                results.push(res);
+            }
         }
         Ok(results)
     })
@@ -736,6 +844,592 @@ pub async fn inventory_import_batch(
             }
         }
         Ok(summary)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn infer_zabbix_vendor(hay: &str) -> &'static str {
+    let low = hay.to_ascii_lowercase();
+    if low.contains("mikrotik") || low.contains("routeros") {
+        "mikrotik_router_os"
+    } else if low.contains("huawei")
+        && (low.contains("olt") || low.contains("ma58") || low.contains("ma56"))
+    {
+        "huawei_olt"
+    } else if low.contains("huawei") || low.contains("vrp") {
+        "huawei_vrp"
+    } else if low.contains("datacom") && low.contains("dmos") {
+        "datacom_dmos"
+    } else if low.contains("datacom") && low.contains("dmswitch") {
+        "datacom_dmswitch"
+    } else if low.contains("datacom") {
+        "datacom"
+    } else if low.contains("zte")
+        || low.contains("c300")
+        || low.contains("c320")
+        || low.contains("c600")
+    {
+        "zte_olt"
+    } else if low.contains("fiberhome") || low.contains("an55") || low.contains("an60") {
+        "fiberhome_olt"
+    } else if low.contains("parks") {
+        "parks_olt"
+    } else if low.contains("vsol") {
+        "vsol_olt"
+    } else if low.contains("ios xr") || low.contains("ios-xr") {
+        "cisco_xr"
+    } else if low.contains("nx-os") || low.contains("nxos") || low.contains("nexus") {
+        "cisco_nxos"
+    } else if low.contains("ios xe") || low.contains("ios-xe") {
+        "cisco_iosxe"
+    } else if low.contains("cisco") {
+        "cisco_ios"
+    } else if low.contains("juniper") || low.contains("junos") {
+        "juniper_junos"
+    } else if low.contains("fortinet") || low.contains("fortigate") || low.contains("fortios") {
+        "fortinet_forti_os"
+    } else if low.contains("vyos") || low.contains("edgeos") {
+        "vyos"
+    } else if low.contains("arista") {
+        "arista_eos"
+    } else if low.contains("proxmox") {
+        "proxmox"
+    } else if low.contains("unifi") {
+        "ubiquiti_unifi"
+    } else if low.contains("airos") || low.contains("ubiquiti") {
+        "ubiquiti_airos"
+    } else if low.contains("linux")
+        || low.contains("ubuntu")
+        || low.contains("debian")
+        || low.contains("centos")
+    {
+        "linux"
+    } else {
+        "generic"
+    }
+}
+
+fn infer_zabbix_role(hay: &str, vendor: &str) -> &'static str {
+    let low = hay.to_ascii_lowercase();
+    if low.contains("olt") || vendor.ends_with("_olt") {
+        "olt"
+    } else if low.contains("bng") || low.contains("pppoe") || low.contains("bras") {
+        "bng"
+    } else if low.contains("border") || low.contains("borda") || low.contains("bgp") {
+        "border"
+    } else if low.contains("core") {
+        "core"
+    } else if low.contains("firewall") || vendor == "fortinet_forti_os" {
+        "firewall"
+    } else if low.contains("switch") || vendor == "datacom_dmswitch" {
+        "switch"
+    } else if vendor == "proxmox" || vendor == "linux" {
+        "server"
+    } else {
+        "core"
+    }
+}
+
+/// Converts a Zabbix `host.get` JSON array into inventory [`DeviceForm`] candidates.
+pub(crate) fn map_zabbix_hosts(
+    raw: &serde_json::Value,
+    group_filter: Option<&str>,
+) -> Vec<DeviceForm> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let gf = group_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut out = Vec::new();
+    for h in arr {
+        if h.get("status").and_then(|v| v.as_str()) == Some("1") {
+            continue; // Disabled in Zabbix
+        }
+        let groups_arr = h
+            .get("hostgroups")
+            .or_else(|| h.get("groups"))
+            .and_then(|v| v.as_array());
+        let group_names: Vec<String> = groups_arr
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| g.get("name").and_then(|v| v.as_str()).map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if gf.as_ref().is_some_and(|want| {
+            !group_names
+                .iter()
+                .any(|g| g.to_ascii_lowercase().contains(want))
+        }) {
+            continue;
+        }
+
+        let client = group_names
+            .iter()
+            .find(|g| {
+                !matches!(
+                    g.to_ascii_lowercase().as_str(),
+                    "templates" | "discovered hosts" | "zabbix servers" | "virtual machines"
+                )
+            })
+            .or_else(|| group_names.first())
+            .cloned();
+
+        let visible_name = h
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| h.get("host").and_then(|v| v.as_str()).map(str::trim))
+            .unwrap_or("");
+        if visible_name.is_empty() {
+            continue;
+        }
+
+        let ifaces = h.get("interfaces").and_then(|v| v.as_array());
+        let picked_iface = ifaces.and_then(|a| {
+            a.iter()
+                .find(|i| i.get("main").and_then(|m| m.as_str()) == Some("1"))
+                .or_else(|| a.first())
+        });
+        let iface_addr = picked_iface
+            .map(|i| {
+                let use_ip = i.get("useip").and_then(|v| v.as_str()) != Some("0");
+                let ip = i.get("ip").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let dns = i.get("dns").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if use_ip && !ip.is_empty() {
+                    ip.to_string()
+                } else if !dns.is_empty() {
+                    dns.to_string()
+                } else {
+                    ip.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let host_addr = if !iface_addr.is_empty() && iface_addr != "0.0.0.0" {
+            iface_addr
+        } else {
+            h.get("host")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        if host_addr.is_empty() {
+            continue;
+        }
+
+        let templates: Vec<&str> = h
+            .get("parentTemplates")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut hay = String::new();
+        hay.push_str(visible_name);
+        hay.push(' ');
+        hay.push_str(&templates.join(" "));
+        if let Some(inv) = h.get("inventory").and_then(|v| v.as_object()) {
+            for k in ["os", "os_short", "type", "vendor", "model"] {
+                if let Some(val) = inv.get(k).and_then(|v| v.as_str()) {
+                    hay.push(' ');
+                    hay.push_str(val);
+                }
+            }
+        }
+        if let Some(tags) = h.get("tags").and_then(|v| v.as_array()) {
+            for t in tags {
+                if let Some(tk) = t.get("tag").and_then(|v| v.as_str()) {
+                    hay.push(' ');
+                    hay.push_str(tk);
+                }
+                if let Some(tv) = t.get("value").and_then(|v| v.as_str()) {
+                    hay.push(' ');
+                    hay.push_str(tv);
+                }
+            }
+        }
+        let vendor = infer_zabbix_vendor(&hay);
+        let role = infer_zabbix_role(&hay, vendor);
+        let desc = h
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.lines().next().unwrap_or(s).to_string());
+
+        out.push(DeviceForm {
+            name: visible_name.to_string(),
+            client,
+            site: None,
+            host: host_addr,
+            port: None,
+            user: String::new(),
+            vendor: vendor.into(),
+            role: role.into(),
+            transport: "ssh".into(),
+            jump_host: None,
+            legacy_ssh: false,
+            tags: vec!["zabbix".into()],
+            description: desc,
+            previous: None,
+        });
+    }
+    out
+}
+
+/// Discovers Zabbix connection presets saved inside existing workflows.
+#[tauri::command]
+pub async fn inventory_zabbix_presets(
+    state: State<'_, AppState>,
+) -> Result<Vec<ZabbixPreset>, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = crate::workflows::open_store(&root)?;
+        let wfs = store.list_workflows().map_err(|e| e.to_string())?;
+        let mut presets = Vec::new();
+        for wf in wfs {
+            for node in wf.nodes {
+                if node.kind != zerith_workflows::NodeKind::Zabbix {
+                    continue;
+                }
+                let url = node
+                    .config
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if url.is_empty() {
+                    continue;
+                }
+                let token_secret = node
+                    .config
+                    .get("token_secret")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let auth_mode = node
+                    .config
+                    .get("auth_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("header")
+                    .to_string();
+                let insecure_tls = node
+                    .config
+                    .get("insecure_tls")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !presets
+                    .iter()
+                    .any(|p: &ZabbixPreset| p.url == url && p.token_secret == token_secret)
+                {
+                    presets.push(ZabbixPreset {
+                        workflow_name: wf.name.clone(),
+                        url,
+                        token_secret,
+                        auth_mode,
+                        insecure_tls,
+                    });
+                }
+            }
+        }
+        Ok(presets)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Fetches enabled hosts from Zabbix (`host.get`) and returns inventory candidates.
+#[tauri::command]
+pub async fn inventory_import_zabbix(
+    url: String,
+    token: Option<String>,
+    token_secret: Option<String>,
+    save_secret_name: Option<String>,
+    auth_mode: Option<String>,
+    insecure_tls: bool,
+    group_filter: Option<String>,
+) -> Result<Vec<DeviceForm>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let api_token = match token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_tok) => {
+                if let Some(sec_name) = save_secret_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Configured
+                        .set(sec_name, raw_tok)
+                        .map_err(|e| format!("erro salvando token no cofre: {e}"))?;
+                }
+                raw_tok.to_string()
+            }
+            None => {
+                let sec = token_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "informe o token da API do Zabbix ou uma entrada do cofre".to_string()
+                    })?;
+                zerith_workflows::zabbix::vault_secret(sec).map_err(|e| e.to_string())?
+            }
+        };
+
+        let mode = match auth_mode
+            .as_deref()
+            .unwrap_or("header")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "body" | "auth_field" => zerith_workflows::zabbix::AuthMode::Body,
+            _ => zerith_workflows::zabbix::AuthMode::Header,
+        };
+
+        let client = zerith_workflows::zabbix::Client::new(
+            &url,
+            api_token,
+            mode,
+            std::time::Duration::from_secs(20),
+            insecure_tls,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let params_v7 = serde_json::json!({
+            "output": ["hostid", "host", "name", "status", "description"],
+            "selectHostGroups": ["name"],
+            "selectInterfaces": ["ip", "dns", "useip", "main", "type", "port"],
+            "selectParentTemplates": ["name"],
+            "selectTags": ["tag", "value"],
+            "selectInventory": ["os", "os_short", "type", "vendor", "model"],
+            "filter": { "status": "0" }
+        });
+        let raw = match client.call("host.get", params_v7) {
+            Ok(v) => v,
+            Err(_) => {
+                let params_legacy = serde_json::json!({
+                    "output": ["hostid", "host", "name", "status", "description"],
+                    "selectGroups": ["name"],
+                    "selectInterfaces": ["ip", "dns", "useip", "main", "type", "port"],
+                    "selectParentTemplates": ["name"],
+                    "selectTags": ["tag", "value"],
+                    "selectInventory": ["os", "os_short", "type", "vendor", "model"],
+                    "filter": { "status": "0" }
+                });
+                client
+                    .call("host.get", params_legacy)
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        Ok(map_zabbix_hosts(&raw, group_filter.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn find_zerith_cli_exe() -> Option<std::path::PathBuf> {
+    let bin = if cfg!(windows) {
+        "zerith.exe"
+    } else {
+        "zerith"
+    };
+    if let Some(p) = zerith_core::Paths::resolve()
+        .bundled_tools()
+        .map(|d| d.join(bin))
+        .filter(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    {
+        let direct = dir.join(bin);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let bundled = dir.join("bundled-tools").join(bin);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
+    let extra = home
+        .iter()
+        .flat_map(|h| [h.join("bin"), h.join(".local").join("bin")]);
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(extra)
+        .map(|d| d.join(bin))
+        .find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(unix)]
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Launches an external interactive OS terminal window running `zerith connect`
+/// (SSH, native Rust Telnet client, or Serial Console) for an inventory device.
+#[tauri::command]
+pub async fn inventory_open_terminal(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<String, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
+        let dev = zerith_tools::network::find_inventory_device(
+            &devices,
+            &name,
+            client.as_deref(),
+        )?;
+        let title = format!("Zerith · {}", dev.display_qualified_name());
+        let mut connect_args = vec![
+            "connect".to_string(),
+            "--name".to_string(),
+            dev.name.clone(),
+        ];
+        if let Some(c) = dev
+            .client
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            connect_args.push("--client".to_string());
+            connect_args.push(c.to_string());
+        }
+
+        let cli = find_zerith_cli_exe().ok_or_else(|| {
+            "binário `zerith` não encontrado em bundled-tools nem no PATH".to_string()
+        })?;
+        let cli_str = cli.to_string_lossy().into_owned();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            // Try Windows Terminal first (`wt new-tab`), then fall back to `cmd /C start`.
+            let mut wt = std::process::Command::new("wt.exe");
+            wt.arg("new-tab")
+                .arg("--title")
+                .arg(&title)
+                .arg("--")
+                .arg(&cli_str)
+                .args(&connect_args);
+            wt.creation_flags(CREATE_NO_WINDOW);
+            if wt.spawn().is_ok() {
+                return Ok(format!("Terminal aberto para {}", dev.display_qualified_name()));
+            }
+
+            let mut cmd_parts = vec![format!("& {}", ps_single_quote(&cli_str))];
+            for a in &connect_args {
+                cmd_parts.push(ps_single_quote(a));
+            }
+            let ps_inner = format!(
+                "$host.UI.RawUI.WindowTitle = {}; {}; Write-Host ''; Read-Host 'Sessao encerrada. Pressione Enter para fechar'",
+                ps_single_quote(&title),
+                cmd_parts.join(" ")
+            );
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args([
+                "/C",
+                "start",
+                &title,
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                &ps_inner,
+            ]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()
+                .map_err(|e| format!("falha ao abrir terminal do Windows: {e}"))?;
+            Ok(format!("Terminal aberto para {}", dev.display_qualified_name()))
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &title;
+            let mut joined = vec![sh_single_quote(&cli_str)];
+            joined.extend(connect_args.iter().map(|a| sh_single_quote(a)));
+            let full_cmd = joined.join(" ");
+            let script = format!(
+                "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+                full_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .spawn()
+                .map_err(|e| format!("falha ao abrir Terminal.app: {e}"))?;
+            Ok(format!("Terminal aberto para {}", dev.display_qualified_name()))
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut shell_parts = vec![sh_single_quote(&cli_str)];
+            shell_parts.extend(connect_args.iter().map(|a| sh_single_quote(a)));
+            let shell_line = format!(
+                "{}; echo ''; echo '[Sessão encerrada. Pressione Enter para fechar]'; read _",
+                shell_parts.join(" ")
+            );
+            let candidates: &[(&str, &[&str])] = &[
+                ("x-terminal-emulator", &["-T"]),
+                ("gnome-terminal", &["--title"]),
+                ("konsole", &["-p"]),
+                ("xfce4-terminal", &["--title"]),
+                ("alacritty", &["--title"]),
+                ("kitty", &["--title"]),
+                ("xterm", &["-T"]),
+            ];
+            for (term, title_flag) in candidates {
+                let mut cmd = std::process::Command::new(term);
+                if *term == "gnome-terminal" {
+                    cmd.args(title_flag)
+                        .arg(&title)
+                        .args(["--", "sh", "-c", &shell_line]);
+                } else if *term == "konsole" {
+                    cmd.args(["--new-tab", "-e", "sh", "-c", &shell_line]);
+                } else {
+                    cmd.args(*title_flag)
+                        .arg(&title)
+                        .args(["-e", "sh", "-c", &shell_line]);
+                }
+                if cmd.spawn().is_ok() {
+                    return Ok(format!("Terminal aberto para {}", dev.display_qualified_name()));
+                }
+            }
+            Err(format!(
+                "nenhum emulador de terminal gráfico encontrado. Execute no seu terminal: {} {}",
+                cli_str,
+                connect_args.join(" ")
+            ))
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -930,5 +1624,89 @@ Host edge-*
         bad.vendor = "nokia_magic".into();
         assert!(form_to_entry(bad, None).is_err());
         assert!(form_to_entry(form(" ", "10.0.0.1", "a"), None).is_err());
+    }
+
+    #[test]
+    fn maps_zabbix_hosts_and_preserves_observed_state_separately_from_name() {
+        let raw = serde_json::json!([
+            {
+                "hostid": "101",
+                "host": "RB5009-REAL-SYS",
+                "name": "Borda Principal Cliente X",
+                "status": "0",
+                "description": "Link BGP primario",
+                "hostgroups": [{"name": "Templates"}, {"name": "ClienteX"}],
+                "interfaces": [{"ip": "10.50.0.1", "dns": "", "useip": "1", "main": "1", "type": "2", "port": "161"}],
+                "parentTemplates": [{"name": "MikroTik RouterOS by SNMP"}],
+                "tags": [{"tag": "pop", "value": "centro"}],
+                "inventory": {"os": "RouterOS 7.16", "vendor": "MikroTik"}
+            },
+            {
+                "hostid": "102",
+                "host": "huawei-olt-01",
+                "name": "OLT Centro Huawei",
+                "status": "0",
+                "hostgroups": [{"name": "ClienteX"}],
+                "interfaces": [{"ip": "10.50.0.10", "dns": "", "useip": "1", "main": "1"}],
+                "parentTemplates": [{"name": "Huawei SmartAX MA5800"}],
+                "tags": [],
+                "inventory": {}
+            },
+            {
+                "hostid": "103",
+                "host": "disabled-box",
+                "name": "Desabilitado",
+                "status": "1",
+                "hostgroups": [{"name": "ClienteX"}],
+                "interfaces": [{"ip": "10.50.0.99", "useip": "1", "main": "1"}],
+                "parentTemplates": [],
+                "tags": [],
+                "inventory": {}
+            }
+        ]);
+        let mapped = map_zabbix_hosts(&raw, Some("clientex"));
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped[0].name, "Borda Principal Cliente X");
+        assert_eq!(mapped[0].client.as_deref(), Some("ClienteX"));
+        assert_eq!(mapped[0].host, "10.50.0.1");
+        assert_eq!(mapped[0].vendor, "mikrotik_router_os");
+        assert_eq!(mapped[1].name, "OLT Centro Huawei");
+        assert_eq!(mapped[1].vendor, "huawei_olt");
+        assert_eq!(mapped[1].role, "olt");
+
+        let vault = Vault(Mutex::new(HashMap::new()));
+        let mut states = BTreeMap::new();
+        states.insert(
+            "clientex::borda principal cliente x".into(),
+            zerith_tools::network::DeviceObservedState {
+                observed_hostname: Some("RB5009-REAL-SYS".into()),
+                detected_os: Some("RouterOS 7.16".into()),
+                last_reachable: Some(true),
+                last_seen_at: Some(1_700_000_000),
+                last_rtt_ms: Some(9),
+                last_detail: Some("TCP 22 ok".into()),
+            },
+        );
+        let dev = zerith_tools::network::DeviceEntry {
+            name: "Borda Principal Cliente X".into(),
+            client: Some("ClienteX".into()),
+            host: "10.50.0.1".into(),
+            vendor: zerith_tools::network::Vendor::MikrotikRouterOs,
+            ..Default::default()
+        };
+        let tunnels = vec![zerith_tools::network::SystemTunnel {
+            name: "wg-clientex".into(),
+            address: Some("10.99.0.1".into()),
+            routes: vec!["10.50.0.0/24".into()],
+        }];
+        let groups = group_with_state(vec![dev], vec![], &vault, &states, &tunnels, &[]);
+        assert_eq!(groups[0].devices[0].name, "Borda Principal Cliente X");
+        assert_eq!(
+            groups[0].devices[0].observed_hostname.as_deref(),
+            Some("RB5009-REAL-SYS")
+        );
+        assert_eq!(groups[0].devices[0].last_reachable, Some(true));
+        assert_eq!(groups[0].vpn_status.state, "routed");
+        assert_eq!(groups[0].vpn_status.tunnel.as_deref(), Some("wg-clientex"));
     }
 }

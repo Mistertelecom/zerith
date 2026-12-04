@@ -2221,12 +2221,12 @@ impl Proc {
 /// Stateful Telnet RFC 854 IAC parser that buffers incomplete IAC or
 /// subnegotiation (`IAC SB ... IAC SE`) byte sequences across TCP chunk reads.
 #[derive(Default)]
-pub(crate) struct TelnetIacParser {
+pub struct TelnetIacParser {
     pending: Vec<u8>,
 }
 
 impl TelnetIacParser {
-    pub(crate) fn process(&mut self, chunk: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn process(&mut self, chunk: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let buf: std::borrow::Cow<'_, [u8]> = if self.pending.is_empty() {
             std::borrow::Cow::Borrowed(chunk)
         } else {

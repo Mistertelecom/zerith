@@ -17,6 +17,7 @@ import {
   Import,
   ListChecks,
   Loader,
+  Network,
   PanelRight,
   Pencil,
   Play,
@@ -81,6 +82,9 @@ const Settings = lazy(() =>
 );
 const WorkflowsStudio = lazy(() =>
   import("./components/Workflows").then((m) => ({ default: m.WorkflowsStudio })),
+);
+const InventoryView = lazy(() =>
+  import("./components/Inventory").then((m) => ({ default: m.InventoryTab })),
 );
 const GitPanel = lazy(() =>
   import("./components/GitPanel").then((m) => ({ default: m.GitPanel })),
@@ -2084,6 +2088,7 @@ export default function App() {
   const handleOpenSettings = useCallback(() => setSettings("Geral"), []);
   const handleOpenQuotas = useCallback(() => setSettings("Cotas"), []);
   const handleOpenWorkflows = useCallback(() => setActiveView("workflows"), []);
+  const handleOpenInventory = useCallback(() => setActiveView("inventory"), []);
   const handleToggleMemory = useCallback(() => {
     setMemoryPaused((prev) => {
       const next = !prev;
@@ -2222,6 +2227,20 @@ export default function App() {
               />
             </Suspense>
           </InlineBoundary>
+        ) : activeView === "inventory" ? (
+          <div className="inv-workspace">
+            <InlineBoundary>
+              <Suspense fallback={null}>
+                <InventoryView
+                  onOpenInChat={(prompt) => {
+                    setActiveView("chat");
+                    setDraft(prompt);
+                    requestAnimationFrame(() => draftRef.current?.focus());
+                  }}
+                />
+              </Suspense>
+            </InlineBoundary>
+          </div>
         ) : (
         <>
         <Sidebar
@@ -2248,6 +2267,7 @@ export default function App() {
           onSettings={handleOpenSettings}
           onQuotas={handleOpenQuotas}
           onWorkflows={handleOpenWorkflows}
+          onInventory={handleOpenInventory}
           memoryPaused={memoryPaused}
           onToggleMemory={handleToggleMemory}
         />
@@ -2508,15 +2528,24 @@ export default function App() {
                         Peça código, revisão ou um plano. As ferramentas rodam no
                         seu computador e pedem aprovação.
                       </p>
-                      {hermesOffer ? (
+                      <div className="empty-quick-actions">
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => setSettings("Histórico")}
+                          onClick={handleOpenInventory}
                         >
-                          <Import size={14} strokeWidth={2} /> Migrar do Hermes
+                          <Network size={14} strokeWidth={2} /> {tr(lang, "Inventário", "Inventory")}
                         </button>
-                      ) : null}
+                        {hermesOffer ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setSettings("Histórico")}
+                          >
+                            <Import size={14} strokeWidth={2} /> Migrar do Hermes
+                          </button>
+                        ) : null}
+                      </div>
                       <AppVersion />
                     </>
                   )}

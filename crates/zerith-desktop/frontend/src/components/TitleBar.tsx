@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Bot, Copy, Globe, MessageSquare, Minus, Square, Workflow, X } from "lucide-react";
+import { Bot, Copy, Globe, MessageSquare, Minus, Network, Square, Workflow, X } from "lucide-react";
 import { ZerithMark } from "./ui";
 import { UpdatePill } from "./Update";
 import { LANG_OPTIONS, LANG_SHORT, setLang, tr, useLang, type Lang } from "../lib/i18n";
 
-export type AppView = "chat" | "bots" | "workflows";
+export type AppView = "chat" | "bots" | "workflows" | "inventory";
 
 /** The window's own title bar: the native one is off (decorations: false) so
  * the bar can sit on the app's black. Empty space drags the window (Tauri's
@@ -81,6 +81,14 @@ export function TitleBar({
           >
             <Workflow size={12} strokeWidth={2.1} />
             <span>{tr(lang, "Automações", "Workflows")}</span>
+          </button>
+          <button
+            type="button"
+            className={"titlebar-tab" + (view === "inventory" ? " on" : "")}
+            onClick={() => onView("inventory")}
+          >
+            <Network size={12} strokeWidth={2.1} />
+            <span>{tr(lang, "Inventário", "Inventory")}</span>
           </button>
         </nav>
       ) : null}

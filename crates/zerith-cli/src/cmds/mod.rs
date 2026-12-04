@@ -31,10 +31,12 @@ use crate::headless::{effective_accounts, load_settings, provider_config};
 pub type Res = Result<(), Box<dyn std::error::Error>>;
 
 mod accounts;
+mod connect;
 mod routing;
 mod usage;
 
 pub use accounts::*;
+pub use connect::*;
 pub use routing::*;
 pub use usage::*;
 

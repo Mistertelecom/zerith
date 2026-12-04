@@ -2038,6 +2038,11 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
             if low.starts_with("ping ")
                 || low.starts_with("/ping ")
                 || low.starts_with("/tool traceroute")
+                || ((low.starts_with("/interface ")
+                    && (low.contains(" monitor ") || low.contains("/monitor "))
+                    && low.ends_with(" once"))
+                    && !low.contains(['[', '{', ';'])
+                    && !low.contains("file="))
             {
                 return NetCmdRisk::ReadOnly;
             }
@@ -2078,6 +2083,7 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
                 "free",
                 "ls ",
                 "cat ",
+                "tail ",
                 "systemctl status ",
             ];
             const PROXMOX_RO: &[&str] = &[
@@ -2121,7 +2127,7 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
             // The parser only knows generic tools; vendor programs (`qm`,
             // `mca-status`, `uptime`) it would reject, so they get the
             // substitution check alone.
-            let generic = ["ip ", "cat ", "ls ", "ss ", "netstat "]
+            let generic = ["ip ", "cat ", "tail ", "ls ", "ss ", "netstat "]
                 .iter()
                 .any(|p| low.starts_with(p));
             let parser_agrees = if generic {
@@ -2134,9 +2140,14 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
             };
             let kills_sockets = low.starts_with("ss ")
                 && low.split_whitespace().any(|w| w == "-k" || w == "--kill");
+            let tail_follows = low.starts_with("tail ")
+                && low
+                    .split_whitespace()
+                    .any(|w| w == "-f" || w.starts_with("--follow"));
             if !low.contains('>')
                 && parser_agrees
                 && !kills_sockets
+                && !tail_follows
                 && (LINUX_RO
                     .iter()
                     .any(|p| low == p.trim() || low.starts_with(p))
@@ -6160,9 +6171,13 @@ mod tests;
 pub use diff::{compute_hierarchical_net_diff, sanitize_config_line_on_demand};
 use diff::{load_config_input, net_diff};
 pub use live::{
-    collect_device_live_summary, DeviceLiveSummary, LiveAlert, LiveBgpPeer, LiveBgpSummary,
-    LiveInterface, LiveInternetCheck, LiveSnmpStatus, LiveSystemInfo, LiveUplink,
-    DEFAULT_ZERITH_SNMP_RO_COMMUNITY,
+    backup_device_now, collect_device_live_summary, collect_device_logs, collect_device_neighbors,
+    collect_device_pppoe, collect_device_traceroute, collect_fleet_device_snapshot,
+    diff_device_against_last_backup, heuristic_analyze_logs, DeviceBackupDiffResult,
+    DeviceBackupResult, DeviceLiveSummary, DeviceLogsResult, DeviceNeighborsResult,
+    DevicePppoeResult, DeviceTracerouteResult, FleetDeviceSnapshot, LiveAlert, LiveBgpPeer,
+    LiveBgpSummary, LiveInterface, LiveInternetCheck, LiveNeighbor, LiveOptic, LiveSnmpStatus,
+    LiveSystemInfo, LiveUplink, TracerouteHop, DEFAULT_ZERITH_SNMP_RO_COMMUNITY,
 };
 pub use path::{
     binary_search_mtu, build_scp_args, compute_rtt_jitter_stats, discover_local_serial_ports,

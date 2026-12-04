@@ -5,7 +5,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Archive,
   ArrowLeft,
+  ArrowUpRight,
   Building2,
   Check,
   ChevronDown,
@@ -14,12 +16,15 @@ import {
   CircleCheck,
   Copy,
   Cpu,
+  Gauge,
+  GitCompare,
   Globe,
   KeyRound,
   MessageSquare,
   MoreHorizontal,
   Network,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   Route,
@@ -27,29 +32,84 @@ import {
   Search,
   SearchX,
   Server,
+  Share2,
   Shield,
+  Sparkles,
+  Star,
   Terminal,
   Trash2,
   Upload,
   Wifi,
+  Wrench,
   X,
 } from "lucide-react";
 import {
   api,
   onInventoryProbe,
   type AccessEndpoint,
+  type ClientFleetCheck,
   type ClientGroup,
+  type DeviceBackupDiffResult,
+  type DeviceBackupResult,
   type DeviceForm,
   type DeviceLiveSummary,
+  type DeviceLogsResult,
+  type DeviceNeighborsResult,
+  type DevicePppoeResult,
   type DeviceProbeResult,
   type DeviceRow,
+  type DeviceTracerouteResult,
+  type LiveNeighbor,
+  type PathProbeResult,
   type ZabbixPreset,
 } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
-import { VendorLogo, detectVendorBrand, inferVendorId } from "./VendorLogo";
+import { VendorLogo, detectVendorBrand, inferVendorId, type VendorBrand } from "./VendorLogo";
 
 const NO_CLIENT = "Sem cliente";
+const PINNED_STORAGE_KEY = "zerith.inventory.pinned.v1";
+
+const BRAND_FILTER_LABELS: Record<VendorBrand, string> = {
+  mikrotik: "MikroTik",
+  huawei: "Huawei",
+  cisco: "Cisco",
+  ubiquiti: "Ubiquiti",
+  proxmox: "Proxmox",
+  fortinet: "Fortinet",
+  juniper: "Juniper",
+  linux: "Linux",
+};
+
+const ROLE_FILTER_LABELS: Record<string, string> = {
+  all: "Todos papéis",
+  border: "Borda",
+  core: "Core",
+  bng: "BNG",
+  olt: "OLT",
+  switch: "Switch",
+  server: "Servidor",
+  access: "Acesso",
+};
+
+function loadPinnedKeys(): Set<string> {
+  try {
+    const raw = localStorage.getItem(PINNED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((x): x is string => typeof x === "string")) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function savePinnedKeys(keys: Set<string>) {
+  try {
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([...keys]));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function clientInitials(name: string): string {
   const trimmed = name.trim();
@@ -1122,22 +1182,205 @@ function usageTone(pct: number): string {
   return "ok";
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function logLineTone(line: string): string {
+  const low = line.toLowerCase();
+  if (
+    low.includes("down") ||
+    low.includes("err-disabled") ||
+    low.includes("out of memory") ||
+    low.includes("fail") ||
+    low.includes("%bgp") ||
+    low.includes("traceback")
+  ) {
+    return "bad";
+  }
+  if (low.includes("warn") || low.includes("crc") || low.includes("flap") || low.includes("retry")) {
+    return "warn";
+  }
+  return "";
+}
+
+function diffLineTone(line: string): string {
+  if (line.startsWith("[+") || line.startsWith("  + ")) return "add";
+  if (line.startsWith("[-") || line.startsWith("  - ")) return "del";
+  if (line.startsWith("[")) return "hdr";
+  return "";
+}
+
+type DashTab = "overview" | "logs" | "tools" | "neighbors" | "backup";
+
 function DeviceLiveDashboard(props: {
   selected: { client: string | null; name: string; row: DeviceRow };
   summary: DeviceLiveSummary | null;
   loading: boolean;
   error: string | null;
+  pinned: boolean;
+  allDevices: { client: string | null; row: DeviceRow }[];
+  onTogglePin: () => void;
   onBack: () => void;
   onRefresh: () => void;
   onConnect: () => void;
+  onSelectOther: (client: string | null, row: DeviceRow) => void;
+  onOnboardNeighbor: (n: LiveNeighbor, parentClient: string | null) => void;
+  onPromotedPath: () => void;
   onOpenChat?: (prompt: string) => void;
 }) {
   const { selected, summary, loading, error } = props;
   const [ifaceFilter, setIfaceFilter] = useState<"top" | "up" | "issues" | "all">("top");
+  const [activeTab, setActiveTab] = useState<DashTab>("overview");
+
+  // Paths probe + promote
+  const [paths, setPaths] = useState<PathProbeResult[] | null>(null);
+  const [pathsLoading, setPathsLoading] = useState(false);
+  const [promotingIdx, setPromotingIdx] = useState<number | null>(null);
+
+  // Logs + AI summary
+  const [logsRes, setLogsRes] = useState<DeviceLogsResult | null>(null);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsErr, setLogsErr] = useState<string | null>(null);
+
+  // Tools: PPPoE + Traceroute
+  const [pppoeRes, setPppoeRes] = useState<DevicePppoeResult | null>(null);
+  const [pppoeLoading, setPppoeLoading] = useState(false);
+  const [pppoeErr, setPppoeErr] = useState<string | null>(null);
+  const [traceTarget, setTraceTarget] = useState("1.1.1.1");
+  const [traceRes, setTraceRes] = useState<DeviceTracerouteResult | null>(null);
+  const [traceLoading, setTraceLoading] = useState(false);
+  const [traceErr, setTraceErr] = useState<string | null>(null);
+
+  // Neighbors
+  const [neighborsRes, setNeighborsRes] = useState<DeviceNeighborsResult | null>(null);
+  const [neighborsLoading, setNeighborsLoading] = useState(false);
+  const [neighborsErr, setNeighborsErr] = useState<string | null>(null);
+
+  // Backup & Diff
+  const [backupRes, setBackupRes] = useState<DeviceBackupResult | null>(null);
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [diffRes, setDiffRes] = useState<DeviceBackupDiffResult | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [backupErr, setBackupErr] = useState<string | null>(null);
+
+  const probeAllPaths = useCallback(() => {
+    setPathsLoading(true);
+    void api
+      .inventoryProbePaths(selected.client, selected.name)
+      .then(setPaths)
+      .catch(() => setPaths(null))
+      .finally(() => setPathsLoading(false));
+  }, [selected.client, selected.name]);
 
   useEffect(() => {
     setIfaceFilter("top");
+    setActiveTab("overview");
+    setPaths(null);
+    setLogsRes(null);
+    setLogsErr(null);
+    setPppoeRes(null);
+    setPppoeErr(null);
+    setTraceRes(null);
+    setTraceErr(null);
+    setNeighborsRes(null);
+    setNeighborsErr(null);
+    setBackupRes(null);
+    setDiffRes(null);
+    setBackupErr(null);
+    probeAllPaths();
+  }, [selected.client, selected.name, probeAllPaths]);
+
+  const loadLogs = useCallback(
+    (withAi = true) => {
+      setLogsLoading(true);
+      setLogsErr(null);
+      void api
+        .inventoryDeviceLogs(selected.client, selected.name, withAi)
+        .then(setLogsRes)
+        .catch((e) => setLogsErr(String(e)))
+        .finally(() => setLogsLoading(false));
+    },
+    [selected.client, selected.name],
+  );
+
+  const loadNeighbors = useCallback(() => {
+    setNeighborsLoading(true);
+    setNeighborsErr(null);
+    void api
+      .inventoryDeviceNeighbors(selected.client, selected.name)
+      .then(setNeighborsRes)
+      .catch((e) => setNeighborsErr(String(e)))
+      .finally(() => setNeighborsLoading(false));
   }, [selected.client, selected.name]);
+
+  const runPppoe = () => {
+    setPppoeLoading(true);
+    setPppoeErr(null);
+    void api
+      .inventoryDevicePppoe(selected.client, selected.name)
+      .then(setPppoeRes)
+      .catch((e) => setPppoeErr(String(e)))
+      .finally(() => setPppoeLoading(false));
+  };
+
+  const runTraceroute = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const target = traceTarget.trim();
+    if (!target) return;
+    setTraceLoading(true);
+    setTraceErr(null);
+    void api
+      .inventoryDeviceTraceroute(selected.client, selected.name, target)
+      .then(setTraceRes)
+      .catch((err) => setTraceErr(String(err)))
+      .finally(() => setTraceLoading(false));
+  };
+
+  const runBackupNow = () => {
+    setBackupLoading(true);
+    setBackupErr(null);
+    void api
+      .inventoryDeviceBackup(selected.client, selected.name)
+      .then(setBackupRes)
+      .catch((err) => setBackupErr(String(err)))
+      .finally(() => setBackupLoading(false));
+  };
+
+  const runDiffNow = () => {
+    setDiffLoading(true);
+    setBackupErr(null);
+    void api
+      .inventoryDeviceDiff(selected.client, selected.name)
+      .then(setDiffRes)
+      .catch((err) => setBackupErr(String(err)))
+      .finally(() => setDiffLoading(false));
+  };
+
+  const promoteFallback = (path: PathProbeResult) => {
+    if (path.is_primary || path.index === 0) return;
+    setPromotingIdx(path.index);
+    void api
+      .inventoryPromoteFallback(selected.client, selected.name, path.index - 1)
+      .then(() => {
+        props.onPromotedPath();
+        probeAllPaths();
+      })
+      .catch((e) => setBackupErr(String(e)))
+      .finally(() => setPromotingIdx(null));
+  };
+
+  const openTab = (tab: DashTab) => {
+    setActiveTab(tab);
+    if (tab === "logs" && !logsRes && !logsLoading) {
+      loadLogs(true);
+    }
+    if (tab === "neighbors" && !neighborsRes && !neighborsLoading) {
+      loadNeighbors();
+    }
+  };
 
   const Icon = roleIcon(selected.row.role);
   const brand = detectVendorBrand(selected.row.vendor, selected.row);
@@ -1256,7 +1499,24 @@ function DeviceLiveDashboard(props: {
               {summary.source.toUpperCase()} · {summary.collected_ms} ms
             </span>
           ) : null}
-          <button type="button" className="btn btn-sm" disabled={loading} onClick={props.onRefresh}>
+          <button
+            type="button"
+            className={"icon-btn inv-star" + (props.pinned ? " on" : "")}
+            title={props.pinned ? "Desafixar equipamento" : "Fixar equipamento no topo"}
+            aria-label={props.pinned ? "Desafixar equipamento" : "Fixar equipamento"}
+            onClick={props.onTogglePin}
+          >
+            <Star size={14} strokeWidth={2} fill={props.pinned ? "currentColor" : "none"} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loading}
+            onClick={() => {
+              props.onRefresh();
+              probeAllPaths();
+            }}
+          >
             <RefreshCw size={13} strokeWidth={2} className={loading ? "inv-spin" : ""} />{" "}
             {loading ? "Coletando…" : "Atualizar"}
           </button>
@@ -1279,10 +1539,34 @@ function DeviceLiveDashboard(props: {
         </div>
       </header>
 
-      {loading && !summary ? (
+      <div className="inv-dash-tabs" role="tablist" aria-label="Visões do equipamento">
+        {(
+          [
+            ["overview", "Visão Geral", Activity],
+            ["logs", "Logs + IA", Sparkles],
+            ["tools", "Ferramentas", Wrench],
+            ["neighbors", "Vizinhos", Share2],
+            ["backup", "Backup & Diff", GitCompare],
+          ] as const
+        ).map(([id, label, TabIcon]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === id}
+            className={"btn btn-sm " + (activeTab === id ? "btn-primary" : "btn-ghost")}
+            onClick={() => openTab(id)}
+          >
+            <TabIcon size={13} strokeWidth={2} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+
+      {activeTab === "overview" && loading && !summary ? (
         <>
           <div className="pn-loading">
-            <span className="spinner" /> Coletando interfaces, links uplinks, latência para internet e BGP em tempo real…
+            <span className="spinner" /> Coletando interfaces, links uplinks, latência para internet, óptica DDM e BGP em tempo real…
           </div>
           <div className="inv-skel-grid">
             <div className="inv-skel-box" />
@@ -1293,14 +1577,73 @@ function DeviceLiveDashboard(props: {
         </>
       ) : null}
 
-      {error ? (
+      {activeTab === "overview" && error ? (
         <div className="toast bad" role="alert">
           <CircleAlert size={15} strokeWidth={2} />
           <span>{error}</span>
         </div>
       ) : null}
 
-      {summary ? (
+      {activeTab === "overview" && paths && paths.length > 0 ? (
+        <section className="inv-dash-panel">
+          <div className="inv-live-sec-head">
+            <h4>
+              <Route size={15} strokeWidth={2} /> Caminhos de Acesso ({paths.length})
+            </h4>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={pathsLoading}
+              onClick={probeAllPaths}
+            >
+              <RefreshCw size={12} strokeWidth={2} className={pathsLoading ? "inv-spin" : ""} />{" "}
+              Testar caminhos
+            </button>
+          </div>
+          <div className="inv-paths-grid">
+            {paths.map((p) => {
+              const tone = p.reachable === true ? "ok" : p.reachable === false ? "bad" : "warn";
+              return (
+                <div key={`${p.index}-${p.host}-${p.port}`} className={"inv-path-card " + (p.is_primary ? "primary" : "")}>
+                  <div className="inv-path-top">
+                    <div className="inv-path-name">
+                      <span className={"inv-dash-led " + tone} />
+                      <strong>{p.label}</strong>
+                      {p.is_primary ? <span className="inv-chip">PRIMÁRIO</span> : null}
+                      {p.jump_host ? <span className="inv-chip">via jump {p.jump_host}</span> : null}
+                    </div>
+                    <span className={"inv-rtt " + tone}>
+                      {p.reachable === true
+                        ? p.rtt_ms != null
+                          ? `${p.rtt_ms} ms`
+                          : "online"
+                        : p.reachable === false
+                          ? "offline"
+                          : "salto"}
+                    </span>
+                  </div>
+                  <div className="inv-path-foot">
+                    <code>{p.host}:{p.port} ({p.transport})</code>
+                    {!p.is_primary ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={promotingIdx === p.index}
+                        onClick={() => promoteFallback(p)}
+                      >
+                        <ArrowUpRight size={12} strokeWidth={2} />
+                        {promotingIdx === p.index ? "Promovendo…" : "Promover para primário"}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      {activeTab === "overview" && summary ? (
         <>
           <div className="inv-live-alerts">
             {summary.alerts.length > 0 ? (
@@ -1625,6 +1968,34 @@ function DeviceLiveDashboard(props: {
             </section>
           ) : null}
 
+          {summary.optics && summary.optics.length > 0 ? (
+            <section className="inv-dash-panel">
+              <div className="inv-live-sec-head">
+                <h4>
+                  <Gauge size={15} strokeWidth={2} /> Saúde Óptica DDM / SFP ({summary.optics.length})
+                </h4>
+              </div>
+              <div className="inv-optics-grid">
+                {summary.optics.map((o) => (
+                  <div key={o.interface} className={"inv-optic-card " + o.status}>
+                    <div className="inv-optic-top">
+                      <strong>{o.interface}</strong>
+                      <span className={"inv-live-pill " + (o.status === "danger" ? "bad" : o.status === "warn" ? "warn" : o.status === "ok" ? "ok" : "")}>
+                        {o.status === "danger" ? "CRÍTICO" : o.status === "warn" ? "ATENUADO" : o.status === "ok" ? "NORMAL" : "SFP"}
+                      </span>
+                    </div>
+                    <div className="inv-optic-metrics">
+                      <span>RX: <code>{o.rx_dbm != null ? `${o.rx_dbm.toFixed(1)} dBm` : "—"}</code></span>
+                      <span>TX: <code>{o.tx_dbm != null ? `${o.tx_dbm.toFixed(1)} dBm` : "—"}</code></span>
+                      {o.temp_c != null ? <span>Temp: <code>{o.temp_c.toFixed(1)} °C</code></span> : null}
+                    </div>
+                    {o.note ? <div className="inv-dash-sub">{o.note}</div> : null}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
+
           <section className="inv-dash-panel">
             <div className="inv-live-sec-head">
               <h4>
@@ -1691,6 +2062,318 @@ function DeviceLiveDashboard(props: {
           </div>
         </>
       ) : null}
+
+      {activeTab === "logs" ? (
+        <section className="inv-dash-panel">
+          <div className="inv-live-sec-head">
+            <h4>
+              <Sparkles size={15} strokeWidth={2} /> Últimos Logs & Análise com IA
+            </h4>
+            <div className="pn-inline">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={logsLoading}
+                onClick={() => loadLogs(true)}
+              >
+                <RefreshCw size={12} strokeWidth={2} className={logsLoading ? "inv-spin" : ""} />{" "}
+                {logsLoading ? "Analisando…" : "Coletar & Resumir com IA"}
+              </button>
+            </div>
+          </div>
+          {logsErr ? (
+            <div className="toast bad" role="alert">
+              <CircleAlert size={15} strokeWidth={2} />
+              <span>{logsErr}</span>
+            </div>
+          ) : null}
+          {logsLoading && !logsRes ? (
+            <div className="pn-loading">
+              <span className="spinner" /> Coletando logs recentes e analisando com a IA…
+            </div>
+          ) : null}
+          {logsRes ? (
+            <div className="inv-logs-stack">
+              <div className={"inv-ai-summary " + logsRes.severity}>
+                <div className="inv-ai-head">
+                  <div className="pn-inline">
+                    <Sparkles size={14} strokeWidth={2} />
+                    <strong>Diagnóstico de Logs</strong>
+                    <span className={"inv-live-pill " + (logsRes.severity === "danger" ? "bad" : logsRes.severity === "warn" ? "warn" : "ok")}>
+                      {logsRes.severity === "danger" ? "CRÍTICO" : logsRes.severity === "warn" ? "ATENÇÃO" : "NORMAL"}
+                    </span>
+                  </div>
+                  <div className="pn-inline">
+                    {logsRes.ai_model ? <span className="inv-chip">IA: {logsRes.ai_model}</span> : null}
+                    <span className="inv-chip">{logsRes.lines.length} linhas · {logsRes.collected_ms} ms</span>
+                  </div>
+                </div>
+                {logsRes.highlights.length > 0 ? (
+                  <div className="inv-kpi-dots">
+                    {logsRes.highlights.map((h, i) => (
+                      <span key={i} className="inv-kpi-dot-chip">{h}</span>
+                    ))}
+                  </div>
+                ) : null}
+                {logsRes.ai_summary ? (
+                  <pre className="inv-ai-text">{logsRes.ai_summary}</pre>
+                ) : logsRes.ai_error ? (
+                  <div className="inv-dash-sub">
+                    Análise por IA indisponível ({logsRes.ai_error}). Sinais heurísticos acima.
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="inv-log-box" aria-label="Logs brutos">
+                {logsRes.lines.length === 0 ? (
+                  <div className="inv-dash-sub">Nenhuma linha retornada pelo equipamento.</div>
+                ) : (
+                  logsRes.lines.map((line, i) => (
+                    <div key={i} className={"inv-log-line " + logLineTone(line)}>
+                      {line}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {activeTab === "tools" ? (
+        <div className="inv-tools-grid">
+          <section className="inv-dash-panel">
+            <div className="inv-live-sec-head">
+              <h4>
+                <Wifi size={15} strokeWidth={2} /> Sessões PPPoE / BNG
+              </h4>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={pppoeLoading}
+                onClick={runPppoe}
+              >
+                <RefreshCw size={12} strokeWidth={2} className={pppoeLoading ? "inv-spin" : ""} />{" "}
+                {pppoeLoading ? "Consultando…" : "Consultar agora"}
+              </button>
+            </div>
+            {pppoeErr ? <div className="toast bad">{pppoeErr}</div> : null}
+            {pppoeRes ? (
+              <div className="inv-pppoe-box">
+                <div className="inv-pppoe-num">
+                  <strong>{pppoeRes.active_sessions != null ? pppoeRes.active_sessions.toLocaleString("pt-BR") : "—"}</strong>
+                  <span>sessões ativas ({pppoeRes.collected_ms} ms)</span>
+                </div>
+                {pppoeRes.raw_excerpt ? (
+                  <pre className="inv-raw-pre">{pppoeRes.raw_excerpt}</pre>
+                ) : null}
+              </div>
+            ) : (
+              <div className="inv-dash-sub">
+                Clique em "Consultar agora" para ler a contagem ao vivo de clientes PPPoE/BNG.
+              </div>
+            )}
+          </section>
+
+          <section className="inv-dash-panel">
+            <div className="inv-live-sec-head">
+              <h4>
+                <Route size={15} strokeWidth={2} /> Traceroute saindo do equipamento
+              </h4>
+            </div>
+            <form className="inv-trace-form" onSubmit={runTraceroute}>
+              <input
+                className="input"
+                value={traceTarget}
+                onChange={(e) => setTraceTarget(e.target.value)}
+                placeholder="Ex.: 1.1.1.1 ou 8.8.8.8"
+                aria-label="IP ou domínio de destino do traceroute"
+              />
+              <button type="submit" className="btn btn-sm btn-primary" disabled={traceLoading}>
+                <Play size={12} strokeWidth={2} />{" "}
+                {traceLoading ? "Rastreando…" : "Executar"}
+              </button>
+            </form>
+            {traceErr ? <div className="toast bad">{traceErr}</div> : null}
+            {traceRes ? (
+              traceRes.hops.length > 0 ? (
+                <div className="inv-trace-table">
+                  {traceRes.hops.map((h) => (
+                    <div key={`${h.hop}-${h.raw}`} className="inv-trace-row">
+                      <span className="inv-trace-hop">#{h.hop}</span>
+                      <code>{h.ip ?? "* * *"}</code>
+                      <span className={"inv-rtt " + (h.ip ? (h.rtt_ms != null && h.rtt_ms > 100 ? "warn" : "ok") : "bad")}>
+                        {h.rtt_ms != null ? `${h.rtt_ms.toFixed(1)} ms` : h.ip ? "ok" : "timeout"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <pre className="inv-raw-pre">{traceRes.raw_output}</pre>
+              )
+            ) : null}
+          </section>
+        </div>
+      ) : null}
+
+      {activeTab === "neighbors" ? (
+        <section className="inv-dash-panel">
+          <div className="inv-live-sec-head">
+            <h4>
+              <Share2 size={15} strokeWidth={2} /> Vizinhos Descobertos (CDP / LLDP / MNDP)
+            </h4>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={neighborsLoading}
+              onClick={loadNeighbors}
+            >
+              <RefreshCw size={12} strokeWidth={2} className={neighborsLoading ? "inv-spin" : ""} />{" "}
+              {neighborsLoading ? "Descobrindo…" : "Redescobrir"}
+            </button>
+          </div>
+          {neighborsErr ? <div className="toast bad">{neighborsErr}</div> : null}
+          {neighborsLoading && !neighborsRes ? (
+            <div className="pn-loading">
+              <span className="spinner" /> Consultando CDP / LLDP / vizinhos…
+            </div>
+          ) : null}
+          {neighborsRes ? (
+            neighborsRes.neighbors.length === 0 ? (
+              <div className="inv-dash-sub">
+                Nenhum vizinho CDP/LLDP/MNDP reportado ({neighborsRes.collected_ms} ms).
+              </div>
+            ) : (
+              <div className="inv-neighbors-list">
+                {neighborsRes.neighbors.map((n, idx) => {
+                  const nBrand = n.inferred_vendor
+                    ? detectVendorBrand(n.inferred_vendor, { name: n.remote_name, description: n.platform })
+                    : detectVendorBrand("generic", { name: n.remote_name, description: n.platform });
+                  const match = props.allDevices.find(
+                    (it) =>
+                      (n.ip && it.row.host.trim() === n.ip.trim()) ||
+                      it.row.name.trim().toLowerCase() === n.remote_name.trim().toLowerCase() ||
+                      (it.row.observed_hostname &&
+                        it.row.observed_hostname.trim().toLowerCase() === n.remote_name.trim().toLowerCase()),
+                  );
+                  return (
+                    <div key={`${n.local_interface}-${n.remote_name}-${idx}`} className="inv-neighbor-row">
+                      <div className="inv-neighbor-main">
+                        <div className={"inv-device-ico" + (nBrand ? ` brand-${nBrand}` : "")}>
+                          {nBrand ? <VendorLogo brand={nBrand} size={17} /> : <Router size={15} strokeWidth={1.8} />}
+                        </div>
+                        <div className="inv-neighbor-meta">
+                          <div className="inv-name-row">
+                            <strong>{n.remote_name}</strong>
+                            <span className="inv-chip">{n.protocol}</span>
+                            {n.ip ? <code>{n.ip}</code> : null}
+                          </div>
+                          <span className="inv-desc">
+                            Local: {n.local_interface}
+                            {n.remote_interface ? ` → Remota: ${n.remote_interface}` : ""}
+                            {n.platform ? ` · ${n.platform}` : ""}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="inv-neighbor-act">
+                        {match ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => props.onSelectOther(match.client, match.row)}
+                          >
+                            <ArrowUpRight size={12} strokeWidth={2} /> Abrir painel
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => props.onOnboardNeighbor(n, selected.client)}
+                          >
+                            <Plus size={12} strokeWidth={2} /> Cadastrar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : null}
+        </section>
+      ) : null}
+
+      {activeTab === "backup" ? (
+        <section className="inv-dash-panel">
+          <div className="inv-live-sec-head">
+            <h4>
+              <Archive size={15} strokeWidth={2} /> Backup Instantâneo & Diff de Configuração
+            </h4>
+            <div className="pn-inline">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={diffLoading || backupLoading}
+                onClick={runDiffNow}
+              >
+                <GitCompare size={12} strokeWidth={2} />{" "}
+                {diffLoading ? "Comparando…" : "Ver o que mudou"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={backupLoading || diffLoading}
+                onClick={runBackupNow}
+              >
+                <Archive size={12} strokeWidth={2} />{" "}
+                {backupLoading ? "Capturando…" : "Backup agora"}
+              </button>
+            </div>
+          </div>
+          {backupErr ? <div className="toast bad">{backupErr}</div> : null}
+          {backupRes ? (
+            <div className="inv-backup-meta">
+              <span className={"inv-live-pill " + (backupRes.changed ? "warn" : "ok")}>
+                {!backupRes.had_previous
+                  ? "Primeiro baseline salvo"
+                  : backupRes.changed
+                    ? "Mudanças detectadas vs anterior"
+                    : "Sem mudanças desde o último backup"}
+              </span>
+              <span className="inv-chip">{formatBytes(backupRes.bytes)}</span>
+              <span className="inv-chip">{backupRes.line_count} linhas</span>
+              <span className="inv-chip">{backupRes.collected_ms} ms</span>
+              <code className="inv-desc">{backupRes.history_path}</code>
+            </div>
+          ) : null}
+          {diffRes ? (
+            <div className="inv-backup-meta">
+              <span className={"inv-live-pill " + (diffRes.changed ? "warn" : "ok")}>
+                {diffRes.changed
+                  ? `+${diffRes.added_lines} / -${diffRes.removed_lines} linhas alteradas`
+                  : "Configuração idêntica ao último backup"}
+              </span>
+              <span className="inv-chip">{diffRes.collected_ms} ms</span>
+            </div>
+          ) : null}
+          {(diffRes?.diff_text || backupRes?.diff_text) ? (
+            <div className="inv-diff-box">
+              {(diffRes?.diff_text ?? backupRes?.diff_text ?? "")
+                .split(/\r?\n/)
+                .map((line, i) => (
+                  <div key={i} className={"inv-diff-line " + diffLineTone(line)}>
+                    {line}
+                  </div>
+                ))}
+            </div>
+          ) : !backupLoading && !diffLoading ? (
+            <div className="inv-dash-sub">
+              Clique em <strong>Backup agora</strong> para capturar e versionar a configuração atual ou em{" "}
+              <strong>Ver o que mudou</strong> para comparar ao vivo contra o último backup salvo.
+            </div>
+          ) : null}
+        </section>
+      ) : null}
     </div>
   );
 }
@@ -1699,11 +2382,13 @@ function DeviceLine(props: {
   d: DeviceRow;
   client: string | null;
   selected?: boolean;
+  pinned?: boolean;
   menuOpen: boolean;
   probe?: DeviceProbeResult;
   testing?: boolean;
   connecting?: boolean;
   onSelect: () => void;
+  onTogglePin?: () => void;
   onTest: () => void;
   onConnect: () => void;
   onOpenInChat?: () => void;
@@ -1844,6 +2529,17 @@ function DeviceLine(props: {
             <Terminal size={13} strokeWidth={2} />
             <span>{connecting ? "Abrindo…" : "Conectar"}</span>
           </button>
+          {props.onTogglePin ? (
+            <button
+              type="button"
+              className={"icon-btn inv-star" + (props.pinned ? " on" : "")}
+              title={props.pinned ? `Desafixar ${d.name}` : `Fixar ${d.name} no topo`}
+              aria-label={props.pinned ? `Desafixar ${d.name}` : `Fixar ${d.name}`}
+              onClick={props.onTogglePin}
+            >
+              <Star size={14} strokeWidth={2} fill={props.pinned ? "currentColor" : "none"} />
+            </button>
+          ) : null}
           <div className="inv-menu-anchor">
             {menuOpen ? (
               <div className="inv-menu-pop" role="menu" aria-label={`Ações de ${d.name}`}>
@@ -1982,6 +2678,11 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "online" | "offline" | "missing">("all");
+  const [brandFilter, setBrandFilter] = useState<VendorBrand | "all">("all");
+  const [roleFilter, setRoleFilter] = useState<string>("all");
+  const [pinnedKeys, setPinnedKeys] = useState<Set<string>>(loadPinnedKeys);
+  const [fleetChecks, setFleetChecks] = useState<Record<string, ClientFleetCheck>>({});
+  const [fleetLoading, setFleetLoading] = useState<Set<string>>(new Set());
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [editor, setEditor] = useState<DeviceForm | null>(null);
@@ -2171,6 +2872,34 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
     return () => window.removeEventListener("keydown", onKey);
   }, [selectedDevice, openMenu]);
 
+  const togglePin = useCallback((client: string | null, name: string) => {
+    const key = deviceKey(client, name);
+    setPinnedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      savePinnedKeys(next);
+      return next;
+    });
+  }, []);
+
+  const runFleetCheck = useCallback((groupName: string, client: string | null) => {
+    setFleetLoading((prev) => new Set(prev).add(groupName));
+    void api
+      .inventoryClientFleetCheck(client)
+      .then((res) => {
+        setFleetChecks((prev) => ({ ...prev, [groupName]: res }));
+      })
+      .catch((e) => setError(String(e)))
+      .finally(() => {
+        setFleetLoading((prev) => {
+          const next = new Set(prev);
+          next.delete(groupName);
+          return next;
+        });
+      });
+  }, []);
+
   const shown = useMemo(() => {
     if (!groups) return [];
     const effectiveReach = (d: DeviceRow, client: string | null) => {
@@ -2192,6 +2921,8 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           allDevices: g.devices,
           devices: g.devices.filter((d) => {
             if (!matches(d, name, query.trim())) return false;
+            if (brandFilter !== "all" && detectVendorBrand(d.vendor, d) !== brandFilter) return false;
+            if (roleFilter !== "all" && d.role !== roleFilter) return false;
             const r = effectiveReach(d, g.client);
             if (statusFilter === "online") return r === true;
             if (statusFilter === "offline") return r === false;
@@ -2201,7 +2932,39 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
         };
       })
       .filter((g) => g.devices.length);
-  }, [groups, query, statusFilter, probes]);
+  }, [groups, query, statusFilter, brandFilter, roleFilter, probes]);
+
+  const allFlatDevices = useMemo(() => {
+    const out: { client: string | null; row: DeviceRow }[] = [];
+    for (const g of groups ?? []) {
+      for (const row of g.devices) out.push({ client: g.client, row });
+    }
+    return out;
+  }, [groups]);
+
+  const availableBrands = useMemo(() => {
+    const counts = new Map<VendorBrand, number>();
+    for (const g of groups ?? []) {
+      for (const d of g.devices) {
+        const b = detectVendorBrand(d.vendor, d);
+        if (b) counts.set(b, (counts.get(b) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [groups]);
+
+  const pinnedDevices = useMemo(() => {
+    if (pinnedKeys.size === 0) return [];
+    const list: { client: string | null; groupName: string; row: DeviceRow }[] = [];
+    for (const g of shown) {
+      for (const d of g.devices) {
+        if (pinnedKeys.has(deviceKey(g.client, d.name))) {
+          list.push({ client: g.client, groupName: g.name, row: d });
+        }
+      }
+    }
+    return list;
+  }, [shown, pinnedKeys]);
 
   const existingKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -2272,6 +3035,9 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           summary={liveSummary}
           loading={liveLoading}
           error={liveError}
+          pinned={pinnedKeys.has(deviceKey(selectedDevice.client, selectedDevice.name))}
+          allDevices={allFlatDevices}
+          onTogglePin={() => togglePin(selectedDevice.client, selectedDevice.name)}
           onBack={() => {
             liveReqRef.current++;
             setSelectedDevice(null);
@@ -2287,6 +3053,26 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
               deviceKey(selectedDevice.client, selectedDevice.name),
             )
           }
+          onSelectOther={(c, row) => selectDevice(c, row)}
+          onOnboardNeighbor={(n, parentClient) => {
+            const cleanName = n.remote_name
+              .trim()
+              .replace(/[^a-zA-Z0-9._-]+/g, "-")
+              .replace(/^-+|-+$/g, "") || (n.ip ?? "vizinho");
+            const draft = emptyForm(parentClient);
+            draft.name = cleanName;
+            draft.host = n.ip ?? "";
+            draft.vendor = n.inferred_vendor ?? "generic";
+            draft.description = `Descoberto via ${n.protocol} em ${selectedDevice.name} (${n.local_interface}${n.platform ? ` · ${n.platform}` : ""})`;
+            liveReqRef.current++;
+            setSelectedDevice(null);
+            setLiveSummary(null);
+            setEditor(draft);
+          }}
+          onPromotedPath={() => {
+            setNotice("Caminho de fallback promovido a primário.");
+            load();
+          }}
           onOpenChat={props.onOpenInChat}
         />
       ) : (
@@ -2383,6 +3169,110 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           <Plus size={14} strokeWidth={2} /> Novo
         </button>
       </div>
+
+      {availableBrands.length > 0 ? (
+        <div className="inv-subfilters">
+          <div className="inv-brand-pills" role="group" aria-label="Filtrar por fabricante">
+            <button
+              type="button"
+              className={"btn btn-sm " + (brandFilter === "all" ? "btn-primary" : "btn-ghost")}
+              onClick={() => setBrandFilter("all")}
+            >
+              Todas marcas
+            </button>
+            {availableBrands.map(([b, cnt]) => (
+              <button
+                key={b}
+                type="button"
+                className={"btn btn-sm inv-brand-pill " + (brandFilter === b ? "btn-primary" : "btn-ghost")}
+                onClick={() => setBrandFilter((cur) => (cur === b ? "all" : b))}
+              >
+                <span className={`inv-brand-dot brand-${b}`}>
+                  <VendorLogo brand={b} size={13} />
+                </span>
+                <span>{BRAND_FILTER_LABELS[b]} ({cnt})</span>
+              </button>
+            ))}
+          </div>
+          <select
+            className="input inv-role-select"
+            value={roleFilter}
+            aria-label="Filtrar por função"
+            onChange={(e) => setRoleFilter(e.target.value)}
+          >
+            {Object.entries(ROLE_FILTER_LABELS).map(([k, lbl]) => (
+              <option key={k} value={k}>
+                {lbl}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+
+      {pinnedDevices.length > 0 ? (
+        <section className="card inv-pinned-card">
+          <header className="inv-group-head">
+            <div className="inv-group-toggle" style={{ cursor: "default" }}>
+              <span className="inv-client-avatar inv-pin-avatar" aria-hidden="true">
+                <Star size={16} strokeWidth={2} fill="currentColor" />
+              </span>
+              <div className="inv-group-heading">
+                <div className="inv-group-title-row">
+                  <h3>Fixados / Críticos</h3>
+                  <span className="inv-group-count">
+                    {pinnedDevices.length} {pinnedDevices.length === 1 ? "equipamento" : "equipamentos"}
+                  </span>
+                </div>
+                <div className="inv-group-meta">
+                  <span className="inv-group-pill muted">acesso rápido ao topo</span>
+                </div>
+              </div>
+            </div>
+          </header>
+          <div className="card-rows inv-group-body">
+            <div className="inv-list">
+              {pinnedDevices.map(({ client, groupName, row }) => {
+                const key = `pin/${groupName}/${row.name}`;
+                const pKey = deviceKey(client, row.name);
+                const qualified = client ? `${client}/${row.name}` : row.name;
+                return (
+                  <DeviceLine
+                    key={key}
+                    d={row}
+                    client={client}
+                    pinned
+                    selected={selectedKey === pKey}
+                    menuOpen={openMenu === key}
+                    probe={probes[pKey]}
+                    testing={testingKeys.has(pKey)}
+                    connecting={connectingKey === pKey}
+                    onSelect={() => selectDevice(client, row)}
+                    onTogglePin={() => togglePin(client, row.name)}
+                    onTest={() => void runProbe(client, row.name, pKey)}
+                    onConnect={() => void openTerminal(client, row.name, pKey)}
+                    onOpenInChat={
+                      props.onOpenInChat
+                        ? () =>
+                            props.onOpenInChat?.(
+                              `Conecte no equipamento \`${qualified}\` (${row.vendor}, ${row.host}:${row.port}) e me dê um diagnóstico rápido.`,
+                            )
+                        : undefined
+                    }
+                    onToggleMenu={() => setOpenMenu((cur) => (cur === key ? null : key))}
+                    onCloseMenu={() => setOpenMenu(null)}
+                    onSaved={(msg) => {
+                      setNotice(msg);
+                      load();
+                    }}
+                    onError={setError}
+                    onEdit={() => setEditor(formOf(row, client))}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       {importOpen ? (
         <ImportPanel
@@ -2494,6 +3384,16 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                     <>
                       <button
                         type="button"
+                        className={"icon-btn" + (fleetChecks[g.name] ? " on" : "")}
+                        title={`Auditoria rápida (Fleet Check) de ${g.name}`}
+                        aria-label={`Auditoria rápida de ${g.name}`}
+                        disabled={fleetLoading.has(g.name)}
+                        onClick={() => runFleetCheck(g.name, g.client)}
+                      >
+                        <Gauge size={15} strokeWidth={2} className={fleetLoading.has(g.name) ? "inv-spin" : ""} />
+                      </button>
+                      <button
+                        type="button"
                         className={"icon-btn" + (g.default_secret_set || g.default_user || g.default_jump_host || g.default_vpn ? " on" : "")}
                         title={`Credenciais, jump e VPN padrão de ${g.name}`}
                         aria-label={`Padrões de ${g.name}`}
@@ -2533,8 +3433,66 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                   </button>
                 </div>
               </header>
-              {defaultsOpen || open ? (
+              {defaultsOpen || open || fleetChecks[g.name] || fleetLoading.has(g.name) ? (
                 <div className="card-rows inv-group-body">
+                  {fleetLoading.has(g.name) && !fleetChecks[g.name] ? (
+                    <div className="pn-loading">
+                      <span className="spinner" /> Executando auditoria paralela em {g.name}…
+                    </div>
+                  ) : null}
+                  {fleetChecks[g.name] ? (
+                    <div className="inv-fleet-box">
+                      <div className="inv-live-sec-head">
+                        <h4>
+                          <Gauge size={14} strokeWidth={2} /> Auditoria Rápida — {fleetChecks[g.name].online}/{fleetChecks[g.name].total} online ({fleetChecks[g.name].elapsed_ms} ms)
+                        </h4>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Fechar auditoria rápida"
+                          onClick={() =>
+                            setFleetChecks((prev) => {
+                              const next = { ...prev };
+                              delete next[g.name];
+                              return next;
+                            })
+                          }
+                        >
+                          <X size={14} strokeWidth={2} />
+                        </button>
+                      </div>
+                      <div className="inv-fleet-rows">
+                        {fleetChecks[g.name].snapshots.map((s) => {
+                          const matchRow = g.allDevices.find((d) => d.name === s.name);
+                          const fBrand = detectVendorBrand(s.vendor, matchRow);
+                          return (
+                            <div
+                              key={s.name}
+                              className={"inv-fleet-row" + (matchRow ? " clickable" : "")}
+                              onClick={() => matchRow && selectDevice(g.client, matchRow)}
+                            >
+                              <div className="inv-fleet-dev">
+                                <span className={"inv-dash-led " + (s.reachable ? "ok" : s.alerts.includes("Atrás de jump host") ? "warn" : "bad")} />
+                                {fBrand ? <VendorLogo brand={fBrand} size={14} /> : null}
+                                <strong>{s.name}</strong>
+                              </div>
+                              <span className={"inv-rtt " + (s.reachable ? "ok" : s.alerts.includes("Atrás de jump host") ? "warn" : "bad")}>
+                                {s.reachable && s.rtt_ms != null ? `${s.rtt_ms} ms` : s.active_path ?? "offline"}
+                              </span>
+                              <span className="inv-dash-os">{s.detected_os ?? vendorLabel(s.vendor)}</span>
+                              <span className="inv-fleet-stat">
+                                {s.total_interfaces > 0 ? `${s.up_interfaces}/${s.total_interfaces} UP` : "—"}
+                                {s.cpu_pct != null ? ` · CPU ${s.cpu_pct}%` : ""}
+                              </span>
+                              {s.alerts.length > 0 ? (
+                                <span className="inv-chip">{s.alerts.join(" · ")}</span>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
                   {defaultsOpen ? (
                     <ClientDefaultsForm
                       group={g}
@@ -2554,17 +3512,20 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                         const pKey = deviceKey(g.client, d.name);
                         const qualified = g.client ? `${g.client}/${d.name}` : d.name;
                         const isSelected = selectedKey === pKey;
+                        const isPinned = pinnedKeys.has(pKey);
                         return (
                           <DeviceLine
                             key={key}
                             d={d}
                             client={g.client}
+                            pinned={isPinned}
                             selected={isSelected}
                             menuOpen={openMenu === key}
                             probe={probes[pKey]}
                             testing={testingKeys.has(pKey) || groupTesting}
                             connecting={connectingKey === pKey}
                             onSelect={() => selectDevice(g.client, d)}
+                            onTogglePin={() => togglePin(g.client, d.name)}
                             onTest={() => void runProbe(g.client, d.name, pKey)}
                             onConnect={() => void openTerminal(g.client, d.name, pKey)}
                             onOpenInChat={

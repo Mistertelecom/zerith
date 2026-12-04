@@ -37,6 +37,7 @@ import {
 import {
   api,
   onInventoryProbe,
+  type AccessEndpoint,
   type ClientGroup,
   type DeviceForm,
   type DeviceLiveSummary,
@@ -46,6 +47,7 @@ import {
 } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
+import { VendorLogo, detectVendorBrand, inferVendorId } from "./VendorLogo";
 
 const NO_CLIENT = "Sem cliente";
 
@@ -114,6 +116,7 @@ function matches(d: DeviceRow, client: string, q: string): boolean {
     d.role,
     d.description,
     d.jump_host,
+    ...(d.fallback_access ?? []).flatMap((fb) => [fb.host, fb.label, fb.jump_host]),
     ...d.tags,
   ]
     .filter(Boolean)
@@ -188,6 +191,10 @@ function parseBatchLines(
         user = cols[3] ?? "";
       }
       if (!name || !host) continue;
+      const inferredVendor =
+        vendor === defaultVendor
+          ? (inferVendorId({ name, user }) ?? vendor)
+          : vendor;
       out.push({
         name,
         client,
@@ -195,7 +202,7 @@ function parseBatchLines(
         host,
         port,
         user,
-        vendor,
+        vendor: inferredVendor,
         role: "access",
         transport: "ssh",
         jump_host: null,
@@ -238,7 +245,7 @@ function parseBatchLines(
       host,
       port,
       user,
-      vendor: defaultVendor,
+      vendor: inferVendorId({ name, user }) ?? defaultVendor,
       role: "access",
       transport: "ssh",
       jump_host: null,
@@ -261,11 +268,96 @@ const VENDORS = [
 const ROLES = ["core", "border", "distribution", "access", "firewall", "olt", "bng", "switch", "cpe", "lab", "server"];
 const TRANSPORTS = ["ssh", "telnet", "serial"];
 
+function formatFallbackLines(list: AccessEndpoint[] | undefined): string {
+  return (list ?? [])
+    .map((ep) => {
+      const prefix = ep.transport && ep.transport !== "ssh" ? `${ep.transport}://` : "";
+      const user = ep.user ? `${ep.user}@` : "";
+      const host = ep.host.includes(":") && !ep.host.startsWith("[") ? `[${ep.host}]` : ep.host;
+      const port = ep.port ? `:${ep.port}` : "";
+      const jump = ep.jump_host ? ` via ${ep.jump_host}` : "";
+      const label = ep.label ? ` # ${ep.label}` : "";
+      return `${prefix}${user}${host}${port}${jump}${label}`;
+    })
+    .join("\n");
+}
+
+function parseFallbackLines(raw: string): AccessEndpoint[] {
+  const out: AccessEndpoint[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let body = trimmed;
+    let label: string | null = null;
+    const hashIdx = trimmed.indexOf("#");
+    if (hashIdx >= 0) {
+      body = trimmed.slice(0, hashIdx).trim();
+      const lbl = trimmed.slice(hashIdx + 1).trim();
+      if (lbl) label = lbl;
+    }
+    if (!body) continue;
+
+    let addrPart = body;
+    let jump_host: string | null = null;
+    const viaIdx = body.toLowerCase().indexOf(" via ");
+    if (viaIdx >= 0) {
+      addrPart = body.slice(0, viaIdx).trim();
+      const j = body.slice(viaIdx + 5).trim();
+      if (j) jump_host = j;
+    }
+
+    let transport: string | null = null;
+    let rest = addrPart;
+    if (addrPart.startsWith("ssh://")) {
+      transport = "ssh";
+      rest = addrPart.slice(6).trim();
+    } else if (addrPart.startsWith("telnet://")) {
+      transport = "telnet";
+      rest = addrPart.slice(9).trim();
+    }
+    if (!rest) continue;
+
+    let user: string | null = null;
+    let hp = rest;
+    const atIdx = rest.lastIndexOf("@");
+    if (atIdx > 0) {
+      user = rest.slice(0, atIdx).trim() || null;
+      hp = rest.slice(atIdx + 1).trim();
+    }
+
+    let host = hp;
+    let port: number | null = null;
+    if (hp.startsWith("[")) {
+      const close = hp.indexOf("]");
+      if (close > 1) {
+        host = hp.slice(1, close).trim();
+        const tail = hp.slice(close + 1);
+        if (tail.startsWith(":")) {
+          const p = Number(tail.slice(1));
+          if (p > 0 && p <= 65535) port = p;
+        }
+      }
+    } else {
+      const colon = hp.lastIndexOf(":");
+      if (colon > 0 && hp.indexOf(":") === colon) {
+        const p = Number(hp.slice(colon + 1));
+        if (p > 0 && p <= 65535) {
+          host = hp.slice(0, colon).trim();
+          port = p;
+        }
+      }
+    }
+    if (!host) continue;
+    out.push({ host, port, transport, user, jump_host, label });
+  }
+  return out;
+}
+
 function emptyForm(client: string | null): DeviceForm {
   return {
-    name: "", client, site: null, host: "", port: null, user: "", vendor: "mikrotik_router_os",
-    role: "access", transport: "ssh", jump_host: null, legacy_ssh: false, tags: [], description: null,
-    previous: null,
+    name: "", client, site: null, host: "", port: null, user: "", vendor: "generic",
+    role: "access", transport: "ssh", jump_host: null, legacy_ssh: false, fallback_access: [],
+    tags: [], description: null, previous: null,
   };
 }
 
@@ -273,6 +365,7 @@ function formOf(d: DeviceRow, client: string | null): DeviceForm {
   return {
     name: d.name, client, site: d.site, host: d.host, port: d.port, user: d.user, vendor: d.vendor,
     role: d.role, transport: d.transport, jump_host: d.jump_host, legacy_ssh: d.legacy_ssh,
+    fallback_access: d.fallback_access ?? [],
     tags: d.tags, description: d.description, previous: [client, d.name],
   };
 }
@@ -285,13 +378,45 @@ function DeviceEditor(props: {
   onError: (m: string) => void;
 }) {
   const [f, setF] = useState<DeviceForm>(props.initial);
-  const [busy, setBusy] = useState(false);
-  const set = <K extends keyof DeviceForm>(k: K, v: DeviceForm[K]) => setF((p) => ({ ...p, [k]: v }));
+  const [fallbackText, setFallbackText] = useState(() =>
+    formatFallbackLines(props.initial.fallback_access),
+  );
   const editing = !!props.initial.previous;
+  const [vendorTouched, setVendorTouched] = useState(
+    () => editing && props.initial.vendor !== "generic",
+  );
+  const [busy, setBusy] = useState(false);
+  const set = <K extends keyof DeviceForm>(k: K, v: DeviceForm[K]) => {
+    setF((prev) => {
+      const next = { ...prev, [k]: v };
+      if (
+        !vendorTouched &&
+        (k === "name" || k === "user" || k === "description" || k === "tags")
+      ) {
+        const auto = inferVendorId({
+          name: next.name,
+          user: next.user,
+          description: next.description,
+          tags: next.tags,
+        });
+        if (auto) next.vendor = auto;
+      }
+      return next;
+    });
+  };
+  const previewBrand = detectVendorBrand(f.vendor, {
+    name: f.name,
+    user: f.user,
+    description: f.description,
+    tags: f.tags,
+  });
   const save = async () => {
     setBusy(true);
     try {
-      await api.inventorySave(f);
+      await api.inventorySave({
+        ...f,
+        fallback_access: parseFallbackLines(fallbackText),
+      });
       props.onDone(editing ? `${f.name} atualizado.` : `${f.name} cadastrado. Defina a senha na linha dele.`);
     } catch (e) {
       props.onError(String(e));
@@ -338,7 +463,10 @@ function DeviceEditor(props: {
             placeholder="usuario@ip ou ip (opcional)"
             onChange={(v) => set("jump_host", v || null)}
           />
-          {sel("Fabricante", f.vendor, VENDORS, (v) => set("vendor", v))}
+          {sel("Fabricante", f.vendor, VENDORS, (v) => {
+            setVendorTouched(true);
+            set("vendor", v);
+          })}
           {sel("Papel", f.role, ROLES, (v) => set("role", v))}
           {sel("Transporte", f.transport, TRANSPORTS, (v) => set("transport", v))}
           <Field label="Site / POP" value={f.site ?? ""} placeholder="opcional" onChange={(v) => set("site", v || null)} />
@@ -350,11 +478,33 @@ function DeviceEditor(props: {
             onChange={(v) => set("description", v || null)}
           />
         </div>
+        <label className="field inv-fallback-field">
+          <span className="field-label">
+            Acessos alternativos / Fallback (um por linha — ex.: 45.232.65.253:9090, telnet://10.0.0.1:23, 172.25.254.1 via 198.18.251.1)
+          </span>
+          <textarea
+            className="input inv-fallback-area"
+            value={fallbackText}
+            placeholder={"45.232.65.253:9090 # IP público backup\n10.200.10.2:22 via user@jump # loopback OSPF"}
+            onChange={(e) => setFallbackText(e.target.value)}
+          />
+        </label>
         <div className="inv-form-foot">
-          <label className="inv-switch">
-            <Switch label="SSH legado" checked={f.legacy_ssh} onChange={(v) => set("legacy_ssh", v)} />
-            <span>SSH legado (RouterOS 6, IOS antigo)</span>
-          </label>
+          <div className="inv-editor-brand-preview">
+            {previewBrand ? (
+              <span
+                className={`inv-device-ico brand-${previewBrand}`}
+                style={{ width: 26, height: 26 }}
+                title={`Logo detectado: ${vendorLabel(f.vendor)}`}
+              >
+                <VendorLogo brand={previewBrand} size={15} />
+              </span>
+            ) : null}
+            <label className="inv-switch">
+              <Switch label="SSH legado" checked={f.legacy_ssh} onChange={(v) => set("legacy_ssh", v)} />
+              <span>SSH legado (RouterOS 6, IOS antigo)</span>
+            </label>
+          </div>
           <span className="pn-spacer" />
           <button className="btn btn-sm btn-ghost" type="button" onClick={props.onCancel}>
             <X size={14} strokeWidth={2} /> Cancelar
@@ -975,6 +1125,7 @@ function DeviceLiveDashboard(props: {
   }, [selected.client, selected.name]);
 
   const Icon = roleIcon(selected.row.role);
+  const brand = detectVendorBrand(selected.row.vendor, selected.row);
   const qualified = selected.client ? `${selected.client}/${selected.name}` : selected.name;
   const realHost = summary?.system.hostname ?? selected.row.observed_hostname;
   const showRealHost =
@@ -1056,8 +1207,8 @@ function DeviceLiveDashboard(props: {
 
       <header className="inv-dash-hero">
         <div className="inv-dash-hero-left">
-          <div className="inv-dash-ico">
-            <Icon size={22} strokeWidth={1.75} />
+          <div className={"inv-dash-ico" + (brand ? ` brand-${brand}` : "")}>
+            {brand ? <VendorLogo brand={brand} size={26} /> : <Icon size={22} strokeWidth={1.75} />}
             <span className={"inv-dot " + heroDot} />
           </div>
           <div className="inv-dash-title">
@@ -1550,6 +1701,11 @@ function DeviceLine(props: {
   const { d, menuOpen, probe, testing, connecting } = props;
   const [editingPass, setEditingPass] = useState(false);
   const Icon = roleIcon(d.role);
+  const brand = detectVendorBrand(d.vendor, d);
+  const displayVendor =
+    (d.vendor === "generic" || d.vendor === "linux") && brand
+      ? (inferVendorId(d) ?? d.vendor)
+      : d.vendor;
   const addr = access(d);
 
   const reachable = probe ? probe.reachable : d.last_reachable ?? null;
@@ -1596,8 +1752,8 @@ function DeviceLine(props: {
             }
           }}
         >
-          <div className="inv-device-ico" title={statusTip}>
-            <Icon size={16} strokeWidth={1.8} />
+          <div className={"inv-device-ico" + (brand ? ` brand-${brand}` : "")} title={statusTip}>
+            {brand ? <VendorLogo brand={brand} size={19} /> : <Icon size={16} strokeWidth={1.8} />}
             <span className={"inv-dot " + statusTone} />
           </div>
           <div className="inv-device-main">
@@ -1611,9 +1767,17 @@ function DeviceLine(props: {
                   · {showHostname}
                 </span>
               ) : null}
-              <span className="inv-chip">{vendorLabel(d.vendor)}</span>
+              <span className="inv-chip">{vendorLabel(displayVendor)}</span>
               {d.transport !== "ssh" ? (
                 <span className="inv-chip">{d.transport.toUpperCase()}</span>
+              ) : null}
+              {(d.fallback_access?.length ?? 0) > 0 ? (
+                <span
+                  className="inv-chip fb"
+                  title={`Acessos alternativos (fallback):\n${formatFallbackLines(d.fallback_access)}`}
+                >
+                  +{d.fallback_access?.length} fallback
+                </span>
               ) : null}
               {isProbing ? (
                 <span className="inv-rtt">testando…</span>
@@ -1632,7 +1796,9 @@ function DeviceLine(props: {
               ) : null}
             </div>
             {subParts.length > 0 ? (
-              <span className="inv-desc">{subParts.join(" · ")}</span>
+              <span className="inv-desc" title={subParts.join(" · ")}>
+                {subParts.join(" · ")}
+              </span>
             ) : null}
           </div>
         </div>
@@ -2147,7 +2313,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           <input
             className="input"
             value={query}
-            placeholder="Buscar cliente, nome, hostname, IP, fabricante ou OS"
+            placeholder="Buscar cliente, nome, IP, fabricante ou OS"
             aria-label="Buscar no inventário"
             onChange={(e) => setQuery(e.target.value)}
           />

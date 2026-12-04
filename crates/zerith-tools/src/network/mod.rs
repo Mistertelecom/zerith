@@ -4,7 +4,7 @@
 //! (`terminal_batch`).
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -521,6 +521,270 @@ fn default_baud_rate() -> u32 {
     9600
 }
 
+/// Alternate access path for the same physical/logical device (for example a
+/// secondary public WAN IP, loopback IP, backup port, or out-of-band Telnet).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessEndpoint {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<DeviceTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_ssh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl AccessEndpoint {
+    /// Returns a normalized clone, discarding empty strings and `port == 0`.
+    pub fn normalized(&self) -> Option<Self> {
+        let host = self.host.trim().to_string();
+        if host.is_empty() {
+            return None;
+        }
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Some(Self {
+            host,
+            port: self.port.filter(|&p| p > 0),
+            transport: self.transport,
+            user: clean(&self.user),
+            jump_host: clean(&self.jump_host),
+            vpn: clean(&self.vpn),
+            legacy_ssh: self.legacy_ssh,
+            label: clean(&self.label),
+        })
+    }
+
+    /// Formats the endpoint into a compact single-line representation suitable
+    /// for UI display and round-trip parsing.
+    pub fn format_compact(&self, default_transport: DeviceTransport, default_port: u16) -> String {
+        let tr = self.transport.unwrap_or(default_transport);
+        let p = self.port.filter(|&p| p > 0).unwrap_or(match tr {
+            DeviceTransport::Telnet if default_port == 22 => 23,
+            DeviceTransport::Ssh if default_port == 23 => 22,
+            _ => default_port,
+        });
+        let host = self.host.trim();
+        let addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{p}")
+        } else {
+            format!("{host}:{p}")
+        };
+        let mut out = String::new();
+        if self.transport.is_some() && self.transport != Some(DeviceTransport::Ssh) {
+            out.push_str(tr.as_str());
+            out.push_str("://");
+        }
+        if let Some(u) = self
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(u);
+            out.push('@');
+        }
+        out.push_str(&addr);
+        if let Some(j) = self
+            .jump_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(" via ");
+            out.push_str(j);
+        }
+        if let Some(lbl) = self
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(" # ");
+            out.push_str(lbl);
+        }
+        out
+    }
+}
+
+/// Parses a human-friendly alternate access line such as:
+/// `45.232.65.253:9090`, `10.50.40.1`, `telnet://10.43.43.2:23`,
+/// `ssh://joao@45.232.65.253:9090`, or `172.25.254.1:22 via 198.18.251.1 # backup`.
+pub fn parse_access_endpoint_str(raw: &str) -> Option<AccessEndpoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (body, label) = match trimmed.split_once('#') {
+        Some((b, l)) => {
+            let lbl = l.trim();
+            (
+                b.trim(),
+                if lbl.is_empty() {
+                    None
+                } else {
+                    Some(lbl.to_string())
+                },
+            )
+        }
+        None => (trimmed, None),
+    };
+    if body.is_empty() {
+        return None;
+    }
+
+    let (addr_part, jump_host) = if let Some(idx) = body.to_ascii_lowercase().find(" via ") {
+        let left = body[..idx].trim();
+        let jump = body[idx + 5..].trim();
+        (
+            left,
+            if jump.is_empty() {
+                None
+            } else {
+                Some(jump.to_string())
+            },
+        )
+    } else {
+        (body, None)
+    };
+
+    let (transport, rest) = if let Some(r) = addr_part.strip_prefix("ssh://") {
+        (Some(DeviceTransport::Ssh), r.trim())
+    } else if let Some(r) = addr_part.strip_prefix("telnet://") {
+        (Some(DeviceTransport::Telnet), r.trim())
+    } else {
+        (None, addr_part)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (user, host_port) = match rest.rsplit_once('@') {
+        Some((u, hp)) if !u.trim().is_empty() && !hp.trim().is_empty() => {
+            (Some(u.trim().to_string()), hp.trim())
+        }
+        _ => (None, rest),
+    };
+
+    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        if let Some((ip6, tail)) = bracketed.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0);
+            (ip6.trim().to_string(), port)
+        } else {
+            (host_port.to_string(), None)
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(p) = p_str.parse::<u16>() {
+                (h.trim().to_string(), (p > 0).then_some(p))
+            } else {
+                (host_port.to_string(), None)
+            }
+        } else {
+            (host_port.to_string(), None)
+        }
+    } else {
+        (host_port.to_string(), None)
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+
+    AccessEndpoint {
+        host,
+        port,
+        transport,
+        user,
+        jump_host,
+        vpn: None,
+        legacy_ssh: None,
+        label,
+    }
+    .normalized()
+}
+
+/// Extracts an IPv4/IPv6 literal from `host`, `user@host`, `host:port`, or `[ipv6]:port`.
+pub fn extract_host_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_user = trimmed.rsplit_once('@').map_or(trimmed, |(_, h)| h.trim());
+    let host_only = if let Some(inner) = without_user.strip_prefix('[') {
+        inner.split_once(']').map_or(inner, |(h, _)| h).trim()
+    } else if let Some((h, p)) = without_user.rsplit_once(':') {
+        if !h.contains(':') && p.parse::<u16>().is_ok() {
+            h.trim()
+        } else {
+            without_user
+        }
+    } else {
+        without_user
+    };
+    host_only.parse::<IpAddr>().ok()
+}
+
+/// Returns `true` when `ip` is globally routable on the public Internet.
+/// Filters RFC1918, loopback, link-local, CGNAT (100.64.0.0/10), RFC 2544
+/// benchmarking (198.18.0.0/15, often used for overlay/WG tunnels), RFC 5737
+/// documentation ranges, IPv6 ULA/link-local, and multicast/reserved space.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            let benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            let reserved = o[0] == 0 || o[0] >= 240;
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || cgnat
+                || benchmark
+                || ietf_proto
+                || reserved)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let ula = (s[0] & 0xfe00) == 0xfc00;
+            let link_local = (s[0] & 0xffc0) == 0xfe80;
+            let doc = s[0] == 0x2001 && s[1] == 0x0db8;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ula
+                || link_local
+                || doc)
+        }
+    }
+}
+
+/// Returns `true` when `raw` parses as a publicly routable IP address.
+pub fn host_is_public_ip(raw: &str) -> bool {
+    extract_host_ip(raw).is_some_and(is_public_ip)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceEntry {
@@ -547,6 +811,8 @@ pub struct DeviceEntry {
     pub identity_file: Option<String>,
     pub jump_host: Option<String>,
     pub legacy_ssh: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_access: Vec<AccessEndpoint>,
     pub tags: Vec<String>,
     pub description: Option<String>,
 }
@@ -572,6 +838,7 @@ impl Default for DeviceEntry {
             identity_file: None,
             jump_host: None,
             legacy_ssh: false,
+            fallback_access: Vec::new(),
             tags: Vec::new(),
             description: None,
         }
@@ -600,6 +867,122 @@ impl DeviceEntry {
             Some(c) => format!("{c}/{}", self.name),
             None => self.name.clone(),
         }
+    }
+
+    /// Canonical tuple identifying an access endpoint for deduplication:
+    /// `(transport, host_lower, effective_port, jump_lower)`.
+    pub fn endpoint_dedup_key(&self) -> (u8, String, u16, Option<String>) {
+        let tr_code = match self.transport {
+            DeviceTransport::Ssh => 0,
+            DeviceTransport::Telnet => 1,
+            DeviceTransport::Serial => 2,
+        };
+        let host_key = self
+            .serial_port
+            .as_deref()
+            .unwrap_or(&self.host)
+            .trim()
+            .to_ascii_lowercase();
+        let eff_port = match self.transport {
+            DeviceTransport::Telnet if self.port == 0 => 23,
+            DeviceTransport::Ssh if self.port == 0 => 22,
+            _ => self.port,
+        };
+        let jump_key = self
+            .jump_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        (tr_code, host_key, eff_port, jump_key)
+    }
+
+    /// Derives a candidate [`DeviceEntry`] using an [`AccessEndpoint`] while
+    /// avoiding leaking a private primary's WireGuard/jump-host onto a public fallback IP.
+    pub fn with_endpoint(&self, ep: &AccessEndpoint) -> DeviceEntry {
+        let mut out = self.clone();
+        out.host = ep.host.trim().to_string();
+        let tr = ep.transport.unwrap_or(self.transport);
+        out.transport = tr;
+        out.port = match ep.port.filter(|&p| p > 0) {
+            Some(p) => p,
+            None if tr != self.transport => match tr {
+                DeviceTransport::Telnet => 23,
+                _ => 22,
+            },
+            None => self.port,
+        };
+        if let Some(u) = ep.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.user = u.to_string();
+        }
+        if let Some(leg) = ep.legacy_ssh {
+            out.legacy_ssh = leg;
+        }
+        out.jump_host = match ep
+            .jump_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(j) => Some(j.to_string()),
+            None if host_is_public_ip(&out.host) => None,
+            None => self.jump_host.clone(),
+        };
+        out.vpn = match ep.vpn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => Some(v.to_string()),
+            None if host_is_public_ip(&out.host) => None,
+            None => self.vpn.clone(),
+        };
+        out
+    }
+
+    /// Returns the primary endpoint followed by all deduplicated fallback endpoints.
+    /// Each item is `(fallback_label_if_fallback, resolved_candidate_entry)`.
+    pub fn access_candidates(&self) -> Vec<(Option<String>, DeviceEntry)> {
+        let mut out = Vec::with_capacity(1 + self.fallback_access.len());
+        let mut seen = Vec::with_capacity(1 + self.fallback_access.len());
+        seen.push(self.endpoint_dedup_key());
+        out.push((None, self.clone()));
+        for raw_ep in &self.fallback_access {
+            let Some(ep) = raw_ep.normalized() else {
+                continue;
+            };
+            let cand = self.with_endpoint(&ep);
+            let key = cand.endpoint_dedup_key();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let desc = match ep.label {
+                Some(ref lbl) => format!("{lbl} ({}:{})", cand.host, cand.port),
+                None => format!("{}:{}", cand.host, cand.port),
+            };
+            out.push((Some(desc), cand));
+        }
+        out
+    }
+
+    /// Adds a fallback access endpoint if valid and not already present as
+    /// primary or existing fallback. Returns `true` when added.
+    pub fn add_fallback_endpoint(&mut self, ep: AccessEndpoint) -> bool {
+        let Some(ep) = ep.normalized() else {
+            return false;
+        };
+        let cand = self.with_endpoint(&ep);
+        let new_key = cand.endpoint_dedup_key();
+        if new_key == self.endpoint_dedup_key() {
+            return false;
+        }
+        if self
+            .fallback_access
+            .iter()
+            .filter_map(AccessEndpoint::normalized)
+            .any(|existing| self.with_endpoint(&existing).endpoint_dedup_key() == new_key)
+        {
+            return false;
+        }
+        self.fallback_access.push(ep);
+        true
     }
 }
 
@@ -741,7 +1124,8 @@ fn apply_client_defaults(dev: &mut DeviceEntry, clients: &[ClientProfile]) {
             dev.user = u.to_string();
         }
     }
-    if dev.jump_host.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    let host_is_public = host_is_public_ip(&dev.host);
+    if !host_is_public && dev.jump_host.as_deref().is_none_or(|s| s.trim().is_empty()) {
         dev.jump_host = prof
             .jump_host
             .as_deref()
@@ -749,7 +1133,7 @@ fn apply_client_defaults(dev: &mut DeviceEntry, clients: &[ClientProfile]) {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
-    if dev.vpn.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    if !host_is_public && dev.vpn.as_deref().is_none_or(|s| s.trim().is_empty()) {
         dev.vpn = prof
             .vpn
             .as_deref()
@@ -2107,6 +2491,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "snmp_community_ref": {"type": "string", "description": "nome do segredo no cofre com a comunidade SNMP RO"},
                 "snmp_community": {"type": "string", "description": "upsert/upsert_client: comunidade SNMP RO vai direto para o cofre e vira snmp_community_ref"},
                 "legacy_ssh": {"type": "boolean"},
+                "fallback_access": {"type": "array", "items": {"type": "string"}, "description": "formas alternativas / backup de acesso ao mesmo equipamento (ex.: ['45.232.65.253:9090', '10.200.10.2:22', 'telnet://10.43.43.2:23 # out-of-band'])"},
+                "add_fallback": {"type": "string", "description": "adiciona um acesso alternativo (IP:porta, telnet://ip:porta ou 'ip:porta via jump # rotulo') sem apagar o acesso principal nem outros fallbacks"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "description": {"type": "string"},
                 "scope": {"type": "string", "description": "global (padrão) | workspace"},
@@ -2163,8 +2549,9 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             "net_connect",
             "Abre uma sessão interativa por SSH, Telnet ou serial (COMx, /dev/ttyUSBx) com um equipamento, servidor ou VM: \
              pelo inventário (`device`, com `client` se o nome se repete) ou por `host`/`serial_port`, `transport`, `user`, `vendor`. \
-             Sobe antes a VPN WireGuard do cliente, se houver. Com `remember` (padrão quando há `client`), grava o equipamento \
-             no inventário e a senha no cofre. Depois use `terminal_batch` com o id devolvido.",
+             IPs públicos vão direto pela Internet sem chavear WireGuard (salvo se estiverem em `AllowedIPs` específico). \
+             Se o principal falhar, tenta `fallback_access` e salva novos IPs que funcionarem como fallback. \
+             Com `remember` (padrão quando há `client`), grava o equipamento e a senha no cofre.",
             json!({"type": "object", "properties": {
                 "device": {"type": "string", "description": "nome no inventory.toml (ex.: core-01 ou TelecomSul/core-01)"},
                 "client": {"type": "string", "description": "cliente/empresa dono do equipamento (ex.: TelecomSul)"},
@@ -2558,6 +2945,91 @@ fn ipv4_in(ip: Ipv4Addr, prefix: &str) -> bool {
     (u32::from(ip) & mask) == (u32::from(net) & mask)
 }
 
+/// Checks whether `ip` is contained in `cidr`, returning the prefix length
+/// when matched (so callers can distinguish `/0` defaults from specific routes).
+fn ip_in_cidr(ip: IpAddr, cidr: &str) -> Option<u32> {
+    let (net_str, len_str) = cidr.trim().split_once('/')?;
+    let len = len_str.trim().parse::<u32>().ok()?;
+    match (ip, net_str.trim().parse::<IpAddr>().ok()?) {
+        (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
+            if len > 32 {
+                return None;
+            }
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            ((u32::from(ip4) & mask) == (u32::from(net4) & mask)).then_some(len)
+        }
+        (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
+            if len > 128 {
+                return None;
+            }
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            ((u128::from(ip6) & mask) == (u128::from(net6) & mask)).then_some(len)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the most-specific matching route (`prefix_len > 0`) for `ip`,
+/// ignoring catch-all `0.0.0.0/0` and `::/0` entries.
+pub fn ip_in_specific_routes(ip: IpAddr, routes: &[String]) -> Option<String> {
+    routes
+        .iter()
+        .filter_map(|r| {
+            let plen = ip_in_cidr(ip, r)?;
+            (plen > 0).then_some((plen, r))
+        })
+        .max_by_key(|(plen, _)| *plen)
+        .map(|(_, r)| r.clone())
+}
+
+/// Decides whether connecting to `dev` requires activating/switching its WireGuard `vpn`.
+/// Skips VPN switching when the first hop is a public IP that is NOT covered by a
+/// specific (non-`/0`) subnet in the saved VPN profile's `AllowedIPs` or active tunnel routes.
+pub fn endpoint_needs_vpn(
+    dev: &DeviceEntry,
+    profiles: &[WireGuardProfile],
+    active_tunnels: &[SystemTunnel],
+) -> (bool, Option<String>) {
+    if dev.transport == DeviceTransport::Serial {
+        return (false, None);
+    }
+    let Some(vpn_name) = dev.vpn.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, None);
+    };
+    let first_hop = dev
+        .jump_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(dev.host.trim());
+
+    if let Some(ip) = extract_host_ip(first_hop) {
+        if is_public_ip(ip) {
+            let prof_match = profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(vpn_name))
+                .and_then(|p| ip_in_specific_routes(ip, &p.allowed_ips));
+            let tun_match = active_tunnels
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(vpn_name))
+                .and_then(|t| ip_in_specific_routes(ip, &t.routes));
+            if prof_match.is_none() && tun_match.is_none() {
+                return (
+                    false,
+                    Some(format!(
+                        "IP público {ip} — acesso direto pela Internet sem acionar VPN `{vpn_name}`"
+                    )),
+                );
+            }
+        }
+    }
+    (true, None)
+}
+
 /// The system tunnel whose most specific route covers `host`, with that
 /// route. `None` when no tunnel routes it (the default route takes it).
 pub fn tunnel_for(tunnels: &[SystemTunnel], host: &str) -> Option<(String, String)> {
@@ -2571,26 +3043,59 @@ pub fn tunnel_for(tunnels: &[SystemTunnel], host: &str) -> Option<(String, Strin
 }
 
 /// After a failed connect: which active tunnel routes the first hop (the
-/// jump host, else the device), or that none does.
+/// jump host, else the device), or that none does. For public IPs not
+/// routed by a tunnel, never suggest unrelated WireGuard tunnels/jump hosts.
 fn reach_note(dev: &DeviceEntry) -> Option<String> {
     let first_hop = dev
         .jump_host
         .as_deref()
-        .map(|j| j.rsplit('@').next().unwrap_or(j).to_string())
-        .unwrap_or_else(|| dev.host.clone());
-    first_hop.parse::<Ipv4Addr>().ok()?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|j| {
+            let no_user = j.rsplit('@').next().unwrap_or(j);
+            extract_host_ip(no_user)
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| no_user.to_string())
+        })
+        .unwrap_or_else(|| {
+            extract_host_ip(&dev.host)
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| dev.host.clone())
+        });
+    let ip = first_hop.parse::<IpAddr>().ok()?;
     let tunnels = system_wireguard_tunnels();
-    Some(match tunnel_for(&tunnels, &first_hop) {
-        Some((name, route)) => format!(
+    let tun_match = match ip {
+        IpAddr::V4(_) => tunnel_for(&tunnels, &first_hop),
+        IpAddr::V6(_) => None,
+    };
+    if let Some((name, route)) = tun_match {
+        return Some(format!(
             "[rota: {first_hop} sai pelo túnel WireGuard {name} ({route}); confira se ele está de pé e se o outro lado responde]"
-        ),
-        None if tunnels.is_empty() => format!(
+        ));
+    }
+    if is_public_ip(ip) {
+        let port_hint = match dev.transport {
+            DeviceTransport::Telnet if dev.port == 0 => 23,
+            DeviceTransport::Ssh if dev.port == 0 => 22,
+            _ => dev.port,
+        };
+        return Some(format!(
+            "[rota: {first_hop} é um IP público (sai direto pela Internet, sem WireGuard). Confira porta {port_hint}, ACL/firewall de origem ou credenciais]"
+        ));
+    }
+    Some(if tunnels.is_empty() {
+        format!(
             "[rota: nenhum túnel WireGuard ativo; {first_hop} sai pela rota padrão. Se ele fica atrás de uma VPN, suba-a (`net_vpn`)]"
-        ),
-        None => format!(
+        )
+    } else {
+        format!(
             "[rota: {first_hop} não está em nenhum dos túneis ativos ({}). Rode `net_vpn` status: um host de outro túnel pode servir de `jump_host`]",
-            tunnels.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
-        ),
+            tunnels
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     })
 }
 
@@ -2791,6 +3296,153 @@ fn infer_transport(
     DeviceTransport::Ssh
 }
 
+/// Infers a platform [`Vendor`] from device name, username, description, and tags
+/// when no explicit vendor (or `generic`) was provided.
+pub fn infer_vendor_from_metadata(
+    name: &str,
+    user: &str,
+    description: Option<&str>,
+    tags: &[String],
+) -> Option<Vendor> {
+    let mut parts = Vec::with_capacity(3 + tags.len());
+    parts.push(name);
+    if let Some(d) = description {
+        parts.push(d);
+    }
+    for t in tags {
+        parts.push(t.as_str());
+    }
+    let hay = parts.join(" ").to_ascii_lowercase();
+    let tokens: Vec<&str> = hay
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_tok = |w: &str| tokens.contains(&w);
+    let has_pref_digits = |p: &str, min_digits: usize| {
+        tokens.iter().any(|t| {
+            t.strip_prefix(p).is_some_and(|rest| {
+                rest.len() >= min_digits && rest.chars().all(|c| c.is_ascii_digit())
+            })
+        })
+    };
+    let u = user.trim().to_ascii_lowercase();
+
+    if hay.contains("mikrotik")
+        || hay.contains("routeros")
+        || hay.contains("mikrotrick")
+        || has_tok("mk")
+        || has_pref_digits("rb", 3)
+        || has_pref_digits("ccr", 3)
+        || has_pref_digits("crs", 3)
+    {
+        return Some(Vendor::MikrotikRouterOs);
+    }
+
+    if hay.contains("huawei")
+        || has_tok("vrp")
+        || has_tok("ne20")
+        || has_tok("ne40")
+        || has_tok("ne8000")
+        || hay.contains("ma58")
+        || hay.contains("ma56")
+    {
+        if has_tok("olt") || hay.contains("ma58") || hay.contains("ma56") {
+            return Some(Vendor::HuaweiOlt);
+        }
+        return Some(Vendor::HuaweiVrp);
+    }
+
+    if hay.contains("cisco")
+        || has_tok("catalyst")
+        || has_tok("nexus")
+        || hay.contains("nx-os")
+        || has_tok("nxos")
+        || hay.contains("ios-xe")
+        || hay.contains("ios-xr")
+        || has_pref_digits("asr", 3)
+        || has_tok("n5k")
+        || has_tok("n9k")
+    {
+        if hay.contains("nx-os")
+            || has_tok("nxos")
+            || has_tok("nexus")
+            || has_tok("n5k")
+            || has_tok("n9k")
+        {
+            return Some(Vendor::CiscoNxos);
+        }
+        if hay.contains("ios-xr") || hay.contains("ios xr") || hay.contains("asr9") {
+            return Some(Vendor::CiscoXr);
+        }
+        if hay.contains("ios-xe")
+            || hay.contains("ios xe")
+            || hay.contains("asr1")
+            || hay.contains("isr4")
+        {
+            return Some(Vendor::CiscoIosXe);
+        }
+        return Some(Vendor::CiscoIos);
+    }
+
+    if hay.contains("ubiquiti")
+        || hay.contains("unifi")
+        || hay.contains("airos")
+        || hay.contains("airmax")
+        || has_tok("ubnt")
+        || u == "ubnt"
+    {
+        if hay.contains("unifi") {
+            return Some(Vendor::UbiquitiUnifi);
+        }
+        return Some(Vendor::UbiquitiAirOs);
+    }
+
+    if hay.contains("proxmox") || has_tok("pve") {
+        return Some(Vendor::Proxmox);
+    }
+    if hay.contains("fortinet") || hay.contains("fortigate") || hay.contains("fortios") {
+        return Some(Vendor::FortinetFortiOs);
+    }
+    if hay.contains("juniper") || has_tok("junos") {
+        return Some(Vendor::JuniperJunos);
+    }
+    if hay.contains("datacom") {
+        if has_tok("dmos") {
+            return Some(Vendor::DatacomDmos);
+        }
+        return Some(Vendor::Datacom);
+    }
+    if hay.contains("fiberhome") || hay.contains("an5516") {
+        return Some(Vendor::FiberHomeOlt);
+    }
+    if has_tok("parks") {
+        return Some(Vendor::ParksOlt);
+    }
+    if has_tok("zte") || has_tok("c300") || has_tok("c320") || has_tok("c600") {
+        return Some(Vendor::ZteOlt);
+    }
+    if has_tok("vsol") || hay.contains("v-sol") {
+        return Some(Vendor::VsolOlt);
+    }
+    if has_tok("vyos") {
+        return Some(Vendor::VyOS);
+    }
+    if has_tok("arista") {
+        return Some(Vendor::AristaEos);
+    }
+    if has_tok("linux")
+        || has_tok("ubuntu")
+        || has_tok("debian")
+        || has_tok("centos")
+        || has_tok("rocky")
+        || has_tok("alma")
+    {
+        return Some(Vendor::Linux);
+    }
+
+    None
+}
+
 pub fn find_inventory_device(
     inv: &[DeviceEntry],
     device_query: &str,
@@ -2857,30 +3509,73 @@ pub fn find_inventory_device(
     }
 }
 
-fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry> {
+struct ResolvedConnect {
+    dev: DeviceEntry,
+    from_inventory: bool,
+    original_inventory: Option<DeviceEntry>,
+    explicit_endpoint_override: bool,
+}
+
+fn resolve_connect_target(args: &Value, ctx: &CallCtx<'_>) -> Result<ResolvedConnect> {
     let explicit_transport = opt_str(args, "transport").and_then(DeviceTransport::parse);
     let serial_override = opt_str(args, "serial_port").map(str::to_string);
-    let baud_override = args["baud_rate"].as_u64().map(|b| b as u32);
-    let port_override = args["port"].as_u64().map(|p| p.min(65535) as u16);
+    // Strict JSON schemas often send `0` as placeholder for unset numeric fields;
+    // ignore 0 so it never clobbers the device's configured port (e.g. 9090) or baud_rate.
+    let baud_override = args["baud_rate"]
+        .as_u64()
+        .filter(|&b| b > 0)
+        .map(|b| b as u32);
+    let port_override = args["port"]
+        .as_u64()
+        .filter(|&p| p > 0)
+        .map(|p| p.min(65535) as u16);
     let client_arg = opt_str(args, "client").map(str::to_string);
     let site_arg = opt_str(args, "site").map(str::to_string);
     let vpn_arg = opt_str(args, "vpn").map(str::to_string);
+    let host_override = opt_str(args, "host").map(str::to_string);
+    let jump_override = opt_str(args, "jump_host").map(str::to_string);
+    let legacy_override = args["legacy_ssh"].as_bool();
 
     if let Some(name) = opt_str(args, "device") {
         let root = zerith_core::Paths::resolve().root().to_path_buf();
         let inv = load_inventory(ctx.workspace, Some(&root)).map_err(ToolError::Failed)?;
         let mut dev =
             find_inventory_device(&inv, name, client_arg.as_deref()).map_err(ToolError::Failed)?;
+        let original_inventory = dev.clone();
+        let mut explicit_endpoint_override = false;
+
         if let Some(c) = client_arg {
             dev.client = Some(c);
         }
         if let Some(s) = site_arg {
             dev.site = Some(s);
         }
+        if let Some(ref h) = host_override {
+            if !h.trim().eq_ignore_ascii_case(dev.host.trim()) {
+                dev.host = h.trim().to_string();
+                explicit_endpoint_override = true;
+                // When switching an inventory device to an explicit public IP directly,
+                // do not drag along the old private endpoint's jump_host or VPN unless explicitly passed.
+                if host_is_public_ip(&dev.host) {
+                    if jump_override.is_none() {
+                        dev.jump_host = None;
+                    }
+                    if vpn_arg.is_none() {
+                        dev.vpn = None;
+                    }
+                }
+            }
+        }
         if let Some(v) = vpn_arg {
+            if dev.vpn.as_deref() != Some(v.as_str()) {
+                explicit_endpoint_override = true;
+            }
             dev.vpn = Some(v);
         }
         if let Some(t) = explicit_transport {
+            if dev.transport != t {
+                explicit_endpoint_override = true;
+            }
             dev.transport = t;
         }
         if let Some(sp) = serial_override {
@@ -2888,6 +3583,7 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
             if explicit_transport.is_none() {
                 dev.transport = DeviceTransport::Serial;
             }
+            explicit_endpoint_override = true;
         }
         if let Some(b) = baud_override {
             dev.baud_rate = b;
@@ -2896,6 +3592,9 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
             dev.user = u.to_string();
         }
         if let Some(p) = port_override {
+            if dev.port != p {
+                explicit_endpoint_override = true;
+            }
             dev.port = p;
         } else if dev.transport == DeviceTransport::Telnet && dev.port == 22 {
             dev.port = 23;
@@ -2909,20 +3608,28 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
         if let Some(id_file) = opt_str(args, "identity_file") {
             dev.identity_file = Some(id_file.to_string());
         }
-        if let Some(j) = opt_str(args, "jump_host") {
-            dev.jump_host = Some(j.to_string());
+        if let Some(j) = jump_override {
+            if dev.jump_host.as_deref() != Some(j.as_str()) {
+                explicit_endpoint_override = true;
+            }
+            dev.jump_host = Some(j);
         }
-        return Ok(dev);
+        if let Some(true) = legacy_override {
+            dev.legacy_ssh = true;
+        }
+        return Ok(ResolvedConnect {
+            dev,
+            from_inventory: true,
+            original_inventory: Some(original_inventory),
+            explicit_endpoint_override,
+        });
     }
 
-    let host = opt_str(args, "host")
-        .or_else(|| opt_str(args, "serial_port"))
-        .ok_or_else(|| {
-            ToolError::BadArguments(
-                "informe `device`, `host` ou `serial_port` para `net_connect`".into(),
-            )
-        })?
-        .to_string();
+    let host = host_override.or(serial_override.clone()).ok_or_else(|| {
+        ToolError::BadArguments(
+            "informe `device`, `host` ou `serial_port` para `net_connect`".into(),
+        )
+    })?;
     let transport = infer_transport(
         explicit_transport,
         &host,
@@ -2935,14 +3642,16 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
         22
     };
     let user = opt_str(args, "user").unwrap_or("").to_string();
+    let name = opt_str(args, "name").unwrap_or(&host).to_string();
     let vendor = opt_str(args, "vendor")
         .and_then(Vendor::parse)
+        .filter(|&v| v != Vendor::Generic)
+        .or_else(|| infer_vendor_from_metadata(&name, &user, None, &[]))
         .unwrap_or(Vendor::Generic);
     let role = opt_str(args, "role")
         .and_then(DeviceRole::parse)
         .unwrap_or(DeviceRole::Lab);
-    let name = opt_str(args, "name").unwrap_or(&host).to_string();
-    Ok(DeviceEntry {
+    let dev = DeviceEntry {
         name,
         client: client_arg,
         site: site_arg,
@@ -2959,11 +3668,22 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
         enable_secret_ref: opt_str(args, "enable_secret_ref").map(str::to_string),
         snmp_community_ref: opt_str(args, "snmp_community_ref").map(str::to_string),
         identity_file: opt_str(args, "identity_file").map(str::to_string),
-        jump_host: opt_str(args, "jump_host").map(str::to_string),
-        legacy_ssh: args["legacy_ssh"].as_bool().unwrap_or(false),
+        jump_host: jump_override,
+        legacy_ssh: legacy_override.unwrap_or(false),
+        fallback_access: Vec::new(),
         tags: Vec::new(),
         description: None,
+    };
+    Ok(ResolvedConnect {
+        dev,
+        from_inventory: false,
+        original_inventory: None,
+        explicit_endpoint_override: false,
     })
+}
+
+fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry> {
+    Ok(resolve_connect_target(args, ctx)?.dev)
 }
 
 fn connect_action(args: &Value, ctx: &CallCtx<'_>) -> Result<Option<Action>> {
@@ -3543,6 +4263,28 @@ fn refuse_foreign_vault_entry(target: &str, own: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_access_endpoint_value(v: &Value) -> Option<AccessEndpoint> {
+    if let Some(s) = v.as_str() {
+        return parse_access_endpoint_str(s);
+    }
+    if v.is_object() {
+        if let Ok(ep) = serde_json::from_value::<AccessEndpoint>(v.clone()) {
+            return ep.normalized();
+        }
+    }
+    None
+}
+
+fn parse_access_endpoints_arg(args: &Value) -> Option<Vec<AccessEndpoint>> {
+    let arr = args.get("fallback_access")?.as_array()?;
+    let parsed: Vec<AccessEndpoint> = arr.iter().filter_map(parse_access_endpoint_value).collect();
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
 fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let action = opt_str(args, "action")
@@ -3650,13 +4392,32 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                     )
                 })?
                 .to_string();
-            let host = opt_str(args, "host")
-                .or_else(|| opt_str(args, "serial_port"))
-                .unwrap_or(&name)
-                .to_string();
             let client = opt_str(args, "client").map(str::to_string);
-            let site = opt_str(args, "site").map(str::to_string);
-            let mut vpn = opt_str(args, "vpn").map(str::to_string);
+            let inv_path = inventory_target_path(args, ctx.workspace, &root);
+            let existing_dev = read_inventory_file(&inv_path)
+                .map_err(ToolError::Failed)?
+                .devices
+                .into_iter()
+                .find(|d| {
+                    d.name.trim().eq_ignore_ascii_case(&name)
+                        && d.client
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case(client.as_deref().unwrap_or("").trim())
+                });
+
+            let host_arg = opt_str(args, "host").or_else(|| opt_str(args, "serial_port"));
+            let host = host_arg
+                .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().map(|d| d.host.clone()))
+                .unwrap_or_else(|| name.clone());
+            let site = opt_str(args, "site")
+                .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().and_then(|d| d.site.clone()));
+            let mut vpn = opt_str(args, "vpn")
+                .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().and_then(|d| d.vpn.clone()));
 
             // If vpn_config was passed inline during device onboarding, save the WireGuard profile automatically!
             let mut vpn_note = String::new();
@@ -3680,7 +4441,9 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
             }
 
             // If password was provided, store it in the OS vault automatically and link secret_ref!
-            let mut secret_ref = opt_str(args, "secret_ref").map(str::to_string);
+            let mut secret_ref = opt_str(args, "secret_ref")
+                .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().and_then(|d| d.secret_ref.clone()));
             let mut vault_note = String::new();
             if let Some(pw) = opt_str(args, "password") {
                 let own = derive_secret_ref_name(client.as_deref(), &name);
@@ -3697,7 +4460,13 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 }
             }
             // `enable_password` follows the same path: vault, never the file.
-            let mut enable_secret_ref = opt_str(args, "enable_secret_ref").map(str::to_string);
+            let mut enable_secret_ref = opt_str(args, "enable_secret_ref")
+                .map(str::to_string)
+                .or_else(|| {
+                    existing_dev
+                        .as_ref()
+                        .and_then(|d| d.enable_secret_ref.clone())
+                });
             if let Some(pw) = opt_str(args, "enable_password") {
                 let own = format!(
                     "{}_enable",
@@ -3716,39 +4485,56 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
             }
 
             let explicit_transport = opt_str(args, "transport").and_then(DeviceTransport::parse);
-            let serial_port = opt_str(args, "serial_port").map(str::to_string);
-            let port_arg = args["port"].as_u64().map(|p| p.min(65535) as u16);
-            let transport =
-                infer_transport(explicit_transport, &host, serial_port.as_deref(), port_arg);
+            let serial_port = opt_str(args, "serial_port")
+                .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().and_then(|d| d.serial_port.clone()));
+            let port_arg = args["port"]
+                .as_u64()
+                .filter(|&p| p > 0)
+                .map(|p| p.min(65535) as u16);
+            let transport = if let Some(t) = explicit_transport {
+                t
+            } else if host_arg.is_some() || port_arg.is_some() || existing_dev.is_none() {
+                infer_transport(None, &host, serial_port.as_deref(), port_arg)
+            } else if let Some(ref ex) = existing_dev {
+                ex.transport
+            } else {
+                DeviceTransport::Ssh
+            };
             let default_port = if transport == DeviceTransport::Telnet {
                 23
             } else {
                 22
             };
-            let tags: Vec<String> = args
+            let resolved_port = port_arg
+                .or_else(|| {
+                    existing_dev
+                        .as_ref()
+                        .filter(|d| d.transport == transport && d.port > 0)
+                        .map(|d| d.port)
+                })
+                .unwrap_or(default_port);
+            let tags_arg: Vec<String> = args
                 .get("tags")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .collect()
                 })
                 .unwrap_or_default();
+            let tags = if !tags_arg.is_empty() {
+                tags_arg
+            } else {
+                existing_dev
+                    .as_ref()
+                    .map(|d| d.tags.clone())
+                    .unwrap_or_default()
+            };
 
-            let inv_path = inventory_target_path(args, ctx.workspace, &root);
-            let existing_dev = read_inventory_file(&inv_path)
-                .map_err(ToolError::Failed)?
-                .devices
-                .into_iter()
-                .find(|d| {
-                    d.name.trim().eq_ignore_ascii_case(&name)
-                        && d.client
-                            .as_deref()
-                            .unwrap_or("")
-                            .trim()
-                            .eq_ignore_ascii_case(client.as_deref().unwrap_or("").trim())
-                });
             let mut snmp_community_ref = opt_str(args, "snmp_community_ref")
                 .map(str::to_string)
                 .or_else(|| {
@@ -3780,6 +4566,7 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
             });
             let user = opt_str(args, "user")
                 .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().map(|d| d.user.clone()))
                 .unwrap_or_else(|| {
                     if client_has_default_user {
                         String::new()
@@ -3788,36 +4575,113 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                     }
                 });
 
-            let entry = DeviceEntry {
+            let explicit_fallbacks = parse_access_endpoints_arg(args);
+            let clear_fallbacks = args
+                .get("clear_fallbacks")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut fallback_access = if let Some(fbs) = explicit_fallbacks {
+                fbs
+            } else if clear_fallbacks {
+                Vec::new()
+            } else {
+                existing_dev
+                    .as_ref()
+                    .map(|d| d.fallback_access.clone())
+                    .unwrap_or_default()
+            };
+
+            let description = opt_str(args, "description")
+                .map(str::to_string)
+                .or_else(|| existing_dev.as_ref().and_then(|d| d.description.clone()));
+            let explicit_vendor = opt_str(args, "vendor").and_then(Vendor::parse);
+            let existing_vendor = existing_dev
+                .as_ref()
+                .map(|d| d.vendor)
+                .filter(|&v| v != Vendor::Generic);
+            let resolved_vendor = explicit_vendor
+                .filter(|&v| v != Vendor::Generic)
+                .or(existing_vendor)
+                .or_else(|| infer_vendor_from_metadata(&name, &user, description.as_deref(), &tags))
+                .unwrap_or(explicit_vendor.unwrap_or(Vendor::Generic));
+
+            let mut entry = DeviceEntry {
                 name: name.clone(),
                 client: client.clone(),
                 site,
                 vpn,
                 host,
-                port: port_arg.unwrap_or(default_port),
+                port: resolved_port,
                 user,
-                vendor: opt_str(args, "vendor")
-                    .and_then(Vendor::parse)
-                    .unwrap_or(Vendor::Generic),
+                vendor: resolved_vendor,
                 role: opt_str(args, "role")
                     .and_then(DeviceRole::parse)
+                    .or_else(|| existing_dev.as_ref().map(|d| d.role))
                     .unwrap_or(DeviceRole::Lab),
                 transport,
                 serial_port,
-                baud_rate: args["baud_rate"].as_u64().unwrap_or(9600) as u32,
+                baud_rate: args["baud_rate"]
+                    .as_u64()
+                    .filter(|&b| b > 0)
+                    .map(|b| b as u32)
+                    .or_else(|| existing_dev.as_ref().map(|d| d.baud_rate))
+                    .unwrap_or(9600),
                 secret_ref,
                 enable_secret_ref,
                 snmp_community_ref,
-                identity_file: opt_str(args, "identity_file").map(str::to_string),
-                jump_host: opt_str(args, "jump_host").map(str::to_string),
-                legacy_ssh: args["legacy_ssh"].as_bool().unwrap_or(false),
+                identity_file: opt_str(args, "identity_file")
+                    .map(str::to_string)
+                    .or_else(|| existing_dev.as_ref().and_then(|d| d.identity_file.clone())),
+                jump_host: opt_str(args, "jump_host")
+                    .map(str::to_string)
+                    .or_else(|| existing_dev.as_ref().and_then(|d| d.jump_host.clone())),
+                legacy_ssh: args["legacy_ssh"]
+                    .as_bool()
+                    .or_else(|| existing_dev.as_ref().map(|d| d.legacy_ssh))
+                    .unwrap_or(false),
+                fallback_access: std::mem::take(&mut fallback_access),
                 tags,
-                description: opt_str(args, "description").map(str::to_string),
+                description,
             };
+
+            let mut fb_note = String::new();
+            // If primary host/port changed on an existing device without an explicit fallback overwrite,
+            // preserve the previous primary endpoint as a fallback so neither IP is lost.
+            if let Some(ref old) = existing_dev {
+                if args
+                    .get("fallback_access")
+                    .is_none_or(|v| v.as_array().is_none_or(|a| a.is_empty()))
+                    && host_arg.is_some()
+                    && old.endpoint_dedup_key() != entry.endpoint_dedup_key()
+                    && entry.add_fallback_endpoint(AccessEndpoint {
+                        host: old.host.clone(),
+                        port: (old.port > 0).then_some(old.port),
+                        transport: Some(old.transport),
+                        user: (!old.user.trim().is_empty()).then(|| old.user.clone()),
+                        jump_host: old.jump_host.clone(),
+                        vpn: old.vpn.clone(),
+                        legacy_ssh: old.legacy_ssh.then_some(true),
+                        label: Some("anterior".into()),
+                    })
+                {
+                    fb_note.push_str(&format!(
+                        " + acesso anterior `{}:{}` mantido como fallback",
+                        old.host, old.port
+                    ));
+                }
+            }
+            if let Some(add_fb_val) = args.get("add_fallback") {
+                if let Some(ep) = parse_access_endpoint_value(add_fb_val) {
+                    let label = ep.format_compact(entry.transport, entry.port);
+                    if entry.add_fallback_endpoint(ep) {
+                        fb_note.push_str(&format!(" + fallback `{label}` adicionado"));
+                    }
+                }
+            }
             let qual = entry.display_qualified_name();
             upsert_inventory_device(&inv_path, entry).map_err(ToolError::Failed)?;
             return Ok(format!(
-                "dispositivo `{qual}` cadastrado/atualizado automaticamente em `{}`{vault_note}{vpn_note}",
+                "dispositivo `{qual}` cadastrado/atualizado automaticamente em `{}`{vault_note}{vpn_note}{fb_note}",
                 inv_path.display()
             ));
         }
@@ -3929,7 +4793,16 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                         .as_deref()
                         .unwrap_or("")
                         .to_ascii_lowercase()
-                        .contains(q);
+                        .contains(q)
+                    || d.fallback_access.iter().any(|fb| {
+                        fb.host.to_ascii_lowercase().contains(q)
+                            || fb
+                                .label
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains(q)
+                    });
                 if !hit {
                     return false;
                 }
@@ -3998,6 +4871,14 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
         ]);
         if let Some(j) = &d.jump_host {
             meta.push(format!("jump={j}"));
+        }
+        if !d.fallback_access.is_empty() {
+            let fbs: Vec<String> = d
+                .fallback_access
+                .iter()
+                .map(|ep| ep.format_compact(d.transport, d.port))
+                .collect();
+            meta.push(format!("fallbacks=[{}]", fbs.join(", ")));
         }
         if d.legacy_ssh {
             meta.push("legacy_ssh=true".into());
@@ -4148,6 +5029,9 @@ fn net_vpn(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
                     Some((name, route)) => {
                         format!("- **{host}** sai pelo túnel **{name}** (rota `{route}`).")
                     }
+                    None if host_is_public_ip(host) => format!(
+                        "- **{host}** é um **IP público** e sai direto pela rota padrão da Internet (não precisa de túnel WireGuard, salvo ACL específica no equipamento)."
+                    ),
                     None => format!(
                         "- **{host}** não está em nenhuma rota de túnel WireGuard ativo: sai pela rota padrão. Um host de outro túnel que alcance essa rede serve de `jump_host` no inventário."
                     ),
@@ -4262,38 +5146,40 @@ fn login_key(dev: &DeviceEntry) -> String {
     )
 }
 
-fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
-    let mut dev = resolve_connect_device(args, ctx)?;
-    let root = zerith_core::Paths::resolve().root().to_path_buf();
+struct ConnectAttempt {
+    dev: DeviceEntry,
+    id: String,
+    alive: bool,
+    logged_in: bool,
+    banner: String,
+    vpn_status_note: String,
+    device_note: String,
+    state_label: &'static str,
+    snmp_hint: &'static str,
+}
 
-    // A live session to this device: no second login (2-10 s on a
-    // Huawei/OLT). A live session means its VPN is the active one
-    // (switching closes the others), so the tunnel step is skipped too.
-    if !args["new_session"].as_bool().unwrap_or(false) {
-        if let Some((id, out)) = terminal::live_device_session(&login_key(&dev), exec) {
-            return Ok(format!(
-                "{id} conectado {}\n[reused live session {id}, no new login: the CLI is in the \
-                 mode it was left in (see the prompt); new_session=true logs in again]\n{out}",
-                connect_summary(&dev)
-            ));
-        }
-    }
+struct ConnectPasswords {
+    password: Option<String>,
+    enable_password: Option<String>,
+    secrets: Vec<String>,
+    direct_password: Option<String>,
+    direct_enable: Option<String>,
+}
 
-    // Automatic exclusive WireGuard VPN switch before connecting if device has a VPN assigned
-    let auto_vpn = args["auto_vpn"].as_bool().unwrap_or(true);
-    let mut vpn_status_note = String::new();
-    if auto_vpn {
-        if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
-            let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root)
-                .map_err(ToolError::Failed)?;
-            vpn_status_note = format!("[VPN: {msg}]\n");
-        }
-    }
+struct ConnectEnv<'a> {
+    root: &'a Path,
+    vpn_profiles: &'a [WireGuardProfile],
+    active_tunnels: &'a [SystemTunnel],
+    client_profiles: &'a [ClientProfile],
+}
 
-    let cmd = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
+fn resolve_connect_passwords(
+    args: &Value,
+    dev: &DeviceEntry,
+    client_profiles: &[ClientProfile],
+) -> Result<ConnectPasswords> {
     let mut secrets = Vec::new();
     let direct_password = opt_str(args, "password").map(str::to_string);
-    let client_profiles = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
     let client_secret_ref = dev
         .client
         .as_deref()
@@ -4305,7 +5191,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         .and_then(|p| p.secret_ref.clone())
         .filter(|s| !s.trim().is_empty());
     let password = if let Some(ref direct_pw) = direct_password {
-        // Typed here, not from the vault: masked by value from now on too.
         zerith_core::secrets::remember_known(direct_pw);
         secrets.push(direct_pw.clone());
         Some(direct_pw.clone())
@@ -4342,6 +5227,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
     } else {
         None
     };
+
     let direct_enable = opt_str(args, "enable_password").map(str::to_string);
     if let Some(pw) = &direct_enable {
         zerith_core::secrets::remember_known(pw);
@@ -4361,17 +5247,58 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         None => None,
     };
 
+    Ok(ConnectPasswords {
+        password,
+        enable_password,
+        secrets,
+        direct_password,
+        direct_enable,
+    })
+}
+
+fn connect_single_candidate(
+    mut dev: DeviceEntry,
+    is_primary: bool,
+    args: &Value,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+    env: &ConnectEnv<'_>,
+) -> Result<ConnectAttempt> {
+    let auto_vpn = args["auto_vpn"].as_bool().unwrap_or(true);
+    let mut vpn_status_note = String::new();
+    if auto_vpn {
+        if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+            let (needs_vpn, skip_note) =
+                endpoint_needs_vpn(&dev, env.vpn_profiles, env.active_tunnels);
+            if needs_vpn {
+                let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, env.root)
+                    .map_err(ToolError::Failed)?;
+                vpn_status_note = format!("[VPN: {msg}]\n");
+            } else if let Some(why) = skip_note {
+                vpn_status_note = format!("[VPN: {why}]\n");
+            }
+        }
+    }
+
+    let cmd = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
+    let ConnectPasswords {
+        password,
+        enable_password,
+        secrets,
+        direct_password,
+        direct_enable,
+    } = resolve_connect_passwords(args, &dev, env.client_profiles)?;
+
     let secs = args["timeout_secs"].as_u64().unwrap_or(25).clamp(5, 120);
     let disable_paging = args["disable_paging"].as_bool().unwrap_or(true);
     let re = Regex::new(LOGIN_EXPECT).ok();
-
     let open_timeout = if dev.transport == DeviceTransport::Serial {
         Duration::from_secs(secs.min(3))
     } else {
         Duration::from_secs(secs)
     };
 
-    let open = |cmd: &str, dev: &DeviceEntry, secrets: Vec<String>| {
+    let open = |cmd: &str, d: &DeviceEntry, sec: Vec<String>| {
         terminal::open_with_meta(
             OpenSpec {
                 command: cmd,
@@ -4379,24 +5306,22 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
                 expect: re.as_ref(),
                 timeout_dur: open_timeout,
                 auto_page: true,
-                secrets,
-                vendor: Some(dev.vendor.as_str().into()),
-                device: Some(dev.display_qualified_name()),
-                host: Some(dev.serial_port.clone().unwrap_or_else(|| dev.host.clone())),
-                role: Some(dev.role.as_str().into()),
-                client: dev.client.clone(),
-                vpn: dev.vpn.clone(),
-                transport: Some(dev.transport.as_str().into()),
-                login_key: Some(login_key(dev)),
+                secrets: sec,
+                vendor: Some(d.vendor.as_str().into()),
+                device: Some(d.display_qualified_name()),
+                host: Some(d.serial_port.clone().unwrap_or_else(|| d.host.clone())),
+                role: Some(d.role.as_str().into()),
+                client: d.client.clone(),
+                vpn: d.vpn.clone(),
+                transport: Some(d.transport.as_str().into()),
+                login_key: Some(login_key(d)),
                 ephemeral: false,
             },
             exec,
         )
     };
     let (mut id, mut banner, mut alive) = open(&cmd, &dev, secrets.clone())?;
-    // An old device that offers only ssh-rsa / sha1 / cbc: OpenSSH refused
-    // before any login. Reopen once with the legacy options and keep the
-    // flag, instead of leaving the model to rebuild SSH by hand.
+
     let mut device_note = String::new();
     if !alive
         && dev.transport == DeviceTransport::Ssh
@@ -4408,20 +5333,16 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         let legacy_cmd = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
         (id, banner, alive) = open(&legacy_cmd, &dev, secrets.clone())?;
         device_note.push_str(&format!(
-            "[legacy ssh: {} offers only old algorithms (ssh-rsa/sha1); reconnected with \
-             legacy_ssh and saved it in the inventory]\n",
+            "[legacy ssh: {} offers only old algorithms (ssh-rsa/sha1); reconnected with legacy_ssh]\n",
             dev.host
         ));
-        if let Some(saved) = keep_in_inventory(&root, &dev) {
-            device_note.push_str(&saved);
+        if is_primary {
+            if let Some(saved) = keep_in_inventory(env.root, &dev) {
+                device_note.push_str(&saved);
+            }
         }
     }
 
-    // The pre-login banner names another vendor than the inventory: the
-    // device at this address was replaced (name and IP kept). Checked
-    // before anything is typed: the old vendor's login (RouterOS `user+ct`)
-    // would fail on the new box. Reopen as the device it is, say so, and
-    // keep the vendor it now shows.
     if let Some((seen, note)) = swapped_device(&dev, &banner) {
         dev.vendor = seen;
         if dev.transport != DeviceTransport::Serial {
@@ -4431,12 +5352,13 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
         device_note.push_str(&note);
         device_note.push('\n');
-        if let Some(saved) = keep_in_inventory(&root, &dev) {
-            device_note.push_str(&saved);
+        if is_primary {
+            if let Some(saved) = keep_in_inventory(env.root, &dev) {
+                device_note.push_str(&saved);
+            }
         }
     }
 
-    // 1. On Serial Console, an already-booted router often stays silent until an initial Enter (\r) is sent.
     if alive
         && dev.transport == DeviceTransport::Serial
         && (banner.trim().is_empty()
@@ -4460,7 +5382,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // 2. On Telnet / Serial Console, handle automatic `Username:` / `login:` prompt before `Password:`.
     if alive && banner_requests_username(&banner) && !dev.user.trim().is_empty() {
         let (after_user, user_alive) = terminal::send_session_command(
             "net_connect",
@@ -4480,7 +5401,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // 3. Handle `Password:` / `Passphrase:` prompt automatically.
     if alive && banner_requests_password(&banner) && password.is_some() {
         let (after_pw, pw_alive) = terminal::send_session_command(
             "net_connect",
@@ -4502,9 +5422,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
 
     let logged_in =
         alive && !banner_requests_username(&banner) && !banner_requests_password(&banner);
-    // 3b. The session's exact prompt (netmiko `find_prompt`, MIT): ends
-    // each command on vendors without an end marker (RouterOS/Linux have
-    // one and a prompt that changes with the path).
     let mut prompt = None;
     if logged_in && dev.vendor.profile().end_marker.is_none() {
         prompt = terminal::learn_prompt(&id, exec)?;
@@ -4513,10 +5430,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // 3c. User mode (`R1>`, `ZXAN>`, `<HW>`): `enable`/`super` and the
-    // vault's enable password when asked. Idea from netmiko's `enable()`
-    // (MIT). Huawei VRP's `<HW>` is every user's view and `generic` may
-    // not know `enable`: only when the inventory gave an enable secret.
     if prompt
         .as_deref()
         .is_some_and(|p| in_user_mode(dev.vendor, p))
@@ -4556,7 +5469,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
                         note.push_str(&after);
                     }
                     None => {
-                        // Nothing to type: leave the question with Ctrl+C.
                         let _ = terminal::interrupt_terminal(&id);
                         note.push_str(&format!(
                             "\n[`{cmd}` asked for a password and the device has no \
@@ -4569,7 +5481,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // 4. Disable CLI pagination automatically once logged in.
     if alive
         && disable_paging
         && !banner_requests_username(&banner)
@@ -4594,12 +5505,10 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // 5. Auto-Learn: if `remember` is true (or `client` was specified on an ad-hoc connection),
-    // automatically save the device in inventory.toml and its password in the OS vault!
     let remember = args["remember"]
         .as_bool()
         .unwrap_or_else(|| opt_str(args, "device").is_none() && dev.client.is_some());
-    if alive && remember {
+    if alive && is_primary && remember {
         if let Some(ref pw) = direct_password {
             let s_name = dev
                 .secret_ref
@@ -4620,7 +5529,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
                 dev.enable_secret_ref = Some(s_name);
             }
         }
-        let inv_path = root.join("inventory.toml");
+        let inv_path = env.root.join("inventory.toml");
         if upsert_inventory_device(&inv_path, dev.clone()).is_ok() {
             banner.push_str(&format!(
                 "\n[inventário: `{}` salvo automaticamente em {}]",
@@ -4630,9 +5539,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // A session that drops later is reopened on the same device. A password
-    // typed in this call is never kept: only the vault entry it may have
-    // been saved to above; without one the session is not reopened.
     if alive && (direct_password.is_none() || dev.secret_ref.is_some()) {
         let mut again = args.clone();
         if let Some(o) = again.as_object_mut() {
@@ -4641,11 +5547,17 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             if direct_password.is_some() {
                 o.insert("secret_ref".into(), json!(dev.secret_ref));
             }
-            // The enable password typed here goes too; its vault entry, if
-            // `remember` made one, comes back on the reopen.
             o.remove("enable_password");
             if let Some(r) = &dev.enable_secret_ref {
                 o.insert("enable_secret_ref".into(), json!(r));
+            }
+            if dev.transport != DeviceTransport::Serial {
+                o.insert("host".into(), json!(dev.host));
+                o.insert("port".into(), json!(dev.port));
+                o.insert("transport".into(), json!(dev.transport.as_str()));
+                if let Some(ref j) = dev.jump_host {
+                    o.insert("jump_host".into(), json!(j));
+                }
             }
         }
         terminal::remember_reopen(&id, again);
@@ -4655,11 +5567,6 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         banner.push('\n');
         banner.push_str(&note);
     }
-    // The session died before a prompt: say which tunnel the target (or its
-    // jump) sits behind, so "cannot reach" starts from the routing, not from
-    // rebuilding SSH by hand.
-    // Only when the login never reached a prompt: a session that logged in
-    // and closed later had no routing problem.
     if !logged_in && !alive && dev.transport != DeviceTransport::Serial {
         if let Some(note) = reach_note(&dev) {
             banner.push('\n');
@@ -4667,35 +5574,223 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         }
     }
 
-    // "conectado" only when the session is still up: a session that died
-    // before a prompt read as a success and sent the model chasing routes.
-    let state = match (alive, logged_in) {
+    let state_label = match (alive, logged_in) {
         (true, _) => "conectado",
         (false, true) => "conectou e a sessão caiu",
         (false, false) => "NÃO conectou",
     };
-    let obs_hostname = state::extract_hostname_from_output(&banner, dev.vendor);
-    let obs_os = state::extract_os_from_output(&banner, None);
-    state::record_device_observation(
-        &root,
-        &dev.composite_key(),
-        state::DeviceObservation {
-            observed_hostname: obs_hostname,
-            detected_os: obs_os,
-            last_reachable: Some(alive && logged_in),
-            last_rtt_ms: None,
-            last_detail: Some(format!("net_connect ({state})")),
-        },
-    );
     let snmp_hint = if alive && logged_in && dev.snmp_community_ref.is_none() {
         "\n[SNMP: se ainda não houver comunidade RO configurada, verifique primeiro as existentes para reaproveitar via net_inventory(snmp_community) ou ofereça criar comunidade RO 'zerith*72' com aprovação]"
     } else {
         ""
     };
+
+    Ok(ConnectAttempt {
+        dev,
+        id,
+        alive,
+        logged_in,
+        banner,
+        vpn_status_note,
+        device_note,
+        state_label,
+        snmp_hint,
+    })
+}
+
+fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let resolved = resolve_connect_target(args, ctx)?;
+    let root = zerith_core::Paths::resolve().root().to_path_buf();
+    let new_session = args["new_session"].as_bool().unwrap_or(false);
+
+    let mut candidates: Vec<(Option<String>, DeviceEntry)> = Vec::new();
+    let mut seen_keys = Vec::new();
+    let mut push_cand = |lbl: Option<String>, entry: DeviceEntry| {
+        let key = entry.endpoint_dedup_key();
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            candidates.push((lbl, entry));
+        }
+    };
+
+    if resolved.explicit_endpoint_override {
+        push_cand(None, resolved.dev.clone());
+        if let Some(ref orig) = resolved.original_inventory {
+            for (lbl, fb) in orig.access_candidates() {
+                let tag = lbl.unwrap_or_else(|| format!("principal ({}:{})", fb.host, fb.port));
+                push_cand(Some(tag), fb);
+            }
+        }
+    } else {
+        for (lbl, cand) in resolved.dev.access_candidates() {
+            push_cand(lbl, cand);
+        }
+    }
+
+    // Reuse an already-open live session on any matching candidate first.
+    if !new_session {
+        for (fb_label, cand) in &candidates {
+            if let Some((id, out)) = terminal::live_device_session(&login_key(cand), exec) {
+                let fb_note = fb_label
+                    .as_ref()
+                    .map(|l| format!("[fallback ativo: {l}]\n"))
+                    .unwrap_or_default();
+                return Ok(format!(
+                    "{fb_note}{id} conectado {}\n[reused live session {id}, no new login: the CLI is in the \
+                     mode it was left in (see the prompt); new_session=true logs in again]\n{out}",
+                    connect_summary(cand)
+                ));
+            }
+        }
+    }
+
+    let client_profiles = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
+    let vpn_profiles = list_wireguard_profiles(ctx.workspace, Some(&root));
+    let active_tunnels = system_wireguard_tunnels();
+    let connect_env = ConnectEnv {
+        root: &root,
+        vpn_profiles: &vpn_profiles,
+        active_tunnels: &active_tunnels,
+        client_profiles: &client_profiles,
+    };
+    let total = candidates.len();
+    let mut failed_notes: Vec<String> = Vec::new();
+    let mut last_attempt: Option<ConnectAttempt> = None;
+
+    for (idx, (fb_label, cand)) in candidates.into_iter().enumerate() {
+        let is_primary = !resolved.explicit_endpoint_override && idx == 0;
+        let addr_label = format!("{}:{}", cand.host, cand.port);
+        match connect_single_candidate(cand, is_primary, args, ctx, exec, &connect_env) {
+            Ok(mut attempt) => {
+                // Keep live interactive prompts (e.g. Password: with no vault entry) intact
+                if attempt.alive {
+                    let obs_hostname =
+                        state::extract_hostname_from_output(&attempt.banner, attempt.dev.vendor);
+                    let obs_os = state::extract_os_from_output(&attempt.banner, None);
+                    state::record_device_observation(
+                        &root,
+                        &attempt.dev.composite_key(),
+                        state::DeviceObservation {
+                            observed_hostname: obs_hostname,
+                            detected_os: obs_os,
+                            last_reachable: Some(attempt.alive && attempt.logged_in),
+                            last_rtt_ms: None,
+                            last_detail: Some(format!("net_connect ({})", attempt.state_label)),
+                        },
+                    );
+
+                    // Auto-learn working alternate host/port into `fallback_access`
+                    if attempt.logged_in && resolved.from_inventory {
+                        if let Some(ref orig) = resolved.original_inventory {
+                            if attempt.dev.endpoint_dedup_key() != orig.endpoint_dedup_key() {
+                                if let Some(saved) =
+                                    save_fallback_in_inventory(&root, orig, &attempt.dev)
+                                {
+                                    attempt.device_note.push_str(&saved);
+                                }
+                            }
+                        }
+                    }
+
+                    let fb_banner = if idx > 0 {
+                        let via = fb_label.unwrap_or(addr_label);
+                        format!(
+                            "[fallback: conectado via {via} após falha em: {}]\n",
+                            failed_notes.join("; ")
+                        )
+                    } else {
+                        String::new()
+                    };
+
+                    return Ok(format!(
+                        "{}{}{}{} {} {}{}{}\n{}",
+                        attempt.vpn_status_note,
+                        fb_banner,
+                        attempt.device_note,
+                        attempt.id,
+                        attempt.state_label,
+                        connect_summary(&attempt.dev),
+                        if attempt.alive {
+                            ""
+                        } else {
+                            " — sessão encerrou"
+                        },
+                        attempt.snmp_hint,
+                        attempt.banner
+                    ));
+                }
+
+                // Dead session: if another fallback candidate exists, clean up & try next
+                let snippet = attempt
+                    .banner
+                    .lines()
+                    .find(|l| {
+                        let t = l.trim();
+                        !t.is_empty() && !t.starts_with("[external content")
+                    })
+                    .map(|s| s.trim().chars().take(80).collect::<String>())
+                    .unwrap_or_else(|| attempt.state_label.to_string());
+                failed_notes.push(format!("{addr_label} ({snippet})"));
+
+                let is_last = idx + 1 == total;
+                if !is_last {
+                    let _ = terminal::close_terminal(&attempt.id);
+                    continue;
+                }
+                last_attempt = Some(attempt);
+            }
+            Err(err) => {
+                let is_last = idx + 1 == total;
+                if !is_last {
+                    failed_notes.push(format!("{addr_label} ({err})"));
+                    continue;
+                }
+                if failed_notes.is_empty() {
+                    return Err(err);
+                }
+                return Err(ToolError::Failed(format!(
+                    "{err} [fallbacks tentados sem sucesso: {}]",
+                    failed_notes.join("; ")
+                )));
+            }
+        }
+    }
+
+    let attempt = last_attempt.ok_or_else(|| {
+        ToolError::Failed("nenhum endpoint de acesso disponível para este dispositivo".into())
+    })?;
+    let obs_hostname = state::extract_hostname_from_output(&attempt.banner, attempt.dev.vendor);
+    let obs_os = state::extract_os_from_output(&attempt.banner, None);
+    state::record_device_observation(
+        &root,
+        &attempt.dev.composite_key(),
+        state::DeviceObservation {
+            observed_hostname: obs_hostname,
+            detected_os: obs_os,
+            last_reachable: Some(false),
+            last_rtt_ms: None,
+            last_detail: Some(format!("net_connect ({})", attempt.state_label)),
+        },
+    );
+    let fb_fail = if failed_notes.len() > 1 {
+        format!(
+            "[fallback: tentados {} acessos sem sucesso: {}]\n",
+            failed_notes.len(),
+            failed_notes.join("; ")
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{vpn_status_note}{device_note}{id} {state} {}{}{snmp_hint}\n{banner}",
-        connect_summary(&dev),
-        if alive { "" } else { " — sessão encerrou" }
+        "{}{}{}{} {} {} — sessão encerrou{}\n{}",
+        attempt.vpn_status_note,
+        fb_fail,
+        attempt.device_note,
+        attempt.id,
+        attempt.state_label,
+        connect_summary(&attempt.dev),
+        attempt.snmp_hint,
+        attempt.banner
     ))
 }
 
@@ -4716,6 +5811,43 @@ fn keep_in_inventory(root: &Path, dev: &DeviceEntry) -> Option<String> {
         format!(
             "[inventário atualizado: `{}`]\n",
             dev.display_qualified_name()
+        )
+    })
+}
+
+/// Appends a newly discovered working access path to `fallback_access` in
+/// `inventory.toml` without overwriting the device's original primary IP or `name`.
+fn save_fallback_in_inventory(
+    root: &Path,
+    orig_primary: &DeviceEntry,
+    working: &DeviceEntry,
+) -> Option<String> {
+    let path = root.join("inventory.toml");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let known = parse_inventory(&raw).ok()?;
+    let mut stored = known
+        .into_iter()
+        .find(|d| d.composite_key() == orig_primary.composite_key())?;
+    let ep = AccessEndpoint {
+        host: working.host.clone(),
+        port: (working.port > 0).then_some(working.port),
+        transport: (working.transport != stored.transport).then_some(working.transport),
+        user: (!working.user.trim().is_empty() && working.user != stored.user)
+            .then(|| working.user.clone()),
+        jump_host: working.jump_host.clone(),
+        vpn: working.vpn.clone(),
+        legacy_ssh: working.legacy_ssh.then_some(true),
+        label: Some("auto-aprendido".into()),
+    };
+    if !stored.add_fallback_endpoint(ep) {
+        return None;
+    }
+    upsert_inventory_device(&path, stored).ok().map(|_| {
+        format!(
+            "[inventário: acesso alternativo `{}:{}` salvo como fallback em `{}`]\n",
+            working.host,
+            working.port,
+            orig_primary.display_qualified_name()
         )
     })
 }

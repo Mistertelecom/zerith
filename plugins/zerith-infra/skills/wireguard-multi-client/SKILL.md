@@ -38,7 +38,9 @@ Use esta skill sempre que o usuário mencionar um **cliente**, **VPN WireGuard**
 
 - Clientes frequentemente usam a mesma sub-rede (`10.0.0.0/24` ou `192.168.1.0/24`). **Nunca mantenha duas VPNs de clientes com IPs sobrepostos ligadas ao mesmo tempo.**
 - Ao chamar `net_connect(device="core-01", client="NomeCliente")`:
-  - O Zerith verifica automaticamente o campo `vpn` do dispositivo e executa o switch exclusivo (desliga a VPN do cliente anterior, encerra terminais órfãos daquele túnel e liga a VPN do cliente atual antes de abrir o SSH/Telnet).
+  - Se o endpoint for privado/CGNAT/túnel, o Zerith verifica o `vpn` e faz o chaveamento exclusivo antes de conectar.
+  - Se o destino (ou novo `host` informado) for um **IP público** não coberto por uma sub-rede específica do `AllowedIPs` da VPN (ex.: borda BGP acessível pela Internet), o Zerith **não** aciona nem troca WireGuard — vai direto pela Internet e não sugere `jump_host` de túneis não relacionados.
+  - Se o acesso principal falhar e houver `fallback_access`, tenta os acessos alternativos automaticamente; use `net_inventory(action="upsert", name=..., client=..., add_fallback="ip:porta")` para registrar IPs extras sem sobrescrever o principal.
 - Quando o usuário disser *"terminei o atendimento do cliente X"*, feche os terminais e chame `net_vpn(action="down")`.
 
 ## 3. Operações em Lote Paralelas (`net_broadcast`) e Snapshots (`net_backup`)

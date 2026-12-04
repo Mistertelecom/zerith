@@ -187,9 +187,7 @@ struct SshCollectResult {
     warnings: Vec<String>,
 }
 
-/// Collects an ephemeral real-time operational summary for a single inventory device.
-/// Nothing is persisted to disk; SNMP communities stay in RAM or the OS vault.
-pub fn collect_device_live_summary(
+fn collect_device_live_single(
     dev: &DeviceEntry,
     client_profile: Option<&ClientProfile>,
     cwd: &Path,
@@ -264,6 +262,42 @@ pub fn collect_device_live_summary(
     }
 
     synthesize_summary(dev, started.elapsed(), snmp_res, ssh_res)
+}
+
+/// Collects an ephemeral real-time operational summary for a single inventory device,
+/// failing over across `fallback_access` paths when the primary endpoint is unreachable.
+/// Nothing is persisted to disk; SNMP communities stay in RAM or the OS vault.
+pub fn collect_device_live_summary(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> DeviceLiveSummary {
+    let candidates = dev.access_candidates();
+    let mut first_summary: Option<DeviceLiveSummary> = None;
+    for (idx, (fb_label, cand)) in candidates.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let mut summary = collect_device_live_single(&cand, client_profile, cwd, cancel);
+        if summary.source != "unavailable" {
+            if idx > 0 {
+                let via = fb_label.unwrap_or_else(|| format!("{}:{}", cand.host, cand.port));
+                summary.warnings.insert(
+                    0,
+                    format!(
+                        "Primário {}:{} indisponível; resumo coletado via fallback {via}.",
+                        dev.host, dev.port
+                    ),
+                );
+            }
+            return summary;
+        }
+        if first_summary.is_none() {
+            first_summary = Some(summary);
+        }
+    }
+    first_summary.unwrap_or_else(|| collect_device_live_single(dev, client_profile, cwd, cancel))
 }
 
 fn synthesize_summary(

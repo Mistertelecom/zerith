@@ -367,9 +367,13 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
     let mut vpn_note = String::new();
     if auto_vpn {
         if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
-            let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root)
-                .map_err(ToolError::Failed)?;
-            vpn_note = format!("[VPN: {msg}]\n");
+            let profiles = super::list_wireguard_profiles(ctx.workspace, Some(&root));
+            let tunnels = super::system_wireguard_tunnels();
+            if super::endpoint_needs_vpn(&dev, &profiles, &tunnels).0 {
+                let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root)
+                    .map_err(ToolError::Failed)?;
+                vpn_note = format!("[VPN: {msg}]\n");
+            }
         }
     }
 
@@ -765,7 +769,11 @@ pub(super) fn net_path(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
     let (target_host, target_port, label_prefix) = if opt_str(args, "device").is_some() {
         let dev = resolve_connect_device(args, ctx)?;
         if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
-            let _ = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root);
+            let profiles = super::list_wireguard_profiles(ctx.workspace, Some(&root));
+            let tunnels = super::system_wireguard_tunnels();
+            if super::endpoint_needs_vpn(&dev, &profiles, &tunnels).0 {
+                let _ = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root);
+            }
         }
         (
             dev.host.clone(),

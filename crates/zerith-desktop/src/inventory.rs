@@ -57,6 +57,7 @@ pub struct DeviceRow {
     pub jump_host: Option<String>,
     pub legacy_ssh: bool,
     pub vpn: Option<String>,
+    pub fallback_access: Vec<zerith_tools::network::AccessEndpoint>,
     pub tags: Vec<String>,
     pub description: Option<String>,
     /// Vault entry name, and whether it holds a value (`None`: no entry named).
@@ -193,6 +194,7 @@ fn group_with_state(
             jump_host: d.jump_host.clone(),
             legacy_ssh: d.legacy_ssh,
             vpn: d.vpn.clone(),
+            fallback_access: d.fallback_access.clone(),
             tags: d.tags.clone(),
             description: d.description.clone(),
             secret_ref: d.secret_ref.clone(),
@@ -340,6 +342,8 @@ pub struct DeviceForm {
     pub transport: String,
     pub jump_host: Option<String>,
     pub legacy_ssh: bool,
+    #[serde(default)]
+    pub fallback_access: Vec<zerith_tools::network::AccessEndpoint>,
     pub tags: Vec<String>,
     pub description: Option<String>,
     /// The device's previous name and client, when the form renamed it.
@@ -363,8 +367,27 @@ fn form_to_entry(
         return Err("o nome do equipamento não pode ficar vazio".into());
     }
     let client = blank_none(f.client);
-    let vendor =
+    let parsed_vendor =
         Vendor::parse(&f.vendor).ok_or_else(|| format!("fabricante desconhecido: {}", f.vendor))?;
+    let user_trimmed = f.user.trim().to_string();
+    let desc = blank_none(f.description);
+    let clean_tags: Vec<String> = f
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let vendor = if parsed_vendor == Vendor::Generic {
+        zerith_tools::network::infer_vendor_from_metadata(
+            &name,
+            &user_trimmed,
+            desc.as_deref(),
+            &clean_tags,
+        )
+        .unwrap_or(Vendor::Generic)
+    } else {
+        parsed_vendor
+    };
     let role =
         DeviceRole::parse(&f.role).ok_or_else(|| format!("papel desconhecido: {}", f.role))?;
     let transport = DeviceTransport::parse(&f.transport)
@@ -391,19 +414,19 @@ fn form_to_entry(
         site: blank_none(f.site),
         host: f.host.trim().to_string(),
         port,
-        user: f.user.trim().to_string(),
+        user: user_trimmed,
         vendor,
         role,
         transport,
         jump_host: blank_none(f.jump_host),
         legacy_ssh: f.legacy_ssh,
-        tags: f
-            .tags
+        fallback_access: f
+            .fallback_access
             .into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
+            .filter_map(|ep| ep.normalized())
             .collect(),
-        description: blank_none(f.description),
+        tags: clean_tags,
+        description: desc,
     };
     // The command net_connect will build must be valid: host, user and jump
     // pass the same injection checks.
@@ -827,7 +850,7 @@ fn probe_via_ssh_jump(dev: &zerith_tools::network::DeviceEntry, jump: &str) -> D
     }
 }
 
-fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
+fn probe_single_endpoint(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
     if dev.transport == zerith_tools::network::DeviceTransport::Serial {
         return DeviceProbeResult {
             client: dev.client.clone(),
@@ -861,6 +884,32 @@ fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeRes
         banner,
         detail,
     }
+}
+
+fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
+    let candidates = dev.access_candidates();
+    let mut primary_res: Option<DeviceProbeResult> = None;
+    for (idx, (fb_label, cand)) in candidates.into_iter().enumerate() {
+        let mut res = probe_single_endpoint(&cand);
+        if idx == 0 {
+            if res.reachable != Some(false) {
+                return res;
+            }
+            primary_res = Some(res);
+            continue;
+        }
+        if res.reachable == Some(true) {
+            let via = fb_label.unwrap_or_else(|| format!("{}:{}", cand.host, cand.port));
+            res.detail = format!(
+                "fallback {via} ok{} · primário {}:{} offline",
+                res.rtt_ms.map(|m| format!(" ({m} ms)")).unwrap_or_default(),
+                dev.host,
+                dev.port
+            );
+            return res;
+        }
+    }
+    primary_res.unwrap_or_else(|| probe_single_endpoint(dev))
 }
 
 /// Tests TCP/SSH reachability for one device (`name` + optional `client`),
@@ -1017,6 +1066,10 @@ pub(crate) fn parse_ssh_config(raw: &str) -> Vec<DeviceForm> {
             if target_host.trim().is_empty() {
                 continue;
             }
+            let inferred_vendor =
+                zerith_tools::network::infer_vendor_from_metadata(&alias, &user_val, None, &[])
+                    .map_or("linux", |v| v.as_str())
+                    .to_string();
             out.push(DeviceForm {
                 name: alias,
                 client: None,
@@ -1024,11 +1077,12 @@ pub(crate) fn parse_ssh_config(raw: &str) -> Vec<DeviceForm> {
                 host: target_host,
                 port: port_val,
                 user: user_val.clone(),
-                vendor: "linux".into(),
+                vendor: inferred_vendor,
                 role: "server".into(),
                 transport: "ssh".into(),
                 jump_host: jump_val.clone(),
                 legacy_ssh: false,
+                fallback_access: Vec::new(),
                 tags: vec!["ssh-config".into()],
                 description: None,
                 previous: None,
@@ -1147,6 +1201,11 @@ pub async fn inventory_import_batch(
                 Some(old) => zerith_tools::network::DeviceEntry {
                     secret_ref: old.secret_ref.clone().or(entry.secret_ref),
                     snmp_community_ref: old.snmp_community_ref.clone().or(entry.snmp_community_ref),
+                    fallback_access: if entry.fallback_access.is_empty() {
+                        old.fallback_access.clone()
+                    } else {
+                        entry.fallback_access
+                    },
                     ..entry
                 },
                 None => entry,
@@ -1400,6 +1459,7 @@ pub(crate) fn map_zabbix_hosts(
             transport: "ssh".into(),
             jump_host: None,
             legacy_ssh: false,
+            fallback_access: Vec::new(),
             tags: vec!["zabbix".into()],
             description: desc,
             previous: None,
@@ -1899,6 +1959,7 @@ Host edge-*
             transport: "ssh".into(),
             jump_host: Some("198.18.251.1".into()),
             legacy_ssh: true,
+            fallback_access: Vec::new(),
             tags: vec!["bng".into(), " ".into()],
             description: None,
             previous: None,

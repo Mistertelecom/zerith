@@ -458,8 +458,7 @@ fn first_hop_ipv4(dev: &DeviceEntry) -> Option<Ipv4Addr> {
 }
 
 fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_private() || ip.is_link_local() || (o[0] == 100 && (64..=127).contains(&o[1]))
+    !super::is_public_ip(std::net::IpAddr::V4(ip))
 }
 
 /// Evaluates whether a client's VPN / private network is currently reachable

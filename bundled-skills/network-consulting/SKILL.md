@@ -11,6 +11,8 @@ Use este guia ao diagnosticar, auditar ou operar roteadores, switches e firewall
 1. Chame `net_inventory` (com filtro `tag`, `vendor`, `role` ou `query`) para descobrir os equipamentos cadastrados em `.zerith/inventory.toml` e entender se são `core`, `border`, `firewall`, `distribution` ou `lab`.
 2. Conecte com `net_connect` (passando `device: "<nome>"`).
    - O Zerith injeta `secret_ref` pelo cofre do sistema (nunca exponha senhas em texto).
+   - **IP público vs VPN:** Se o endpoint principal (ou `host` informado) for um IP público fora de um túnel `AllowedIPs` específico, o `net_connect` vai direto pela Internet sem chavear WireGuard nem forçar `jump_host` de outro túnel.
+   - **Fallback de acesso:** Equipamentos podem ter múltiplos IPs/caminhos em `fallback_access` (`net_inventory(action="upsert", name=..., client=..., add_fallback="...")`). Ao passar um novo IP no `net_connect` que funcione, ele também é salvo automaticamente como fallback sem apagar o IP original.
    - Paginação (`terminal length 0`, `screen-length 0 temporary`, `set cli screen-length 0`) é desativada automaticamente ao conectar.
 3. Feche a sessão com `terminal_close` ao concluir o trabalho.
 

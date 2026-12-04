@@ -248,7 +248,7 @@ jobs:
               fi
             fi
             echo "Arquivos portáteis do CLI e, no Windows, o instalador do app desktop Tauri 2 (\`Zerith_<versão>_x64-setup.exe\`)."
-            echo "O Zerith instalado avisa sozinho quando esta versão for **publicada** (rascunho não aparece para ele) e valida automaticamente tanto o \`.sha256\` quanto a assinatura criptográfica Ed25519 (\`.sig\`)."
+            echo "O Zerith instalado detecta esta versão automaticamente e valida tanto o \`.sha256\` quanto a assinatura criptográfica Ed25519 (\`.sig\`)."
             echo
             echo "**Sem certificado Authenticode/notarização de SO**:"
             echo "o Windows SmartScreen e o Gatekeeper do macOS ainda podem avisar na primeira execução manual. Para atualizações dentro do app, o instalador é verificado por assinatura Ed25519 com chave pública embutida."
@@ -267,4 +267,4 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" assets/* \
             --title "Zerith ${GITHUB_REF_NAME}" \
             --notes-file RELEASE_NOTES.md \
-            --draft
+            --latest

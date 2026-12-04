@@ -2319,7 +2319,7 @@ mod tests {
                 node(
                     "n",
                     NodeKind::NotifyChannel,
-                    json!({"channel_id": "local", "message": "alerta {{prev}}", "only_on_change": true}),
+                    json!({"channel_id": "local", "message": "alerta fixo", "only_on_change": true}),
                 ),
             ],
             vec![edge("m", "n")],

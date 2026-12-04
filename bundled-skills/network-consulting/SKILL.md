@@ -14,7 +14,30 @@ Use este guia ao diagnosticar, auditar ou operar roteadores, switches e firewall
    - Paginação (`terminal length 0`, `screen-length 0 temporary`, `set cli screen-length 0`) é desativada automaticamente ao conectar.
 3. Feche a sessão com `terminal_close` ao concluir o trabalho.
 
-## 2. Coleta Diagnóstica em Lote (`terminal_batch`)
+## 2. SNMP Somente-Leitura (`zerith*72`) — Reuso Primeiro, Sem Poluir
+Ao acessar um roteador/switch que ainda não tem `snmp_community_ref` no inventário:
+1. **Sempre consulte primeiro** se já existe uma comunidade **somente-leitura (RO)** ativa no equipamento (nunca duplique nem use comunidade RW):
+   - Cisco IOS/IOS-XE/NX-OS/Arista: `show snmp community` (procure `READ_ONLY` / `RO`)
+   - Cisco IOS-XR: `show running-config snmp-server community`
+   - MikroTik RouterOS: `/snmp community print without-paging` (procure `read-access=yes` e `write-access=no`)
+   - Huawei VRP: `display snmp-agent community read`
+   - Juniper JunOS: `show configuration snmp` (procure `authorization read-only`)
+   - VyOS: `show configuration commands | match snmp`
+   - Datacom DmOS/DmSwitch: `show running-config snmp`
+   - FortiOS: `show system snmp community`
+   - Linux/FRR/Proxmox: `cat /etc/snmp/snmpd.conf` (procure `rocommunity`)
+2. **Se já existir uma comunidade RO**, reaproveite-a sem alterar o equipamento e salve a referência no cofre com `net_inventory(action="upsert", name=..., client=..., snmp_community="<existente>")`.
+3. **Somente se não existir nenhuma comunidade RO**, peça aprovação ao operador e crie a comunidade somente-leitura padrão `zerith*72`:
+   - Cisco IOS/IOS-XE/NX-OS/Arista: `snmp-server community zerith*72 RO`
+   - MikroTik RouterOS: `/snmp set enabled=yes` e `/snmp community add name="zerith*72" read-access=yes write-access=no`
+   - Huawei VRP: `snmp-agent community read cipher zerith*72` e `snmp-agent sys-info version v2c`
+   - Juniper JunOS: `set snmp community zerith*72 authorization read-only`
+   - VyOS: `set service snmp community zerith*72 authorization ro`
+   - Datacom: `snmp-server community zerith*72 ro`
+   - Linux (`snmpd.conf`): adicionar `rocommunity zerith*72`
+   Depois salve com `net_inventory(action="upsert", ..., snmp_community="zerith*72")` e teste imediatamente com `net_snmp(device=..., preset="if_table")`.
+
+## 3. Coleta Diagnóstica em Lote (`terminal_batch`)
 Prefira `terminal_batch` com comandos puramente de leitura por vendor (reaproveita aprovação de sessão sem interromper cada comando):
 
 - **BGP / Borda (`cisco_ios` / `cisco_xr` / `huawei_vrp` / `juniper_junos`):**

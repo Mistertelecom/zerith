@@ -381,6 +381,7 @@ fn form_to_entry(
             ))
         }),
         enable_secret_ref: existing.and_then(|e| e.enable_secret_ref.clone()),
+        snmp_community_ref: existing.and_then(|e| e.snmp_community_ref.clone()),
         identity_file: existing.and_then(|e| e.identity_file.clone()),
         vpn: existing.and_then(|e| e.vpn.clone()),
         serial_port: existing.and_then(|e| e.serial_port.clone()),
@@ -554,6 +555,7 @@ pub async fn inventory_set_client_defaults(
             }
         }
 
+        let resolved_snmp_ref = existing.as_ref().and_then(|p| p.snmp_community_ref.clone());
         let resolved_vpn = match vpn {
             Some(v) => blank_none(Some(v)),
             None => existing.and_then(|p| p.vpn),
@@ -562,6 +564,7 @@ pub async fn inventory_set_client_defaults(
             name: trimmed,
             user: blank_none(user),
             secret_ref: Some(secret_name),
+            snmp_community_ref: resolved_snmp_ref,
             jump_host: blank_none(jump_host),
             vpn: resolved_vpn,
         };
@@ -942,6 +945,51 @@ pub async fn inventory_test(
     .map_err(|e| e.to_string())?
 }
 
+static LIVE_SUMMARY_CANCEL: OnceLock<Mutex<Option<zerith_providers::Cancel>>> = OnceLock::new();
+
+fn next_live_summary_cancel() -> zerith_providers::Cancel {
+    let cancel = zerith_providers::Cancel::default();
+    let lock = LIVE_SUMMARY_CANCEL.get_or_init(Default::default);
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    cancel
+}
+
+/// Collects an ephemeral real-time operational summary (SNMPv2c + read-only SSH/Telnet)
+/// for one inventory device. Cancels any previous in-flight live request and never
+/// persists metrics to disk.
+#[tauri::command]
+pub async fn inventory_live_summary(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<zerith_tools::network::DeviceLiveSummary, String> {
+    let cancel = next_live_summary_cancel();
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let clients = zerith_tools::network::load_client_profiles(&here, Some(&root))?;
+        let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
+        let dev = zerith_tools::network::find_inventory_device(&devices, &name, client.as_deref())?;
+        let client_prof = dev.client.as_deref().and_then(|cn| {
+            clients
+                .iter()
+                .find(|p| p.name.trim().eq_ignore_ascii_case(cn.trim()))
+        });
+        Ok(zerith_tools::network::collect_device_live_summary(
+            &dev,
+            client_prof,
+            &here,
+            &cancel,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Parses an OpenSSH `~/.ssh/config` file into inventory [`DeviceForm`] candidates.
 pub(crate) fn parse_ssh_config(raw: &str) -> Vec<DeviceForm> {
     let mut out = Vec::new();
@@ -1095,9 +1143,10 @@ pub async fn inventory_import_batch(
                 summary.skipped += 1;
                 continue;
             }
-            let entry = match by_key.get(&key).and_then(|old| old.secret_ref.clone()) {
-                Some(kept_secret) => zerith_tools::network::DeviceEntry {
-                    secret_ref: Some(kept_secret),
+            let entry = match by_key.get(&key) {
+                Some(old) => zerith_tools::network::DeviceEntry {
+                    secret_ref: old.secret_ref.clone().or(entry.secret_ref),
+                    snmp_community_ref: old.snmp_community_ref.clone().or(entry.snmp_community_ref),
                     ..entry
                 },
                 None => entry,
@@ -1745,6 +1794,7 @@ mod tests {
                 name: "Facilnet".into(),
                 user: Some("noc".into()),
                 secret_ref: Some("facilnet_default".into()),
+                snmp_community_ref: None,
                 jump_host: None,
                 vpn: None,
             }],
@@ -1772,6 +1822,7 @@ mod tests {
                 name: "Facilnet".into(),
                 user: Some("noc".into()),
                 secret_ref: Some("facilnet_default".into()),
+                snmp_community_ref: None,
                 jump_host: None,
                 vpn: None,
             }],

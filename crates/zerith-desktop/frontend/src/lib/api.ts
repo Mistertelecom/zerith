@@ -409,6 +409,104 @@ export interface DeviceProbeResult {
   detail: string;
 }
 
+export interface LiveSnmpStatus {
+  active: boolean;
+  community_source: string;
+  needs_setup: boolean;
+  note: string;
+}
+
+export interface LiveSystemInfo {
+  hostname: string | null;
+  os: string | null;
+  uptime: string | null;
+  cpu_pct: number | null;
+  mem_pct: number | null;
+}
+
+export interface LiveInternetCheck {
+  reachable: boolean | null;
+  target: string;
+  avg_rtt_ms: number | null;
+  min_rtt_ms: number | null;
+  max_rtt_ms: number | null;
+  loss_pct: number | null;
+  source: string;
+  note: string | null;
+}
+
+export interface LiveUplink {
+  name: string;
+  description: string | null;
+  oper_up: boolean;
+  admin_up: boolean;
+  is_default_route: boolean;
+  gateway: string | null;
+  ip: string | null;
+  speed_mbps: number | null;
+  rx_mbps: number | null;
+  tx_mbps: number | null;
+  errors: number;
+  reason: string;
+}
+
+export interface LiveInterface {
+  name: string;
+  description: string | null;
+  admin_up: boolean;
+  oper_up: boolean;
+  ip: string | null;
+  speed_mbps: number | null;
+  rx_mbps: number | null;
+  tx_mbps: number | null;
+  errors: number;
+  is_uplink: boolean;
+}
+
+export interface LiveBgpPeer {
+  ip: string;
+  remote_as: number | null;
+  state: string;
+  established: boolean;
+  prefixes_received: number | null;
+  uptime: string | null;
+  description: string | null;
+}
+
+export interface LiveBgpSummary {
+  local_as: number | null;
+  total_peers: number;
+  established_peers: number;
+  total_prefixes_received: number;
+  peers: LiveBgpPeer[];
+}
+
+export interface LiveAlert {
+  severity: "danger" | "warn" | "ok" | string;
+  title: string;
+  detail: string;
+}
+
+export interface DeviceLiveSummary {
+  device_name: string;
+  client: string | null;
+  host: string;
+  vendor: string;
+  role: string;
+  collected_ms: number;
+  source: string;
+  snmp: LiveSnmpStatus;
+  system: LiveSystemInfo;
+  internet: LiveInternetCheck;
+  uplinks: LiveUplink[];
+  interfaces: LiveInterface[];
+  total_interfaces: number;
+  up_interfaces: number;
+  bgp: LiveBgpSummary | null;
+  alerts: LiveAlert[];
+  warnings: string[];
+}
+
 export interface ImportSummary {
   added: number;
   updated: number;
@@ -890,6 +988,8 @@ export const api = {
     invoke<ImportSummary>("inventory_import_batch", { devices, overwrite }),
   inventoryOpenTerminal: (client: string | null, name: string) =>
     invoke<string>("inventory_open_terminal", { client, name }),
+  inventoryLiveSummary: (client: string | null, name: string) =>
+    invoke<DeviceLiveSummary>("inventory_live_summary", { client, name }),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>

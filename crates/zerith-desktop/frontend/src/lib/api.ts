@@ -585,6 +585,92 @@ export interface DeviceBackupDiffResult {
   collected_ms: number;
 }
 
+export interface BackupSnapshotInfo {
+  filename: string;
+  full_path: string;
+  modified_unix: number;
+  bytes: number;
+  line_count: number;
+  is_latest: boolean;
+}
+
+export interface DeviceBackupOverview {
+  client: string | null;
+  name: string;
+  host: string;
+  port: number;
+  vendor: string;
+  role: string;
+  backup_dir: string;
+  latest_path: string | null;
+  has_backup: boolean;
+  outdated: boolean;
+  latest_modified_unix: number | null;
+  latest_bytes: number;
+  latest_lines: number;
+  snapshot_count: number;
+  total_bytes: number;
+  snapshots: BackupSnapshotInfo[];
+}
+
+export interface ClientBackupsGroup {
+  client: string | null;
+  display_name: string;
+  client_dir: string;
+  total_devices: number;
+  backed_up_devices: number;
+  outdated_devices: number;
+  total_snapshots: number;
+  total_bytes: number;
+  latest_modified_unix: number | null;
+  devices: DeviceBackupOverview[];
+}
+
+export interface OrphanBackupEntry {
+  client_folder: string;
+  device_folder: string;
+  backup_dir: string;
+  latest_path: string | null;
+  latest_modified_unix: number | null;
+  snapshot_count: number;
+  total_bytes: number;
+  snapshots: BackupSnapshotInfo[];
+}
+
+export interface BackupsOverview {
+  configured_root: string;
+  resolved_root: string;
+  is_custom_dir: boolean;
+  is_linked: boolean;
+  total_devices: number;
+  backed_up_devices: number;
+  outdated_devices: number;
+  total_snapshots: number;
+  total_bytes: number;
+  latest_backup_unix: number | null;
+  clients: ClientBackupsGroup[];
+  unmatched: OrphanBackupEntry[];
+}
+
+export interface BackupFileContent {
+  filename: string;
+  path: string;
+  bytes: number;
+  line_count: number;
+  modified_unix: number | null;
+  truncated: boolean;
+  content: string;
+}
+
+export interface BackupFilesDiff {
+  older_name: string;
+  newer_name: string;
+  changed: boolean;
+  added_lines: number;
+  removed_lines: number;
+  diff_text: string;
+}
+
 export interface DeviceNeighborsResult {
   device_name: string;
   host: string;
@@ -1149,6 +1235,19 @@ export const api = {
     invoke<DeviceBackupResult>("inventory_device_backup", { client, name }),
   inventoryDeviceDiff: (client: string | null, name: string) =>
     invoke<DeviceBackupDiffResult>("inventory_device_diff", { client, name }),
+  inventoryBackupsOverview: () => invoke<BackupsOverview>("inventory_backups_overview"),
+  inventoryBackupSetDir: (dir: string | null) =>
+    invoke<BackupsOverview>("inventory_backup_set_dir", { dir }),
+  inventoryBackupReveal: (path?: string | null) =>
+    invoke<void>("inventory_backup_reveal", { path: path ?? null }),
+  inventoryBackupRead: (path: string) =>
+    invoke<BackupFileContent>("inventory_backup_read", { path }),
+  inventoryBackupCompare: (olderPath: string, newerPath: string, vendor?: string | null) =>
+    invoke<BackupFilesDiff>("inventory_backup_compare", {
+      olderPath,
+      newerPath,
+      vendor: vendor ?? null,
+    }),
   inventoryProbePaths: (client: string | null, name: string) =>
     invoke<PathProbeResult[]>("inventory_probe_paths", { client, name }),
   inventoryPromoteFallback: (client: string | null, name: string, fallbackIndex: number) =>

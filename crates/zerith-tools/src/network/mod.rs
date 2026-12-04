@@ -6173,11 +6173,12 @@ use diff::{load_config_input, net_diff};
 pub use live::{
     backup_device_now, collect_device_live_summary, collect_device_logs, collect_device_neighbors,
     collect_device_pppoe, collect_device_traceroute, collect_fleet_device_snapshot,
-    diff_device_against_last_backup, heuristic_analyze_logs, DeviceBackupDiffResult,
-    DeviceBackupResult, DeviceLiveSummary, DeviceLogsResult, DeviceNeighborsResult,
-    DevicePppoeResult, DeviceTracerouteResult, FleetDeviceSnapshot, LiveAlert, LiveBgpPeer,
-    LiveBgpSummary, LiveInterface, LiveInternetCheck, LiveNeighbor, LiveOptic, LiveSnmpStatus,
-    LiveSystemInfo, LiveUplink, TracerouteHop, DEFAULT_ZERITH_SNMP_RO_COMMUNITY,
+    device_backup_dir, diff_device_against_last_backup, heuristic_analyze_logs,
+    DeviceBackupDiffResult, DeviceBackupResult, DeviceLiveSummary, DeviceLogsResult,
+    DeviceNeighborsResult, DevicePppoeResult, DeviceTracerouteResult, FleetDeviceSnapshot,
+    LiveAlert, LiveBgpPeer, LiveBgpSummary, LiveInterface, LiveInternetCheck, LiveNeighbor,
+    LiveOptic, LiveSnmpStatus, LiveSystemInfo, LiveUplink, TracerouteHop,
+    DEFAULT_ZERITH_SNMP_RO_COMMUNITY,
 };
 pub use path::{
     binary_search_mtu, build_scp_args, compute_rtt_jitter_stats, discover_local_serial_ports,
@@ -6186,6 +6187,7 @@ pub use path::{
 use path::{net_path, net_transfer, serial_ports};
 pub use probe::{
     expand_subnet_or_range, fingerprint_probed_host, probe_hosts_tcp, probe_hosts_tcp_with_cancel,
+    sanitize_path_component,
 };
 use probe::{net_backup, net_broadcast, net_probe};
 pub use state::{

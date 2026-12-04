@@ -1255,7 +1255,7 @@ pub async fn inventory_device_neighbors(
     .map_err(|e| e.to_string())?
 }
 
-/// Captures an immediate configuration backup under `<root>/backups/<client>/<device>/`.
+/// Captures an immediate configuration backup under the configured backups root (`<client>/<device>/`).
 #[tauri::command]
 pub async fn inventory_device_backup(
     state: State<'_, AppState>,
@@ -1266,7 +1266,7 @@ pub async fn inventory_device_backup(
     let cancel = zerith_providers::Cancel::default();
     tauri::async_runtime::spawn_blocking(move || {
         let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
-        let backups_root = root.join("backups");
+        let (_, backups_root, _, _) = resolve_backups_root(&root);
         zerith_tools::network::backup_device_now(
             &dev,
             client_prof.as_ref(),
@@ -1290,7 +1290,7 @@ pub async fn inventory_device_diff(
     let cancel = zerith_providers::Cancel::default();
     tauri::async_runtime::spawn_blocking(move || {
         let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
-        let backups_root = root.join("backups");
+        let (_, backups_root, _, _) = resolve_backups_root(&root);
         zerith_tools::network::diff_device_against_last_backup(
             &dev,
             client_prof.as_ref(),
@@ -1298,6 +1298,684 @@ pub async fn inventory_device_diff(
             &here,
             &cancel,
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const BACKUP_OUTDATED_SECS: i64 = 7 * 86_400;
+const MAX_BACKUP_READ_BYTES: usize = 512 * 1024;
+
+#[derive(Serialize, Debug, Clone)]
+pub struct BackupSnapshotInfo {
+    pub filename: String,
+    pub full_path: String,
+    pub modified_unix: i64,
+    pub bytes: u64,
+    pub line_count: usize,
+    pub is_latest: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct DeviceBackupOverview {
+    pub client: Option<String>,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub vendor: String,
+    pub role: String,
+    pub backup_dir: String,
+    pub latest_path: Option<String>,
+    pub has_backup: bool,
+    pub outdated: bool,
+    pub latest_modified_unix: Option<i64>,
+    pub latest_bytes: u64,
+    pub latest_lines: usize,
+    pub snapshot_count: usize,
+    pub total_bytes: u64,
+    pub snapshots: Vec<BackupSnapshotInfo>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ClientBackupsGroup {
+    pub client: Option<String>,
+    pub display_name: String,
+    pub client_dir: String,
+    pub total_devices: usize,
+    pub backed_up_devices: usize,
+    pub outdated_devices: usize,
+    pub total_snapshots: usize,
+    pub total_bytes: u64,
+    pub latest_modified_unix: Option<i64>,
+    pub devices: Vec<DeviceBackupOverview>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct OrphanBackupEntry {
+    pub client_folder: String,
+    pub device_folder: String,
+    pub backup_dir: String,
+    pub latest_path: Option<String>,
+    pub latest_modified_unix: Option<i64>,
+    pub snapshot_count: usize,
+    pub total_bytes: u64,
+    pub snapshots: Vec<BackupSnapshotInfo>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct BackupsOverview {
+    pub configured_root: String,
+    pub resolved_root: String,
+    pub is_custom_dir: bool,
+    pub is_linked: bool,
+    pub total_devices: usize,
+    pub backed_up_devices: usize,
+    pub outdated_devices: usize,
+    pub total_snapshots: usize,
+    pub total_bytes: u64,
+    pub latest_backup_unix: Option<i64>,
+    pub clients: Vec<ClientBackupsGroup>,
+    pub unmatched: Vec<OrphanBackupEntry>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct BackupFileContent {
+    pub filename: String,
+    pub path: String,
+    pub bytes: u64,
+    pub line_count: usize,
+    pub modified_unix: Option<i64>,
+    pub truncated: bool,
+    pub content: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct BackupFilesDiff {
+    pub older_name: String,
+    pub newer_name: String,
+    pub changed: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub diff_text: String,
+}
+
+fn strip_windows_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+fn canonicalize_flexible(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_windows_verbatim_prefix(canon);
+    }
+    let mut missing = Vec::new();
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        missing.push(name);
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut base = std::fs::canonicalize(&cur)
+        .map(strip_windows_verbatim_prefix)
+        .unwrap_or(cur);
+    for seg in missing.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+fn resolve_backups_root(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, bool, bool) {
+    let cfg = crate::wire::load(root);
+    let configured = cfg.network.resolve_backups_dir(root);
+    let is_custom = cfg
+        .network
+        .backups_dir
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let resolved = canonicalize_flexible(&configured);
+    let cfg_cmp = configured.to_string_lossy().replace('/', "\\");
+    let res_cmp = resolved.to_string_lossy().replace('/', "\\");
+    let meta_link = std::fs::symlink_metadata(&configured)
+        .is_ok_and(|m| m.file_type().is_symlink() || !cfg_cmp.eq_ignore_ascii_case(&res_cmp));
+    (configured, resolved, is_custom, meta_link)
+}
+
+fn modified_unix_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn count_file_lines_fast(path: &std::path::Path, bytes: u64) -> usize {
+    if bytes == 0 || bytes > 8 * 1024 * 1024 {
+        return 0;
+    }
+    let Ok(raw) = std::fs::read(path) else {
+        return 0;
+    };
+    if raw.iter().take(2048).any(|&b| b == 0) {
+        return 0;
+    }
+    String::from_utf8_lossy(&raw).lines().count()
+}
+
+fn is_ignored_backup_entry(name_low: &str) -> bool {
+    matches!(name_low, "desktop.ini" | "thumbs.db" | ".ds_store")
+}
+
+struct DirBackupSummary {
+    latest_path: Option<String>,
+    latest_modified_unix: Option<i64>,
+    latest_bytes: u64,
+    latest_lines: usize,
+    snapshot_count: usize,
+    total_bytes: u64,
+    snapshots: Vec<BackupSnapshotInfo>,
+}
+
+fn inspect_backup_dir(dir: &std::path::Path) -> DirBackupSummary {
+    let mut empty = DirBackupSummary {
+        latest_path: None,
+        latest_modified_unix: None,
+        latest_bytes: 0,
+        latest_lines: 0,
+        snapshot_count: 0,
+        total_bytes: 0,
+        snapshots: Vec::new(),
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return empty;
+    };
+
+    let mut latest_file: Option<BackupSnapshotInfo> = None;
+    let mut versioned: Vec<BackupSnapshotInfo> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let filename = ent.file_name().to_string_lossy().to_string();
+        let low = filename.to_ascii_lowercase();
+        if is_ignored_backup_entry(&low) {
+            continue;
+        }
+        let bytes = meta.len();
+        total_bytes = total_bytes.saturating_add(bytes);
+        if low == "previous.cfg" {
+            continue;
+        }
+        let info = BackupSnapshotInfo {
+            filename: filename.clone(),
+            full_path: path.display().to_string(),
+            modified_unix: modified_unix_secs(&meta),
+            bytes,
+            line_count: count_file_lines_fast(&path, bytes),
+            is_latest: low == "latest.cfg",
+        };
+        if low == "latest.cfg" {
+            latest_file = Some(info);
+        } else {
+            versioned.push(info);
+        }
+    }
+
+    versioned.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| b.filename.cmp(&a.filename))
+    });
+
+    let effective_latest = latest_file.as_ref().or_else(|| versioned.first());
+    if let Some(lat) = effective_latest {
+        empty.latest_path = Some(lat.full_path.clone());
+        empty.latest_modified_unix = Some(lat.modified_unix);
+        empty.latest_bytes = lat.bytes;
+        empty.latest_lines = lat.line_count;
+    }
+
+    let snapshots = if versioned.is_empty() {
+        latest_file.into_iter().collect()
+    } else {
+        versioned
+    };
+    empty.snapshot_count = snapshots.len();
+    empty.total_bytes = total_bytes;
+    empty.snapshots = snapshots;
+    empty
+}
+
+fn scan_disk_backup_dirs(
+    resolved_root: &std::path::Path,
+) -> HashMap<(String, String), (String, String, std::path::PathBuf)> {
+    let mut map = HashMap::new();
+    let Ok(clients_rd) = std::fs::read_dir(resolved_root) else {
+        return map;
+    };
+    for c_ent in clients_rd.flatten() {
+        let c_path = c_ent.path();
+        if !c_path.is_dir() {
+            continue;
+        }
+        let c_name = c_ent.file_name().to_string_lossy().to_string();
+        let Ok(devs_rd) = std::fs::read_dir(&c_path) else {
+            continue;
+        };
+        for d_ent in devs_rd.flatten() {
+            let d_path = d_ent.path();
+            if !d_path.is_dir() {
+                continue;
+            }
+            let d_name = d_ent.file_name().to_string_lossy().to_string();
+            map.insert(
+                (c_name.to_ascii_lowercase(), d_name.to_ascii_lowercase()),
+                (c_name.clone(), d_name, d_path),
+            );
+        }
+    }
+    map
+}
+
+pub(crate) fn build_backups_overview(root: &std::path::Path) -> Result<BackupsOverview, String> {
+    let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let devices = zerith_tools::network::load_inventory(&here, Some(root))?;
+    let (configured, resolved, is_custom_dir, is_linked) = resolve_backups_root(root);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let disk_dirs = scan_disk_backup_dirs(&resolved);
+    let mut matched_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut buckets: Vec<(Option<String>, String, Vec<DeviceBackupOverview>)> = Vec::new();
+
+    for dev in devices {
+        let client_san = zerith_tools::network::sanitize_path_component(
+            dev.client.as_deref().unwrap_or("geral"),
+        );
+        let dev_san = zerith_tools::network::sanitize_path_component(&dev.name);
+        let lookup_key = (
+            client_san.to_ascii_lowercase(),
+            dev_san.to_ascii_lowercase(),
+        );
+        let exact_dir = zerith_tools::network::device_backup_dir(&resolved, &dev);
+        let actual_dir = if exact_dir.is_dir() {
+            matched_keys.insert(lookup_key);
+            exact_dir
+        } else if let Some((_, _, found_dir)) = disk_dirs.get(&lookup_key) {
+            matched_keys.insert(lookup_key);
+            found_dir.clone()
+        } else {
+            exact_dir
+        };
+
+        let summary = inspect_backup_dir(&actual_dir);
+        let has_backup = summary.latest_path.is_some();
+        let outdated = summary
+            .latest_modified_unix
+            .is_some_and(|ts| ts > 0 && now_unix.saturating_sub(ts) > BACKUP_OUTDATED_SECS);
+        let row = DeviceBackupOverview {
+            client: dev.client.clone(),
+            name: dev.name.clone(),
+            host: dev.host.clone(),
+            port: dev.port,
+            vendor: dev.vendor.as_str().to_string(),
+            role: dev.role.as_str().to_string(),
+            backup_dir: actual_dir.display().to_string(),
+            latest_path: summary.latest_path,
+            has_backup,
+            outdated,
+            latest_modified_unix: summary.latest_modified_unix,
+            latest_bytes: summary.latest_bytes,
+            latest_lines: summary.latest_lines,
+            snapshot_count: summary.snapshot_count,
+            total_bytes: summary.total_bytes,
+            snapshots: summary.snapshots,
+        };
+
+        let client_key = dev.client.as_deref().map(str::to_lowercase);
+        let display = dev
+            .client
+            .clone()
+            .unwrap_or_else(|| "Sem cliente".to_string());
+        match buckets
+            .iter_mut()
+            .find(|(c, _, _)| c.as_deref().map(str::to_lowercase) == client_key)
+        {
+            Some((_, _, list)) => list.push(row),
+            None => buckets.push((dev.client, display, vec![row])),
+        }
+    }
+
+    let mut total_devices = 0usize;
+    let mut backed_up_devices = 0usize;
+    let mut outdated_devices = 0usize;
+    let mut total_snapshots = 0usize;
+    let mut total_bytes = 0u64;
+    let mut latest_backup_unix: Option<i64> = None;
+
+    let mut clients: Vec<ClientBackupsGroup> = buckets
+        .into_iter()
+        .map(|(client, display_name, mut devs)| {
+            devs.sort_by(|a, b| {
+                b.has_backup
+                    .cmp(&a.has_backup)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            let c_san = zerith_tools::network::sanitize_path_component(
+                client.as_deref().unwrap_or("geral"),
+            );
+            let client_dir_path = disk_dirs
+                .iter()
+                .find(|((ck, _), _)| ck == &c_san.to_ascii_lowercase())
+                .and_then(|(_, (_, _, p))| p.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_else(|| resolved.join(c_san));
+
+            let c_total = devs.len();
+            let c_backed = devs.iter().filter(|d| d.has_backup).count();
+            let c_outdated = devs.iter().filter(|d| d.outdated).count();
+            let c_snaps: usize = devs.iter().map(|d| d.snapshot_count).sum();
+            let c_bytes: u64 = devs.iter().map(|d| d.total_bytes).sum();
+            let c_latest = devs.iter().filter_map(|d| d.latest_modified_unix).max();
+
+            total_devices += c_total;
+            backed_up_devices += c_backed;
+            outdated_devices += c_outdated;
+            total_snapshots += c_snaps;
+            total_bytes = total_bytes.saturating_add(c_bytes);
+            if let Some(ts) = c_latest {
+                latest_backup_unix = Some(latest_backup_unix.map_or(ts, |cur| cur.max(ts)));
+            }
+
+            ClientBackupsGroup {
+                client,
+                display_name,
+                client_dir: client_dir_path.display().to_string(),
+                total_devices: c_total,
+                backed_up_devices: c_backed,
+                outdated_devices: c_outdated,
+                total_snapshots: c_snaps,
+                total_bytes: c_bytes,
+                latest_modified_unix: c_latest,
+                devices: devs,
+            }
+        })
+        .collect();
+
+    clients.sort_by(|a, b| match (&a.client, &b.client) {
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        _ => a
+            .display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase()),
+    });
+
+    let mut unmatched: Vec<OrphanBackupEntry> = disk_dirs
+        .into_iter()
+        .filter(|(k, _)| !matched_keys.contains(k))
+        .filter_map(|(_, (client_folder, device_folder, dir_path))| {
+            let summary = inspect_backup_dir(&dir_path);
+            if summary.snapshot_count == 0 && summary.latest_path.is_none() {
+                return None;
+            }
+            total_snapshots += summary.snapshot_count;
+            total_bytes = total_bytes.saturating_add(summary.total_bytes);
+            if let Some(ts) = summary.latest_modified_unix {
+                latest_backup_unix = Some(latest_backup_unix.map_or(ts, |cur| cur.max(ts)));
+            }
+            Some(OrphanBackupEntry {
+                client_folder,
+                device_folder,
+                backup_dir: dir_path.display().to_string(),
+                latest_path: summary.latest_path,
+                latest_modified_unix: summary.latest_modified_unix,
+                snapshot_count: summary.snapshot_count,
+                total_bytes: summary.total_bytes,
+                snapshots: summary.snapshots,
+            })
+        })
+        .collect();
+
+    unmatched.sort_by(|a, b| {
+        a.client_folder
+            .to_lowercase()
+            .cmp(&b.client_folder.to_lowercase())
+            .then_with(|| {
+                a.device_folder
+                    .to_lowercase()
+                    .cmp(&b.device_folder.to_lowercase())
+            })
+    });
+
+    Ok(BackupsOverview {
+        configured_root: configured.display().to_string(),
+        resolved_root: resolved.display().to_string(),
+        is_custom_dir,
+        is_linked,
+        total_devices,
+        backed_up_devices,
+        outdated_devices,
+        total_snapshots,
+        total_bytes,
+        latest_backup_unix,
+        clients,
+        unmatched,
+    })
+}
+
+fn ensure_under_backups_root(
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let (_, resolved_root, _, _) = resolve_backups_root(root);
+    let _ = std::fs::create_dir_all(&resolved_root);
+    let canon_root = std::fs::canonicalize(&resolved_root)
+        .map(strip_windows_verbatim_prefix)
+        .unwrap_or(resolved_root);
+    let canon_target = canonicalize_flexible(target);
+    if !canon_target.starts_with(&canon_root) {
+        return Err("Só é permitido acessar arquivos dentro da pasta de backups.".into());
+    }
+    Ok((canon_root, canon_target))
+}
+
+/// Lists all inventory devices with their saved backup locations and versions.
+#[tauri::command]
+pub async fn inventory_backups_overview(
+    state: State<'_, AppState>,
+) -> Result<BackupsOverview, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || build_backups_overview(&root))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Updates `[network].backups_dir` in user `settings.toml` (`None` restores default).
+#[tauri::command]
+pub async fn inventory_backup_set_dir(
+    state: State<'_, AppState>,
+    dir: Option<String>,
+) -> Result<BackupsOverview, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cleaned = dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::string::ToString::to_string);
+        if let Some(ref custom) = cleaned {
+            std::fs::create_dir_all(custom)
+                .map_err(|e| format!("Não foi possível usar a pasta `{custom}`: {e}"))?;
+        }
+        zerith_core::Settings::save_user(&zerith_core::Paths::with_root(&root), |s| {
+            s.network.backups_dir = cleaned;
+        })
+        .map_err(|e| e.to_string())?;
+        build_backups_overview(&root)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens the backups root or a specific backup folder inside Explorer/Finder.
+#[tauri::command]
+pub async fn inventory_backup_reveal(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<(), String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, resolved_root, _, _) = resolve_backups_root(&root);
+        std::fs::create_dir_all(&resolved_root)
+            .map_err(|e| format!("Falha ao preparar pasta de backups: {e}"))?;
+        let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => std::path::PathBuf::from(p),
+            None => resolved_root,
+        };
+        let (canon_root, mut canon_target) = ensure_under_backups_root(&root, &target)?;
+        if canon_target.is_file() {
+            if let Some(parent) = canon_target.parent() {
+                canon_target = parent.to_path_buf();
+            }
+        }
+        while !canon_target.exists() && canon_target != canon_root {
+            if !canon_target.pop() {
+                break;
+            }
+        }
+        if !canon_target.starts_with(&canon_root) || !canon_target.exists() {
+            canon_target = canon_root;
+        }
+        let native: std::path::PathBuf = canon_target.components().collect();
+        crate::wire::reveal(&native)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Reads the contents of one saved backup file under the backups root.
+#[tauri::command]
+pub async fn inventory_backup_read(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BackupFileContent, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, canon_target) = ensure_under_backups_root(&root, std::path::Path::new(&path))?;
+        let meta = std::fs::metadata(&canon_target)
+            .map_err(|e| format!("Arquivo não encontrado: {e}"))?;
+        if !meta.is_file() {
+            return Err("O caminho selecionado não é um arquivo de backup.".into());
+        }
+        let filename = canon_target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let bytes = meta.len();
+        let modified_unix = Some(modified_unix_secs(&meta));
+        let raw =
+            std::fs::read(&canon_target).map_err(|e| format!("Falha ao ler arquivo: {e}"))?;
+        if raw.iter().take(4096).any(|&b| b == 0) {
+            return Ok(BackupFileContent {
+                filename,
+                path: canon_target.display().to_string(),
+                bytes,
+                line_count: 0,
+                modified_unix,
+                truncated: false,
+                content:
+                    "[Arquivo binário (ex.: .backup do MikroTik). Use \"Abrir pasta\" para acessá-lo no Explorer.]"
+                        .into(),
+            });
+        }
+        let truncated = raw.len() > MAX_BACKUP_READ_BYTES;
+        let slice = if truncated {
+            &raw[..MAX_BACKUP_READ_BYTES]
+        } else {
+            &raw[..]
+        };
+        let content = String::from_utf8_lossy(slice).into_owned();
+        let line_count = content.lines().count();
+        Ok(BackupFileContent {
+            filename,
+            path: canon_target.display().to_string(),
+            bytes,
+            line_count,
+            modified_unix,
+            truncated,
+            content,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Compares two saved backup snapshots offline using the hierarchical network diff.
+#[tauri::command]
+pub async fn inventory_backup_compare(
+    state: State<'_, AppState>,
+    older_path: String,
+    newer_path: String,
+    vendor: Option<String>,
+) -> Result<BackupFilesDiff, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, older) = ensure_under_backups_root(&root, std::path::Path::new(&older_path))?;
+        let (_, newer) = ensure_under_backups_root(&root, std::path::Path::new(&newer_path))?;
+        if !older.is_file() || !newer.is_file() {
+            return Err("Ambos os arquivos selecionados precisam existir para comparar.".into());
+        }
+        let older_txt = std::fs::read_to_string(&older)
+            .map_err(|e| format!("Falha ao ler versão anterior: {e}"))?;
+        let newer_txt = std::fs::read_to_string(&newer)
+            .map_err(|e| format!("Falha ao ler versão nova: {e}"))?;
+        let v = vendor
+            .as_deref()
+            .and_then(zerith_tools::network::Vendor::parse);
+        let diff_text =
+            zerith_tools::network::compute_hierarchical_net_diff(&older_txt, &newer_txt, v, true);
+        let added_lines = diff_text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("+ "))
+            .count();
+        let removed_lines = diff_text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- "))
+            .count();
+        Ok(BackupFilesDiff {
+            older_name: older
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            newer_name: newer
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            changed: added_lines > 0 || removed_lines > 0,
+            added_lines,
+            removed_lines,
+            diff_text,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2497,5 +3175,58 @@ Host edge-*
         let vpn_st = groups[0].vpn_status.as_ref().unwrap();
         assert_eq!(vpn_st.state, "routed");
         assert_eq!(vpn_st.tunnel.as_deref(), Some("wg-clientex"));
+    }
+
+    #[test]
+    fn build_backups_overview_matches_devices_and_unmatched_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let inv_toml = r#"
+[[devices]]
+client = "AlphanNet"
+name = "cisco-core"
+host = "192.0.2.1"
+vendor = "cisco_iosxe"
+role = "core"
+
+[[devices]]
+client = "FacilNet"
+name = "concentrador"
+host = "192.0.2.2"
+vendor = "mikrotik_router_os"
+role = "bng"
+"#;
+        std::fs::write(root.join("inventory.toml"), inv_toml).unwrap();
+        let facil_dir = root.join("backups").join("facilnet").join("concentrador");
+        std::fs::create_dir_all(&facil_dir).unwrap();
+        std::fs::write(
+            facil_dir.join("20261201-100000.cfg"),
+            "/system identity\nset name=BNG\n",
+        )
+        .unwrap();
+        std::fs::write(
+            facil_dir.join("latest.cfg"),
+            "/system identity\nset name=BNG\n",
+        )
+        .unwrap();
+
+        let orphan_dir = root.join("backups").join("cliente_antigo").join("borda");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("latest.cfg"), "hostname BORDA-ANTIGA\n").unwrap();
+
+        let ov = build_backups_overview(root).unwrap();
+        assert_eq!(ov.total_devices, 2);
+        assert_eq!(ov.backed_up_devices, 1);
+        assert_eq!(ov.unmatched.len(), 1);
+        assert_eq!(ov.unmatched[0].client_folder, "cliente_antigo");
+        assert_eq!(ov.clients.len(), 2);
+        let facil = ov
+            .clients
+            .iter()
+            .find(|c| c.display_name == "FacilNet")
+            .unwrap();
+        assert_eq!(facil.backed_up_devices, 1);
+        assert_eq!(facil.devices[0].snapshot_count, 1);
+        assert!(facil.devices[0].latest_path.is_some());
     }
 }

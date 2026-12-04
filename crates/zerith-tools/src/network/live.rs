@@ -3808,7 +3808,7 @@ pub fn collect_device_neighbors(
     )
 }
 
-fn device_backup_dir(backups_root: &Path, dev: &DeviceEntry) -> std::path::PathBuf {
+pub fn device_backup_dir(backups_root: &Path, dev: &DeviceEntry) -> std::path::PathBuf {
     let client_dir =
         super::probe::sanitize_path_component(dev.client.as_deref().unwrap_or("geral"));
     let dev_dir = super::probe::sanitize_path_component(&dev.name);

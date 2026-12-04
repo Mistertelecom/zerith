@@ -530,7 +530,7 @@ pub async fn inventory_test(
         let targets: Vec<_> = devices
             .into_iter()
             .filter(|d| {
-                let client_ok = c_want.as_ref().map_or(true, |cw| {
+                let client_ok = c_want.as_ref().is_none_or(|cw| {
                     d.client
                         .as_deref()
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -539,7 +539,7 @@ pub async fn inventory_test(
                 });
                 let name_ok = n_want
                     .as_ref()
-                    .map_or(true, |nw| d.name.trim().to_ascii_lowercase() == *nw);
+                    .is_none_or(|nw| d.name.trim().to_ascii_lowercase() == *nw);
                 client_ok && name_ok
             })
             .collect();

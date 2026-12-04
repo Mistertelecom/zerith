@@ -856,7 +856,8 @@ pub(crate) fn sessions_with_terminal_crash_news() -> Vec<String> {
         .lock()
         .map(|m| {
             m.iter()
-                .filter_map(|(k, v)| (!v.is_empty()).then(|| k.clone()))
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, _)| k.clone())
                 .collect()
         })
         .unwrap_or_default()

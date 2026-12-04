@@ -40,12 +40,34 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Exclude workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction Stop
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusion: $_"
+          }
       - uses: dtolnay/rust-toolchain@stable
+      - name: Use lld-link on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lld = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if (-not $lld -and (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe')) {
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $lld = Get-Item 'C:\Program Files\LLVM\bin\lld-link.exe'
+          }
+          if ($lld) {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Enabled lld-link.exe"
+          }
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-          # Release and test profiles share dependencies; one cache per OS.
-          key: release
+          # Tag builds reuse the warmed cache populated by main CI runs.
+          shared-key: zerith
       - name: Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
@@ -70,9 +92,10 @@ jobs:
           fi
           echo "version=${cargo_ver}" >> "$GITHUB_OUTPUT"
       - name: Test workspace
-        run: cargo test --workspace -j 2
+        if: runner.os == 'Linux'
+        run: cargo test --workspace
       - name: Build release CLI binary
-        run: cargo build --release -p zerith-cli -j 2
+        run: cargo build --release -p zerith-cli
       - name: Package portable CLI archive
         id: pack
         shell: bash
@@ -112,6 +135,15 @@ jobs:
         if: runner.os == 'Windows'
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        if: runner.os == 'Windows'
+        with:
+          path: |
+            ~/.npm
+            ~/AppData/Local/npm-cache
+          key: ${{ runner.os }}-npm-${{ hashFiles('crates/zerith-desktop/frontend/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
       - name: Prepare Ed25519 update signing key
         if: runner.os == 'Windows'
         shell: bash
@@ -153,7 +185,7 @@ jobs:
         shell: bash
         working-directory: crates/zerith-desktop
         # beforeBuildCommand (tauri.conf.json) runs the frontend build first.
-        run: npx --yes @tauri-apps/cli@~2.12 build --bundles nsis
+        run: ./frontend/node_modules/.bin/tauri build --bundles nsis
       - name: Package and sign the desktop installer
         if: runner.os == 'Windows'
         shell: bash

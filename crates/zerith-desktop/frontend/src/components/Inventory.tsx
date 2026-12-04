@@ -4,6 +4,7 @@
 // nunca o valor; a senha vai direto para o cofre.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   Building2,
   Check,
   ChevronDown,
@@ -13,6 +14,7 @@ import {
   Copy,
   Cpu,
   KeyRound,
+  MessageSquare,
   MoreHorizontal,
   Network,
   Pencil,
@@ -25,9 +27,16 @@ import {
   Server,
   Shield,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
-import { api, type ClientGroup, type DeviceForm, type DeviceRow } from "../lib/api";
+import {
+  api,
+  type ClientGroup,
+  type DeviceForm,
+  type DeviceProbeResult,
+  type DeviceRow,
+} from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
 
@@ -104,16 +113,130 @@ function access(d: DeviceRow): string {
 }
 
 function SecretBadge({ d }: { d: DeviceRow }) {
-  if (d.secret_set === null) return <span className="badge">sem senha</span>;
+  if (d.secret_set === null && !d.secret_inherited) return <span className="badge">sem senha</span>;
+  const label = d.secret_inherited
+    ? "Cofre (cliente)"
+    : d.secret_set
+      ? "Cofre"
+      : "Sem senha";
+  const tip = d.secret_inherited
+    ? "Usando a senha padrão do cliente no cofre"
+    : `Entrada do cofre: ${d.secret_ref ?? ""}`;
   return (
     <span
       className={"badge" + (d.secret_set ? " ok" : " warn")}
-      title={`Entrada do cofre: ${d.secret_ref}`}
+      title={tip}
     >
       <KeyRound size={11} strokeWidth={2} />
-      {d.secret_set ? "Cofre" : "Sem senha"}
+      {label}
     </span>
   );
+}
+
+function deviceKey(client: string | null, name: string): string {
+  return `${(client ?? "").trim().toLowerCase()}::${name.trim().toLowerCase()}`;
+}
+
+function parseBatchLines(
+  raw: string,
+  defaultClient: string | null,
+  defaultVendor: string,
+): DeviceForm[] {
+  const out: DeviceForm[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.includes(",") || line.includes(";")) {
+      const cols = line.split(/[;,]/).map((c) => c.trim());
+      if (
+        cols.length >= 2 &&
+        cols[0].toLowerCase() === "cliente" &&
+        cols[1].toLowerCase() === "nome"
+      ) {
+        continue;
+      }
+      // Supports either: cliente,nome,host,porta,usuario,vendor OR nome,host,porta,usuario
+      let client = defaultClient;
+      let name = "";
+      let host = "";
+      let port: number | null = null;
+      let user = "";
+      let vendor = defaultVendor;
+      if (cols.length >= 5 || (cols.length >= 3 && /[^0-9.]/.test(cols[2]) && !cols[1].includes("."))) {
+        client = cols[0] || defaultClient;
+        name = cols[1] ?? "";
+        host = cols[2] ?? "";
+        port = cols[3] ? Number(cols[3].replace(/\D/g, "")) || null : null;
+        user = cols[4] ?? "";
+        vendor = VENDORS.includes(cols[5] ?? "") ? cols[5] : defaultVendor;
+      } else {
+        name = cols[0] ?? "";
+        host = cols[1] ?? cols[0] ?? "";
+        port = cols[2] ? Number(cols[2].replace(/\D/g, "")) || null : null;
+        user = cols[3] ?? "";
+      }
+      if (!name || !host) continue;
+      out.push({
+        name,
+        client,
+        site: null,
+        host,
+        port,
+        user,
+        vendor,
+        role: "access",
+        transport: "ssh",
+        jump_host: null,
+        legacy_ssh: false,
+        tags: [],
+        description: null,
+        previous: null,
+      });
+      continue;
+    }
+
+    const parts = line.split(/\s+/);
+    let name = "";
+    let addr = "";
+    if (parts.length >= 2) {
+      name = parts[0];
+      addr = parts[1];
+    } else {
+      addr = parts[0];
+    }
+    let user = "";
+    if (addr.includes("@")) {
+      const [u, rest] = addr.split("@", 2);
+      user = u;
+      addr = rest;
+    }
+    let host = addr;
+    let port: number | null = null;
+    const colon = addr.lastIndexOf(":");
+    if (colon > 0 && /^\d+$/.test(addr.slice(colon + 1))) {
+      host = addr.slice(0, colon);
+      port = Number(addr.slice(colon + 1)) || null;
+    }
+    if (!name) name = host.replace(/[^a-zA-Z0-9._-]/g, "-");
+    if (!host) continue;
+    out.push({
+      name,
+      client: defaultClient,
+      site: null,
+      host,
+      port,
+      user,
+      vendor: defaultVendor,
+      role: "access",
+      transport: "ssh",
+      jump_host: null,
+      legacy_ssh: false,
+      tags: [],
+      description: null,
+      previous: null,
+    });
+  }
+  return out;
 }
 
 
@@ -292,17 +415,328 @@ function PasswordForm(props: {
   );
 }
 
+function ClientDefaultsForm(props: {
+  group: ClientGroup;
+  onDone: (msg: string) => void;
+  onError: (msg: string) => void;
+  onCancel: () => void;
+}) {
+  const clientName = props.group.client ?? "";
+  const [user, setUser] = useState(props.group.default_user ?? "");
+  const [jumpHost, setJumpHost] = useState(props.group.default_jump_host ?? "");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const save = async (pwOverride?: string) => {
+    setBusy(true);
+    try {
+      const pwArg =
+        pwOverride !== undefined
+          ? pwOverride
+          : password.trim() !== ""
+            ? password
+            : null;
+      await api.inventorySetClientDefaults(
+        clientName,
+        user.trim() || null,
+        jumpHost.trim() || null,
+        pwArg,
+      );
+      setPassword("");
+      props.onDone(
+        pwOverride === ""
+          ? `Senha padrão de ${clientName} removida do cofre.`
+          : `Padrão de ${clientName} salvo.`,
+      );
+    } catch (e) {
+      props.onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      className="inv-client-defaults"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+    >
+      <div className="inv-client-defaults-grid">
+        <Field
+          label="Usuário padrão do cliente"
+          value={user}
+          placeholder="ex.: noc"
+          onChange={setUser}
+        />
+        <Field
+          label="Jump host padrão"
+          value={jumpHost}
+          placeholder="usuario@ip (opcional)"
+          onChange={setJumpHost}
+        />
+        <label className="field">
+          <span className="field-label">
+            Senha padrão no cofre{" "}
+            {props.group.default_secret_set ? "(preenchida)" : "(vazia)"}
+          </span>
+          <input
+            className="input"
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            placeholder={
+              props.group.default_secret_set
+                ? "Manter atual (ou digite para trocar)"
+                : "Senha compartilhada no cofre"
+            }
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+      </div>
+      <div className="inv-form-foot">
+        <span className="pn-hint" style={{ margin: 0 }}>
+          Equipamentos deste cliente sem usuário, jump ou senha própria herdam estes padrões.
+        </span>
+        <span className="pn-spacer" />
+        {props.group.default_secret_set ? (
+          <button
+            className="btn btn-sm btn-ghost"
+            type="button"
+            disabled={busy}
+            onClick={() => void save("")}
+          >
+            <Trash2 size={14} strokeWidth={2} /> Limpar senha
+          </button>
+        ) : null}
+        <button
+          className="btn btn-sm btn-ghost"
+          type="button"
+          onClick={props.onCancel}
+        >
+          <X size={14} strokeWidth={2} /> Fechar
+        </button>
+        <button className="btn btn-sm btn-primary" type="submit" disabled={busy}>
+          <Check size={14} strokeWidth={2} /> Gravar padrão
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function ImportPanel(props: {
+  existingKeys: Set<string>;
+  onDone: (msg: string) => void;
+  onError: (msg: string) => void;
+  onClose: () => void;
+}) {
+  const [mode, setMode] = useState<"ssh" | "csv">("csv");
+  const [raw, setRaw] = useState("");
+  const [defaultClient, setDefaultClient] = useState("");
+  const [defaultVendor, setDefaultVendor] = useState("mikrotik_router_os");
+  const [sshItems, setSshItems] = useState<DeviceForm[]>([]);
+  const [overwrite, setOverwrite] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const loadSshConfig = async () => {
+    setBusy(true);
+    try {
+      const items = await api.inventoryImportSshConfig();
+      const clientVal = defaultClient.trim() || null;
+      setSshItems(items.map((it) => ({ ...it, client: clientVal ?? it.client })));
+    } catch (e) {
+      props.onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const candidates = useMemo(() => {
+    const clientVal = defaultClient.trim() || null;
+    if (mode === "ssh") {
+      return sshItems.map((it) => ({ ...it, client: clientVal ?? it.client }));
+    }
+    return parseBatchLines(raw, clientVal, defaultVendor);
+  }, [mode, sshItems, raw, defaultClient, defaultVendor]);
+
+  const runImport = async () => {
+    if (!candidates.length) return;
+    setBusy(true);
+    try {
+      const res = await api.inventoryImportBatch(candidates, overwrite);
+      const parts = [
+        `${res.added} adicionado(s)`,
+        res.updated ? `${res.updated} atualizado(s)` : null,
+        res.skipped ? `${res.skipped} ignorado(s)` : null,
+      ].filter(Boolean);
+      if (res.errors.length) {
+        props.onError(res.errors.slice(0, 3).join(" | "));
+      }
+      props.onDone(`Importação concluída: ${parts.join(", ")}.`);
+    } catch (e) {
+      props.onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card
+      title="Importar equipamentos em lote"
+      icon={Upload}
+      actions={
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="Fechar importação"
+          onClick={props.onClose}
+        >
+          <X size={15} strokeWidth={2} />
+        </button>
+      }
+    >
+      <div className="inv-form">
+        <div className="inv-import-tabs">
+          <button
+            type="button"
+            className={"btn btn-sm " + (mode === "csv" ? "btn-primary" : "btn-ghost")}
+            onClick={() => setMode("csv")}
+          >
+            Colar CSV / Lista
+          </button>
+          <button
+            type="button"
+            className={"btn btn-sm " + (mode === "ssh" ? "btn-primary" : "btn-ghost")}
+            onClick={() => {
+              setMode("ssh");
+              if (sshItems.length === 0) void loadSshConfig();
+            }}
+          >
+            ~/.ssh/config
+          </button>
+        </div>
+
+        <div className="inv-grid">
+          <Field
+            label="Cliente padrão (opcional)"
+            value={defaultClient}
+            placeholder="ex.: AcmeNet"
+            onChange={setDefaultClient}
+          />
+          {mode === "csv" ? (
+            <label className="field">
+              <span className="field-label">Fabricante padrão</span>
+              <select
+                className="input"
+                value={defaultVendor}
+                onChange={(e) => setDefaultVendor(e.target.value)}
+              >
+                {VENDORS.map((v) => (
+                  <option key={v} value={v}>
+                    {vendorLabel(v)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <div style={{ display: "flex", alignItems: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void loadSshConfig()}
+              >
+                <RefreshCw size={13} strokeWidth={2} /> Ler ~/.ssh/config
+              </button>
+            </div>
+          )}
+        </div>
+
+        {mode === "csv" ? (
+          <label className="field">
+            <span className="field-label">
+              Cole linhas (`nome ip`, `usuario@ip:porta` ou CSV `cliente,nome,host,porta,usuario,vendor`)
+            </span>
+            <textarea
+              className="input inv-import-area"
+              value={raw}
+              placeholder={"bng-01 10.10.0.1\nolt-centro noc@10.10.0.2:2222\nAcmeNet,core-sp,172.16.0.1,22,noc,cisco_iosxe"}
+              onChange={(e) => setRaw(e.target.value)}
+            />
+          </label>
+        ) : null}
+
+        {candidates.length > 0 ? (
+          <div className="inv-import-list">
+            {candidates.map((c, idx) => {
+              const dup = props.existingKeys.has(deviceKey(c.client, c.name));
+              return (
+                <div key={`${c.name}-${idx}`} className="inv-import-row">
+                  <div className="inv-import-meta">
+                    <strong>{c.client ? `${c.client}/${c.name}` : c.name}</strong>
+                    <code>
+                      {c.user ? `${c.user}@` : ""}
+                      {c.host}
+                      {c.port ? `:${c.port}` : ""}
+                    </code>
+                    <span className="inv-chip">{vendorLabel(c.vendor)}</span>
+                  </div>
+                  <span className={"badge" + (dup ? " warn" : " ok")}>
+                    {dup ? "Já existe" : "Novo"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
+        <div className="inv-form-foot">
+          <label className="inv-switch">
+            <Switch
+              label="Sobrescrever existentes"
+              checked={overwrite}
+              onChange={setOverwrite}
+            />
+            <span>Sobrescrever existentes (mantém senhas do cofre)</span>
+          </label>
+          <span className="pn-spacer" />
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={props.onClose}
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={busy || candidates.length === 0}
+            onClick={() => void runImport()}
+          >
+            <Upload size={14} strokeWidth={2} /> Importar {candidates.length}
+          </button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 function DeviceLine(props: {
   d: DeviceRow;
   client: string | null;
   menuOpen: boolean;
+  probe?: DeviceProbeResult;
+  testing?: boolean;
+  onTest: () => void;
+  onOpenInChat?: () => void;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
   onSaved: (msg: string) => void;
   onError: (msg: string) => void;
   onEdit: () => void;
 }) {
-  const { d, menuOpen } = props;
+  const { d, menuOpen, probe, testing } = props;
   const [editingPass, setEditingPass] = useState(false);
   const Icon = roleIcon(d.role);
   const addr = access(d);
@@ -313,7 +747,7 @@ function DeviceLine(props: {
         <div className="inv-device-left">
           <div className="inv-device-ico" aria-hidden="true">
             <Icon size={16} strokeWidth={1.8} />
-            {d.secret_set !== null ? (
+            {d.secret_set !== null || d.secret_inherited ? (
               <span className={"inv-dot " + (d.secret_set ? "ok" : "warn")} />
             ) : null}
           </div>
@@ -337,6 +771,20 @@ function DeviceLine(props: {
             {addr}
           </code>
           <div className="inv-badges">
+            {testing ? (
+              <span className="badge">
+                <span className="spinner" /> testando…
+              </span>
+            ) : probe ? (
+              <span
+                className={"inv-probe " + (probe.reachable ? "ok" : "bad")}
+                title={probe.detail}
+              >
+                {probe.reachable
+                  ? `online · ${probe.rtt_ms ?? 0}ms`
+                  : "offline"}
+              </span>
+            ) : null}
             {d.jump_host ? (
               <span className="badge" title="O SSH passa por este salto">
                 <Route size={11} strokeWidth={2} /> via {d.jump_host}
@@ -348,6 +796,32 @@ function DeviceLine(props: {
           <div className="inv-menu-anchor">
             {menuOpen ? (
               <div className="inv-menu-pop" role="menu" aria-label={`Ações de ${d.name}`}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="inv-menu-item"
+                  onClick={() => {
+                    props.onCloseMenu();
+                    props.onTest();
+                  }}
+                >
+                  <Activity size={13} strokeWidth={2} />
+                  <span>Testar</span>
+                </button>
+                {props.onOpenInChat ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="inv-menu-item"
+                    onClick={() => {
+                      props.onCloseMenu();
+                      props.onOpenInChat?.();
+                    }}
+                  >
+                    <MessageSquare size={13} strokeWidth={2} />
+                    <span>Abrir no chat</span>
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   role="menuitem"
@@ -452,7 +926,7 @@ function DeviceLine(props: {
   );
 }
 
-export function InventoryTab() {
+export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } = {}) {
   const [groups, setGroups] = useState<ClientGroup[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -460,7 +934,41 @@ export function InventoryTab() {
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [editor, setEditor] = useState<DeviceForm | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [defaultsClient, setDefaultsClient] = useState<string | null>(null);
+  const [probes, setProbes] = useState<Record<string, DeviceProbeResult>>({});
+  const [testingKeys, setTestingKeys] = useState<Set<string>>(new Set());
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+
+  const runProbe = async (client: string | null, name: string | null, trackKey: string) => {
+    setTestingKeys((prev) => new Set(prev).add(trackKey));
+    try {
+      const results = await api.inventoryTest(client, name);
+      setProbes((prev) => {
+        const next = { ...prev };
+        for (const r of results) {
+          next[deviceKey(r.client, r.name)] = r;
+        }
+        return next;
+      });
+      if (results.length > 0) {
+        const up = results.filter((r) => r.reachable).length;
+        setNotice(
+          results.length === 1
+            ? results[0].detail
+            : `Teste de conexão: ${up}/${results.length} online.`,
+        );
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTestingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(trackKey);
+        return next;
+      });
+    }
+  };
 
   const load = useCallback(() => {
     setError(null);
@@ -498,6 +1006,10 @@ export function InventoryTab() {
         return {
           name,
           client: g.client,
+          default_user: g.default_user,
+          default_jump_host: g.default_jump_host,
+          default_secret_ref: g.default_secret_ref,
+          default_secret_set: g.default_secret_set,
           devices: g.devices.filter(
             (d) => matches(d, name, query.trim()) && (!onlyMissing || d.secret_set === false),
           ),
@@ -506,13 +1018,21 @@ export function InventoryTab() {
       .filter((g) => g.devices.length);
   }, [groups, query, onlyMissing]);
 
+  const existingKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const g of groups ?? []) {
+      for (const d of g.devices) keys.add(deviceKey(g.client, d.name));
+    }
+    return keys;
+  }, [groups]);
+
   if (!groups && error)
     return (
       <div className="page pn">
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
           <span>{error}</span>
-          <button className="btn btn-sm" onClick={load}>
+          <button type="button" className="btn btn-sm" onClick={load}>
             <RefreshCw size={14} strokeWidth={2} /> Tentar de novo
           </button>
         </div>
@@ -542,7 +1062,7 @@ export function InventoryTab() {
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
           <span>{error}</span>
-          <button className="icon-btn" aria-label="Fechar aviso" onClick={() => setError(null)}>
+          <button type="button" className="icon-btn" aria-label="Fechar aviso" onClick={() => setError(null)}>
             <X size={14} strokeWidth={2} />
           </button>
         </div>
@@ -551,7 +1071,7 @@ export function InventoryTab() {
         <div className="toast" role="status">
           <CircleCheck size={16} strokeWidth={1.75} />
           <span>{notice}</span>
-          <button className="icon-btn" aria-label="Fechar aviso" onClick={() => setNotice(null)}>
+          <button type="button" className="icon-btn" aria-label="Fechar aviso" onClick={() => setNotice(null)}>
             <X size={14} strokeWidth={2} />
           </button>
         </div>
@@ -586,13 +1106,29 @@ export function InventoryTab() {
           </button>
         ) : null}
         <span className="pn-spacer" />
-        <button className="btn btn-sm" onClick={load}>
+        <button type="button" className="btn btn-sm" onClick={() => setImportOpen((v) => !v)}>
+          <Upload size={14} strokeWidth={2} /> Importar
+        </button>
+        <button type="button" className="btn btn-sm" onClick={load}>
           <RefreshCw size={14} strokeWidth={2} /> Recarregar
         </button>
-        <button className="btn btn-sm btn-primary" onClick={() => setEditor(emptyForm(null))}>
+        <button type="button" className="btn btn-sm btn-primary" onClick={() => setEditor(emptyForm(null))}>
           <Plus size={14} strokeWidth={2} /> Novo equipamento
         </button>
       </div>
+
+      {importOpen ? (
+        <ImportPanel
+          existingKeys={existingKeys}
+          onClose={() => setImportOpen(false)}
+          onError={setError}
+          onDone={(msg) => {
+            setImportOpen(false);
+            setNotice(msg);
+            load();
+          }}
+        />
+      ) : null}
 
       {editor ? (
         <DeviceEditor
@@ -622,7 +1158,10 @@ export function InventoryTab() {
           const missingInGroup = g.devices.filter((d) => d.secret_set === false).length;
           const desc =
             `${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}` +
-            (missingInGroup > 0 ? ` · ${missingInGroup} sem senha` : "");
+            (missingInGroup > 0 ? ` · ${missingInGroup} sem senha` : "") +
+            (g.default_secret_set ? " · senha padrão ativa" : "");
+          const groupTesting = testingKeys.has(`${g.name}::*`);
+          const defaultsOpen = g.client !== null && defaultsClient === g.name;
           return (
             <Card
               key={g.name}
@@ -631,6 +1170,29 @@ export function InventoryTab() {
               description={desc}
               actions={
                 <>
+                  {g.client ? (
+                    <>
+                      <button
+                        type="button"
+                        className={"icon-btn" + (g.default_secret_set || g.default_user || g.default_jump_host ? " on" : "")}
+                        title={`Credencial padrão de ${g.name}`}
+                        aria-label={`Credencial padrão de ${g.name}`}
+                        onClick={() => setDefaultsClient((cur) => (cur === g.name ? null : g.name))}
+                      >
+                        <KeyRound size={15} strokeWidth={2} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={`Testar conexão dos equipamentos de ${g.name}`}
+                        aria-label={`Testar conexão de ${g.name}`}
+                        disabled={groupTesting}
+                        onClick={() => void runProbe(g.client, null, `${g.name}::*`)}
+                      >
+                        <Activity size={15} strokeWidth={2} className={groupTesting ? "inv-spin" : ""} />
+                      </button>
+                    </>
+                  ) : null}
                   <button
                     type="button"
                     className="icon-btn"
@@ -652,16 +1214,41 @@ export function InventoryTab() {
                 </>
               }
             >
+              {defaultsOpen ? (
+                <ClientDefaultsForm
+                  group={g}
+                  onCancel={() => setDefaultsClient(null)}
+                  onError={setError}
+                  onDone={(msg) => {
+                    setDefaultsClient(null);
+                    setNotice(msg);
+                    load();
+                  }}
+                />
+              ) : null}
               {open ? (
                 <div className="inv-list">
                   {g.devices.map((d) => {
                     const key = `${g.name}/${d.name}`;
+                    const pKey = deviceKey(g.client, d.name);
+                    const qualified = g.client ? `${g.client}/${d.name}` : d.name;
                     return (
                       <DeviceLine
                         key={key}
                         d={d}
                         client={g.client}
                         menuOpen={openMenu === key}
+                        probe={probes[pKey]}
+                        testing={testingKeys.has(pKey) || groupTesting}
+                        onTest={() => void runProbe(g.client, d.name, pKey)}
+                        onOpenInChat={
+                          props.onOpenInChat
+                            ? () =>
+                                props.onOpenInChat?.(
+                                  `Conecte no equipamento \`${qualified}\` (${d.vendor}, ${d.host}:${d.port}) e me dê um diagnóstico rápido.`,
+                                )
+                            : undefined
+                        }
                         onToggleMenu={() => setOpenMenu((cur) => (cur === key ? null : key))}
                         onCloseMenu={() => setOpenMenu(null)}
                         onSaved={(msg) => {

@@ -3160,3 +3160,72 @@ fn net_change_builds_vendor_tx_plans_evaluates_checks_and_respects_dry_run() {
     .unwrap();
     assert!(action.is_some());
 }
+
+#[test]
+fn client_profile_round_trips_and_preserved_across_device_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let inv_path = dir.path().join("inventory.toml");
+    upsert_client_profile(
+        &inv_path,
+        ClientProfile {
+            name: "AcmeNet".into(),
+            user: Some("noc".into()),
+            secret_ref: Some("net_client_acmenet".into()),
+            jump_host: Some("198.18.0.1".into()),
+            vpn: Some("wg-acme".into()),
+        },
+    )
+    .unwrap();
+    upsert_inventory_device(
+        &inv_path,
+        DeviceEntry {
+            name: "bng-01".into(),
+            client: Some("AcmeNet".into()),
+            host: "10.0.0.1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let clients = load_client_profiles(dir.path(), Some(dir.path())).unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0].user.as_deref(), Some("noc"));
+    assert_eq!(clients[0].jump_host.as_deref(), Some("198.18.0.1"));
+}
+
+#[test]
+fn load_inventory_inherits_client_defaults_without_overwriting_device_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("inventory.toml"),
+        r#"
+[[clients]]
+name = "TelecomSul"
+user = "noc"
+jump_host = "198.18.1.1"
+vpn = "wg-sul"
+secret_ref = "net_client_telecomsul"
+
+[[devices]]
+name = "olt-01"
+client = "telecomsul"
+host = "10.10.0.2"
+
+[[devices]]
+name = "core-01"
+client = "TelecomSul"
+host = "10.10.0.1"
+user = "admin-core"
+jump_host = "198.18.2.2"
+"#,
+    )
+    .unwrap();
+
+    let devs = load_inventory(dir.path(), Some(dir.path())).unwrap();
+    assert_eq!(devs.len(), 2);
+    assert_eq!(devs[0].user, "noc");
+    assert_eq!(devs[0].jump_host.as_deref(), Some("198.18.1.1"));
+    assert_eq!(devs[0].vpn.as_deref(), Some("wg-sul"));
+    assert_eq!(devs[1].user, "admin-core");
+    assert_eq!(devs[1].jump_host.as_deref(), Some("198.18.2.2"));
+    assert_eq!(devs[1].vpn.as_deref(), Some("wg-sul"));
+}

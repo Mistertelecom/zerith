@@ -1,6 +1,6 @@
 // What one answer did to the files: the bar under it, the diff per file and
 // the undo. Data comes lazily from `turn_changes` once the answer is stored.
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ExternalLink, FilePen, Undo2 } from "lucide-react";
 import { api, changesApi, type FileChange } from "../lib/api";
 import { tr, useLang } from "../lib/i18n";
@@ -90,9 +90,34 @@ const readMode = (): DiffMode => {
   }
 };
 
-function Diff({ file, mode }: { file: FileChange; mode: DiffMode }) {
+function Diff({
+  file,
+  mode,
+  onCommentLine,
+}: {
+  file: FileChange;
+  mode: DiffMode;
+  onCommentLine?: (fileRel: string, line: number | undefined, code: string, note: string) => void;
+}) {
+  const [commentKey, setCommentKey] = useState<string | null>(null);
+  const [commentText, setCommentText] = useState("");
   if (file.diff == null) return <p className="changes-diff-note">{file.note ?? "Sem diff"}</p>;
   const list = rows(file.diff);
+
+  const openComment = (key: string) => {
+    if (!onCommentLine) return;
+    setCommentKey((cur) => (cur === key ? null : key));
+    setCommentText("");
+  };
+
+  const submitComment = (line: number | undefined, code: string) => {
+    const note = commentText.trim();
+    if (!note || !onCommentLine) return;
+    onCommentLine(file.rel, line, code, note);
+    setCommentKey(null);
+    setCommentText("");
+  };
+
   return (
     <div className="changes-diff" role="region" aria-label={"Diff de " + file.rel}>
       {file.truncated ? (
@@ -100,23 +125,70 @@ function Diff({ file, mode }: { file: FileChange; mode: DiffMode }) {
       ) : null}
       {mode === "split" ? (
         <div className="diff-split">
-          {splitRows(list).map((r, i) =>
-            "hunk" in r ? (
-              <div key={i} className="diff-split-hunk">
-                {r.hunk}
+          {splitRows(list).map((r, i) => {
+            if ("hunk" in r) {
+              return (
+                <div key={i} className="diff-split-hunk">
+                  {r.hunk}
+                </div>
+              );
+            }
+            const k = `s:${i}`;
+            const active = commentKey === k;
+            const pickedLine = r.right.ln ?? r.left.ln;
+            const pickedCode = r.right.text || r.left.text;
+            return (
+              <div key={i} className="diff-split-wrap">
+                <div
+                  className={"diff-split-row" + (onCommentLine ? " commentable" : "")}
+                  title={onCommentLine ? "Clique para comentar esta linha para a IA" : undefined}
+                  onClick={() => openComment(k)}
+                >
+                  <span className={"diff-ln " + r.left.kind}>{r.left.ln ?? ""}</span>
+                  <span className={"diff-split-cell " + r.left.kind}>{r.left.text}</span>
+                  <span className={"diff-ln " + r.right.kind}>{r.right.ln ?? ""}</span>
+                  <span className={"diff-split-cell " + r.right.kind}>{r.right.text}</span>
+                </div>
+                {active ? (
+                  <div className="diff-comment-box diff-split-comment">
+                    <input
+                      className="input"
+                      autoFocus
+                      value={commentText}
+                      placeholder={`Comentar linha ${pickedLine ?? "?"} para a IA…`}
+                      onChange={(e) => setCommentText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") submitComment(pickedLine, pickedCode);
+                        else if (e.key === "Escape") setCommentKey(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={!commentText.trim()}
+                      onClick={() => submitComment(pickedLine, pickedCode)}
+                    >
+                      Enviar
+                    </button>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setCommentKey(null)}>
+                      Cancelar
+                    </button>
+                  </div>
+                ) : null}
               </div>
-            ) : (
-              <div key={i} className="diff-split-row">
-                <span className={"diff-ln " + r.left.kind}>{r.left.ln ?? ""}</span>
-                <span className={"diff-split-cell " + r.left.kind}>{r.left.text}</span>
-                <span className={"diff-ln " + r.right.kind}>{r.right.ln ?? ""}</span>
-                <span className={"diff-split-cell " + r.right.kind}>{r.right.text}</span>
-              </div>
-            ),
-          )}
+            );
+          })}
         </div>
       ) : (
-        <DiffLines list={list} />
+        <DiffLines
+          list={list}
+          commentKey={commentKey}
+          commentText={commentText}
+          onCommentText={setCommentText}
+          onToggleLine={onCommentLine ? (idx) => openComment(`u:${idx}`) : undefined}
+          onSubmitLine={submitComment}
+          onCancelComment={() => setCommentKey(null)}
+        />
       )}
     </div>
   );
@@ -124,22 +196,92 @@ function Diff({ file, mode }: { file: FileChange; mode: DiffMode }) {
 
 /** Diff unificado colorido; `numbers` falso esconde as colunas de linha
  * (diff montado dos argumentos de uma ferramenta, sem números reais). */
-export function DiffLines({ list, numbers = true }: { list: Row[]; numbers?: boolean }) {
+export function DiffLines({
+  list,
+  numbers = true,
+  commentKey,
+  commentText,
+  onCommentText,
+  onToggleLine,
+  onSubmitLine,
+  onCancelComment,
+}: {
+  list: Row[];
+  numbers?: boolean;
+  commentKey?: string | null;
+  commentText?: string;
+  onCommentText?: (v: string) => void;
+  onToggleLine?: (idx: number) => void;
+  onSubmitLine?: (line: number | undefined, code: string) => void;
+  onCancelComment?: () => void;
+}) {
   return (
     <div className="diff-lines">
-      {list.map((r, i) => (
-        <div key={i} className={"diff-line " + r.kind}>
-          {numbers ? <span className="diff-ln">{r.old ?? ""}</span> : null}
-          {numbers ? <span className="diff-ln">{r.now ?? ""}</span> : null}
-          <span className="diff-sign">{r.kind === "add" ? "+" : r.kind === "del" ? "-" : ""}</span>
-          <span className="diff-text">{r.text}</span>
-        </div>
-      ))}
+      {list.map((r, i) => {
+        const clickable = Boolean(onToggleLine && r.kind !== "hunk");
+        const active = commentKey === `u:${i}`;
+        const pickedLine = r.now ?? r.old;
+        return (
+          <Fragment key={i}>
+            <div
+              className={"diff-line " + r.kind + (clickable ? " commentable" : "")}
+              title={clickable ? "Clique para comentar esta linha para a IA" : undefined}
+              onClick={clickable ? () => onToggleLine?.(i) : undefined}
+            >
+              {numbers ? <span className="diff-ln">{r.old ?? ""}</span> : null}
+              {numbers ? <span className="diff-ln">{r.now ?? ""}</span> : null}
+              <span className="diff-sign">{r.kind === "add" ? "+" : r.kind === "del" ? "-" : ""}</span>
+              <span className="diff-text">{r.text}</span>
+            </div>
+            {active ? (
+              <div className="diff-comment-row">
+                {numbers ? <span className="diff-ln" /> : null}
+                {numbers ? <span className="diff-ln" /> : null}
+                <span className="diff-sign" />
+                <div className="diff-text">
+                  <div className="diff-comment-box">
+                    <input
+                      className="input"
+                      autoFocus
+                      value={commentText ?? ""}
+                      placeholder={`Comentar linha ${pickedLine ?? "?"} para a IA…`}
+                      onChange={(e) => onCommentText?.(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") onSubmitLine?.(pickedLine, r.text);
+                        else if (e.key === "Escape") onCancelComment?.();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={!commentText?.trim()}
+                      onClick={() => onSubmitLine?.(pickedLine, r.text)}
+                    >
+                      Enviar
+                    </button>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={onCancelComment}>
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </Fragment>
+        );
+      })}
     </div>
   );
 }
 
-export function TurnChanges({ sessionId, messageId }: { sessionId: string; messageId: number }) {
+export function TurnChanges({
+  sessionId,
+  messageId,
+  onCommentLine,
+}: {
+  sessionId: string;
+  messageId: number;
+  onCommentLine?: (fileRel: string, line: number | undefined, code: string, note: string) => void;
+}) {
   const lang = useLang();
   const key = sessionId + ":" + messageId;
   const [files, setFiles] = useState<FileChange[] | null>(null);
@@ -330,7 +472,7 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
                         </button>
                       </div>
                     ) : null}
-                    <Diff file={f} mode={mode} />
+                    <Diff file={f} mode={mode} onCommentLine={onCommentLine} />
                   </>
                 ) : null}
               </div>

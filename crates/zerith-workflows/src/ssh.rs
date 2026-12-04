@@ -41,9 +41,19 @@ struct InventoryDevice {
     legacy_ssh: bool,
 }
 
+/// Perfis padrão por cliente em `<raiz>/inventory.toml`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct ClientProfile {
+    name: String,
+    user: Option<String>,
+    secret_ref: Option<String>,
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct InventoryFile {
+    clients: Vec<ClientProfile>,
     devices: Vec<InventoryDevice>,
 }
 
@@ -54,7 +64,8 @@ fn cfg_str<'a>(cfg: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Equipamento `cliente/nome` (ou só `nome`) de `<raiz>/inventory.toml`.
+/// Equipamento `cliente/nome` (ou só `nome`) de `<raiz>/inventory.toml`, já aplicando
+/// herança de usuário e segredo padrão do cliente quando omitidos no equipamento.
 fn inventory_device(data_root: &Path, key: &str) -> Result<InventoryDevice> {
     let path = data_root.join("inventory.toml");
     let raw = std::fs::read_to_string(&path).map_err(|e| {
@@ -66,7 +77,8 @@ fn inventory_device(data_root: &Path, key: &str) -> Result<InventoryDevice> {
         Some((c, n)) => (Some(c.trim()), n.trim()),
         None => (None, key.trim()),
     };
-    inv.devices
+    let mut dev = inv
+        .devices
         .into_iter()
         .find(|d| {
             d.name.trim().eq_ignore_ascii_case(name)
@@ -76,7 +88,53 @@ fn inventory_device(data_root: &Path, key: &str) -> Result<InventoryDevice> {
                         .is_some_and(|dc| dc.trim().eq_ignore_ascii_case(c))
                 })
         })
-        .ok_or_else(|| WorkflowError::Exec(format!("device '{key}' não está no inventário")))
+        .ok_or_else(|| WorkflowError::Exec(format!("device '{key}' não está no inventário")))?;
+
+    if let Some(dev_client) = dev
+        .client
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(prof) = inv
+            .clients
+            .iter()
+            .find(|c| c.name.trim().eq_ignore_ascii_case(dev_client))
+        {
+            if dev.user.trim().is_empty() {
+                if let Some(u) = prof
+                    .user
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    dev.user = u.to_string();
+                }
+            }
+            let client_secret = prof
+                .secret_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(cs) = client_secret {
+                let has_own_in_vault = dev
+                    .secret_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|r| zerith_core::secrets::get_secret(r).is_ok());
+                if dev
+                    .secret_ref
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                    || !has_own_in_vault
+                {
+                    dev.secret_ref = Some(cs.to_string());
+                }
+            }
+        }
+    }
+    Ok(dev)
 }
 
 /// Valor que entra na linha do `ssh`: sem `-` no início, espaço ou controle.
@@ -317,5 +375,28 @@ user = "x"
             ("198.18.20.1", 22, false)
         );
         assert!(target(&json!({"device": "nada/x"}), dir.path()).is_err());
+    }
+
+    #[test]
+    fn workflow_ssh_inherits_client_user_and_secret_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inventory.toml"),
+            r#"
+[[clients]]
+name = "AcmeNet"
+user = "noc"
+secret_ref = "net_client_acmenet"
+
+[[devices]]
+name = "bng-01"
+client = "AcmeNet"
+host = "198.18.10.2"
+"#,
+        )
+        .unwrap();
+        let t = target(&json!({"device": "acmenet/bng-01"}), dir.path()).unwrap();
+        assert_eq!(t.user.as_deref(), Some("noc"));
+        assert_eq!(t.password_secret.as_deref(), Some("net_client_acmenet"));
     }
 }

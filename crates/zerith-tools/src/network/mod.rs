@@ -600,16 +600,63 @@ impl DeviceEntry {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientProfile {
+    pub name: String,
+    pub user: Option<String>,
+    pub secret_ref: Option<String>,
+    pub jump_host: Option<String>,
+    pub vpn: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct InventoryFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    clients: Vec<ClientProfile>,
     devices: Vec<DeviceEntry>,
 }
 
-pub fn parse_inventory(toml_str: &str) -> std::result::Result<Vec<DeviceEntry>, String> {
+static INVENTORY_LOCK: Mutex<()> = Mutex::new(());
+
+fn sanitize_secret_part(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .split('_')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+pub fn derive_client_secret_ref_name(client: &str) -> String {
+    let c = sanitize_secret_part(client);
+    if c.is_empty() {
+        "net_client".into()
+    } else {
+        format!("net_client_{c}")
+    }
+}
+
+pub fn parse_inventory_file(
+    toml_str: &str,
+) -> std::result::Result<(Vec<ClientProfile>, Vec<DeviceEntry>), String> {
     let parsed: InventoryFile =
         toml::from_str(toml_str).map_err(|e| format!("inventory.toml inválido: {e}"))?;
-    Ok(parsed
+    let clients = parsed
+        .clients
+        .into_iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .collect();
+    let devices = parsed
         .devices
         .into_iter()
         .filter(|d| {
@@ -619,7 +666,88 @@ pub fn parse_inventory(toml_str: &str) -> std::result::Result<Vec<DeviceEntry>, 
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty()))
         })
+        .collect();
+    Ok((clients, devices))
+}
+
+pub fn parse_inventory(toml_str: &str) -> std::result::Result<Vec<DeviceEntry>, String> {
+    let (_, devices) = parse_inventory_file(toml_str)?;
+    Ok(devices)
+}
+
+pub fn load_client_profiles(
+    workspace: &Path,
+    global_root: Option<&Path>,
+) -> std::result::Result<Vec<ClientProfile>, String> {
+    let mut by_key: HashMap<String, ClientProfile> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut merge = |path: &Path| -> std::result::Result<(), String> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("erro lendo {}: {e}", path.display()))?;
+        let (clients, _) = parse_inventory_file(&raw)?;
+        for c in clients {
+            let key = c.name.trim().to_ascii_lowercase();
+            if !by_key.contains_key(&key) {
+                order.push(key.clone());
+            }
+            by_key.insert(key, c);
+        }
+        Ok(())
+    };
+    if let Some(root) = global_root {
+        merge(&root.join("inventory.toml"))?;
+    }
+    merge(&workspace.join(".zerith").join("inventory.toml"))?;
+    Ok(order
+        .into_iter()
+        .filter_map(|k| by_key.remove(&k))
         .collect())
+}
+
+fn apply_client_defaults(dev: &mut DeviceEntry, clients: &[ClientProfile]) {
+    let Some(client_name) = dev
+        .client
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some(prof) = clients
+        .iter()
+        .find(|c| c.name.trim().eq_ignore_ascii_case(client_name))
+    else {
+        return;
+    };
+    if dev.user.trim().is_empty() {
+        if let Some(u) = prof
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            dev.user = u.to_string();
+        }
+    }
+    if dev.jump_host.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        dev.jump_host = prof
+            .jump_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if dev.vpn.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        dev.vpn = prof
+            .vpn
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
 }
 
 /// Loads devices from global `<root>/inventory.toml` and `<workspace>/.zerith/inventory.toml`.
@@ -629,6 +757,7 @@ pub fn load_inventory(
     workspace: &Path,
     global_root: Option<&Path>,
 ) -> std::result::Result<Vec<DeviceEntry>, String> {
+    let clients = load_client_profiles(workspace, global_root)?;
     let mut by_key: HashMap<String, DeviceEntry> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut merge = |path: &Path| -> std::result::Result<(), String> {
@@ -637,7 +766,9 @@ pub fn load_inventory(
         }
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("erro lendo {}: {e}", path.display()))?;
-        for dev in parse_inventory(&raw)? {
+        let (_, devices) = parse_inventory_file(&raw)?;
+        for mut dev in devices {
+            apply_client_defaults(&mut dev, &clients);
             let key = dev.composite_key();
             if !by_key.contains_key(&key) {
                 order.push(key.clone());
@@ -669,27 +800,77 @@ pub fn device_secret_ref(name: &str) -> Option<String> {
 }
 
 pub fn derive_secret_ref_name(client: Option<&str>, name: &str) -> String {
-    let sanitize = |s: &str| -> String {
-        s.trim()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>()
-            .split('_')
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join("_")
-    };
-    let n = sanitize(name);
-    match client.map(sanitize).filter(|c| !c.is_empty()) {
+    let n = sanitize_secret_part(name);
+    match client.map(sanitize_secret_part).filter(|c| !c.is_empty()) {
         Some(c) => format!("net_{c}_{n}"),
         None => format!("net_{n}"),
     }
+}
+
+fn read_inventory_file(inventory_path: &Path) -> std::result::Result<InventoryFile, String> {
+    if !inventory_path.is_file() {
+        return Ok(InventoryFile::default());
+    }
+    let raw = std::fs::read_to_string(inventory_path)
+        .map_err(|e| format!("erro lendo {}: {e}", inventory_path.display()))?;
+    let (clients, devices) = parse_inventory_file(&raw)?;
+    Ok(InventoryFile { clients, devices })
+}
+
+fn write_inventory_file(
+    inventory_path: &Path,
+    file: &InventoryFile,
+) -> std::result::Result<(), String> {
+    if let Some(parent) = inventory_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("erro criando pasta {}: {e}", parent.display()))?;
+    }
+    let serialized = toml::to_string_pretty(file)
+        .map_err(|e| format!("erro serializando inventory.toml: {e}"))?;
+    std::fs::write(inventory_path, serialized)
+        .map_err(|e| format!("erro gravando {}: {e}", inventory_path.display()))
+}
+
+pub fn upsert_client_profile(
+    inventory_path: &Path,
+    profile: ClientProfile,
+) -> std::result::Result<(), String> {
+    let _g = INVENTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let name = profile.name.trim().to_string();
+    if name.is_empty() {
+        return Err("nome do cliente não pode ficar vazio".into());
+    }
+    let mut file = read_inventory_file(inventory_path)?;
+    let normalized = ClientProfile {
+        name: name.clone(),
+        user: profile
+            .user
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        secret_ref: profile
+            .secret_ref
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        jump_host: profile
+            .jump_host
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        vpn: profile
+            .vpn
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+    let key = name.to_ascii_lowercase();
+    if let Some(existing) = file
+        .clients
+        .iter_mut()
+        .find(|c| c.name.trim().to_ascii_lowercase() == key)
+    {
+        *existing = normalized;
+    } else {
+        file.clients.push(normalized);
+    }
+    write_inventory_file(inventory_path, &file)
 }
 
 /// Inserts or updates a [`DeviceEntry`] inside `inventory_path` (`inventory.toml`),
@@ -698,32 +879,22 @@ pub fn upsert_inventory_device(
     inventory_path: &Path,
     dev: DeviceEntry,
 ) -> std::result::Result<(), String> {
-    static INVENTORY_LOCK: Mutex<()> = Mutex::new(());
     let _g = INVENTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if dev.name.trim().is_empty() {
         return Err("name do dispositivo não pode ficar vazio".into());
     }
-    let mut list = if inventory_path.is_file() {
-        let raw = std::fs::read_to_string(inventory_path)
-            .map_err(|e| format!("erro lendo {}: {e}", inventory_path.display()))?;
-        parse_inventory(&raw)?
-    } else {
-        Vec::new()
-    };
+    let mut file = read_inventory_file(inventory_path)?;
     let target_key = dev.composite_key();
-    if let Some(existing) = list.iter_mut().find(|d| d.composite_key() == target_key) {
+    if let Some(existing) = file
+        .devices
+        .iter_mut()
+        .find(|d| d.composite_key() == target_key)
+    {
         *existing = dev;
     } else {
-        list.push(dev);
+        file.devices.push(dev);
     }
-    if let Some(parent) = inventory_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("erro criando pasta {}: {e}", parent.display()))?;
-    }
-    let serialized = toml::to_string_pretty(&InventoryFile { devices: list })
-        .map_err(|e| format!("erro serializando inventory.toml: {e}"))?;
-    std::fs::write(inventory_path, serialized)
-        .map_err(|e| format!("erro gravando {}: {e}", inventory_path.display()))
+    write_inventory_file(inventory_path, &file)
 }
 
 /// Removes a device matching `(client, name)` from `inventory_path`.
@@ -732,16 +903,15 @@ pub fn remove_inventory_device(
     client: Option<&str>,
     name: &str,
 ) -> std::result::Result<bool, String> {
+    let _g = INVENTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !inventory_path.is_file() {
         return Ok(false);
     }
-    let raw = std::fs::read_to_string(inventory_path)
-        .map_err(|e| format!("erro lendo {}: {e}", inventory_path.display()))?;
-    let mut list = parse_inventory(&raw)?;
-    let before = list.len();
+    let mut file = read_inventory_file(inventory_path)?;
+    let before = file.devices.len();
     let c_norm = client.unwrap_or("").trim().to_ascii_lowercase();
     let n_norm = name.trim().to_ascii_lowercase();
-    list.retain(|d| {
+    file.devices.retain(|d| {
         let dc = d
             .client
             .as_deref()
@@ -755,13 +925,10 @@ pub fn remove_inventory_device(
             dn != n_norm
         }
     });
-    if list.len() == before {
+    if file.devices.len() == before {
         return Ok(false);
     }
-    let serialized = toml::to_string_pretty(&InventoryFile { devices: list })
-        .map_err(|e| format!("erro serializando inventory.toml: {e}"))?;
-    std::fs::write(inventory_path, serialized)
-        .map_err(|e| format!("erro gravando {}: {e}", inventory_path.display()))?;
+    write_inventory_file(inventory_path, &file)?;
     Ok(true)
 }
 
@@ -1871,11 +2038,12 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             "net_inventory",
             "Inventário de equipamentos, servidores e VMs por cliente (`.zerith/inventory.toml` e o global). \
              `action`: `list` (padrão; filtros `client`, `site`, `vpn`, `tag`, `vendor`, `role`, `query`), \
-             `upsert` (cadastra ou atualiza; `password` vai para o cofre de segredos), `remove`, \
-             `save_vpn` (grava o `.conf` WireGuard do cliente em `~/.zerith/vpn/<vpn>.conf`). \
+             `upsert` (cadastra ou atualiza; `password` vai para o cofre de segredos), \
+             `upsert_client` (define usuário, jump_host, VPN e senha padrão no cofre para todo o cliente), \
+             `remove`, `save_vpn` (grava o `.conf` WireGuard do cliente em `~/.zerith/vpn/<vpn>.conf`). \
              Use antes de conectar, para achar host, usuário e VPN.",
             json!({"type": "object", "properties": {
-                "action": {"type": "string", "description": "list (padrão) | upsert | remove | save_vpn"},
+                "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn"},
                 "name": {"type": "string", "description": "nome do equipamento/VM (ex.: core-01, pve-01, olt-centro)"},
                 "client": {"type": "string", "description": "nome do cliente/empresa (ex.: TelecomSul, HospitalVida)"},
                 "site": {"type": "string", "description": "POP / Datacenter / Filial (ex.: DC-Curitiba, POP-Norte)"},
@@ -1908,7 +2076,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             true,
             |args, ctx| {
                 let act = opt_str(args, "action").unwrap_or("list");
-                if matches!(act, "upsert" | "remove" | "save_vpn") {
+                if matches!(act, "upsert" | "upsert_client" | "remove" | "save_vpn") {
                     // The file the write goes to (global unless scope says
                     // workspace), so the card names it and the policy checks it.
                     let root = zerith_core::Paths::resolve().root().to_path_buf();
@@ -3351,6 +3519,56 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 prof.endpoint.as_deref().unwrap_or("-")
             ));
         }
+        "upsert_client" => {
+            let client_name = opt_str(args, "client")
+                .or_else(|| opt_str(args, "name"))
+                .ok_or_else(|| {
+                    ToolError::BadArguments("informe `client` para `upsert_client`".into())
+                })?
+                .to_string();
+            let inv_path = inventory_target_path(args, ctx.workspace, &root);
+            let existing = read_inventory_file(&inv_path)
+                .map_err(ToolError::Failed)?
+                .clients
+                .into_iter()
+                .find(|c| c.name.trim().eq_ignore_ascii_case(&client_name));
+            let mut secret_ref = opt_str(args, "secret_ref")
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().and_then(|c| c.secret_ref.clone()));
+            let mut vault_note = String::new();
+            if let Some(pw) = opt_str(args, "password") {
+                let own = derive_client_secret_ref_name(&client_name);
+                let s_name = secret_ref.clone().unwrap_or_else(|| own.clone());
+                refuse_foreign_vault_entry(&s_name, &own)?;
+                match zerith_core::secrets::set_secret(&s_name, pw) {
+                    Ok(()) => {
+                        secret_ref = Some(s_name.clone());
+                        vault_note = format!(" + senha padrão no cofre (`{s_name}`)");
+                    }
+                    Err(e) => {
+                        vault_note = format!(" (aviso cofre: {e})");
+                    }
+                }
+            }
+            let profile = ClientProfile {
+                name: client_name.clone(),
+                user: opt_str(args, "user")
+                    .map(str::to_string)
+                    .or_else(|| existing.as_ref().and_then(|c| c.user.clone())),
+                secret_ref,
+                jump_host: opt_str(args, "jump_host")
+                    .map(str::to_string)
+                    .or_else(|| existing.as_ref().and_then(|c| c.jump_host.clone())),
+                vpn: opt_str(args, "vpn")
+                    .map(str::to_string)
+                    .or_else(|| existing.as_ref().and_then(|c| c.vpn.clone())),
+            };
+            upsert_client_profile(&inv_path, profile).map_err(ToolError::Failed)?;
+            return Ok(format!(
+                "padrão do cliente `{client_name}` salvo em `{}`{vault_note}",
+                inv_path.display()
+            ));
+        }
         "upsert" => {
             let name = opt_str(args, "name")
                 .or_else(|| opt_str(args, "device"))
@@ -3447,6 +3665,25 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 })
                 .unwrap_or_default();
 
+            let inv_path = inventory_target_path(args, ctx.workspace, &root);
+            let existing_clients =
+                load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
+            let client_has_default_user = client.as_deref().is_some_and(|c| {
+                existing_clients.iter().any(|p| {
+                    p.name.trim().eq_ignore_ascii_case(c)
+                        && p.user.as_deref().is_some_and(|u| !u.trim().is_empty())
+                })
+            });
+            let user = opt_str(args, "user")
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if client_has_default_user {
+                        String::new()
+                    } else {
+                        "admin".into()
+                    }
+                });
+
             let entry = DeviceEntry {
                 name: name.clone(),
                 client: client.clone(),
@@ -3454,7 +3691,7 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 vpn,
                 host,
                 port: port_arg.unwrap_or(default_port),
-                user: opt_str(args, "user").unwrap_or("admin").to_string(),
+                user,
                 vendor: opt_str(args, "vendor")
                     .and_then(Vendor::parse)
                     .unwrap_or(Vendor::Generic),
@@ -3472,7 +3709,6 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 tags,
                 description: opt_str(args, "description").map(str::to_string),
             };
-            let inv_path = inventory_target_path(args, ctx.workspace, &root);
             let qual = entry.display_qualified_name();
             upsert_inventory_device(&inv_path, entry).map_err(ToolError::Failed)?;
             return Ok(format!(
@@ -3507,6 +3743,7 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
     }
 
     let devices = load_inventory(ctx.workspace, Some(&root)).map_err(ToolError::Failed)?;
+    let client_profiles = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
     let client_f = opt_str(args, "client").map(str::to_ascii_lowercase);
     let site_f = opt_str(args, "site").map(str::to_ascii_lowercase);
     let vpn_f = opt_str(args, "vpn").map(str::to_ascii_lowercase);
@@ -3599,7 +3836,34 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
     if filtered.is_empty() {
         return Ok("nenhum dispositivo encontrado no inventário (use `net_inventory` com `action: \"upsert\"` para a IA cadastrar automaticamente)".into());
     }
-    let mut out = Vec::with_capacity(filtered.len());
+    let mut out = Vec::with_capacity(filtered.len() + client_profiles.len());
+    for prof in &client_profiles {
+        if let Some(cf) = &client_f {
+            if !prof.name.to_ascii_lowercase().contains(cf) {
+                continue;
+            }
+        }
+        let mut cmeta = Vec::new();
+        if let Some(u) = &prof.user {
+            cmeta.push(format!("user={u}"));
+        }
+        if let Some(j) = &prof.jump_host {
+            cmeta.push(format!("jump={j}"));
+        }
+        if let Some(v) = &prof.vpn {
+            cmeta.push(format!("vpn={v}"));
+        }
+        if prof.secret_ref.is_some() {
+            cmeta.push("secret_ref=configurado".into());
+        }
+        if !cmeta.is_empty() {
+            out.push(format!(
+                "- [cliente **{}** padrão] ({})",
+                prof.name,
+                cmeta.join(" · ")
+            ));
+        }
+    }
     for d in filtered {
         let endpoint = match d.transport {
             DeviceTransport::Serial => format!(
@@ -3907,15 +4171,48 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
     let cmd = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
     let mut secrets = Vec::new();
     let direct_password = opt_str(args, "password").map(str::to_string);
+    let client_profiles = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
+    let client_secret_ref = dev
+        .client
+        .as_deref()
+        .and_then(|c| {
+            client_profiles
+                .iter()
+                .find(|p| p.name.trim().eq_ignore_ascii_case(c))
+        })
+        .and_then(|p| p.secret_ref.clone())
+        .filter(|s| !s.trim().is_empty());
     let password = if let Some(ref direct_pw) = direct_password {
         // Typed here, not from the vault: masked by value from now on too.
         zerith_core::secrets::remember_known(direct_pw);
         secrets.push(direct_pw.clone());
         Some(direct_pw.clone())
     } else if let Some(secret_name) = dev.secret_ref.as_deref() {
-        let val = zerith_core::secrets::get_secret(secret_name).map_err(|e| {
+        match zerith_core::secrets::get_secret(secret_name) {
+            Ok(val) => {
+                secrets.push(val.clone());
+                Some(val)
+            }
+            Err(dev_err) => {
+                if let Some(ref fallback) = client_secret_ref {
+                    let val = zerith_core::secrets::get_secret(fallback).map_err(|e| {
+                        ToolError::Failed(format!(
+                            "segredo `{secret_name}` nem padrão do cliente `{fallback}` encontrados no cofre ({e})"
+                        ))
+                    })?;
+                    secrets.push(val.clone());
+                    Some(val)
+                } else {
+                    return Err(ToolError::Failed(format!(
+                        "segredo `{secret_name}` não encontrado no cofre ({dev_err}); peça: zerith secret set {secret_name}"
+                    )));
+                }
+            }
+        }
+    } else if let Some(ref fallback) = client_secret_ref {
+        let val = zerith_core::secrets::get_secret(fallback).map_err(|e| {
             ToolError::Failed(format!(
-                "segredo `{secret_name}` não encontrado no cofre ({e}); peça: zerith secret set {secret_name}"
+                "segredo padrão do cliente `{fallback}` não encontrado no cofre ({e}); peça: zerith secret set {fallback}"
             ))
         })?;
         secrets.push(val.clone());

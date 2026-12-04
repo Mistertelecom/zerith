@@ -2799,6 +2799,7 @@ const AssistantBlock = memo(function AssistantBlock(props: {
   onBranch?: (id: number) => void;
   /** Resends the last prompt (only on the newest failed answer). */
   onRetry?: () => void;
+  onCommentDiffLine?: (fileRel: string, line: number | undefined, code: string, note: string) => void;
 }) {
   const lang = useLang();
   const [showReasoning, setShowReasoning] = useState(false);
@@ -2868,7 +2869,11 @@ const AssistantBlock = memo(function AssistantBlock(props: {
           </div>
         ) : null}
         {props.sessionId && b.stored && !b.streaming ? (
-          <TurnChanges sessionId={props.sessionId} messageId={b.stored} />
+          <TurnChanges
+            sessionId={props.sessionId}
+            messageId={b.stored}
+            onCommentLine={props.onCommentDiffLine}
+          />
         ) : null}
         {b.text && !b.streaming ? (
           <div className="msg-actions">
@@ -3006,6 +3011,7 @@ export const Transcript = memo(function Transcript(props: {
   onBranch?: (id: number) => void;
   /** "Tentar de novo" on the newest failed answer. */
   onRetry?: () => void;
+  onCommentDiffLine?: (fileRel: string, line: number | undefined, code: string, note: string) => void;
   /** Above the first block: history paging / load error. */
   head?: React.ReactNode;
 }) {
@@ -3152,6 +3158,7 @@ export const Transcript = memo(function Transcript(props: {
                   sessionId={props.sessionId}
                   onBranch={onBranch}
                   onRetry={i === lastAssistant && b.error ? onRetry : undefined}
+                  onCommentDiffLine={props.onCommentDiffLine}
                 />,
               );
             }

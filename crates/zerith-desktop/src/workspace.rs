@@ -363,6 +363,276 @@ pub fn git_branch(path: String) -> Option<String> {
     branch_of(Path::new(&path))
 }
 
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileRow {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusView {
+    pub branch: String,
+    pub ahead: i32,
+    pub behind: i32,
+    pub staged: Vec<GitFileRow>,
+    pub unstaged: Vec<GitFileRow>,
+    pub untracked: Vec<GitFileRow>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointItem {
+    pub turn: i64,
+    pub created_at: i64,
+    pub files: usize,
+    pub messages_after: i64,
+    pub code_restored: bool,
+    pub preview: String,
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Cmd<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("falha ao executar git: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if msg.is_empty() {
+            format!("git saiu com status {}", out.status)
+        } else {
+            msg
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_repo_root(path: &Path) -> Cmd<PathBuf> {
+    let out = run_git(path, &["rev-parse", "--show-toplevel"])?;
+    let root = PathBuf::from(out.trim());
+    root.canonicalize()
+        .map_err(|e| format!("repositório inválido: {e}"))
+}
+
+fn resolve_repo_file(repo_root: &Path, rel: &str) -> Cmd<PathBuf> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty()
+        || p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("caminho de arquivo inválido".into());
+    }
+    Ok(repo_root.join(p))
+}
+
+/// Parses `git status --porcelain=v2 --branch` output into structured groups.
+pub(crate) fn parse_git_status_porcelain(raw: &str) -> GitStatusView {
+    let mut view = GitStatusView::default();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            view.branch = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for tok in rest.split_whitespace() {
+                if let Some(a) = tok.strip_prefix('+') {
+                    view.ahead = a.parse().unwrap_or(0);
+                } else if let Some(b) = tok.strip_prefix('-') {
+                    view.behind = b.parse().unwrap_or(0);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("? ") {
+            let p = rest.trim().to_string();
+            if !p.is_empty() {
+                view.untracked.push(GitFileRow {
+                    path: p,
+                    status: "?".into(),
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            let parts: Vec<&str> = rest.splitn(8, ' ').collect();
+            if parts.len() == 8 {
+                let xy = parts[0];
+                let path = parts[7].to_string();
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                if x != '.' {
+                    view.staged.push(GitFileRow {
+                        path: path.clone(),
+                        status: x.to_string(),
+                    });
+                }
+                if y != '.' {
+                    view.unstaged.push(GitFileRow {
+                        path,
+                        status: y.to_string(),
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let parts: Vec<&str> = rest.splitn(9, ' ').collect();
+            if parts.len() == 9 {
+                let xy = parts[0];
+                // Rename format: `<new_path>\t<orig_path>`.
+                let path = parts[8].split('\t').next().unwrap_or(parts[8]).to_string();
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                if x != '.' {
+                    view.staged.push(GitFileRow {
+                        path: path.clone(),
+                        status: x.to_string(),
+                    });
+                }
+                if y != '.' {
+                    view.unstaged.push(GitFileRow {
+                        path,
+                        status: y.to_string(),
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            let parts: Vec<&str> = rest.splitn(10, ' ').collect();
+            if parts.len() == 10 {
+                view.unstaged.push(GitFileRow {
+                    path: parts[9].to_string(),
+                    status: "U".into(),
+                });
+            }
+        }
+    }
+    view
+}
+
+#[tauri::command]
+pub async fn git_status(path: String) -> Cmd<GitStatusView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = git_repo_root(Path::new(&path))?;
+        let raw = run_git(&root, &["status", "--porcelain=v2", "--branch"])?;
+        Ok(parse_git_status_porcelain(&raw))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_file_diff(path: String, file: String, staged: bool) -> Cmd<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = git_repo_root(Path::new(&path))?;
+        let target = resolve_repo_file(&root, &file)?;
+        let args: Vec<&str> = if staged {
+            vec!["diff", "--cached", "--", &file]
+        } else {
+            vec!["diff", "--", &file]
+        };
+        let diff = run_git(&root, &args)?;
+        if !diff.trim().is_empty() {
+            return Ok(diff);
+        }
+        // Untracked file: synthesize a unified diff bounded to 256 KiB.
+        if !staged && target.is_file() {
+            let meta = std::fs::metadata(&target).map_err(|e| e.to_string())?;
+            if meta.len() > 256 * 1024 {
+                return Ok("@@ -0,0 +1 @@\n+[arquivo grande demais para preview inline]".into());
+            }
+            let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len().max(1));
+            for l in lines {
+                out.push('+');
+                out.push_str(l);
+                out.push('\n');
+            }
+            return Ok(out);
+        }
+        Ok(String::new())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stage(path: String, files: Vec<String>, unstage: bool) -> Cmd<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = git_repo_root(Path::new(&path))?;
+        if files.is_empty() {
+            return if unstage {
+                run_git(&root, &["reset", "HEAD", "--"]).map(|_| ())
+            } else {
+                run_git(&root, &["add", "-A"]).map(|_| ())
+            };
+        }
+        for f in &files {
+            resolve_repo_file(&root, f)?;
+        }
+        let mut args: Vec<&str> = if unstage {
+            vec!["restore", "--staged", "--"]
+        } else {
+            vec!["add", "--"]
+        };
+        args.extend(files.iter().map(String::as_str));
+        run_git(&root, &args).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_discard(path: String, file: String, untracked: bool) -> Cmd<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = git_repo_root(Path::new(&path))?;
+        let target = resolve_repo_file(&root, &file)?;
+        if untracked {
+            let canon = target
+                .canonicalize()
+                .map_err(|e| format!("arquivo inválido: {e}"))?;
+            if !canon.starts_with(&root) {
+                return Err("recusado: arquivo fora do repositório".into());
+            }
+            if canon.is_dir() {
+                std::fs::remove_dir_all(&canon).map_err(|e| e.to_string())?;
+            } else if canon.is_file() {
+                std::fs::remove_file(&canon).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        run_git(&root, &["checkout", "--", &file]).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_commit(path: String, message: String) -> Cmd<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let msg = message.trim();
+        if msg.is_empty() {
+            return Err("mensagem de commit vazia".into());
+        }
+        let root = git_repo_root(Path::new(&path))?;
+        run_git(&root, &["commit", "-m", msg])
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn branch_of(start: &Path) -> Option<String> {
     for dir in start.ancestors() {
         let dot = dir.join(".git");
@@ -407,6 +677,77 @@ mod git_branch_tests {
         assert_eq!(super::branch_of(&d).as_deref(), Some("0123456"));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn parses_porcelain_v2_status_output() {
+        let sample = "\
+# branch.oid abc123\n\
+# branch.head main\n\
+# branch.ab +2 -1\n\
+1 M. N... 100644 100644 100644 a a src/lib.rs\n\
+1 .M N... 100644 100644 100644 a a src/app.ts\n\
+1 MM N... 100644 100644 100644 a a README.md\n\
+2 R. N... 100644 100644 100644 a a R100 new.rs\told.rs\n\
+? untracked.txt\n";
+        let v = super::parse_git_status_porcelain(sample);
+        assert_eq!(v.branch, "main");
+        assert_eq!((v.ahead, v.behind), (2, 1));
+        assert_eq!(v.staged.len(), 3);
+        assert_eq!(v.staged[2].path, "new.rs");
+        assert_eq!(v.unstaged.len(), 2);
+        assert_eq!(v.untracked.len(), 1);
+        assert_eq!(v.untracked[0].path, "untracked.txt");
+    }
+}
+
+/// Detailed checkpoint list for the visual timeline.
+#[tauri::command]
+pub async fn checkpoints_detail(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Cmd<Vec<CheckpointItem>> {
+    let db = state.db();
+    tauri::async_runtime::spawn_blocking(move || {
+        wire::checkpoint_details(&db, &session_id)
+            .into_iter()
+            .map(|c| CheckpointItem {
+                turn: c.turn,
+                created_at: c.created_at,
+                files: c.files,
+                messages_after: c.messages_after,
+                code_restored: c.code_restored,
+                preview: c.preview,
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Rewinds to a chosen checkpoint turn with mode `"code"` or `"both"`.
+#[tauri::command]
+pub async fn rewind_to(
+    state: State<'_, AppState>,
+    turns: State<'_, crate::chat::Turns>,
+    session_id: String,
+    turn: i64,
+    mode: String,
+) -> Cmd<RewindView> {
+    if turns.with(&session_id, |_| ()).is_some() {
+        return Err("Aguarde ou pare o turno atual antes de continuar".into());
+    }
+    turns.cancel_precompact(&session_id);
+    let m = match mode.as_str() {
+        "code" => zerith_sessions::checkpoints::Mode::Code,
+        "conversation" => zerith_sessions::checkpoints::Mode::Conversation,
+        _ => zerith_sessions::checkpoints::Mode::Both,
+    };
+    let db = state.db();
+    tauri::async_runtime::spawn_blocking(move || {
+        wire::rewind_turn(&db, &session_id, turn, m).map(|(turn, text)| RewindView { turn, text })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Which turns this conversation can be rewound to.

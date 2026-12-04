@@ -846,17 +846,64 @@ pub fn checkpoint_turns(db: &Path, session: &str) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// Restores the newest checkpoint: files and conversation. Returns `(turn, text)`
-/// for the status text.
-pub fn rewind_latest_turn(db: &Path, session: &str) -> Result<(i64, String), String> {
-    use zerith_sessions::checkpoints::{self, Mode};
+pub struct CheckpointDetail {
+    pub turn: i64,
+    pub created_at: i64,
+    pub files: usize,
+    pub messages_after: i64,
+    pub code_restored: bool,
+    pub preview: String,
+}
+
+/// Checkpoints of `session` with file counts and the prompt preview of that turn.
+pub fn checkpoint_details(db: &Path, session: &str) -> Vec<CheckpointDetail> {
+    let root = db.parent().unwrap_or(Path::new("."));
+    let Ok(st) = Store::open(db) else {
+        return Vec::new();
+    };
+    let Ok(list) = zerith_sessions::checkpoints::list(&st, root, session) else {
+        return Vec::new();
+    };
+    let msgs = st.messages(session, 2000, 0).unwrap_or_default();
+    list.into_iter()
+        .map(|cp| {
+            let prompt = msgs
+                .iter()
+                .find(|m| {
+                    m.id > cp.boundary_message_id && matches!(m.role, zerith_sessions::Role::User)
+                })
+                .map(|m| {
+                    let clean: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut out: String = clean.chars().take(90).collect();
+                    if clean.chars().count() > 90 {
+                        out.push('…');
+                    }
+                    out
+                })
+                .unwrap_or_default();
+            CheckpointDetail {
+                turn: cp.turn,
+                created_at: cp.created_at,
+                files: cp.files,
+                messages_after: cp.messages_after,
+                code_restored: cp.code_restored,
+                preview: prompt,
+            }
+        })
+        .collect()
+}
+
+/// Restores a specific checkpoint `turn` (`Mode::Code` or `Mode::Both`).
+pub fn rewind_turn(
+    db: &Path,
+    session: &str,
+    turn: i64,
+    mode: zerith_sessions::checkpoints::Mode,
+) -> Result<(i64, String), String> {
     let root = db.parent().unwrap_or(Path::new("."));
     let st = Store::open(db).map_err(|e| e.to_string())?;
-    let turn = *checkpoint_turns(db, session)
-        .last()
-        .ok_or("nenhum ponto de restauração nesta conversa")?;
-    let r =
-        checkpoints::restore(&st, root, session, turn, Mode::Both).map_err(|e| e.to_string())?;
+    let r = zerith_sessions::checkpoints::restore(&st, root, session, turn, mode)
+        .map_err(|e| e.to_string())?;
     let mut text = format!(
         "Rebobinado: {} arquivo(s) restaurados, {} removidos, {} mensagem(ns) arquivadas",
         r.files_restored, r.files_removed, r.messages_archived
@@ -866,6 +913,15 @@ pub fn rewind_latest_turn(db: &Path, session: &str) -> Result<(i64, String), Str
         text.push_str(n);
     }
     Ok((turn, text))
+}
+
+/// Restores the newest checkpoint: files and conversation. Returns `(turn, text)`
+/// for the status text.
+pub fn rewind_latest_turn(db: &Path, session: &str) -> Result<(i64, String), String> {
+    let turn = *checkpoint_turns(db, session)
+        .last()
+        .ok_or("nenhum ponto de restauração nesta conversa")?;
+    rewind_turn(db, session, turn, zerith_sessions::checkpoints::Mode::Both)
 }
 
 /// Restores the newest checkpoint: files and conversation. Returns a one-line

@@ -2147,6 +2147,38 @@
 .diff-line.hunk .diff-text {
   padding: 2px 8px;
 }
+.diff-line.commentable,
+.diff-split-row.commentable {
+  cursor: pointer;
+}
+.diff-line.commentable:hover > span,
+.diff-split-row.commentable:hover > .diff-split-cell {
+  background: var(--hover);
+}
+.diff-comment-row {
+  display: table-row;
+}
+.diff-comment-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--layer-2);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.diff-comment-box .input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font);
+  font-size: var(--fs-small);
+}
+.diff-split-wrap {
+  display: contents;
+}
+.diff-split-comment {
+  grid-column: 1 / -1;
+}
 .diff-mode {
   display: inline-flex;
   gap: 2px;

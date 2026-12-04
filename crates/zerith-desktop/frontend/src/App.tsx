@@ -13,12 +13,14 @@ import {
   CircleDashed,
   Download,
   Gauge,
+  GitBranch,
   Import,
   ListChecks,
   Loader,
   PanelRight,
   Pencil,
   Play,
+  RotateCcw,
   Route,
   Search,
   Sparkles,
@@ -36,6 +38,7 @@ import {
   type Account,
   type AgentView,
   type Boot,
+  type CheckpointItem,
   type Routing,
   type Session,
   type SessionUsageTotals,
@@ -78,6 +81,9 @@ const Settings = lazy(() =>
 );
 const WorkflowsStudio = lazy(() =>
   import("./components/Workflows").then((m) => ({ default: m.WorkflowsStudio })),
+);
+const GitPanel = lazy(() =>
+  import("./components/GitPanel").then((m) => ({ default: m.GitPanel })),
 );
 
 const MODEL_KEY = "zerith.model";
@@ -336,18 +342,205 @@ export default function App() {
   // The open conversation's folder; a new one starts in the last used.
   const folder = (selected ? current?.workspace : newFolder) ?? recent[0] ?? "";
   const [branch, setBranch] = useState<string | null>(null);
+  const [gitDirtyCount, setGitDirtyCount] = useState(0);
+  const [gitPanelOpen, setGitPanelOpen] = useState(false);
+  const [cpOpen, setCpOpen] = useState(false);
+  const [cpList, setCpList] = useState<CheckpointItem[] | null>(null);
+  const [cpBusy, setCpBusy] = useState(false);
+
+  const refreshGitState = useCallback(() => {
+    if (!folder) {
+      setBranch(null);
+      setGitDirtyCount(0);
+      return;
+    }
+    void api
+      .gitBranch(folder)
+      .then((b) => {
+        setBranch(b);
+        if (!b) {
+          setGitDirtyCount(0);
+          return;
+        }
+        return api
+          .gitStatus(folder)
+          .then((s) =>
+            setGitDirtyCount(
+              s.staged.length + s.unstaged.length + s.untracked.length,
+            ),
+          )
+          .catch(() => setGitDirtyCount(0));
+      })
+      .catch(() => {
+        setBranch(null);
+        setGitDirtyCount(0);
+      });
+  }, [folder]);
+
   // Re-read when the folder changes and after each answer (the agent may switch branches).
   useEffect(() => {
-    if (!folder) return setBranch(null);
+    if (!folder) {
+      setBranch(null);
+      setGitDirtyCount(0);
+      return;
+    }
     let live = true;
     void api
       .gitBranch(folder)
-      .then((b) => live && setBranch(b))
-      .catch(() => live && setBranch(null));
+      .then((b) => {
+        if (!live) return;
+        setBranch(b);
+        if (!b) {
+          setGitDirtyCount(0);
+          return;
+        }
+        return api
+          .gitStatus(folder)
+          .then((s) => {
+            if (live) {
+              setGitDirtyCount(
+                s.staged.length + s.unstaged.length + s.untracked.length,
+              );
+            }
+          })
+          .catch(() => live && setGitDirtyCount(0));
+      })
+      .catch(() => {
+        if (live) {
+          setBranch(null);
+          setGitDirtyCount(0);
+        }
+      });
     return () => {
       live = false;
     };
   }, [folder, turn.busy]);
+
+  useEffect(() => {
+    if (!cpOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.(".cp-anchor")) setCpOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCpOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [cpOpen]);
+
+  const toggleCheckpoints = useCallback(() => {
+    if (!selected) return;
+    setCpOpen((cur) => {
+      const next = !cur;
+      if (next) {
+        setCpList(null);
+        void api
+          .checkpointsDetail(selected)
+          .then(setCpList)
+          .catch(() => setCpList([]));
+      }
+      return next;
+    });
+  }, [selected]);
+
+  const runRewindTo = useCallback(
+    async (cpTurn: number, rwMode: "code" | "both") => {
+      if (!selected) return;
+      if (turnsRef.current[selected]?.busy) {
+        setStatus("Espere o turno terminar para rebobinar");
+        return;
+      }
+      const ok = await askConfirm({
+        title:
+          rwMode === "code"
+            ? tr(lang, "Restaurar só código", "Restore code only")
+            : tr(lang, "Rebobinar código + chat", "Rewind code + chat"),
+        message:
+          rwMode === "code"
+            ? tr(
+                lang,
+                `Restaurar os arquivos para o estado antes do turno ${cpTurn}? O histórico da conversa continua intacto.`,
+                `Restore files to the state before turn ${cpTurn}? Chat messages stay intact.`,
+              )
+            : tr(
+                lang,
+                `Restaurar arquivos e arquivar mensagens após o turno ${cpTurn}?`,
+                `Restore files and archive messages after turn ${cpTurn}?`,
+              ),
+        confirmLabel: tr(lang, "Restaurar", "Restore"),
+        danger: true,
+      });
+      if (!ok) return;
+      const sid = selected;
+      const epoch = bumpSessionEpoch(sid);
+      setCpBusy(true);
+      try {
+        const r = await api.rewindTo(sid, cpTurn, rwMode);
+        setCpOpen(false);
+        if (
+          selectedRef.current !== sid ||
+          epoch !== sessionEpochRef.current[sid] ||
+          turnsRef.current[sid]?.busy
+        ) {
+          return;
+        }
+        if (rwMode === "both") {
+          setTurns((prev) => {
+            const cur = prev[sid];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [sid]: {
+                ...cur,
+                blocks: [],
+                busy: false,
+                approvals: [],
+                question: null,
+              },
+            };
+          });
+          const list = await api.sessionMessages(sid, histLimitRef.current);
+          if (
+            selectedRef.current === sid &&
+            epoch === sessionEpochRef.current[sid] &&
+            !turnsRef.current[sid]?.busy
+          ) {
+            setMessages([
+              ...toBlocks(list),
+              { kind: "note", text: `${r.text || "Rebobinado"} (turno ${r.turn})` },
+            ]);
+          }
+        } else {
+          setStatus(`${r.text} (turno ${r.turn})`);
+        }
+        refreshGitState();
+      } catch (e) {
+        setStatus(`Não consegui rebobinar: ${e}`);
+      } finally {
+        setCpBusy(false);
+      }
+    },
+    [selected, lang, bumpSessionEpoch, setMessages, refreshGitState],
+  );
+
+  const handleCommentDiffLine = useCallback(
+    (fileRel: string, line: number | undefined, code: string, note: string) => {
+      const ref = line != null ? `${fileRel}:${line}` : fileRel;
+      const snippet = code.trim();
+      const entry = snippet
+        ? `\`${ref}\` — ${note}\n> ${snippet}`
+        : `\`${ref}\` — ${note}`;
+      const next = draft ? `${draft.trimEnd()}\n\n${entry}` : entry;
+      setDraft(next);
+      requestAnimationFrame(() => draftRef.current?.focus());
+    },
+    [draft, setDraft],
+  );
   // A change applies to the next turn, even mid-conversation.
   const pickFolder = useCallback(
     (path: string) => {
@@ -2090,9 +2283,92 @@ export default function App() {
                 respondendo
               </span>
             ) : null}
+            {folder && branch ? (
+              <button
+                type="button"
+                className={"top-pill top-git-btn" + (gitDirtyCount > 0 ? " dirty" : "")}
+                onClick={() => setGitPanelOpen(true)}
+                title={tr(lang, "Abrir painel Git do workspace", "Open workspace Git panel")}
+              >
+                <GitBranch size={13} strokeWidth={2} />
+                <span className="mono">{branch}</span>
+                {gitDirtyCount > 0 ? (
+                  <span className="git-dirty-count">{gitDirtyCount}</span>
+                ) : null}
+              </button>
+            ) : null}
             {selected ? (
               <>
+                <div className="cp-anchor">
+                  <button
+                    type="button"
+                    className={"icon-btn" + (cpOpen ? " on" : "")}
+                    onClick={toggleCheckpoints}
+                    aria-expanded={cpOpen}
+                    aria-label={tr(lang, "Linha do tempo de checkpoints", "Checkpoints timeline")}
+                    title={tr(lang, "Checkpoints / voltar alterações", "Checkpoints / rewind")}
+                  >
+                    <RotateCcw size={16} strokeWidth={1.75} />
+                  </button>
+                  {cpOpen ? (
+                    <div className="cp-popover" role="dialog" aria-label={tr(lang, "Checkpoints da conversa", "Conversation checkpoints")}>
+                      <div className="cp-pop-head">
+                        <strong>{tr(lang, "Checkpoints", "Checkpoints")}</strong>
+                        <span className="pn-hint" style={{ margin: 0 }}>
+                          {tr(lang, "Voltar com segurança", "Safe rewind")}
+                        </span>
+                      </div>
+                      {!cpList ? (
+                        <div className="cp-empty">
+                          <span className="spinner" /> {tr(lang, "Lendo…", "Loading…")}
+                        </div>
+                      ) : cpList.length === 0 ? (
+                        <div className="cp-empty">
+                          {tr(lang, "Nenhum checkpoint gravado nesta conversa ainda.", "No checkpoints recorded in this chat yet.")}
+                        </div>
+                      ) : (
+                        <div className="cp-list">
+                          {[...cpList].reverse().map((cp) => (
+                            <div key={cp.turn} className="cp-item">
+                              <div className="cp-item-top">
+                                <span className="cp-turn">Turno {cp.turn}</span>
+                                <span className="cp-meta">
+                                  {cp.files} {cp.files === 1 ? "arquivo" : "arquivos"}
+                                  {cp.codeRestored ? " · restaurado" : ""}
+                                </span>
+                              </div>
+                              {cp.preview ? (
+                                <div className="cp-preview" title={cp.preview}>
+                                  {cp.preview}
+                                </div>
+                              ) : null}
+                              <div className="cp-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={cpBusy || turn.busy}
+                                  onClick={() => void runRewindTo(cp.turn, "code")}
+                                >
+                                  {tr(lang, "Só código", "Code only")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={cpBusy || turn.busy}
+                                  onClick={() => void runRewindTo(cp.turn, "both")}
+                                >
+                                  {tr(lang, "Código + chat", "Code + chat")}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
                 <button
+                  type="button"
                   className="icon-btn"
                   onClick={exportCurrentReport}
                   aria-label={tr(
@@ -2258,6 +2534,7 @@ export default function App() {
                   onEdit={handleEditMessage}
                   onBranch={handleBranchMessage}
                   onRetry={handleRetryMessage}
+                  onCommentDiffLine={handleCommentDiffLine}
                   head={historyHead}
                 />
               )}
@@ -2530,11 +2807,31 @@ export default function App() {
         </main>
         </>
         )}
+        {gitPanelOpen && folder ? (
+          <Suspense fallback={null}>
+            <GitPanel
+              folder={folder}
+              onClose={() => setGitPanelOpen(false)}
+              onChanged={refreshGitState}
+              onAskAiCommit={(prompt) => {
+                setGitPanelOpen(false);
+                setDraft(prompt);
+                requestAnimationFrame(() => draftRef.current?.focus());
+              }}
+            />
+          </Suspense>
+        ) : null}
         {settings ? (
           <Suspense fallback={null}>
             <Settings
               onClose={closeSettings}
               open={settings}
+              onOpenInChat={(prompt) => {
+                closeSettings();
+                setActiveView("chat");
+                setDraft(prompt);
+                requestAnimationFrame(() => draftRef.current?.focus());
+              }}
               general={{
                 theme: boot.theme,
                 reduceMotion: boot.reduce_motion,

@@ -294,6 +294,17 @@ export interface UsageSummary {
 export type FactKind =
   "preference" | "fact" | "decision" | "project" | "instruction" | "entity";
 
+export interface AccessEndpoint {
+  host: string;
+  port?: number | null;
+  transport?: string | null;
+  user?: string | null;
+  jump_host?: string | null;
+  vpn?: string | null;
+  legacy_ssh?: boolean | null;
+  label?: string | null;
+}
+
 /** Ajustes > Inventário: um equipamento, sem segredo (só o nome da entrada do cofre). */
 export interface DeviceRow {
   name: string;
@@ -307,6 +318,7 @@ export interface DeviceRow {
   jump_host: string | null;
   legacy_ssh: boolean;
   vpn: string | null;
+  fallback_access?: AccessEndpoint[];
   tags: string[];
   description: string | null;
   secret_ref: string | null;
@@ -345,6 +357,7 @@ export interface DeviceForm {
   transport: string;
   jump_host: string | null;
   legacy_ssh: boolean;
+  fallback_access?: AccessEndpoint[];
   tags: string[];
   description: string | null;
   /** [cliente, nome] antigos quando o formulário renomeia. */

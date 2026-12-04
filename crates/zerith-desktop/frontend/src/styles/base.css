@@ -492,6 +492,7 @@ textarea.input,
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-1);
   min-width: 0;
+  max-width: 100%;
 }
 .card-top {
   display: flex;
@@ -535,6 +536,8 @@ textarea.input,
 }
 .card-rows {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 12px;
   padding: 4px 16px 16px;
 }

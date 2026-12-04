@@ -3233,3 +3233,393 @@ jump_host = "198.18.2.2"
     assert_eq!(devs[1].jump_host.as_deref(), Some("198.18.2.2"));
     assert_eq!(devs[1].vpn.as_deref(), Some("wg-sul"));
 }
+
+#[test]
+fn public_ip_classification_and_smart_vpn_gating() {
+    // Public IPv4 & IPv6
+    assert!(host_is_public_ip("1.2.3.253"));
+    assert!(host_is_public_ip("joao@1.2.3.253:9090"));
+    assert!(host_is_public_ip("8.8.8.8"));
+    assert!(host_is_public_ip("1.2.6.6:22"));
+    assert!(host_is_public_ip("[2804:4ad8::1]:22"));
+    assert!(host_is_public_ip("2804:4ad8::1"));
+
+    // Non-public IPv4 & IPv6 (RFC1918, CGNAT, RFC 2544 benchmarking 198.18.0.0/15, link-local, loopback, ULA)
+    assert!(!host_is_public_ip("10.50.40.1"));
+    assert!(!host_is_public_ip("172.25.254.1"));
+    assert!(!host_is_public_ip("192.168.88.1"));
+    assert!(!host_is_public_ip("100.64.0.10:9090"));
+    assert!(!host_is_public_ip("netops@198.18.251.1"));
+    assert!(!host_is_public_ip("169.254.10.1"));
+    assert!(!host_is_public_ip("127.0.0.1"));
+    assert!(!host_is_public_ip("fc00::1"));
+    assert!(!host_is_public_ip("fe80::1"));
+    assert!(!host_is_public_ip("ne20.globenet.local"));
+
+    let vpn_private_only = WireGuardProfile {
+        name: "wg-globenet".into(),
+        path: std::path::PathBuf::from("wg-globenet.conf"),
+        address: Some("10.99.0.2/32".into()),
+        allowed_ips: vec!["10.0.0.0/8".into(), "0.0.0.0/0".into()],
+        endpoint: None,
+    };
+    let vpn_specific_public = WireGuardProfile {
+        name: "wg-acl".into(),
+        path: std::path::PathBuf::from("wg-acl.conf"),
+        address: Some("10.99.0.2/32".into()),
+        allowed_ips: vec!["1.2.3.253/32".into()],
+        endpoint: None,
+    };
+
+    let dev_pub = DeviceEntry {
+        name: "ne20".into(),
+        host: "1.2.3.253".into(),
+        port: 9090,
+        vpn: Some("wg-globenet".into()),
+        ..Default::default()
+    };
+    let (needs, note) = endpoint_needs_vpn(&dev_pub, std::slice::from_ref(&vpn_private_only), &[]);
+    assert!(
+        !needs,
+        "public IP should bypass generic/0.0.0.0/0 WireGuard"
+    );
+    assert!(note.unwrap_or_default().contains("IP público"));
+
+    let dev_pub_policy = DeviceEntry {
+        vpn: Some("wg-acl".into()),
+        ..dev_pub.clone()
+    };
+    let (needs_specific, _) = endpoint_needs_vpn(&dev_pub_policy, &[vpn_specific_public], &[]);
+    assert!(needs_specific, "specific /32 AllowedIPs should engage VPN");
+
+    let dev_priv = DeviceEntry {
+        name: "concentrador".into(),
+        host: "10.50.40.1".into(),
+        vpn: Some("wg-globenet".into()),
+        ..Default::default()
+    };
+    let (needs_priv, _) = endpoint_needs_vpn(&dev_priv, &[vpn_private_only], &[]);
+    assert!(needs_priv);
+}
+
+#[test]
+fn apply_client_defaults_skips_vpn_and_jump_for_public_ips_only() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("inventory.toml"),
+        r#"
+[[clients]]
+name = "Globenet"
+user = "netops"
+jump_host = "198.18.251.1"
+vpn = "wg-globenet"
+
+[[devices]]
+name = "ne20"
+client = "Globenet"
+host = "1.2.3.253"
+port = 9090
+
+[[devices]]
+name = "concentrador"
+client = "Globenet"
+host = "10.50.40.1"
+port = 9090
+"#,
+    )
+    .unwrap();
+
+    let devs = load_inventory(dir.path(), Some(dir.path())).unwrap();
+    assert_eq!(devs.len(), 2);
+    // Public border router keeps default user, does NOT inherit private jump/VPN
+    assert_eq!(devs[0].user, "netops");
+    assert_eq!(devs[0].jump_host, None);
+    assert_eq!(devs[0].vpn, None);
+    // Private router inherits both user and client jump/VPN
+    assert_eq!(devs[1].user, "netops");
+    assert_eq!(devs[1].jump_host.as_deref(), Some("198.18.251.1"));
+    assert_eq!(devs[1].vpn.as_deref(), Some("wg-globenet"));
+}
+
+#[test]
+fn reach_note_for_public_ip_never_suggests_wireguard_or_jump() {
+    let dev = DeviceEntry {
+        name: "ne20".into(),
+        host: "1.2.3.253".into(),
+        port: 9090,
+        ..Default::default()
+    };
+    let note = reach_note(&dev).unwrap_or_default();
+    assert!(note.contains("IP público"), "{note}");
+    assert!(note.contains("9090"), "{note}");
+    assert!(!note.contains("jump_host"), "{note}");
+}
+
+#[test]
+fn resolve_connect_device_ignores_zero_ports_and_respects_host_and_legacy_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join(".zerith")).unwrap();
+    std::fs::write(
+        ws.join(".zerith/inventory.toml"),
+        r#"
+[[devices]]
+name = "test-ne20-globenet"
+client = "TestGlobenet"
+host = "10.50.40.1"
+port = 9090
+user = "netops"
+vendor = "huawei_vrp"
+jump_host = "198.18.251.1"
+vpn = "wg-globenet"
+"#,
+    )
+    .unwrap();
+
+    let policy = zerith_security::Policy::new(
+        zerith_security::preset("workspace-write").unwrap(),
+        zerith_security::Mode::Bypass,
+        ws,
+    );
+    let ctx = CallCtx {
+        workspace: ws,
+        policy: &policy,
+        memory: None,
+        scope: None,
+    };
+
+    // Strict schema placeholder port=0, baud_rate=0 must keep configured port 9090
+    let r1 = resolve_connect_target(
+        &json!({
+            "device": "test-ne20-globenet",
+            "client": "TestGlobenet",
+            "port": 0,
+            "baud_rate": 0,
+            "legacy_ssh": true
+        }),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(r1.dev.host, "10.50.40.1");
+    assert_eq!(r1.dev.port, 9090);
+    assert_eq!(r1.dev.baud_rate, 9600);
+    assert!(r1.dev.legacy_ssh);
+    assert!(!r1.explicit_endpoint_override);
+
+    // Passing a public IP host override switches host AND clears old private jump/VPN
+    let r2 = resolve_connect_target(
+        &json!({
+            "device": "test-ne20-globenet",
+            "client": "TestGlobenet",
+            "host": "1.2.3.253",
+            "port": 0
+        }),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(r2.dev.host, "1.2.3.253");
+    assert_eq!(r2.dev.port, 9090);
+    assert_eq!(r2.dev.jump_host, None);
+    assert_eq!(r2.dev.vpn, None);
+    assert!(r2.explicit_endpoint_override);
+}
+
+#[test]
+fn fallback_access_round_trips_parses_deduplicates_and_preserves_primary_on_upsert() {
+    let ep =
+        parse_access_endpoint_str("telnet://noc@10.43.43.2:23 via joao@198.18.251.1 # out-of-band")
+            .expect("should parse endpoint string");
+    assert_eq!(ep.host, "10.43.43.2");
+    assert_eq!(ep.port, Some(23));
+    assert_eq!(ep.transport, Some(DeviceTransport::Telnet));
+    assert_eq!(ep.user.as_deref(), Some("noc"));
+    assert_eq!(ep.jump_host.as_deref(), Some("joao@198.18.251.1"));
+    assert_eq!(ep.label.as_deref(), Some("out-of-band"));
+
+    let mut dev = DeviceEntry {
+        name: "ne20".into(),
+        client: Some("Globenet".into()),
+        host: "10.50.40.254".into(),
+        port: 9090,
+        user: "netops".into(),
+        vpn: Some("wg-globenet".into()),
+        jump_host: Some("198.18.251.1".into()),
+        ..Default::default()
+    };
+    let ep_pub = parse_access_endpoint_str("1.2.3.253:9090 # wan-publica").unwrap();
+    assert!(dev.add_fallback_endpoint(ep_pub.clone()));
+    // Duplicate is ignored
+    assert!(!dev.add_fallback_endpoint(ep_pub));
+    // Primary duplicate is ignored
+    assert!(!dev.add_fallback_endpoint(
+        parse_access_endpoint_str("10.50.40.254:9090 via 198.18.251.1").unwrap()
+    ));
+
+    let candidates = dev.access_candidates();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates[0].0.is_none());
+    assert_eq!(candidates[0].1.host, "10.50.40.254");
+    assert!(candidates[1].0.is_some());
+    assert_eq!(candidates[1].1.host, "1.2.3.253");
+    // Public fallback must NOT inherit private primary's WireGuard/jump_host
+    assert_eq!(candidates[1].1.vpn, None);
+    assert_eq!(candidates[1].1.jump_host, None);
+
+    // TOML round-trip + workspace net_inventory upsert with add_fallback and host change
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let policy = zerith_security::Policy::new(
+        zerith_security::preset("workspace-write").unwrap(),
+        zerith_security::Mode::Bypass,
+        ws,
+    );
+    let ctx = CallCtx {
+        workspace: ws,
+        policy: &policy,
+        memory: None,
+        scope: None,
+    };
+    let cancel = zerith_providers::Cancel::default();
+    let host_rt = crate::Host::default();
+    let exec = Exec {
+        cancel: &cancel,
+        deadline: std::time::Instant::now() + Duration::from_secs(5),
+        timeout: Duration::from_secs(5),
+        host: &host_rt,
+    };
+
+    net_inventory(
+        &json!({
+            "action": "upsert",
+            "scope": "workspace",
+            "name": "ne20-test",
+            "client": "Globenet",
+            "host": "10.50.40.254",
+            "port": 9090,
+            "user": "netops",
+            "vendor": "huawei_vrp",
+            "add_fallback": "1.2.3.253:9090 # ip-publico"
+        }),
+        &ctx,
+        &exec,
+    )
+    .unwrap();
+
+    // Updating primary host keeps the previous IP automatically as fallback too
+    net_inventory(
+        &json!({
+            "action": "upsert",
+            "scope": "workspace",
+            "name": "ne20-test",
+            "client": "Globenet",
+            "host": "1.2.3.254",
+            "port": 0
+        }),
+        &ctx,
+        &exec,
+    )
+    .unwrap();
+
+    let inv = load_inventory(ws, None).unwrap();
+    let saved = inv.iter().find(|d| d.name == "ne20-test").unwrap();
+    assert_eq!(saved.host, "1.2.3.254");
+    assert_eq!(saved.port, 9090);
+    assert_eq!(saved.vendor, Vendor::HuaweiVrp);
+    assert_eq!(saved.fallback_access.len(), 2);
+    let listed = net_inventory(
+        &json!({"action": "list", "query": "1.2.3.253"}),
+        &ctx,
+        &exec,
+    )
+    .unwrap_or_default();
+    assert!(listed.contains("ne20-test"), "{listed}");
+    assert!(listed.contains("fallbacks="), "{listed}");
+}
+
+#[test]
+fn infer_vendor_from_metadata_identifies_brands_and_net_inventory_applies_it() {
+    assert_eq!(
+        infer_vendor_from_metadata("borda-mk", "admin", Some("CCR1036 RouterOS"), &[]),
+        Some(Vendor::MikrotikRouterOs)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("ne20-core", "noc", None, &[]),
+        Some(Vendor::HuaweiVrp)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("olt-centro", "admin", Some("Huawei MA5800 OLT"), &[]),
+        Some(Vendor::HuaweiOlt)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("swcore", "admin", Some("Cisco Nexus 5000"), &[]),
+        Some(Vendor::CiscoNxos)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("bng-asr1001", "noc", Some("Cisco IOS-XE"), &[]),
+        Some(Vendor::CiscoIosXe)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("ap-torre", "ubnt", Some("AP Ubiquiti Nova Tribuna"), &[]),
+        Some(Vendor::UbiquitiAirOs)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("uap-ac", "admin", Some("Ubiquiti UniFi AP"), &[]),
+        Some(Vendor::UbiquitiUnifi)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("pve-acme", "root", None, &[]),
+        Some(Vendor::Proxmox)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("fw-matriz", "admin", Some("FortiGate 60F"), &[]),
+        Some(Vendor::FortinetFortiOs)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("pe-01", "noc", Some("Juniper JunOS MX204"), &[]),
+        Some(Vendor::JuniperJunos)
+    );
+    assert_eq!(
+        infer_vendor_from_metadata("equipamento-x", "admin", Some("benchmark interno"), &[]),
+        None
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let policy = zerith_security::Policy::new(
+        zerith_security::preset("workspace-write").unwrap(),
+        zerith_security::Mode::Bypass,
+        ws,
+    );
+    let ctx = CallCtx {
+        workspace: ws,
+        policy: &policy,
+        memory: None,
+        scope: None,
+    };
+    let cancel = zerith_providers::Cancel::default();
+    let host_rt = crate::Host::default();
+    let exec = Exec {
+        cancel: &cancel,
+        deadline: std::time::Instant::now() + Duration::from_secs(5),
+        timeout: Duration::from_secs(5),
+        host: &host_rt,
+    };
+
+    // Omitting `vendor` automatically infers HuaweiVrp for an NE20 device
+    net_inventory(
+        &json!({
+            "action": "upsert",
+            "scope": "workspace",
+            "name": "huawei-ne20-borda",
+            "client": "Globenet",
+            "host": "1.2.3.253",
+            "port": 9090,
+            "user": "netops"
+        }),
+        &ctx,
+        &exec,
+    )
+    .unwrap();
+    let inv = load_inventory(ws, None).unwrap();
+    assert_eq!(inv[0].vendor, Vendor::HuaweiVrp);
+}

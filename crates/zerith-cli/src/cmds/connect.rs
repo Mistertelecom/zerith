@@ -18,8 +18,9 @@ use std::time::Duration;
 use zerith_core::{secrets, Paths};
 use zerith_tools::network::{
     banner_requests_password, banner_requests_username, build_serial_command, build_ssh_args,
-    find_inventory_device, load_inventory, login_user, record_device_observation,
-    system_wireguard_tunnels, tunnel_for, DeviceEntry, DeviceObservation, DeviceTransport,
+    find_inventory_device, host_is_public_ip, load_inventory, login_user,
+    record_device_observation, system_wireguard_tunnels, tunnel_for, DeviceEntry,
+    DeviceObservation, DeviceTransport,
 };
 use zerith_tools::TelnetIacParser;
 
@@ -443,6 +444,12 @@ fn resolve_device(paths: &Paths, parsed: &ConnectArgs) -> Result<DeviceEntry, St
 
     if let Some(ref h) = parsed.host {
         dev.host = h.clone();
+        if host_is_public_ip(h) {
+            if parsed.jump_host.is_none() {
+                dev.jump_host = None;
+            }
+            dev.vpn = None;
+        }
     }
     if let Some(p) = parsed.port {
         dev.port = p;
@@ -459,13 +466,84 @@ fn resolve_device(paths: &Paths, parsed: &ConnectArgs) -> Result<DeviceEntry, St
     Ok(dev)
 }
 
+fn quick_probe_candidate_tcp(dev: &DeviceEntry) -> bool {
+    if dev.transport == DeviceTransport::Serial {
+        return true;
+    }
+    if let Some(jump) = dev
+        .jump_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let no_user = jump.rsplit_once('@').map_or(jump, |(_, h)| h);
+        let (jh, jp) = if let Some(inner) = no_user.strip_prefix('[') {
+            if let Some((h, rest)) = inner.split_once(']') {
+                let p = rest
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(22);
+                (h, p)
+            } else {
+                (no_user, 22)
+            }
+        } else if let Some((h, p_str)) = no_user.rsplit_once(':') {
+            if !h.contains(':') {
+                if let Some(p) = p_str.parse::<u16>().ok().filter(|&p| p > 0) {
+                    (h, p)
+                } else {
+                    (no_user, 22)
+                }
+            } else {
+                (no_user, 22)
+            }
+        } else {
+            (no_user, 22)
+        };
+        return connect_tcp_with_timeout(jh, jp, Duration::from_millis(1500)).is_ok();
+    }
+    let port = match dev.transport {
+        DeviceTransport::Telnet if dev.port == 0 => 23,
+        DeviceTransport::Ssh if dev.port == 0 => 22,
+        _ => dev.port,
+    };
+    connect_tcp_with_timeout(&dev.host, port, Duration::from_millis(1500)).is_ok()
+}
+
+fn pick_reachable_candidate(dev: &DeviceEntry) -> (DeviceEntry, Option<String>) {
+    let candidates = dev.access_candidates();
+    if candidates.len() <= 1 || dev.transport == DeviceTransport::Serial {
+        return (dev.clone(), None);
+    }
+    for (idx, (lbl, cand)) in candidates.into_iter().enumerate() {
+        if quick_probe_candidate_tcp(&cand) {
+            if idx == 0 {
+                return (cand, None);
+            }
+            let note = lbl.unwrap_or_else(|| format!("{}:{}", cand.host, cand.port));
+            return (cand, Some(note));
+        }
+    }
+    (dev.clone(), None)
+}
+
 pub fn connect_cmd(paths: &Paths, args: &[String]) -> Res {
     let parsed = parse_connect_args(args)?;
     if let Some(ref secret_ref) = parsed.askpass_secret {
         return serve_askpass_secret(secret_ref);
     }
 
-    let dev = resolve_device(paths, &parsed)?;
+    let resolved = resolve_device(paths, &parsed)?;
+    let primary_addr = format!("{}:{}", resolved.host, resolved.port);
+    let (dev, fallback_used) = if parsed.host.is_none() && !resolved.fallback_access.is_empty() {
+        pick_reachable_candidate(&resolved)
+    } else {
+        (resolved, None)
+    };
+    if let Some(ref fb_note) = fallback_used {
+        println!("Primário {primary_addr} inacessível — usando fallback {fb_note}...");
+    }
     let root = paths.root();
 
     let first_hop = dev
@@ -477,7 +555,13 @@ pub fn connect_cmd(paths: &Paths, args: &[String]) -> Res {
     let tunnels = system_wireguard_tunnels();
     let route_hint = tunnel_for(&tunnels, first_hop)
         .map(|(tun, r)| format!(" · VPN {tun} ({r})"))
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if host_is_public_ip(first_hop) {
+                " · IP público (direto)".to_string()
+            } else {
+                String::new()
+            }
+        });
 
     let endpoint = match dev.transport {
         DeviceTransport::Serial => format!(
@@ -916,5 +1000,37 @@ mod tests {
             cisco_args.last().map(String::as_str),
             Some("admin@172.16.1.5")
         );
+    }
+
+    #[test]
+    fn cli_fallback_picks_reachable_endpoint_when_primary_refuses() {
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let open_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = open_listener.local_addr().unwrap().port();
+        let _accept_handle = std::thread::spawn(move || {
+            let _ = open_listener.accept();
+        });
+
+        let dev = DeviceEntry {
+            name: "ne20".into(),
+            client: Some("Globenet".into()),
+            host: "127.0.0.1".into(),
+            port: dead_port,
+            user: "netops".into(),
+            fallback_access: vec![zerith_tools::network::AccessEndpoint {
+                host: "127.0.0.1".into(),
+                port: Some(live_port),
+                label: Some("ip-secundario".into()),
+                ..Default::default()
+            }],
+            ..DeviceEntry::default()
+        };
+
+        let (chosen, note) = pick_reachable_candidate(&dev);
+        assert_eq!(chosen.port, live_port);
+        assert!(note.is_some());
     }
 }

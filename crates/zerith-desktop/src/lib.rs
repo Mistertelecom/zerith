@@ -286,6 +286,7 @@ pub fn run() {
             providers::usage_cost,
             providers::clear_cooldown,
             inventory::inventory_list,
+            inventory::inventory_vpn_status,
             inventory::inventory_set_password,
             inventory::inventory_set_client_defaults,
             inventory::inventory_save,

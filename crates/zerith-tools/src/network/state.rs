@@ -90,17 +90,7 @@ fn load_device_states_locked(root: &Path) -> BTreeMap<String, DeviceObservedStat
     serde_json::from_str::<BTreeMap<String, DeviceObservedState>>(&raw).unwrap_or_default()
 }
 
-/// Merges and atomically persists a passive device observation into
-/// `<root>/inventory_state.json`.
-pub fn record_device_observation(root: &Path, composite_key: &str, obs: DeviceObservation) {
-    let key = composite_key.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return;
-    }
-    let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_device_states_locked(root);
-    let entry = map.entry(key).or_default();
-
+fn apply_observation(entry: &mut DeviceObservedState, obs: DeviceObservation, now: i64) {
     if let Some(h) = clean_opt(obs.observed_hostname, 64) {
         entry.observed_hostname = Some(h);
     }
@@ -109,7 +99,7 @@ pub fn record_device_observation(root: &Path, composite_key: &str, obs: DeviceOb
     }
     if let Some(reach) = obs.last_reachable {
         entry.last_reachable = Some(reach);
-        entry.last_seen_at = Some(unix_now());
+        entry.last_seen_at = Some(now);
     }
     if let Some(rtt) = obs.last_rtt_ms {
         entry.last_rtt_ms = Some(rtt);
@@ -117,17 +107,48 @@ pub fn record_device_observation(root: &Path, composite_key: &str, obs: DeviceOb
     if let Some(detail) = clean_opt(obs.last_detail, 180) {
         entry.last_detail = Some(detail);
     }
+}
 
+fn write_device_states_locked(root: &Path, map: &BTreeMap<String, DeviceObservedState>) {
     if let Some(parent) = root.join(STATE_FILE_NAME).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let Ok(json) = serde_json::to_string_pretty(&map) else {
+    let Ok(json) = serde_json::to_string_pretty(map) else {
         return;
     };
     let final_path = root.join(STATE_FILE_NAME);
     let tmp_path = root.join(format!("{STATE_FILE_NAME}.tmp"));
     if std::fs::write(&tmp_path, json).is_ok() {
         let _ = std::fs::rename(&tmp_path, &final_path);
+    }
+}
+
+/// Merges and atomically persists a passive device observation into
+/// `<root>/inventory_state.json`.
+pub fn record_device_observation(root: &Path, composite_key: &str, obs: DeviceObservation) {
+    record_device_observations_batch(root, &[(composite_key.to_string(), obs)]);
+}
+
+/// Merges and atomically persists a batch of observations in a single disk write.
+pub fn record_device_observations_batch(root: &Path, items: &[(String, DeviceObservation)]) {
+    if items.is_empty() {
+        return;
+    }
+    let now = unix_now();
+    let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_device_states_locked(root);
+    let mut touched = false;
+    for (raw_key, obs) in items {
+        let key = raw_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let entry = map.entry(key).or_default();
+        apply_observation(entry, obs.clone(), now);
+        touched = true;
+    }
+    if touched {
+        write_device_states_locked(root, &map);
     }
 }
 

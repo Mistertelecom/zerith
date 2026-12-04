@@ -3,13 +3,45 @@
 //! Read-only and secret-free: a row says which vault entry holds a device's
 //! password and whether that entry is filled, never its value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Emitter, State};
 use zerith_core::secrets::{Configured, SecretStore};
 
 use crate::state::AppState;
+
+const WG_CACHE_TTL: Duration = Duration::from_secs(15);
+static WG_CACHE: OnceLock<Mutex<Option<(Instant, Vec<zerith_tools::network::SystemTunnel>)>>> =
+    OnceLock::new();
+
+fn wg_cache() -> &'static Mutex<Option<(Instant, Vec<zerith_tools::network::SystemTunnel>)>> {
+    WG_CACHE.get_or_init(Default::default)
+}
+
+fn try_cached_wireguard_tunnels() -> Option<Vec<zerith_tools::network::SystemTunnel>> {
+    let guard = wg_cache().lock().ok()?;
+    let (at, list) = guard.as_ref()?;
+    if at.elapsed() < WG_CACHE_TTL {
+        Some(list.clone())
+    } else {
+        None
+    }
+}
+
+fn cached_wireguard_tunnels(force: bool) -> Vec<zerith_tools::network::SystemTunnel> {
+    let cached = (!force).then(try_cached_wireguard_tunnels).flatten();
+    if let Some(tunnels) = cached {
+        return tunnels;
+    }
+    let fresh = zerith_tools::network::system_wireguard_tunnels();
+    if let Ok(mut guard) = wg_cache().lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
 
 #[derive(Serialize)]
 pub struct DeviceRow {
@@ -49,8 +81,14 @@ pub struct ClientGroup {
     pub default_vpn: Option<String>,
     pub default_secret_ref: Option<String>,
     pub default_secret_set: bool,
-    pub vpn_status: zerith_tools::network::ClientVpnStatus,
+    pub vpn_status: Option<zerith_tools::network::ClientVpnStatus>,
     pub devices: Vec<DeviceRow>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ClientVpnEntry {
+    pub client: Option<String>,
+    pub vpn_status: zerith_tools::network::ClientVpnStatus,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -59,7 +97,7 @@ pub struct DeviceProbeResult {
     pub name: String,
     pub host: String,
     pub port: u16,
-    pub reachable: bool,
+    pub reachable: Option<bool>,
     pub rtt_ms: Option<u64>,
     pub banner: Option<String>,
     pub detail: String,
@@ -94,7 +132,7 @@ fn group(
     clients: Vec<zerith_tools::network::ClientProfile>,
     store: &dyn SecretStore,
 ) -> Vec<ClientGroup> {
-    group_with_state(devices, clients, store, &BTreeMap::new(), &[], &[])
+    group_with_state(devices, clients, store, &BTreeMap::new(), Some(&[]), &[])
 }
 
 fn group_with_state(
@@ -102,7 +140,7 @@ fn group_with_state(
     clients: Vec<zerith_tools::network::ClientProfile>,
     store: &dyn SecretStore,
     states: &BTreeMap<String, zerith_tools::network::DeviceObservedState>,
-    tunnels: &[zerith_tools::network::SystemTunnel],
+    tunnels: Option<&[zerith_tools::network::SystemTunnel]>,
     vpn_profiles: &[zerith_tools::network::WireGuardProfile],
 ) -> Vec<ClientGroup> {
     let profile_for = |client_name: Option<&str>| {
@@ -113,6 +151,15 @@ fn group_with_state(
         clients
             .iter()
             .find(|p| p.name.trim().eq_ignore_ascii_case(c))
+    };
+    let mut vault_cache: HashMap<String, bool> = HashMap::new();
+    let mut cached_vault_has = |name: &str| -> bool {
+        if let Some(&v) = vault_cache.get(name) {
+            return v;
+        }
+        let v = vault_has(store, name);
+        vault_cache.insert(name.to_string(), v);
+        v
     };
     struct Bucket<'a> {
         client: Option<String>,
@@ -126,8 +173,8 @@ fn group_with_state(
         let prof = profile_for(d.client.as_deref());
         let client_secret_set = prof
             .and_then(|p| p.secret_ref.as_deref())
-            .is_some_and(|r| vault_has(store, r));
-        let own_secret_set = d.secret_ref.as_deref().map(|n| vault_has(store, n));
+            .is_some_and(&mut cached_vault_has);
+        let own_secret_set = d.secret_ref.as_deref().map(&mut cached_vault_has);
         let (secret_set, secret_inherited) = match (own_secret_set, client_secret_set) {
             (Some(true), _) => (Some(true), false),
             (_, true) => (Some(true), true),
@@ -183,12 +230,14 @@ fn group_with_state(
         .map(|mut b| {
             b.rows.sort_by_key(|d| d.name.to_lowercase());
             let default_vpn = b.prof.and_then(|p| p.vpn.clone());
-            let vpn_status = zerith_tools::network::evaluate_client_vpn_status(
-                default_vpn.as_deref(),
-                &b.entries,
-                tunnels,
-                vpn_profiles,
-            );
+            let vpn_status = tunnels.map(|tuns| {
+                zerith_tools::network::evaluate_client_vpn_status(
+                    default_vpn.as_deref(),
+                    &b.entries,
+                    tuns,
+                    vpn_profiles,
+                )
+            });
             ClientGroup {
                 client: b.client,
                 default_user: b.prof.and_then(|p| p.user.clone()),
@@ -212,7 +261,7 @@ fn group_with_state(
 }
 
 /// The global inventory (`<root>/inventory.toml`) plus the current folder's,
-/// grouped by client.
+/// grouped by client. Returns immediately without spawning PowerShell/wg.
 #[tauri::command]
 pub async fn inventory_list(state: State<'_, AppState>) -> Result<Vec<ClientGroup>, String> {
     let root = state.root().to_path_buf();
@@ -221,16 +270,56 @@ pub async fn inventory_list(state: State<'_, AppState>) -> Result<Vec<ClientGrou
         let clients = zerith_tools::network::load_client_profiles(&here, Some(&root))?;
         let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
         let states = zerith_tools::network::load_device_states(&root);
-        let tunnels = zerith_tools::network::system_wireguard_tunnels();
-        let vpn_profiles = zerith_tools::network::list_wireguard_profiles(&here, Some(&root));
+        let warm_tunnels = try_cached_wireguard_tunnels();
+        let vpn_profiles = if warm_tunnels.is_some() {
+            zerith_tools::network::list_wireguard_profiles(&here, Some(&root))
+        } else {
+            Vec::new()
+        };
         Ok(group_with_state(
             devices,
             clients,
             &Configured,
             &states,
-            &tunnels,
+            warm_tunnels.as_deref(),
             &vpn_profiles,
         ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Queries OS WireGuard tunnels asynchronously (with a 15s cache) and returns
+/// VPN/network reachability per client without blocking initial inventory load.
+#[tauri::command]
+pub async fn inventory_vpn_status(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<ClientVpnEntry>, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let clients = zerith_tools::network::load_client_profiles(&here, Some(&root))?;
+        let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
+        let tunnels = cached_wireguard_tunnels(force.unwrap_or(false));
+        let vpn_profiles = zerith_tools::network::list_wireguard_profiles(&here, Some(&root));
+        let groups = group_with_state(
+            devices,
+            clients,
+            &Configured,
+            &BTreeMap::new(),
+            Some(&tunnels),
+            &vpn_profiles,
+        );
+        Ok(groups
+            .into_iter()
+            .filter_map(|g| {
+                g.vpn_status.map(|vpn_status| ClientVpnEntry {
+                    client: g.client,
+                    vpn_status,
+                })
+            })
+            .collect())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -494,111 +583,289 @@ fn jump_endpoint(raw: &str) -> (String, u16) {
     }
 }
 
-fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
+fn clean_probe_banner(raw: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn probe_tcp_direct(
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+    label_prefix: &str,
+) -> (Option<bool>, Option<u64>, Option<String>, String) {
     use std::io::Read;
     use std::net::{TcpStream, ToSocketAddrs};
-    use std::time::{Duration, Instant};
 
-    if dev.transport == zerith_tools::network::DeviceTransport::Serial {
-        return DeviceProbeResult {
-            client: dev.client.clone(),
-            name: dev.name.clone(),
-            host: dev.host.clone(),
-            port: dev.port,
-            reachable: false,
-            rtt_ms: None,
-            banner: None,
-            detail: "serial (não testável via TCP)".into(),
-        };
-    }
-
-    let (probe_host, probe_port, prefix) = match dev.jump_host.as_deref().map(str::trim) {
-        Some(j) if !j.is_empty() => {
-            let (jh, jp) = jump_endpoint(j);
-            (jh.clone(), jp, format!("via jump {jh}:{jp} — "))
-        }
-        _ => (dev.host.clone(), dev.port, String::new()),
-    };
-
-    let timeout = Duration::from_millis(2500);
-    let addr_str = format!("{probe_host}:{probe_port}");
+    let addr_str = format!("{host}:{port}");
     let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-        return DeviceProbeResult {
-            client: dev.client.clone(),
-            name: dev.name.clone(),
-            host: dev.host.clone(),
-            port: dev.port,
-            reachable: false,
-            rtt_ms: None,
-            banner: None,
-            detail: format!("{prefix}DNS/endereço inválido: {probe_host}"),
-        };
+        return (
+            Some(false),
+            None,
+            None,
+            format!("{label_prefix}DNS/endereço inválido: {host}"),
+        );
     };
     let Some(sock_addr) = addrs.next() else {
-        return DeviceProbeResult {
-            client: dev.client.clone(),
-            name: dev.name.clone(),
-            host: dev.host.clone(),
-            port: dev.port,
-            reachable: false,
-            rtt_ms: None,
-            banner: None,
-            detail: format!("{prefix}endereço não resolvido: {probe_host}"),
-        };
+        return (
+            Some(false),
+            None,
+            None,
+            format!("{label_prefix}endereço não resolvido: {host}"),
+        );
     };
 
     let t0 = Instant::now();
-    match TcpStream::connect_timeout(&sock_addr, timeout) {
+    match TcpStream::connect_timeout(&sock_addr, Duration::from_millis(timeout_ms)) {
         Ok(mut stream) => {
             let rtt_ms = t0.elapsed().as_millis() as u64;
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             let mut buf = [0u8; 160];
             let banner = stream
                 .read(&mut buf)
                 .ok()
                 .filter(|&n| n > 0)
-                .map(|n| {
-                    String::from_utf8_lossy(&buf[..n])
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(120)
-                        .collect::<String>()
-                        .trim()
-                        .to_string()
-                })
-                .filter(|s| !s.is_empty());
+                .and_then(|n| clean_probe_banner(&buf[..n]));
             let detail = match &banner {
-                Some(b) => format!("{prefix}TCP {probe_port} ok ({rtt_ms} ms) · {b}"),
-                None => format!("{prefix}TCP {probe_port} ok ({rtt_ms} ms)"),
+                Some(b) => format!("{label_prefix}TCP {port} ok ({rtt_ms} ms) · {b}"),
+                None => format!("{label_prefix}TCP {port} ok ({rtt_ms} ms)"),
+            };
+            (Some(true), Some(rtt_ms), banner, detail)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
+            Some(false),
+            None,
+            None,
+            format!("{label_prefix}host ativo, mas porta {port} recusou conexão"),
+        ),
+        Err(e) => (
+            Some(false),
+            None,
+            None,
+            format!("{label_prefix}{host}:{port} inacessível ({e})"),
+        ),
+    }
+}
+
+fn probe_via_ssh_jump(dev: &zerith_tools::network::DeviceEntry, jump: &str) -> DeviceProbeResult {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let host = dev.host.trim();
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{}", dev.port)
+    } else {
+        format!("{host}:{}", dev.port)
+    };
+    let (jh, jp) = jump_endpoint(jump);
+
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=2",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]);
+    if let Some(id_file) = dev
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.args(["-i", id_file, "-o", "IdentitiesOnly=yes"]);
+    }
+    cmd.args(["-W", &target, jump])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let t0 = Instant::now();
+    let Ok(mut child) = cmd.spawn() else {
+        let (jr, _, _, _) = probe_tcp_direct(&jh, jp, 1000, "");
+        return DeviceProbeResult {
+            client: dev.client.clone(),
+            name: dev.name.clone(),
+            host: dev.host.clone(),
+            port: dev.port,
+            reachable: if jr == Some(true) { None } else { Some(false) },
+            rtt_ms: None,
+            banner: None,
+            detail: if jr == Some(true) {
+                format!("jump {jh}:{jp} acessível (`ssh` indisponível para testar {host})")
+            } else {
+                format!("jump {jh}:{jp} inacessível")
+            },
+        };
+    };
+
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 160];
+            let res = stdout
+                .read(&mut buf)
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|n| buf[..n].to_vec());
+            let _ = tx.send(res);
+        });
+    } else {
+        let _ = tx.send(None);
+    }
+
+    let got = rx.recv_timeout(Duration::from_millis(1600));
+    match got {
+        Ok(Some(bytes)) => {
+            let rtt_ms = t0.elapsed().as_millis() as u64;
+            let _ = child.kill();
+            let _ = child.wait();
+            let banner = clean_probe_banner(&bytes);
+            let detail = match &banner {
+                Some(b) => format!("via jump {jh} ok ({rtt_ms} ms) · {b}"),
+                None => format!("via jump {jh} ok ({rtt_ms} ms)"),
             };
             DeviceProbeResult {
                 client: dev.client.clone(),
                 name: dev.name.clone(),
                 host: dev.host.clone(),
                 port: dev.port,
-                reachable: true,
+                reachable: Some(true),
                 rtt_ms: Some(rtt_ms),
                 banner,
                 detail,
             }
         }
-        Err(e) => DeviceProbeResult {
+        Err(mpsc::RecvTimeoutError::Timeout) if child.try_wait().ok().flatten().is_none() => {
+            let rtt_ms = t0.elapsed().as_millis() as u64;
+            let _ = child.kill();
+            let _ = child.wait();
+            DeviceProbeResult {
+                client: dev.client.clone(),
+                name: dev.name.clone(),
+                host: dev.host.clone(),
+                port: dev.port,
+                reachable: Some(true),
+                rtt_ms: Some(rtt_ms),
+                banner: None,
+                detail: format!("via jump {jh} · porta {} aberta ({rtt_ms} ms)", dev.port),
+            }
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut err_buf = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_buf);
+            }
+            let low = err_buf.to_ascii_lowercase();
+            let auth_blocked = low.contains("permission denied")
+                || low.contains("host key verification")
+                || low.contains("passphrase")
+                || low.contains("publickey")
+                || low.contains("keyboard-interactive");
+            if auth_blocked {
+                let (jr, jrtt, _, _) = probe_tcp_direct(&jh, jp, 1000, "");
+                if jr == Some(true) {
+                    return DeviceProbeResult {
+                        client: dev.client.clone(),
+                        name: dev.name.clone(),
+                        host: dev.host.clone(),
+                        port: dev.port,
+                        reachable: None,
+                        rtt_ms: jrtt,
+                        banner: None,
+                        detail: format!(
+                            "salto {jh}:{jp} online, mas jump exige senha/chave (não confirmado)"
+                        ),
+                    };
+                }
+                return DeviceProbeResult {
+                    client: dev.client.clone(),
+                    name: dev.name.clone(),
+                    host: dev.host.clone(),
+                    port: dev.port,
+                    reachable: Some(false),
+                    rtt_ms: None,
+                    banner: None,
+                    detail: format!("salto {jh}:{jp} inacessível"),
+                };
+            }
+            let snippet = err_buf
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(str::trim)
+                .unwrap_or("falha via salto");
+            DeviceProbeResult {
+                client: dev.client.clone(),
+                name: dev.name.clone(),
+                host: dev.host.clone(),
+                port: dev.port,
+                reachable: Some(false),
+                rtt_ms: None,
+                banner: None,
+                detail: format!("via jump {jh}: {host}:{} inacessível ({snippet})", dev.port),
+            }
+        }
+    }
+}
+
+fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
+    if dev.transport == zerith_tools::network::DeviceTransport::Serial {
+        return DeviceProbeResult {
             client: dev.client.clone(),
             name: dev.name.clone(),
             host: dev.host.clone(),
             port: dev.port,
-            reachable: false,
+            reachable: None,
             rtt_ms: None,
             banner: None,
-            detail: format!("{prefix}{probe_host}:{probe_port} inacessível ({e})"),
-        },
+            detail: "serial (não testável via TCP)".into(),
+        };
+    }
+
+    if let Some(jump) = dev
+        .jump_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return probe_via_ssh_jump(dev, jump);
+    }
+
+    let (reachable, rtt_ms, banner, detail) = probe_tcp_direct(&dev.host, dev.port, 1200, "");
+    DeviceProbeResult {
+        client: dev.client.clone(),
+        name: dev.name.clone(),
+        host: dev.host.clone(),
+        port: dev.port,
+        reachable,
+        rtt_ms,
+        banner,
+        detail,
     }
 }
 
 /// Tests TCP/SSH reachability for one device (`name` + optional `client`),
-/// all devices of a client, or the whole inventory.
+/// all devices of a client, or the whole inventory. Streams `"inventory:probe"`
+/// events as each host resolves and persists observations in a single batch write.
 #[tauri::command]
 pub async fn inventory_test(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     client: Option<String>,
     name: Option<String>,
@@ -629,14 +896,18 @@ pub async fn inventory_test(
         if targets.is_empty() {
             return Ok(Vec::new());
         }
+
         let mut results = Vec::with_capacity(targets.len());
-        for chunk in targets.chunks(16) {
+        let mut obs_batch = Vec::with_capacity(targets.len());
+        for chunk in targets.chunks(32) {
             let batch: Vec<_> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|dev| {
+                        let app_ref = &app;
                         scope.spawn(move || {
                             let res = probe_device_sync(dev);
+                            let _ = app_ref.emit("inventory:probe", &res);
                             (dev, res)
                         })
                     })
@@ -651,20 +922,20 @@ pub async fn inventory_test(
                 let hn = res.banner.as_deref().and_then(|b| {
                     zerith_tools::network::extract_hostname_from_output(b, dev.vendor)
                 });
-                zerith_tools::network::record_device_observation(
-                    &root,
-                    &dev.composite_key(),
+                obs_batch.push((
+                    dev.composite_key(),
                     zerith_tools::network::DeviceObservation {
                         observed_hostname: hn,
                         detected_os: os,
-                        last_reachable: Some(res.reachable),
+                        last_reachable: res.reachable,
                         last_rtt_ms: res.rtt_ms,
                         last_detail: Some(res.detail.clone()),
                     },
-                );
+                ));
                 results.push(res);
             }
         }
+        zerith_tools::network::record_device_observations_batch(&root, &obs_batch);
         Ok(results)
     })
     .await
@@ -1281,11 +1552,6 @@ fn find_zerith_cli_exe() -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-#[cfg(windows)]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 #[cfg(unix)]
 fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
@@ -1303,14 +1569,11 @@ pub async fn inventory_open_terminal(
     tauri::async_runtime::spawn_blocking(move || {
         let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
         let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
-        let dev = zerith_tools::network::find_inventory_device(
-            &devices,
-            &name,
-            client.as_deref(),
-        )?;
+        let dev = zerith_tools::network::find_inventory_device(&devices, &name, client.as_deref())?;
         let title = format!("Zerith · {}", dev.display_qualified_name());
         let mut connect_args = vec![
             "connect".to_string(),
+            "--pause-on-error".to_string(),
             "--name".to_string(),
             dev.name.clone(),
         ];
@@ -1332,9 +1595,10 @@ pub async fn inventory_open_terminal(
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-            // Try Windows Terminal first (`wt new-tab`), then fall back to `cmd /C start`.
+            // Try Windows Terminal first (`wt new-tab`); avoid CREATE_NO_WINDOW so the
+            // terminal GUI attaches cleanly.
             let mut wt = std::process::Command::new("wt.exe");
             wt.arg("new-tab")
                 .arg("--title")
@@ -1342,35 +1606,25 @@ pub async fn inventory_open_terminal(
                 .arg("--")
                 .arg(&cli_str)
                 .args(&connect_args);
-            wt.creation_flags(CREATE_NO_WINDOW);
             if wt.spawn().is_ok() {
-                return Ok(format!("Terminal aberto para {}", dev.display_qualified_name()));
+                return Ok(format!(
+                    "Terminal aberto para {}",
+                    dev.display_qualified_name()
+                ));
             }
 
-            let mut cmd_parts = vec![format!("& {}", ps_single_quote(&cli_str))];
-            for a in &connect_args {
-                cmd_parts.push(ps_single_quote(a));
-            }
-            let ps_inner = format!(
-                "$host.UI.RawUI.WindowTitle = {}; {}; Write-Host ''; Read-Host 'Sessao encerrada. Pressione Enter para fechar'",
-                ps_single_quote(&title),
-                cmd_parts.join(" ")
-            );
-            let mut cmd = std::process::Command::new("cmd.exe");
-            cmd.args([
-                "/C",
-                "start",
-                &title,
-                "powershell.exe",
-                "-NoLogo",
-                "-NoProfile",
-                "-Command",
-                &ps_inner,
-            ]);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.spawn()
+            // Bulletproof fallback: allocate a dedicated console directly for `zerith.exe`
+            // without going through `cmd /C start` quoting quirks.
+            let mut direct = std::process::Command::new(&cli);
+            direct.args(&connect_args);
+            direct.creation_flags(CREATE_NEW_CONSOLE);
+            direct
+                .spawn()
                 .map_err(|e| format!("falha ao abrir terminal do Windows: {e}"))?;
-            Ok(format!("Terminal aberto para {}", dev.display_qualified_name()))
+            Ok(format!(
+                "Terminal aberto para {}",
+                dev.display_qualified_name()
+            ))
         }
 
         #[cfg(target_os = "macos")]
@@ -1387,7 +1641,10 @@ pub async fn inventory_open_terminal(
                 .args(["-e", &script])
                 .spawn()
                 .map_err(|e| format!("falha ao abrir Terminal.app: {e}"))?;
-            Ok(format!("Terminal aberto para {}", dev.display_qualified_name()))
+            Ok(format!(
+                "Terminal aberto para {}",
+                dev.display_qualified_name()
+            ))
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -1421,7 +1678,10 @@ pub async fn inventory_open_terminal(
                         .args(["-e", "sh", "-c", &shell_line]);
                 }
                 if cmd.spawn().is_ok() {
-                    return Ok(format!("Terminal aberto para {}", dev.display_qualified_name()));
+                    return Ok(format!(
+                        "Terminal aberto para {}",
+                        dev.display_qualified_name()
+                    ));
                 }
             }
             Err(format!(
@@ -1699,14 +1959,15 @@ Host edge-*
             address: Some("10.99.0.1".into()),
             routes: vec!["10.50.0.0/24".into()],
         }];
-        let groups = group_with_state(vec![dev], vec![], &vault, &states, &tunnels, &[]);
+        let groups = group_with_state(vec![dev], vec![], &vault, &states, Some(&tunnels), &[]);
         assert_eq!(groups[0].devices[0].name, "Borda Principal Cliente X");
         assert_eq!(
             groups[0].devices[0].observed_hostname.as_deref(),
             Some("RB5009-REAL-SYS")
         );
         assert_eq!(groups[0].devices[0].last_reachable, Some(true));
-        assert_eq!(groups[0].vpn_status.state, "routed");
-        assert_eq!(groups[0].vpn_status.tunnel.as_deref(), Some("wg-clientex"));
+        let vpn_st = groups[0].vpn_status.as_ref().unwrap();
+        assert_eq!(vpn_st.state, "routed");
+        assert_eq!(vpn_st.tunnel.as_deref(), Some("wg-clientex"));
     }
 }

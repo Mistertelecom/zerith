@@ -35,6 +35,7 @@ pub struct ConnectArgs {
     pub transport: Option<DeviceTransport>,
     pub jump_host: Option<String>,
     pub askpass_secret: Option<String>,
+    pub pause_on_error: bool,
 }
 
 pub fn parse_connect_args(args: &[String]) -> Result<ConnectArgs, String> {
@@ -47,6 +48,7 @@ pub fn parse_connect_args(args: &[String]) -> Result<ConnectArgs, String> {
         transport: None,
         jump_host: None,
         askpass_secret: None,
+        pause_on_error: false,
     };
     let mut i = 1;
     while i < args.len() {
@@ -100,6 +102,10 @@ pub fn parse_connect_args(args: &[String]) -> Result<ConnectArgs, String> {
                 out.askpass_secret = Some(next(i, a)?);
                 i += 2;
             }
+            "--pause-on-error" => {
+                out.pause_on_error = true;
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("opção desconhecida para `connect`: {other}"));
             }
@@ -123,13 +129,22 @@ pub fn parse_connect_args(args: &[String]) -> Result<ConnectArgs, String> {
 }
 
 /// Prints a vault secret for OpenSSH `SSH_ASKPASS` only when guarded by
-/// `ZERITH_ASKPASS_GUARD=1`.
+/// `ZERITH_ASKPASS_GUARD=1` and the prompt looks like a password request.
 pub fn maybe_serve_askpass() -> Option<Res> {
     let guard = std::env::var_os("ZERITH_ASKPASS_GUARD")?;
     if guard != "1" {
         return None;
     }
     let secret_ref = std::env::var("ZERITH_ASKPASS_REF").ok()?;
+    if let Some(prompt) = std::env::args().nth(1) {
+        let low = prompt.to_ascii_lowercase();
+        if !low.is_empty() && !low.contains("password") && !low.contains("passphrase") {
+            return Some(Err(format!(
+                "askpass recusado para prompt inesperado: {prompt}"
+            )
+            .into()));
+        }
+    }
     Some(serve_askpass_secret(&secret_ref))
 }
 
@@ -497,11 +512,22 @@ pub fn connect_cmd(paths: &Paths, args: &[String]) -> Res {
         println!("Dica: pressione Ctrl+] para encerrar a sessão Telnet.\n");
     }
 
-    match dev.transport {
+    let pause = parsed.pause_on_error;
+    let res = match dev.transport {
         DeviceTransport::Ssh => run_interactive_ssh(root, &dev),
         DeviceTransport::Telnet => run_interactive_telnet(root, &dev),
         DeviceTransport::Serial => run_interactive_serial(root, &dev),
+    };
+    if pause {
+        if let Err(ref e) = res {
+            eprintln!("\nErro na conexão: {e}");
+            eprint!("Pressione Enter para fechar...");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }
     }
+    res
 }
 
 fn run_interactive_ssh(root: &Path, dev: &DeviceEntry) -> Res {

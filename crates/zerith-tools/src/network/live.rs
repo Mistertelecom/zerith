@@ -49,6 +49,8 @@ pub struct DeviceLiveSummary {
     pub interfaces: Vec<LiveInterface>,
     pub total_interfaces: usize,
     pub up_interfaces: usize,
+    #[serde(default)]
+    pub optics: Vec<LiveOptic>,
     pub bgp: Option<LiveBgpSummary>,
     pub alerts: Vec<LiveAlert>,
     pub warnings: Vec<String>,
@@ -142,6 +144,131 @@ pub struct LiveAlert {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveOptic {
+    pub interface: String,
+    pub rx_dbm: Option<f64>,
+    pub tx_dbm: Option<f64>,
+    pub temp_c: Option<f64>,
+    /// `"ok"` | `"warn"` | `"danger"` | `"unknown"`
+    pub status: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveNeighbor {
+    pub local_interface: String,
+    pub remote_name: String,
+    pub remote_interface: Option<String>,
+    pub ip: Option<String>,
+    pub platform: Option<String>,
+    pub inferred_vendor: Option<String>,
+    /// `"CDP"` | `"LLDP"` | `"MNDP"` | `"ARP"`
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceLogsResult {
+    pub device_name: String,
+    pub host: String,
+    pub vendor: String,
+    pub collected_ms: u64,
+    pub lines: Vec<String>,
+    pub raw_excerpt: String,
+    /// `"ok"` | `"warn"` | `"danger"`
+    pub severity: String,
+    pub highlights: Vec<String>,
+    pub ai_summary: Option<String>,
+    pub ai_model: Option<String>,
+    pub ai_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DevicePppoeResult {
+    pub device_name: String,
+    pub host: String,
+    pub vendor: String,
+    pub collected_ms: u64,
+    pub active_sessions: Option<u64>,
+    pub details: Vec<String>,
+    pub raw_excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TracerouteHop {
+    pub hop: u32,
+    pub ip: Option<String>,
+    pub rtt_ms: Option<f64>,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceTracerouteResult {
+    pub device_name: String,
+    pub host: String,
+    pub vendor: String,
+    pub target: String,
+    pub collected_ms: u64,
+    pub hops: Vec<TracerouteHop>,
+    pub raw_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceBackupResult {
+    pub device_name: String,
+    pub host: String,
+    pub saved_path: String,
+    pub history_path: String,
+    pub bytes: usize,
+    pub line_count: usize,
+    pub had_previous: bool,
+    pub changed: bool,
+    pub diff_text: String,
+    pub collected_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceBackupDiffResult {
+    pub device_name: String,
+    pub host: String,
+    pub previous_path: String,
+    pub previous_modified_unix: Option<i64>,
+    pub changed: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub diff_text: String,
+    pub collected_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceNeighborsResult {
+    pub device_name: String,
+    pub host: String,
+    pub vendor: String,
+    pub collected_ms: u64,
+    pub neighbors: Vec<LiveNeighbor>,
+    pub raw_excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FleetDeviceSnapshot {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub vendor: String,
+    pub role: String,
+    pub reachable: bool,
+    pub rtt_ms: Option<u64>,
+    pub active_path: Option<String>,
+    pub detected_os: Option<String>,
+    pub uptime: Option<String>,
+    pub cpu_pct: Option<u8>,
+    pub mem_pct: Option<u8>,
+    pub up_interfaces: usize,
+    pub total_interfaces: usize,
+    pub alerts: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DefaultRouteEntry {
     pub gateway: Option<String>,
@@ -181,6 +308,7 @@ struct SshCollectResult {
     internet: Option<LiveInternetCheck>,
     interfaces: Vec<RawInterface>,
     default_routes: Vec<DefaultRouteEntry>,
+    optics: Vec<LiveOptic>,
     bgp: Option<LiveBgpSummary>,
     discovered_ro_community: Option<String>,
     snmp_checked_empty: bool,
@@ -361,7 +489,15 @@ fn synthesize_summary(
     let total_interfaces = merged_ifaces.len();
     let up_interfaces = merged_ifaces.iter().filter(|i| i.oper_up).count();
 
-    let alerts = build_alerts(&uplinks, &interfaces, &internet, bgp.as_ref(), &system);
+    let optics = ssh_res.optics;
+    let alerts = build_alerts(
+        &uplinks,
+        &interfaces,
+        &optics,
+        &internet,
+        bgp.as_ref(),
+        &system,
+    );
 
     let mut warnings = snmp_res.warnings;
     warnings.extend(ssh_res.warnings);
@@ -381,6 +517,7 @@ fn synthesize_summary(
         interfaces,
         total_interfaces,
         up_interfaces,
+        optics,
         bgp,
         alerts,
         warnings,
@@ -1028,6 +1165,10 @@ struct VendorCmdSpec {
     route_cmd: &'static str,
     bgp_cmd: Option<&'static str>,
     snmp_cmd: Option<&'static str>,
+    ddm_cmd: Option<&'static str>,
+    log_cmd: &'static str,
+    pppoe_cmd: Option<&'static str>,
+    neighbor_cmd: &'static str,
 }
 
 fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
@@ -1039,6 +1180,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show ip route 0.0.0.0 0.0.0.0",
             bgp_cmd: Some("show ip bgp summary"),
             snmp_cmd: Some("show snmp community"),
+            ddm_cmd: Some("show interfaces transceiver"),
+            log_cmd: "show logging",
+            pppoe_cmd: Some("show pppoe summary"),
+            neighbor_cmd: "show cdp neighbors detail",
         },
         Vendor::CiscoNxos => VendorCmdSpec {
             ping_cmd: "ping 1.1.1.1 count 3 timeout 1",
@@ -1047,6 +1192,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show ip route 0.0.0.0/0",
             bgp_cmd: Some("show bgp ipv4 unicast summary"),
             snmp_cmd: Some("show snmp community"),
+            ddm_cmd: Some("show interface transceiver details"),
+            log_cmd: "show logging last 50",
+            pppoe_cmd: None,
+            neighbor_cmd: "show cdp neighbors detail",
         },
         Vendor::CiscoXr => VendorCmdSpec {
             ping_cmd: "ping 1.1.1.1 repeat 3 timeout 1",
@@ -1055,6 +1204,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show route 0.0.0.0/0",
             bgp_cmd: Some("show bgp summary"),
             snmp_cmd: Some("show running-config snmp-server community"),
+            ddm_cmd: Some("show interfaces transceiver"),
+            log_cmd: "show logging",
+            pppoe_cmd: Some("show subscribers summary"),
+            neighbor_cmd: "show cdp neighbors detail",
         },
         Vendor::MikrotikRouterOs => VendorCmdSpec {
             ping_cmd: "/ping 1.1.1.1 count=3 interval=300ms",
@@ -1063,6 +1216,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "/ip route print where dst-address=0.0.0.0/0 without-paging",
             bgp_cmd: Some("/routing bgp session print without-paging"),
             snmp_cmd: Some("/snmp community print without-paging"),
+            ddm_cmd: None,
+            log_cmd: "/log print without-paging",
+            pppoe_cmd: Some("/ppp active print count-only"),
+            neighbor_cmd: "/ip neighbor print detail without-paging",
         },
         Vendor::HuaweiVrp | Vendor::HuaweiOlt => VendorCmdSpec {
             ping_cmd: "ping -c 3 -t 1000 1.1.1.1",
@@ -1071,6 +1228,11 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "display ip routing-table 0.0.0.0 0",
             bgp_cmd: (vendor == Vendor::HuaweiVrp).then_some("display bgp peer"),
             snmp_cmd: Some("display snmp-agent community read"),
+            ddm_cmd: (vendor == Vendor::HuaweiVrp)
+                .then_some("display transceiver diagnosis interface"),
+            log_cmd: "display logbuffer",
+            pppoe_cmd: (vendor == Vendor::HuaweiVrp).then_some("display access-user summary"),
+            neighbor_cmd: "display lldp neighbor brief",
         },
         Vendor::JuniperJunos => VendorCmdSpec {
             ping_cmd: "ping 1.1.1.1 count 3 rapid",
@@ -1079,6 +1241,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show route 0.0.0.0/0",
             bgp_cmd: Some("show bgp summary"),
             snmp_cmd: Some("show configuration snmp"),
+            ddm_cmd: Some("show interfaces diagnostics optics"),
+            log_cmd: "show log messages",
+            pppoe_cmd: Some("show subscribers summary"),
+            neighbor_cmd: "show lldp neighbors",
         },
         Vendor::VyOS => VendorCmdSpec {
             ping_cmd: "ping -c 3 -W 1 1.1.1.1",
@@ -1087,6 +1253,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show ip route 0.0.0.0/0",
             bgp_cmd: Some("show ip bgp summary"),
             snmp_cmd: Some("show configuration commands | match snmp"),
+            ddm_cmd: None,
+            log_cmd: "show log",
+            pppoe_cmd: Some("show pppoe-server sessions"),
+            neighbor_cmd: "show lldp neighbors",
         },
         Vendor::AristaEos => VendorCmdSpec {
             ping_cmd: "ping 1.1.1.1 repeat 3 timeout 1",
@@ -1095,6 +1265,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show ip route 0.0.0.0/0",
             bgp_cmd: Some("show ip bgp summary"),
             snmp_cmd: Some("show snmp community"),
+            ddm_cmd: Some("show interfaces transceiver"),
+            log_cmd: "show logging last 50",
+            pppoe_cmd: None,
+            neighbor_cmd: "show lldp neighbors detail",
         },
         Vendor::Datacom | Vendor::DatacomDmos | Vendor::DatacomDmswitch => VendorCmdSpec {
             ping_cmd: "ping 1.1.1.1",
@@ -1103,6 +1277,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show ip route 0.0.0.0/0",
             bgp_cmd: Some("show bgp summary"),
             snmp_cmd: Some("show running-config snmp"),
+            ddm_cmd: Some("show interfaces transceiver"),
+            log_cmd: "show logging",
+            pppoe_cmd: None,
+            neighbor_cmd: "show lldp neighbors detail",
         },
         Vendor::FortinetFortiOs => VendorCmdSpec {
             ping_cmd: "execute ping 1.1.1.1",
@@ -1111,6 +1289,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "get router info routing-table static",
             bgp_cmd: Some("get router info bgp summary"),
             snmp_cmd: Some("show system snmp community"),
+            ddm_cmd: None,
+            log_cmd: "show log memory setting",
+            pppoe_cmd: None,
+            neighbor_cmd: "get system arp",
         },
         Vendor::Linux | Vendor::Proxmox => VendorCmdSpec {
             ping_cmd: "ping -c 3 -W 1 1.1.1.1",
@@ -1119,6 +1301,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "ip route",
             bgp_cmd: (vendor == Vendor::Linux).then_some("vtysh -c \"show bgp summary\""),
             snmp_cmd: Some("cat /etc/snmp/snmpd.conf"),
+            ddm_cmd: None,
+            log_cmd: "tail -n 60 /var/log/syslog",
+            pppoe_cmd: Some("ip -br link"),
+            neighbor_cmd: "ip neigh show",
         },
         Vendor::UbiquitiAirOs | Vendor::UbiquitiUnifi => VendorCmdSpec {
             ping_cmd: "ping -c 3 -W 1 1.1.1.1",
@@ -1127,6 +1313,10 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "ip route",
             bgp_cmd: None,
             snmp_cmd: None,
+            ddm_cmd: None,
+            log_cmd: "tail -n 60 /var/log/messages",
+            pppoe_cmd: None,
+            neighbor_cmd: "ip neigh show",
         },
         Vendor::ZteOlt
         | Vendor::FiberHomeOlt
@@ -1139,7 +1329,27 @@ fn vendor_live_commands(vendor: Vendor) -> VendorCmdSpec {
             route_cmd: "show ip route",
             bgp_cmd: None,
             snmp_cmd: Some("show snmp community"),
+            ddm_cmd: None,
+            log_cmd: "show logging",
+            pppoe_cmd: None,
+            neighbor_cmd: "show lldp neighbors",
         },
+    }
+}
+
+fn traceroute_cmd_for_vendor(vendor: Vendor, target: &str) -> String {
+    match vendor {
+        Vendor::MikrotikRouterOs => format!("/tool traceroute {target} count=2 use-dns=no"),
+        Vendor::HuaweiVrp | Vendor::HuaweiOlt => format!("tracert -m 12 -w 1000 {target}"),
+        Vendor::JuniperJunos => format!("traceroute {target} no-resolve"),
+        Vendor::FortinetFortiOs => format!("execute traceroute {target}"),
+        Vendor::Linux | Vendor::Proxmox | Vendor::VyOS => {
+            format!("traceroute -n -m 12 -w 1 {target}")
+        }
+        Vendor::CiscoIos | Vendor::CiscoIosXe | Vendor::CiscoXr | Vendor::AristaEos => {
+            format!("traceroute {target} numeric timeout 1")
+        }
+        _ => format!("traceroute {target}"),
     }
 }
 
@@ -1156,15 +1366,86 @@ fn tcp_reachable_quickly(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
-fn collect_via_ssh(
+struct EphemeralSshSession<'a> {
+    id: String,
+    vendor: Vendor,
+    banner: String,
+    exec: Exec<'a>,
+    alive: bool,
+    _guard: EphemeralSessionGuard,
+}
+
+impl<'a> EphemeralSshSession<'a> {
+    fn run_ro(&mut self, cmd: &str, secs: u64) -> Option<String> {
+        if !self.alive || self.exec.cancel.is_cancelled() || Instant::now() >= self.exec.deadline {
+            return None;
+        }
+        if classify_network_command(self.vendor, cmd) != NetCmdRisk::ReadOnly {
+            return None;
+        }
+        let prepared = super::prepare_network_command(self.vendor, cmd)
+            .map(|(c, _)| c)
+            .unwrap_or_else(|_| cmd.to_string());
+        let Ok((out, still)) = terminal::send_session_command(
+            "live_summary",
+            &self.id,
+            Some(&prepared),
+            None,
+            true,
+            None,
+            Duration::from_secs(secs),
+            true,
+            &self.exec,
+        ) else {
+            return None;
+        };
+        if !still {
+            self.alive = false;
+        }
+        if out.contains(terminal::UNSYNCED_NOTE) {
+            let _ = terminal::interrupt_terminal(&self.id);
+        }
+        Some(out)
+    }
+
+    /// Runs a capture command such as `show running-config` (may be flagged as config-read or non-ReadOnly backup verb).
+    fn run_backup_capture(&mut self, cmd: &str, secs: u64) -> Result<String, String> {
+        if !self.alive || self.exec.cancel.is_cancelled() {
+            return Err("sessão indisponível ou cancelada".into());
+        }
+        let prepared = super::prepare_network_command(self.vendor, cmd)
+            .map(|(c, _)| c)
+            .unwrap_or_else(|_| cmd.to_string());
+        let (out, still) = terminal::send_session_command_with(
+            "live_backup",
+            &self.id,
+            Some(&prepared),
+            None,
+            true,
+            None,
+            Duration::from_secs(secs),
+            true,
+            true,
+            &self.exec,
+        )
+        .map_err(|e| e.to_string())?;
+        if !still {
+            self.alive = false;
+        }
+        Ok(out)
+    }
+}
+
+fn open_ephemeral_ro_ssh<'a>(
     dev: &DeviceEntry,
     client_profile: Option<&ClientProfile>,
     cwd: &Path,
-    cancel: &Cancel,
-) -> SshCollectResult {
-    let mut res = SshCollectResult::default();
+    cancel: &'a Cancel,
+    host_binding: &'a Host,
+    direct_budget: Duration,
+) -> Result<EphemeralSshSession<'a>, String> {
     if dev.transport == DeviceTransport::Serial || dev.host.trim().is_empty() {
-        return res;
+        return Err("Dispositivo serial ou sem host cadastrado.".into());
     }
 
     let mut work_dev = dev.clone();
@@ -1182,14 +1463,14 @@ fn collect_via_ssh(
             work_dev.port
         };
         if !tcp_reachable_quickly(work_dev.host.trim(), eff_port, Duration::from_millis(1800)) {
-            res.warnings.push(format!(
+            return Err(format!(
                 "{}:{} não respondeu TCP em 1.8s.",
                 work_dev.host.trim(),
                 eff_port
             ));
-            return res;
         }
     }
+
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let client_profiles = match client_profile {
         Some(p) => vec![p.clone()],
@@ -1231,24 +1512,20 @@ fn collect_via_ssh(
     }
 
     let open_timeout = Duration::from_secs(if has_jump { 12 } else { 6 });
-    let total_budget = Duration::from_secs(if has_jump { 24 } else { 16 });
-    let host_binding = Host::default();
-    let deadline = Instant::now() + total_budget;
+    let total_budget = if has_jump {
+        direct_budget.max(Duration::from_secs(24))
+    } else {
+        direct_budget
+    };
     let exec = Exec {
         cancel,
-        deadline,
+        deadline: Instant::now() + total_budget,
         timeout: total_budget,
-        host: &host_binding,
+        host: host_binding,
     };
 
     let re = Regex::new(LOGIN_EXPECT).ok();
-    let mut open_cmd = match build_connect_command(&work_dev) {
-        Ok(c) => c,
-        Err(e) => {
-            res.warnings.push(format!("SSH live: {e}"));
-            return res;
-        }
-    };
+    let open_cmd = build_connect_command(&work_dev).map_err(|e| format!("SSH live: {e}"))?;
 
     let open_ephemeral = |cmd: &str, d: &DeviceEntry, sec: Vec<String>| {
         terminal::open_with_meta(
@@ -1273,10 +1550,8 @@ fn collect_via_ssh(
         )
     };
 
-    let Ok((mut id, mut banner, mut alive)) = open_ephemeral(&open_cmd, &work_dev, secrets.clone())
-    else {
-        return res;
-    };
+    let (mut id, mut banner, mut alive) =
+        open_ephemeral(&open_cmd, &work_dev, secrets.clone()).map_err(|e| e.to_string())?;
     let mut guard = EphemeralSessionGuard(Some(id.clone()));
 
     if !alive
@@ -1284,18 +1559,21 @@ fn collect_via_ssh(
         && !work_dev.legacy_ssh
         && ssh_needs_legacy(&banner)
     {
-        guard = EphemeralSessionGuard(None);
+        drop(guard);
         work_dev.legacy_ssh = true;
         if let Ok(legacy_cmd) = build_connect_command(&work_dev) {
-            open_cmd = legacy_cmd;
             if let Ok((new_id, new_banner, new_alive)) =
-                open_ephemeral(&open_cmd, &work_dev, secrets.clone())
+                open_ephemeral(&legacy_cmd, &work_dev, secrets.clone())
             {
                 id = new_id;
                 banner = new_banner;
                 alive = new_alive;
                 guard = EphemeralSessionGuard(Some(id.clone()));
+            } else {
+                guard = EphemeralSessionGuard(None);
             }
+        } else {
+            guard = EphemeralSessionGuard(None);
         }
     }
 
@@ -1358,15 +1636,10 @@ fn collect_via_ssh(
         } else {
             format!(" Última linha: \"{detail}\"")
         };
-        res.warnings.push(format!(
+        return Err(format!(
             "Sessão SSH/Telnet não autenticou para o resumo ao vivo (verifique cofre/chave/salto).{suffix}"
         ));
-        return res;
     }
-
-    res.ran = true;
-    res.hostname = extract_hostname_from_output(&banner, work_dev.vendor);
-    res.os = extract_os_from_output(&banner, None);
 
     if work_dev.vendor.profile().end_marker.is_none() {
         if let Ok(Some(prompt)) = terminal::learn_prompt(&id, &exec) {
@@ -1430,68 +1703,106 @@ fn collect_via_ssh(
     }
 
     if !alive {
-        return res;
+        return Err("Sessão encerrou após login.".into());
     }
 
-    let spec = vendor_live_commands(work_dev.vendor);
-    let mut run_ro = |cmd: &str, secs: u64| -> Option<String> {
-        if !alive || cancel.is_cancelled() || Instant::now() >= deadline {
-            return None;
+    Ok(EphemeralSshSession {
+        id,
+        vendor: work_dev.vendor,
+        banner,
+        exec,
+        alive,
+        _guard: guard,
+    })
+}
+
+fn with_failover_ro_ssh<T, F>(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+    direct_budget: Duration,
+    mut op: F,
+) -> Result<T, String>
+where
+    F: FnMut(&mut EphemeralSshSession<'_>, &DeviceEntry) -> Result<T, String>,
+{
+    let host_binding = Host::default();
+    let candidates = dev.access_candidates();
+    let mut last_err = String::from("Nenhum caminho de acesso disponível.");
+    for (_label, cand) in candidates {
+        if cancel.is_cancelled() {
+            return Err("Operação cancelada.".into());
         }
-        if classify_network_command(work_dev.vendor, cmd) != NetCmdRisk::ReadOnly {
-            return None;
+        match open_ephemeral_ro_ssh(
+            &cand,
+            client_profile,
+            cwd,
+            cancel,
+            &host_binding,
+            direct_budget,
+        ) {
+            Ok(mut sess) => return op(&mut sess, &cand),
+            Err(e) => last_err = e,
         }
-        let prepared = super::prepare_network_command(work_dev.vendor, cmd)
-            .map(|(c, _)| c)
-            .unwrap_or_else(|_| cmd.to_string());
-        let Ok((out, still)) = terminal::send_session_command(
-            "live_summary",
-            &id,
-            Some(&prepared),
-            None,
-            true,
-            None,
-            Duration::from_secs(secs),
-            true,
-            &exec,
-        ) else {
-            return None;
-        };
-        if !still {
-            alive = false;
+    }
+    Err(last_err)
+}
+
+fn collect_via_ssh(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> SshCollectResult {
+    let mut res = SshCollectResult::default();
+    let host_binding = Host::default();
+    let mut sess = match open_ephemeral_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        &host_binding,
+        Duration::from_secs(16),
+    ) {
+        Ok(s) => s,
+        Err(msg) => {
+            res.warnings.push(msg);
+            return res;
         }
-        if out.contains(terminal::UNSYNCED_NOTE) {
-            let _ = terminal::interrupt_terminal(&id);
-        }
-        Some(out)
     };
 
+    res.ran = true;
+    res.hostname = extract_hostname_from_output(&sess.banner, sess.vendor);
+    res.os = extract_os_from_output(&sess.banner, None);
+    let spec = vendor_live_commands(sess.vendor);
+
     // 1. Interfaces & descriptions/IPs (fast essential state first)
-    let if_out = run_ro(spec.if_cmd, 4).unwrap_or_default();
+    let if_out = sess.run_ro(spec.if_cmd, 4).unwrap_or_default();
     let desc_out = spec
         .if_desc_cmd
-        .and_then(|c| run_ro(c, 4))
+        .and_then(|c| sess.run_ro(c, 4))
         .unwrap_or_default();
     if !if_out.is_empty() || !desc_out.is_empty() {
-        res.interfaces = parse_interfaces(work_dev.vendor, &if_out, &desc_out);
+        res.interfaces = parse_interfaces(sess.vendor, &if_out, &desc_out);
     }
 
     // 2. Default routes (0.0.0.0/0 uplinks)
-    if let Some(route_out) = run_ro(spec.route_cmd, 3) {
-        res.default_routes = parse_default_routes(work_dev.vendor, &route_out);
+    if let Some(route_out) = sess.run_ro(spec.route_cmd, 3) {
+        res.default_routes = parse_default_routes(sess.vendor, &route_out);
     }
 
     // 3. BGP summary + received prefixes (if supported)
     if let Some(bgp_cmd) = spec.bgp_cmd {
-        if let Some(bgp_out) = run_ro(bgp_cmd, 4) {
-            res.bgp = parse_bgp_summary(work_dev.vendor, &bgp_out);
+        if let Some(bgp_out) = sess.run_ro(bgp_cmd, 4) {
+            res.bgp = parse_bgp_summary(sess.vendor, &bgp_out);
         }
     }
 
     // 4. Inspect existing read-only SNMP communities without mutating anything
     if let Some(snmp_cmd) = spec.snmp_cmd {
-        if let Some(snmp_out) = run_ro(snmp_cmd, 3) {
-            if let Some(comm) = extract_existing_ro_community(work_dev.vendor, &snmp_out) {
+        if let Some(snmp_out) = sess.run_ro(snmp_cmd, 3) {
+            if let Some(comm) = extract_existing_ro_community(sess.vendor, &snmp_out) {
                 res.discovered_ro_community = Some(comm);
             } else if !has_cli_error_text(&snmp_out) {
                 res.snmp_checked_empty = true;
@@ -1499,15 +1810,42 @@ fn collect_via_ssh(
         }
     }
 
+    // 4b. Optical DDM (SFP Rx/Tx dBm) via CLI when vendor supports it
+    if let Some(ddm_cmd) = spec.ddm_cmd {
+        if let Some(ddm_out) = sess.run_ro(ddm_cmd, 3) {
+            res.optics = parse_optics(sess.vendor, &ddm_out);
+        }
+    } else if sess.vendor == Vendor::MikrotikRouterOs {
+        let sfps: Vec<String> = res
+            .interfaces
+            .iter()
+            .filter(|i| {
+                i.oper_up
+                    && i.name.to_ascii_lowercase().contains("sfp")
+                    && i.name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .take(4)
+            .map(|i| i.name.clone())
+            .collect();
+        for sfp in sfps {
+            let cmd = format!("/interface ethernet monitor {sfp} once");
+            if let Some(out) = sess.run_ro(&cmd, 2) {
+                let mut parsed = parse_optics(sess.vendor, &format!("interface: {sfp}\n{out}"));
+                res.optics.append(&mut parsed);
+            }
+        }
+    }
+
     // 5. Internet latency from the router itself (`1.1.1.1`) last so slow pings
     //    cannot exhaust the budget before interfaces/uplinks/BGP are collected.
-    if let Some(ping_out) = run_ro(spec.ping_cmd, 4) {
-        if let Some(inet) = parse_router_ping(work_dev.vendor, &ping_out) {
+    if let Some(ping_out) = sess.run_ro(spec.ping_cmd, 4) {
+        if let Some(inet) = parse_router_ping(sess.vendor, &ping_out) {
             res.internet = Some(inet);
         }
     }
 
-    drop(guard);
     res
 }
 
@@ -2534,6 +2872,7 @@ fn classify_uplinks_and_interfaces(
 fn build_alerts(
     uplinks: &[LiveUplink],
     interfaces: &[LiveInterface],
+    optics: &[LiveOptic],
     internet: &LiveInternetCheck,
     bgp: Option<&LiveBgpSummary>,
     system: &LiveSystemInfo,
@@ -2550,6 +2889,27 @@ fn build_alerts(
                     .unwrap_or_else(|| "Interface de uplink com admin up e oper down.".into()),
             });
         }
+    }
+    for o in optics
+        .iter()
+        .filter(|o| o.status == "danger" || o.status == "warn")
+        .take(3)
+    {
+        alerts.push(LiveAlert {
+            severity: o.status.clone(),
+            title: format!("Óptica degradada em {}", o.interface),
+            detail: o.note.clone().unwrap_or_else(|| {
+                format!(
+                    "Rx {} dBm · Tx {} dBm",
+                    o.rx_dbm
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "—".into()),
+                    o.tx_dbm
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "—".into())
+                )
+            }),
+        });
     }
     if let Some(false) = internet.reachable {
         alerts.push(LiveAlert {
@@ -2607,6 +2967,1071 @@ fn build_alerts(
         }
     }
     alerts
+}
+
+// --- Optics (DDM / SFP), Logs, PPPoE, Traceroute, Neighbors, Backup/Diff, Fleet ---
+
+fn optic_status_and_note(
+    rx: Option<f64>,
+    tx: Option<f64>,
+    temp: Option<f64>,
+) -> (String, Option<String>) {
+    if let Some(rx_v) = rx {
+        if rx_v <= -27.0 || rx_v > 0.0 {
+            return (
+                "danger".into(),
+                Some(format!(
+                    "RX crítico ({rx_v:.1} dBm) — risco de queda/perda."
+                )),
+            );
+        }
+    }
+    if let Some(t) = temp {
+        if t >= 75.0 {
+            return (
+                "danger".into(),
+                Some(format!("Temperatura SFP crítica ({t:.1} °C).")),
+            );
+        }
+    }
+    if let Some(rx_v) = rx {
+        if rx_v <= -24.0 {
+            return (
+                "warn".into(),
+                Some(format!(
+                    "RX atenuado ({rx_v:.1} dBm) — revisar fibra/patch."
+                )),
+            );
+        }
+    }
+    if let Some(t) = temp {
+        if t >= 65.0 {
+            return (
+                "warn".into(),
+                Some(format!("Temperatura SFP elevada ({t:.1} °C).")),
+            );
+        }
+    }
+    if rx.is_some() || tx.is_some() {
+        ("ok".into(), None)
+    } else {
+        ("unknown".into(), None)
+    }
+}
+
+pub(crate) fn parse_optics(vendor: Vendor, output: &str) -> Vec<LiveOptic> {
+    if output.trim().is_empty() || has_cli_error_text(output) {
+        return Vec::new();
+    }
+    let mut out: Vec<LiveOptic> = Vec::new();
+    let re_cisco_tab = Regex::new(
+        r"^([A-Za-z]{1,4}\d+(?:/\d+)*(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)",
+    )
+    .ok();
+    let re_dbm = Regex::new(r"(-?\d+(?:\.\d+)?)\s*(?:dBm|dbm)?").ok();
+    let re_iface_hdr = Regex::new(
+        r"(?i)(?:Interface(?:\s+Name)?|Port|interface)\s*[:=]\s*([A-Za-z0-9_./:-]+)|^(?:Physical interface|Ethernet\S+|TenGig\S+|Gigabit\S+|XGigabit\S+|sfp\S+)\s*[:\s]*([A-Za-z0-9_./:-]*)",
+    )
+    .ok();
+
+    let mut cur_iface: Option<String> = None;
+    let mut cur_rx: Option<f64> = None;
+    let mut cur_tx: Option<f64> = None;
+    let mut cur_temp: Option<f64> = None;
+
+    let flush_current = |out: &mut Vec<LiveOptic>,
+                         iface: &mut Option<String>,
+                         rx: &mut Option<f64>,
+                         tx: &mut Option<f64>,
+                         temp: &mut Option<f64>| {
+        if let Some(name) = iface.take() {
+            if rx.is_some() || tx.is_some() {
+                let (status, note) = optic_status_and_note(*rx, *tx, *temp);
+                if !out.iter().any(|o| o.interface == name) {
+                    out.push(LiveOptic {
+                        interface: name,
+                        rx_dbm: *rx,
+                        tx_dbm: *tx,
+                        temp_c: *temp,
+                        status,
+                        note,
+                    });
+                }
+            }
+        }
+        *rx = None;
+        *tx = None;
+        *temp = None;
+    };
+
+    for line in output.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if matches!(
+            vendor,
+            Vendor::CiscoIos | Vendor::CiscoIosXe | Vendor::CiscoXr | Vendor::AristaEos
+        ) {
+            if let Some(caps) = re_cisco_tab.as_ref().and_then(|r| r.captures(l)) {
+                let iface = caps[1].to_string();
+                let temp = caps[2].parse::<f64>().ok();
+                let tx = caps[3].parse::<f64>().ok();
+                let rx = caps[4].parse::<f64>().ok();
+                let (status, note) = optic_status_and_note(rx, tx, temp);
+                out.push(LiveOptic {
+                    interface: iface,
+                    rx_dbm: rx,
+                    tx_dbm: tx,
+                    temp_c: temp,
+                    status,
+                    note,
+                });
+                continue;
+            }
+        }
+        // Huawei brief table: "XGigabitEthernet0/0/1  35.2  3.31  18.5  -2.10  -3.45"
+        if matches!(vendor, Vendor::HuaweiVrp | Vendor::HuaweiOlt)
+            && (l.starts_with("XGig")
+                || l.starts_with("10GE")
+                || l.starts_with("GE")
+                || l.starts_with("Gig"))
+        {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.len() >= 6 {
+                if let (Ok(temp), Ok(tx), Ok(rx)) = (
+                    cols[1].parse::<f64>(),
+                    cols[cols.len() - 2].parse::<f64>(),
+                    cols[cols.len() - 1].parse::<f64>(),
+                ) {
+                    let iface = cols[0].to_string();
+                    let (status, note) = optic_status_and_note(Some(rx), Some(tx), Some(temp));
+                    out.push(LiveOptic {
+                        interface: iface,
+                        rx_dbm: Some(rx),
+                        tx_dbm: Some(tx),
+                        temp_c: Some(temp),
+                        status,
+                        note,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let low = l.to_ascii_lowercase();
+        let is_metric_kv = low.starts_with("sfp-")
+            || low.contains("rx-power")
+            || low.contains("tx-power")
+            || low.contains("rx power")
+            || low.contains("tx power")
+            || low.contains("laser ")
+            || low.contains("optical ")
+            || low.contains("temperature")
+            || low.starts_with("temp");
+        if !is_metric_kv {
+            if let Some(caps) = re_iface_hdr.as_ref().and_then(|r| r.captures(l)) {
+                let found = caps
+                    .get(1)
+                    .map(|m| m.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| l.split_whitespace().next().map(|s| s.trim_end_matches(':')));
+                if let Some(name) = found {
+                    let n_low = name.to_ascii_lowercase();
+                    if !matches!(
+                        n_low.as_str(),
+                        "interface" | "port" | "physical" | "status" | "temperature"
+                    ) {
+                        flush_current(
+                            &mut out,
+                            &mut cur_iface,
+                            &mut cur_rx,
+                            &mut cur_tx,
+                            &mut cur_temp,
+                        );
+                        cur_iface = Some(name.to_string());
+                        continue;
+                    }
+                }
+            }
+        }
+        if cur_iface.is_some() {
+            if let Some(rhs) = l.split([':', '=']).nth(1) {
+                if let Some(val) = re_dbm
+                    .as_ref()
+                    .and_then(|r| r.captures(rhs.trim()))
+                    .and_then(|c| c[1].parse::<f64>().ok())
+                {
+                    if low.contains("rx-power")
+                        || low.contains("rx power")
+                        || low.contains("laser rx")
+                        || low.contains("optical receive")
+                    {
+                        cur_rx = Some(val);
+                    } else if low.contains("tx-power")
+                        || low.contains("tx power")
+                        || low.contains("laser tx")
+                        || low.contains("optical transmit")
+                    {
+                        cur_tx = Some(val);
+                    } else if low.contains("temperature") || low.contains("temp") {
+                        cur_temp = Some(val);
+                    }
+                }
+            }
+        }
+    }
+    flush_current(
+        &mut out,
+        &mut cur_iface,
+        &mut cur_rx,
+        &mut cur_tx,
+        &mut cur_temp,
+    );
+
+    // Sort danger -> warn -> ok -> unknown, then interface name
+    out.sort_by_key(|o| {
+        let prio = match o.status.as_str() {
+            "danger" => 0u8,
+            "warn" => 1,
+            "ok" => 2,
+            _ => 3,
+        };
+        (prio, o.interface.clone())
+    });
+    out
+}
+
+/// Fast local heuristic log analyzer (runs always and backs AI log analysis if AI is unavailable).
+pub fn heuristic_analyze_logs(lines: &[String]) -> (String, Vec<String>) {
+    let mut highlights: Vec<String> = Vec::new();
+    let mut severity = "ok";
+
+    let mut bgp_events = 0usize;
+    let mut link_flaps = 0usize;
+    let mut auth_fails = 0usize;
+    let mut errors_or_drops = 0usize;
+    let mut hw_or_mem = 0usize;
+
+    for line in lines {
+        let low = line.to_ascii_lowercase();
+        if low.contains("%bgp")
+            || (low.contains("bgp")
+                && (low.contains("down") || low.contains("reset") || low.contains("notification")))
+        {
+            bgp_events += 1;
+        }
+        if low.contains("lineproto")
+            || low.contains("linkdown")
+            || low.contains("changed state to down")
+            || low.contains("link down")
+            || low.contains("pppoe") && low.contains("terminat")
+        {
+            link_flaps += 1;
+        }
+        if low.contains("failed password")
+            || low.contains("authentication fail")
+            || low.contains("login failure")
+            || low.contains("auth fail")
+            || low.contains("brute")
+        {
+            auth_fails += 1;
+        }
+        if low.contains("crc")
+            || low.contains("input error")
+            || low.contains("packet drop")
+            || low.contains("duplex mismatch")
+            || low.contains("err-disabled")
+        {
+            errors_or_drops += 1;
+        }
+        if low.contains("out of memory")
+            || low.contains("oom")
+            || low.contains("temperature")
+            || low.contains("fan fail")
+            || low.contains("high cpu")
+            || low.contains("%sys-2-")
+            || low.contains("traceback")
+        {
+            hw_or_mem += 1;
+        }
+    }
+
+    if bgp_events > 0 {
+        severity = "danger";
+        highlights.push(format!("{bgp_events} evento(s) de BGP/queda nos logs"));
+    }
+    if hw_or_mem > 0 {
+        severity = "danger";
+        highlights.push(format!(
+            "{hw_or_mem} alerta(s) crítico(s) de hardware/CPU/memória"
+        ));
+    }
+    if link_flaps > 0 {
+        if severity == "ok" {
+            severity = "warn";
+        }
+        highlights.push(format!(
+            "{link_flaps} oscilação(ões) ou queda(s) de interface"
+        ));
+    }
+    if errors_or_drops > 0 {
+        if severity == "ok" {
+            severity = "warn";
+        }
+        highlights.push(format!(
+            "{errors_or_drops} ocorrência(s) de CRC/erro/err-disable"
+        ));
+    }
+    if auth_fails >= 3 {
+        if severity == "ok" {
+            severity = "warn";
+        }
+        highlights.push(format!("{auth_fails} falha(s) de autenticação SSH/login"));
+    }
+    if highlights.is_empty() {
+        highlights.push(if lines.is_empty() {
+            "Nenhum log recente retornado pelo equipamento.".into()
+        } else {
+            format!(
+                "{} linhas analisadas sem anomalias críticas aparentes.",
+                lines.len()
+            )
+        });
+    }
+
+    (severity.into(), highlights)
+}
+
+pub fn collect_device_logs(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> Result<DeviceLogsResult, String> {
+    let started = Instant::now();
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(16),
+        |sess, cand| {
+            let spec = vendor_live_commands(sess.vendor);
+            let raw = sess.run_ro(spec.log_cmd, 8).ok_or_else(|| {
+                "Equipamento não retornou logs dentro do tempo limite.".to_string()
+            })?;
+            let mut scrubbed = raw;
+            for sec in zerith_core::secrets::known_secrets() {
+                if !sec.is_empty() {
+                    scrubbed = scrubbed.replace(&sec, "[redacted]");
+                }
+            }
+            let all_lines: Vec<String> = scrubbed
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            let start = all_lines.len().saturating_sub(60);
+            let lines = all_lines[start..].to_vec();
+            let raw_excerpt = lines.join("\n");
+            let (severity, highlights) = heuristic_analyze_logs(&lines);
+            Ok(DeviceLogsResult {
+                device_name: dev.name.clone(),
+                host: cand.host.clone(),
+                vendor: cand.vendor.as_str().to_string(),
+                collected_ms: started.elapsed().as_millis() as u64,
+                lines,
+                raw_excerpt,
+                severity,
+                highlights,
+                ai_summary: None,
+                ai_model: None,
+                ai_error: None,
+            })
+        },
+    )
+}
+
+pub(crate) fn parse_pppoe_summary(_vendor: Vendor, output: &str) -> (Option<u64>, Vec<String>) {
+    let mut count: Option<u64> = None;
+    let mut details = Vec::new();
+    let re_total_sessions = Regex::new(
+        r"(?i)(?:total(?:\s+active)?(?:\s+pppoe)?\s+sessions?|total\s+users?|active\s+sessions?|subscribers\s+total)\s*[:= ]\s*(\d+)|^(\d+)\s+session|^(\d+)$",
+    )
+    .ok();
+
+    let mut ppp_links = 0u64;
+    for line in output.lines() {
+        let l = line.trim();
+        if l.is_empty() || has_cli_error_text(l) {
+            continue;
+        }
+        if l.to_ascii_lowercase().starts_with("ppp") || l.contains("ppp-") {
+            ppp_links += 1;
+        }
+        if details.len() < 12 {
+            details.push(l.to_string());
+        }
+        if count.is_none() {
+            if let Some(caps) = re_total_sessions.as_ref().and_then(|r| r.captures(l)) {
+                for idx in 1..=3 {
+                    if let Some(m) = caps.get(idx).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                        count = Some(m);
+                        break;
+                    }
+                }
+            } else if l.chars().all(|c| c.is_ascii_digit()) {
+                count = l.parse::<u64>().ok();
+            }
+        }
+    }
+    if count.is_none() && ppp_links > 0 {
+        count = Some(ppp_links);
+    }
+    (count, details)
+}
+
+pub fn collect_device_pppoe(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> Result<DevicePppoeResult, String> {
+    let started = Instant::now();
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(14),
+        |sess, cand| {
+            let spec = vendor_live_commands(sess.vendor);
+            let cmd = spec.pppoe_cmd.ok_or_else(|| {
+                format!(
+                    "Coleta rápida de sessões PPPoE não mapeada para {}.",
+                    sess.vendor.as_str()
+                )
+            })?;
+            let raw = sess
+                .run_ro(cmd, 6)
+                .ok_or_else(|| "Equipamento não respondeu ao comando de PPPoE.".to_string())?;
+            let (active_sessions, details) = parse_pppoe_summary(sess.vendor, &raw);
+            let raw_excerpt = details.join("\n");
+            Ok(DevicePppoeResult {
+                device_name: dev.name.clone(),
+                host: cand.host.clone(),
+                vendor: cand.vendor.as_str().to_string(),
+                collected_ms: started.elapsed().as_millis() as u64,
+                active_sessions,
+                details,
+                raw_excerpt,
+            })
+        },
+    )
+}
+
+pub fn validate_traceroute_target(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 128 {
+        return Err("Informe um IP ou hostname válido para traceroute.".into());
+    }
+    if t.starts_with('-') {
+        return Err("Alvo de traceroute não pode começar com `-`.".into());
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+    {
+        return Err("Alvo de traceroute contém caracteres inválidos.".into());
+    }
+    Ok(t.to_string())
+}
+
+pub(crate) fn parse_traceroute(output: &str) -> Vec<TracerouteHop> {
+    let mut hops = Vec::new();
+    let re_hop = Regex::new(r"^\s*(\d{1,2})\s+(.+)$").ok();
+    let re_ip = Regex::new(r"(\d{1,3}(?:\.\d{1,3}){3})").ok();
+    let re_rtt = Regex::new(r"(\d+(?:\.\d+)?)\s*(?:ms|msec)\b").ok();
+
+    for line in output.lines() {
+        let l = line.trim();
+        let Some(caps) = re_hop.as_ref().and_then(|r| r.captures(l)) else {
+            continue;
+        };
+        let Ok(hop) = caps[1].parse::<u32>() else {
+            continue;
+        };
+        if hop == 0 || hop > 64 {
+            continue;
+        }
+        let body = caps[2].trim();
+        let ip = re_ip
+            .as_ref()
+            .and_then(|r| r.captures(body))
+            .map(|c| c[1].to_string());
+        let rtt_ms = re_rtt
+            .as_ref()
+            .and_then(|r| r.captures(body))
+            .and_then(|c| c[1].parse::<f64>().ok());
+        hops.push(TracerouteHop {
+            hop,
+            ip,
+            rtt_ms,
+            raw: l.to_string(),
+        });
+    }
+    hops
+}
+
+pub fn collect_device_traceroute(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    target: &str,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> Result<DeviceTracerouteResult, String> {
+    let target = validate_traceroute_target(target)?;
+    let started = Instant::now();
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(20),
+        |sess, cand| {
+            let cmd = traceroute_cmd_for_vendor(sess.vendor, &target);
+            let raw = sess
+                .run_ro(&cmd, 12)
+                .ok_or_else(|| "Traceroute não completou a tempo.".to_string())?;
+            let hops = parse_traceroute(&raw);
+            let raw_output = raw.lines().take(40).collect::<Vec<_>>().join("\n");
+            Ok(DeviceTracerouteResult {
+                device_name: dev.name.clone(),
+                host: cand.host.clone(),
+                vendor: cand.vendor.as_str().to_string(),
+                target: target.clone(),
+                collected_ms: started.elapsed().as_millis() as u64,
+                hops,
+                raw_output,
+            })
+        },
+    )
+}
+
+pub(crate) fn parse_neighbors(vendor: Vendor, output: &str) -> Vec<LiveNeighbor> {
+    if output.trim().is_empty() || has_cli_error_text(output) {
+        return Vec::new();
+    }
+    let mut neighbors = Vec::new();
+    let re_ip = Regex::new(r"(\d{1,3}(?:\.\d{1,3}){3})").ok();
+
+    if matches!(
+        vendor,
+        Vendor::CiscoIos
+            | Vendor::CiscoIosXe
+            | Vendor::CiscoNxos
+            | Vendor::CiscoXr
+            | Vendor::AristaEos
+            | Vendor::Datacom
+            | Vendor::DatacomDmos
+            | Vendor::DatacomDmswitch
+    ) {
+        // Parse CDP/LLDP detail stanzas separated by `-------------------------` or blank blocks
+        let mut device_id: Option<String> = None;
+        let mut ip: Option<String> = None;
+        let mut platform: Option<String> = None;
+        let mut local_if: Option<String> = None;
+        let mut remote_if: Option<String> = None;
+        let proto = if output.to_ascii_lowercase().contains("chassis id") {
+            "LLDP"
+        } else {
+            "CDP"
+        };
+
+        let flush = |out: &mut Vec<LiveNeighbor>,
+                     did: &mut Option<String>,
+                     ip: &mut Option<String>,
+                     plat: &mut Option<String>,
+                     lif: &mut Option<String>,
+                     rif: &mut Option<String>| {
+            if let Some(name) = did.take() {
+                let inf = super::infer_vendor_from_metadata(&name, "", plat.as_deref(), &[])
+                    .map(|v| v.as_str().to_string());
+                out.push(LiveNeighbor {
+                    local_interface: lif.take().unwrap_or_else(|| "—".into()),
+                    remote_name: name,
+                    remote_interface: rif.take(),
+                    ip: ip.take(),
+                    platform: plat.take(),
+                    inferred_vendor: inf,
+                    protocol: proto.into(),
+                });
+            } else {
+                *ip = None;
+                *plat = None;
+                *lif = None;
+                *rif = None;
+            }
+        };
+
+        for line in output.lines() {
+            let l = line.trim();
+            if l.starts_with("----") {
+                flush(
+                    &mut neighbors,
+                    &mut device_id,
+                    &mut ip,
+                    &mut platform,
+                    &mut local_if,
+                    &mut remote_if,
+                );
+                continue;
+            }
+            if let Some(rest) = l.strip_prefix("Device ID:") {
+                flush(
+                    &mut neighbors,
+                    &mut device_id,
+                    &mut ip,
+                    &mut platform,
+                    &mut local_if,
+                    &mut remote_if,
+                );
+                device_id = Some(rest.trim().to_string());
+            } else if let Some(rest) = l.strip_prefix("System Name:") {
+                if device_id.is_none() {
+                    device_id = Some(rest.trim().to_string());
+                }
+            } else if (l.starts_with("IP address:")
+                || l.starts_with("IPv4 Address:")
+                || l.starts_with("Management Address"))
+                && ip.is_none()
+            {
+                if let Some(found) = re_ip.as_ref().and_then(|r| r.captures(l)) {
+                    ip = Some(found[1].to_string());
+                }
+            } else if let Some(rest) = l.strip_prefix("Platform:") {
+                let p = rest.split(',').next().unwrap_or(rest).trim();
+                if !p.is_empty() {
+                    platform = Some(p.to_string());
+                }
+            } else if let Some(rest) = l.strip_prefix("System Description:") {
+                if platform.is_none() && !rest.trim().is_empty() {
+                    platform = Some(rest.trim().chars().take(60).collect());
+                }
+            } else if l.starts_with("Interface:") {
+                let parts: Vec<&str> = l.split(',').collect();
+                if let Some(left) = parts.first().and_then(|s| s.strip_prefix("Interface:")) {
+                    local_if = Some(left.trim().to_string());
+                }
+                if let Some(right) = parts.get(1) {
+                    if let Some(rp) = right.split(':').nth(1) {
+                        remote_if = Some(rp.trim().to_string());
+                    }
+                }
+            } else if let Some(rest) = l.strip_prefix("Local Interface:") {
+                local_if = Some(rest.trim().to_string());
+            } else if let Some(rest) = l.strip_prefix("Port id:") {
+                remote_if = Some(rest.trim().to_string());
+            }
+        }
+        flush(
+            &mut neighbors,
+            &mut device_id,
+            &mut ip,
+            &mut platform,
+            &mut local_if,
+            &mut remote_if,
+        );
+        if !neighbors.is_empty() {
+            return neighbors;
+        }
+    }
+
+    if vendor == Vendor::MikrotikRouterOs {
+        let chunks = output.split("\n\n");
+        for chunk in chunks {
+            let flat = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !flat.contains("interface=") {
+                continue;
+            }
+            let lif = extract_kv_value(&flat, "interface=").unwrap_or_else(|| "—".into());
+            let ip = extract_kv_value(&flat, "address=")
+                .or_else(|| extract_kv_value(&flat, "address4="));
+            let identity = extract_kv_value(&flat, "identity=");
+            let mac = extract_kv_value(&flat, "mac-address=");
+            let platform = extract_kv_value(&flat, "platform=")
+                .or_else(|| extract_kv_value(&flat, "version="));
+            let board = extract_kv_value(&flat, "board=");
+            let plat_full = match (platform, board) {
+                (Some(p), Some(b)) => Some(format!("{p} ({b})")),
+                (Some(p), None) => Some(p),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let remote_name = identity
+                .or(ip.clone())
+                .or(mac)
+                .unwrap_or_else(|| "Desconhecido".into());
+            let remote_if = extract_kv_value(&flat, "interface-name=");
+            let inf =
+                super::infer_vendor_from_metadata(&remote_name, "", plat_full.as_deref(), &[])
+                    .map(|v| v.as_str().to_string());
+            neighbors.push(LiveNeighbor {
+                local_interface: lif,
+                remote_name,
+                remote_interface: remote_if,
+                ip,
+                platform: plat_full,
+                inferred_vendor: inf,
+                protocol: "MNDP".into(),
+            });
+        }
+        return neighbors;
+    }
+
+    if matches!(
+        vendor,
+        Vendor::HuaweiVrp | Vendor::HuaweiOlt | Vendor::JuniperJunos | Vendor::VyOS
+    ) {
+        for line in output.lines() {
+            let l = line.trim();
+            if l.is_empty()
+                || l.starts_with("Local")
+                || l.starts_with("---")
+                || l.starts_with("Interface")
+            {
+                continue;
+            }
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.len() >= 3 {
+                let lif = cols[0].to_string();
+                let (remote_if, remote_name) = if cols.len() >= 4 {
+                    (
+                        Some(cols[cols.len() - 2].to_string()),
+                        cols[cols.len() - 1].to_string(),
+                    )
+                } else {
+                    (Some(cols[2].to_string()), cols[1].to_string())
+                };
+                let inf = super::infer_vendor_from_metadata(&remote_name, "", None, &[])
+                    .map(|v| v.as_str().to_string());
+                neighbors.push(LiveNeighbor {
+                    local_interface: lif,
+                    remote_name,
+                    remote_interface: remote_if,
+                    ip: None,
+                    platform: None,
+                    inferred_vendor: inf,
+                    protocol: "LLDP".into(),
+                });
+            }
+        }
+        return neighbors;
+    }
+
+    // Generic / Linux `ip neigh show`: "10.0.0.1 dev eth0 lladdr aa:bb:cc REACHABLE"
+    for line in output.lines().take(30) {
+        let l = line.trim();
+        let cols: Vec<&str> = l.split_whitespace().collect();
+        if cols.len() >= 3 {
+            if let Some(ip_tok) = cols
+                .first()
+                .filter(|t| t.parse::<std::net::IpAddr>().is_ok())
+            {
+                let dev_pos = cols.iter().position(|c| *c == "dev");
+                let ll_pos = cols.iter().position(|c| *c == "lladdr");
+                let lif = dev_pos
+                    .and_then(|i| cols.get(i + 1))
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| "—".into());
+                let mac = ll_pos
+                    .and_then(|i| cols.get(i + 1))
+                    .map(|s| (*s).to_string());
+                neighbors.push(LiveNeighbor {
+                    local_interface: lif,
+                    remote_name: (*ip_tok).to_string(),
+                    remote_interface: None,
+                    ip: Some((*ip_tok).to_string()),
+                    platform: mac,
+                    inferred_vendor: None,
+                    protocol: "ARP".into(),
+                });
+            }
+        }
+    }
+    neighbors
+}
+
+pub fn collect_device_neighbors(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> Result<DeviceNeighborsResult, String> {
+    let started = Instant::now();
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(16),
+        |sess, cand| {
+            let spec = vendor_live_commands(sess.vendor);
+            let mut raw = sess.run_ro(spec.neighbor_cmd, 5).unwrap_or_default();
+            let mut neighbors = parse_neighbors(sess.vendor, &raw);
+            if neighbors.is_empty()
+                && matches!(
+                    sess.vendor,
+                    Vendor::CiscoIos | Vendor::CiscoIosXe | Vendor::CiscoNxos | Vendor::CiscoXr
+                )
+            {
+                if let Some(lldp_raw) = sess.run_ro("show lldp neighbors detail", 5) {
+                    let parsed = parse_neighbors(sess.vendor, &lldp_raw);
+                    if !parsed.is_empty() {
+                        neighbors = parsed;
+                        raw = lldp_raw;
+                    }
+                }
+            }
+            let raw_excerpt = raw.lines().take(60).collect::<Vec<_>>().join("\n");
+            Ok(DeviceNeighborsResult {
+                device_name: dev.name.clone(),
+                host: cand.host.clone(),
+                vendor: cand.vendor.as_str().to_string(),
+                collected_ms: started.elapsed().as_millis() as u64,
+                neighbors,
+                raw_excerpt,
+            })
+        },
+    )
+}
+
+fn device_backup_dir(backups_root: &Path, dev: &DeviceEntry) -> std::path::PathBuf {
+    let client_dir =
+        super::probe::sanitize_path_component(dev.client.as_deref().unwrap_or("geral"));
+    let dev_dir = super::probe::sanitize_path_component(&dev.name);
+    backups_root.join(client_dir).join(dev_dir)
+}
+
+pub fn backup_device_now(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    backups_root: &Path,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> Result<DeviceBackupResult, String> {
+    let started = Instant::now();
+    let dir = device_backup_dir(backups_root, dev);
+    let had_previous = dir.join("latest.cfg").is_file();
+
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(28),
+        |sess, cand| {
+            let cmd = super::probe::default_backup_command_for_vendor(Some(sess.vendor.as_str()));
+            let cfg_out = sess.run_backup_capture(cmd, 20)?;
+            super::probe::validate_backup_output(&cfg_out).map_err(|e| e.to_string())?;
+            let (latest_path, history_path, diff_text) =
+                super::probe::write_validated_backup(&dir, &cfg_out, Some(sess.vendor))
+                    .map_err(|e| format!("Falha ao gravar backup: {e}"))?;
+            let changed = had_previous && !diff_text.starts_with("Sem diferença");
+            Ok(DeviceBackupResult {
+                device_name: dev.name.clone(),
+                host: cand.host.clone(),
+                saved_path: latest_path.display().to_string(),
+                history_path: history_path.display().to_string(),
+                bytes: cfg_out.len(),
+                line_count: cfg_out.lines().count(),
+                had_previous,
+                changed,
+                diff_text,
+                collected_ms: started.elapsed().as_millis() as u64,
+            })
+        },
+    )
+}
+
+pub fn diff_device_against_last_backup(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    backups_root: &Path,
+    cwd: &Path,
+    cancel: &Cancel,
+) -> Result<DeviceBackupDiffResult, String> {
+    let started = Instant::now();
+    let latest_path = device_backup_dir(backups_root, dev).join("latest.cfg");
+    let previous = std::fs::read_to_string(&latest_path).map_err(|_| {
+        "Nenhum backup anterior encontrado ainda. Clique em \"Backup agora\" para criar o baseline.".to_string()
+    })?;
+    let previous_modified_unix = std::fs::metadata(&latest_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(26),
+        |sess, _cand| {
+            let cmd = super::probe::default_backup_command_for_vendor(Some(sess.vendor.as_str()));
+            let current = sess.run_backup_capture(cmd, 20)?;
+            super::probe::validate_backup_output(&current).map_err(|e| e.to_string())?;
+            let diff_text =
+                super::compute_hierarchical_net_diff(&previous, &current, Some(sess.vendor), true);
+            let added_lines = diff_text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("+ "))
+                .count();
+            let removed_lines = diff_text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("- "))
+                .count();
+            let changed = added_lines > 0 || removed_lines > 0;
+            Ok(DeviceBackupDiffResult {
+                device_name: dev.name.clone(),
+                host: dev.host.clone(),
+                previous_path: latest_path.display().to_string(),
+                previous_modified_unix,
+                changed,
+                added_lines,
+                removed_lines,
+                diff_text,
+                collected_ms: started.elapsed().as_millis() as u64,
+            })
+        },
+    )
+}
+
+pub fn collect_fleet_device_snapshot(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cancel: &Cancel,
+) -> FleetDeviceSnapshot {
+    let mut alerts = Vec::new();
+    let mut chosen: Option<(DeviceEntry, Option<String>, Option<u64>)> = None;
+    for (fb_label, cand) in dev.access_candidates() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if cand.transport == DeviceTransport::Serial || cand.host.trim().is_empty() {
+            continue;
+        }
+        let eff_port = if cand.port == 0 {
+            match cand.transport {
+                DeviceTransport::Telnet => 23,
+                _ => 22,
+            }
+        } else {
+            cand.port
+        };
+        let has_jump = cand
+            .jump_host
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_jump {
+            if chosen.is_none() {
+                chosen = Some((cand, Some("via jump".into()), None));
+            }
+            continue;
+        }
+        let t0 = Instant::now();
+        if tcp_reachable_quickly(cand.host.trim(), eff_port, Duration::from_millis(1500)) {
+            let rtt = t0.elapsed().as_millis().max(1) as u64;
+            let path_lbl = fb_label.unwrap_or_else(|| format!("{}:{eff_port}", cand.host));
+            chosen = Some((cand, Some(path_lbl), Some(rtt)));
+            break;
+        }
+    }
+
+    let (target_dev, active_path, rtt_ms) = match chosen {
+        Some(v) => (v.0, v.1, v.2),
+        None => {
+            alerts.push("Inacessível".into());
+            return FleetDeviceSnapshot {
+                name: dev.name.clone(),
+                host: dev.host.clone(),
+                port: dev.port,
+                vendor: dev.vendor.as_str().to_string(),
+                role: dev.role.as_str().to_string(),
+                reachable: false,
+                rtt_ms: None,
+                active_path: None,
+                detected_os: None,
+                uptime: None,
+                cpu_pct: None,
+                mem_pct: None,
+                up_interfaces: 0,
+                total_interfaces: 0,
+                alerts,
+            };
+        }
+    };
+
+    let reachable = rtt_ms.is_some();
+    let mut detected_os = None;
+    let mut uptime = None;
+    let mut cpu_pct = None;
+    let mut mem_pct = None;
+    let mut up_interfaces = 0usize;
+    let mut total_interfaces = 0usize;
+
+    let has_jump = target_dev
+        .jump_host
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if reachable && !has_jump && !cancel.is_cancelled() {
+        let snmp = collect_via_snmp(&target_dev, client_profile, None, cancel);
+        if snmp.status.active {
+            detected_os = snmp.system.os;
+            uptime = snmp.system.uptime;
+            cpu_pct = snmp.system.cpu_pct;
+            mem_pct = snmp.system.mem_pct;
+            total_interfaces = snmp.interfaces.len();
+            up_interfaces = snmp.interfaces.iter().filter(|i| i.oper_up).count();
+            let admin_down_links = snmp
+                .interfaces
+                .iter()
+                .filter(|i| i.admin_up && !i.oper_up && is_uplink_keyword(&i.name))
+                .count();
+            if admin_down_links > 0 {
+                alerts.push(format!("{admin_down_links} link(s) caído(s)"));
+            }
+        }
+    } else if has_jump {
+        alerts.push("Atrás de jump host".into());
+    }
+
+    if let Some(c) = cpu_pct {
+        if c >= 85 {
+            alerts.push(format!("CPU {c}%"));
+        }
+    }
+
+    FleetDeviceSnapshot {
+        name: dev.name.clone(),
+        host: target_dev.host,
+        port: target_dev.port,
+        vendor: target_dev.vendor.as_str().to_string(),
+        role: target_dev.role.as_str().to_string(),
+        reachable,
+        rtt_ms,
+        active_path,
+        detected_os,
+        uptime,
+        cpu_pct,
+        mem_pct,
+        up_interfaces,
+        total_interfaces,
+        alerts,
+    }
 }
 
 #[cfg(test)]
@@ -2668,7 +4093,7 @@ Gi0/0/2                        up             up       LAN CLIENTES";
             loss_pct: Some(0),
             ..Default::default()
         };
-        let alerts = build_alerts(&uplinks, &[], &inet, None, &LiveSystemInfo::default());
+        let alerts = build_alerts(&uplinks, &[], &[], &inet, None, &LiveSystemInfo::default());
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].severity, "danger");
         assert!(alerts[0].title.contains("GigabitEthernet0/0/1"));
@@ -2768,10 +4193,18 @@ Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State
         ];
         for v in all_vendors {
             let spec = vendor_live_commands(v);
-            let mut cmds = vec![spec.ping_cmd, spec.if_cmd, spec.route_cmd];
+            let mut cmds = vec![
+                spec.ping_cmd,
+                spec.if_cmd,
+                spec.route_cmd,
+                spec.log_cmd,
+                spec.neighbor_cmd,
+            ];
             cmds.extend(spec.if_desc_cmd);
             cmds.extend(spec.bgp_cmd);
             cmds.extend(spec.snmp_cmd);
+            cmds.extend(spec.ddm_cmd);
+            cmds.extend(spec.pppoe_cmd);
             for cmd in cmds {
                 assert_eq!(
                     classify_network_command(v, cmd),
@@ -2779,7 +4212,115 @@ Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State
                     "vendor {v:?} command `{cmd}` MUST be ReadOnly"
                 );
             }
+            let tr = traceroute_cmd_for_vendor(v, "1.1.1.1");
+            assert_eq!(
+                classify_network_command(v, &tr),
+                NetCmdRisk::ReadOnly,
+                "vendor {v:?} traceroute `{tr}` MUST be ReadOnly"
+            );
         }
+    }
+
+    #[test]
+    fn parses_optics_ddm_across_vendors_and_raises_degraded_alert() {
+        let cisco_tx = "\
+Port       Temp   Voltage  Current   Optical Tx Power   Optical Rx Power
+Te0/0/0    38.5    3.29    25.4        -2.3               -25.2
+Te0/0/1    41.0    3.30    28.1        -1.9               -8.4";
+        let optics = parse_optics(Vendor::CiscoIosXe, cisco_tx);
+        assert_eq!(optics.len(), 2);
+        assert_eq!(optics[0].interface, "Te0/0/0");
+        assert_eq!(optics[0].status, "warn");
+        assert_eq!(optics[0].rx_dbm, Some(-25.2));
+        assert_eq!(optics[1].status, "ok");
+
+        let mk_tx = "interface: sfp-sfpplus1\n  sfp-temperature: 42\n  sfp-tx-power: -2.1\n  sfp-rx-power: -28.4\n";
+        let mk_optics = parse_optics(Vendor::MikrotikRouterOs, mk_tx);
+        assert_eq!(mk_optics.len(), 1);
+        assert_eq!(mk_optics[0].status, "danger");
+
+        let alerts = build_alerts(
+            &[],
+            &[],
+            &mk_optics,
+            &LiveInternetCheck::default(),
+            None,
+            &LiveSystemInfo::default(),
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, "danger");
+        assert!(alerts[0].title.contains("sfp-sfpplus1"));
+    }
+
+    #[test]
+    fn parses_neighbors_and_infers_vendors() {
+        let cdp = "\
+-------------------------
+Device ID: BNG-CORE.ALPHA
+Entry address(es):
+  IP address: 172.25.254.1
+Platform: cisco ASR1001-X,  Capabilities: Router
+Interface: GigabitEthernet0/1,  Port ID (outgoing port): TenGigabitEthernet0/0/0
+-------------------------";
+        let c_n = parse_neighbors(Vendor::CiscoIosXe, cdp);
+        assert_eq!(c_n.len(), 1);
+        assert_eq!(c_n[0].remote_name, "BNG-CORE.ALPHA");
+        assert_eq!(c_n[0].ip.as_deref(), Some("172.25.254.1"));
+        assert_eq!(c_n[0].local_interface, "GigabitEthernet0/1");
+        assert_eq!(
+            c_n[0].remote_interface.as_deref(),
+            Some("TenGigabitEthernet0/0/0")
+        );
+        assert_eq!(c_n[0].protocol, "CDP");
+        assert!(c_n[0]
+            .inferred_vendor
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("cisco"));
+
+        let mndp = "interface=ether5 address=10.250.62.2 mac-address=AA:BB:CC:DD:EE:FF identity=\"MK-CANTAGALO\" platform=\"MikroTik\" version=\"6.49.10\" board=\"RB3011\"\n\n";
+        let m_n = parse_neighbors(Vendor::MikrotikRouterOs, mndp);
+        assert_eq!(m_n.len(), 1);
+        assert_eq!(m_n[0].remote_name, "MK-CANTAGALO");
+        assert_eq!(
+            m_n[0].inferred_vendor.as_deref(),
+            Some("mikrotik_router_os")
+        );
+        assert_eq!(m_n[0].protocol, "MNDP");
+    }
+
+    #[test]
+    fn traceroute_target_validation_and_parsing() {
+        assert!(validate_traceroute_target("1.1.1.1").is_ok());
+        assert!(validate_traceroute_target("dns.google").is_ok());
+        assert!(validate_traceroute_target("1.1.1.1; rm -rf /").is_err());
+        assert!(validate_traceroute_target("-n").is_err());
+
+        let tr = " 1  10.170.1.97  1.4 ms  1.2 ms\n 2  * * *\n 3  1.1.1.1  14.8 ms";
+        let hops = parse_traceroute(tr);
+        assert_eq!(hops.len(), 3);
+        assert_eq!(hops[0].ip.as_deref(), Some("10.170.1.97"));
+        assert_eq!(hops[0].rtt_ms, Some(1.4));
+        assert_eq!(hops[1].ip, None);
+        assert_eq!(hops[2].hop, 3);
+    }
+
+    #[test]
+    fn parses_pppoe_summary_and_heuristic_log_analysis() {
+        let cisco_pppoe = "Total active PPPoE sessions: 1420\nPPPoE sessions on VT1: 1420";
+        let (cnt, _) = parse_pppoe_summary(Vendor::CiscoIosXe, cisco_pppoe);
+        assert_eq!(cnt, Some(1420));
+
+        let (mk_cnt, _) = parse_pppoe_summary(Vendor::MikrotikRouterOs, "645");
+        assert_eq!(mk_cnt, Some(645));
+
+        let bad_logs = vec![
+            "%BGP-5-ADJCHANGE: neighbor 1.2.11.1 Down BGP Notification".into(),
+            "%LINK-3-UPDOWN: Interface Te0/0/0, changed state to down".into(),
+        ];
+        let (sev, highlights) = heuristic_analyze_logs(&bad_logs);
+        assert_eq!(sev, "danger");
+        assert!(highlights.iter().any(|h| h.contains("BGP")));
     }
 
     #[test]

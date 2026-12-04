@@ -1020,21 +1020,436 @@ pub async fn inventory_live_summary(
     let cancel = next_live_summary_cancel();
     let root = state.root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
-        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
-        let clients = zerith_tools::network::load_client_profiles(&here, Some(&root))?;
-        let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
-        let dev = zerith_tools::network::find_inventory_device(&devices, &name, client.as_deref())?;
-        let client_prof = dev.client.as_deref().and_then(|cn| {
-            clients
-                .iter()
-                .find(|p| p.name.trim().eq_ignore_ascii_case(cn.trim()))
-        });
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
         Ok(zerith_tools::network::collect_device_live_summary(
             &dev,
-            client_prof,
+            client_prof.as_ref(),
             &here,
             &cancel,
         ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn load_device_ctx(
+    root: &std::path::Path,
+    client: Option<&str>,
+    name: &str,
+) -> Result<
+    (
+        std::path::PathBuf,
+        zerith_tools::network::DeviceEntry,
+        Option<zerith_tools::network::ClientProfile>,
+    ),
+    String,
+> {
+    let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let clients = zerith_tools::network::load_client_profiles(&here, Some(root))?;
+    let devices = zerith_tools::network::load_inventory(&here, Some(root))?;
+    let dev = zerith_tools::network::find_inventory_device(&devices, name, client)?;
+    let client_prof = dev.client.as_deref().and_then(|cn| {
+        clients
+            .iter()
+            .find(|p| p.name.trim().eq_ignore_ascii_case(cn.trim()))
+            .cloned()
+    });
+    Ok((here, dev, client_prof))
+}
+
+fn summarize_logs_with_ai(
+    root: &std::path::Path,
+    dev_name: &str,
+    vendor: &str,
+    raw_excerpt: &str,
+) -> Result<(String, String), String> {
+    let paths = zerith_core::Paths::with_root(root);
+    let dir = crate::turn::last_workspace(&paths.db());
+    let cfg = zerith_core::Settings::load(&paths, Some(&dir)).settings;
+    let fallback = crate::wire::configured_providers_from(&cfg, root)
+        .into_iter()
+        .next()
+        .unwrap_or_else(zerith_providers::ProviderConfig::from_env);
+
+    let wanted = cfg
+        .routing
+        .main_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            fallback
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+
+    let (gw, _) = zerith_runtime::resolve_gateway(&cfg, wanted, &fallback);
+    let mut last_err: Option<String> = None;
+    let cancel = zerith_providers::Cancel::default();
+    let system = "Você é um engenheiro NOC sênior especialista em provedores (Cisco IOS/XE/NX-OS, Huawei VRP, MikroTik RouterOS, Juniper, OLT, Linux). Analise os logs recentes em português do Brasil de forma objetiva e direta. Responda exatamente nesta estrutura curta:\n- Estado geral: NORMAL, ATENÇÃO ou CRÍTICO\n- Resumo: 2 a 3 frases explicando o que está acontecendo agora\n- Achados principais: até 4 bullets curtos com horários/interfaces/peers quando existirem\n- Próximo passo seguro: 1 comando ou checagem somente leitura recomendada.";
+    let prompt = format!("Equipamento: {dev_name} (plataforma: {vendor})\n\nÚltimos logs coletados:\n```\n{raw_excerpt}\n```");
+
+    for cand in gw.candidates.into_iter().take(3) {
+        let model_name = if !cand.model.trim().is_empty() {
+            cand.model
+        } else {
+            cand.config.default_model.clone().unwrap_or_default()
+        };
+        if model_name.trim().is_empty() {
+            continue;
+        }
+        let client = match zerith_providers::Client::new(cand.config) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(zerith_providers::explain::headline(&e));
+                continue;
+            }
+        };
+        let req = zerith_providers::ChatRequest::new(
+            &model_name,
+            vec![
+                zerith_providers::ChatMessage::system(system),
+                zerith_providers::ChatMessage::user(prompt.clone()),
+            ],
+        )
+        .max_tokens(700)
+        .temperature(0.2);
+
+        match client.complete(&req, &cancel) {
+            Ok(comp) => {
+                let text = comp.text.trim().to_string();
+                if !text.is_empty() {
+                    return Ok((text, model_name));
+                }
+            }
+            Err(e) => {
+                last_err = Some(zerith_providers::explain::headline(&e));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        "Nenhum provedor/modelo de IA configurado para resumir os logs.".to_string()
+    }))
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct PathProbeResult {
+    pub index: usize,
+    pub is_primary: bool,
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    pub transport: String,
+    pub jump_host: Option<String>,
+    pub reachable: Option<bool>,
+    pub rtt_ms: Option<u64>,
+    pub detail: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ClientFleetCheck {
+    pub client: Option<String>,
+    pub total: usize,
+    pub online: usize,
+    pub elapsed_ms: u64,
+    pub snapshots: Vec<zerith_tools::network::FleetDeviceSnapshot>,
+}
+
+/// Collects recent router/switch logs in RAM and summarizes them with the active AI model
+/// (plus local heuristic signals even if no AI provider is configured).
+#[tauri::command]
+pub async fn inventory_device_logs(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+    with_ai: Option<bool>,
+) -> Result<zerith_tools::network::DeviceLogsResult, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
+        let mut res =
+            zerith_tools::network::collect_device_logs(&dev, client_prof.as_ref(), &here, &cancel)?;
+        if with_ai.unwrap_or(true) && !res.lines.is_empty() {
+            match summarize_logs_with_ai(&root, &dev.name, &res.vendor, &res.raw_excerpt) {
+                Ok((summary, model)) => {
+                    res.ai_summary = Some(summary);
+                    res.ai_model = Some(model);
+                }
+                Err(e) => {
+                    res.ai_error = Some(e);
+                }
+            }
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Collects live PPPoE / subscriber session counts from a router or BNG.
+#[tauri::command]
+pub async fn inventory_device_pppoe(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<zerith_tools::network::DevicePppoeResult, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
+        zerith_tools::network::collect_device_pppoe(&dev, client_prof.as_ref(), &here, &cancel)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Runs a bounded read-only traceroute from inside the equipment to `target`.
+#[tauri::command]
+pub async fn inventory_device_traceroute(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+    target: String,
+) -> Result<zerith_tools::network::DeviceTracerouteResult, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
+        zerith_tools::network::collect_device_traceroute(
+            &dev,
+            client_prof.as_ref(),
+            &target,
+            &here,
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Discovers CDP / LLDP / MNDP neighbors from the device for topology jump/onboarding.
+#[tauri::command]
+pub async fn inventory_device_neighbors(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<zerith_tools::network::DeviceNeighborsResult, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
+        zerith_tools::network::collect_device_neighbors(&dev, client_prof.as_ref(), &here, &cancel)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Captures an immediate configuration backup under `<root>/backups/<client>/<device>/`.
+#[tauri::command]
+pub async fn inventory_device_backup(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<zerith_tools::network::DeviceBackupResult, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
+        let backups_root = root.join("backups");
+        zerith_tools::network::backup_device_now(
+            &dev,
+            client_prof.as_ref(),
+            &backups_root,
+            &here,
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Compares the running config right now against the latest saved backup without writing to disk.
+#[tauri::command]
+pub async fn inventory_device_diff(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<zerith_tools::network::DeviceBackupDiffResult, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (here, dev, client_prof) = load_device_ctx(&root, client.as_deref(), &name)?;
+        let backups_root = root.join("backups");
+        zerith_tools::network::diff_device_against_last_backup(
+            &dev,
+            client_prof.as_ref(),
+            &backups_root,
+            &here,
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Probes primary and every `fallback_access` endpoint for one device in parallel.
+#[tauri::command]
+pub async fn inventory_probe_paths(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+) -> Result<Vec<PathProbeResult>, String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, dev, _) = load_device_ctx(&root, client.as_deref(), &name)?;
+        let mut targets: Vec<(usize, bool, String, zerith_tools::network::DeviceEntry)> =
+            Vec::with_capacity(1 + dev.fallback_access.len());
+        targets.push((0, true, "Primário".into(), dev.clone()));
+        for (fb_idx, ep) in dev.fallback_access.iter().enumerate() {
+            if let Some(norm) = ep.normalized() {
+                let lbl = norm
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("Fallback #{}", fb_idx + 1));
+                let cand = dev.with_endpoint(&norm);
+                targets.push((fb_idx + 1, false, lbl, cand));
+            }
+        }
+        let mut results: Vec<PathProbeResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|(index, is_primary, label, cand)| {
+                    scope.spawn(move || {
+                        let p = probe_single_endpoint(cand);
+                        PathProbeResult {
+                            index: *index,
+                            is_primary: *is_primary,
+                            label: label.clone(),
+                            host: cand.host.clone(),
+                            port: cand.port,
+                            transport: cand.transport.as_str().to_string(),
+                            jump_host: cand.jump_host.clone(),
+                            reachable: p.reachable,
+                            rtt_ms: p.rtt_ms,
+                            detail: p.detail,
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        results.sort_by_key(|r| r.index);
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Promotes `fallback_access[fallback_index]` to primary endpoint and moves the
+/// previous primary into `fallback_access`.
+#[tauri::command]
+pub async fn inventory_promote_fallback(
+    state: State<'_, AppState>,
+    client: Option<String>,
+    name: String,
+    fallback_index: usize,
+) -> Result<(), String> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, mut dev, _) = load_device_ctx(&root, client.as_deref(), &name)?;
+        if fallback_index >= dev.fallback_access.len() {
+            return Err("Índice de fallback inválido.".into());
+        }
+        let chosen = dev.fallback_access.remove(fallback_index);
+        let old_primary = zerith_tools::network::AccessEndpoint {
+            host: dev.host.clone(),
+            port: (dev.port > 0).then_some(dev.port),
+            transport: Some(dev.transport),
+            user: (!dev.user.trim().is_empty()).then(|| dev.user.clone()),
+            jump_host: dev.jump_host.clone(),
+            vpn: dev.vpn.clone(),
+            legacy_ssh: Some(dev.legacy_ssh),
+            label: Some("Primário anterior".into()),
+        };
+        let remaining = dev.fallback_access.clone();
+        let mut updated = dev.with_endpoint(&chosen);
+        updated.fallback_access = remaining;
+        updated.add_fallback_endpoint(old_primary);
+        let path = root.join("inventory.toml");
+        zerith_tools::network::upsert_inventory_device(&path, updated)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Runs a parallel TCP + optional SNMPv2c snapshot across all devices of a client.
+#[tauri::command]
+pub async fn inventory_client_fleet_check(
+    state: State<'_, AppState>,
+    client: Option<String>,
+) -> Result<ClientFleetCheck, String> {
+    let root = state.root().to_path_buf();
+    let cancel = zerith_providers::Cancel::default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let clients = zerith_tools::network::load_client_profiles(&here, Some(&root))?;
+        let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
+        let want = client.as_deref().map(str::trim);
+        let targets: Vec<_> = devices
+            .into_iter()
+            .filter(|d| match want {
+                Some(w) => d
+                    .client
+                    .as_deref()
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case(w)),
+                None => d.client.is_none(),
+            })
+            .collect();
+
+        let total = targets.len();
+        let mut snapshots = Vec::with_capacity(total);
+        for chunk in targets.chunks(6) {
+            let mut batch: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|dev| {
+                        let c_prof = dev.client.as_deref().and_then(|cn| {
+                            clients
+                                .iter()
+                                .find(|p| p.name.trim().eq_ignore_ascii_case(cn.trim()))
+                        });
+                        let cancel_ref = &cancel;
+                        scope.spawn(move || {
+                            zerith_tools::network::collect_fleet_device_snapshot(
+                                dev, c_prof, cancel_ref,
+                            )
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            snapshots.append(&mut batch);
+        }
+        let online = snapshots.iter().filter(|s| s.reachable).count();
+        Ok(ClientFleetCheck {
+            client,
+            total,
+            online,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            snapshots,
+        })
     })
     .await
     .map_err(|e| e.to_string())?

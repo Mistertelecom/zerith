@@ -500,6 +500,139 @@ export interface LiveAlert {
   detail: string;
 }
 
+export interface LiveOptic {
+  interface: string;
+  rx_dbm: number | null;
+  tx_dbm: number | null;
+  temp_c: number | null;
+  status: "ok" | "warn" | "danger" | "unknown" | string;
+  note: string | null;
+}
+
+export interface LiveNeighbor {
+  local_interface: string;
+  remote_name: string;
+  remote_interface: string | null;
+  ip: string | null;
+  platform: string | null;
+  inferred_vendor: string | null;
+  protocol: string;
+}
+
+export interface DeviceLogsResult {
+  device_name: string;
+  host: string;
+  vendor: string;
+  collected_ms: number;
+  lines: string[];
+  raw_excerpt: string;
+  severity: "ok" | "warn" | "danger" | string;
+  highlights: string[];
+  ai_summary: string | null;
+  ai_model: string | null;
+  ai_error: string | null;
+}
+
+export interface DevicePppoeResult {
+  device_name: string;
+  host: string;
+  vendor: string;
+  collected_ms: number;
+  active_sessions: number | null;
+  details: string[];
+  raw_excerpt: string;
+}
+
+export interface TracerouteHop {
+  hop: number;
+  ip: string | null;
+  rtt_ms: number | null;
+  raw: string;
+}
+
+export interface DeviceTracerouteResult {
+  device_name: string;
+  host: string;
+  vendor: string;
+  target: string;
+  collected_ms: number;
+  hops: TracerouteHop[];
+  raw_output: string;
+}
+
+export interface DeviceBackupResult {
+  device_name: string;
+  host: string;
+  saved_path: string;
+  history_path: string;
+  bytes: number;
+  line_count: number;
+  had_previous: boolean;
+  changed: boolean;
+  diff_text: string;
+  collected_ms: number;
+}
+
+export interface DeviceBackupDiffResult {
+  device_name: string;
+  host: string;
+  previous_path: string;
+  previous_modified_unix: number | null;
+  changed: boolean;
+  added_lines: number;
+  removed_lines: number;
+  diff_text: string;
+  collected_ms: number;
+}
+
+export interface DeviceNeighborsResult {
+  device_name: string;
+  host: string;
+  vendor: string;
+  collected_ms: number;
+  neighbors: LiveNeighbor[];
+  raw_excerpt: string;
+}
+
+export interface PathProbeResult {
+  index: number;
+  is_primary: boolean;
+  label: string;
+  host: string;
+  port: number;
+  transport: string;
+  jump_host: string | null;
+  reachable: boolean | null;
+  rtt_ms: number | null;
+  detail: string;
+}
+
+export interface FleetDeviceSnapshot {
+  name: string;
+  host: string;
+  port: number;
+  vendor: string;
+  role: string;
+  reachable: boolean;
+  rtt_ms: number | null;
+  active_path: string | null;
+  detected_os: string | null;
+  uptime: string | null;
+  cpu_pct: number | null;
+  mem_pct: number | null;
+  up_interfaces: number;
+  total_interfaces: number;
+  alerts: string[];
+}
+
+export interface ClientFleetCheck {
+  client: string | null;
+  total: number;
+  online: number;
+  elapsed_ms: number;
+  snapshots: FleetDeviceSnapshot[];
+}
+
 export interface DeviceLiveSummary {
   device_name: string;
   client: string | null;
@@ -515,6 +648,7 @@ export interface DeviceLiveSummary {
   interfaces: LiveInterface[];
   total_interfaces: number;
   up_interfaces: number;
+  optics: LiveOptic[];
   bgp: LiveBgpSummary | null;
   alerts: LiveAlert[];
   warnings: string[];
@@ -1003,6 +1137,24 @@ export const api = {
     invoke<string>("inventory_open_terminal", { client, name }),
   inventoryLiveSummary: (client: string | null, name: string) =>
     invoke<DeviceLiveSummary>("inventory_live_summary", { client, name }),
+  inventoryDeviceLogs: (client: string | null, name: string, withAi = true) =>
+    invoke<DeviceLogsResult>("inventory_device_logs", { client, name, withAi }),
+  inventoryDevicePppoe: (client: string | null, name: string) =>
+    invoke<DevicePppoeResult>("inventory_device_pppoe", { client, name }),
+  inventoryDeviceTraceroute: (client: string | null, name: string, target: string) =>
+    invoke<DeviceTracerouteResult>("inventory_device_traceroute", { client, name, target }),
+  inventoryDeviceNeighbors: (client: string | null, name: string) =>
+    invoke<DeviceNeighborsResult>("inventory_device_neighbors", { client, name }),
+  inventoryDeviceBackup: (client: string | null, name: string) =>
+    invoke<DeviceBackupResult>("inventory_device_backup", { client, name }),
+  inventoryDeviceDiff: (client: string | null, name: string) =>
+    invoke<DeviceBackupDiffResult>("inventory_device_diff", { client, name }),
+  inventoryProbePaths: (client: string | null, name: string) =>
+    invoke<PathProbeResult[]>("inventory_probe_paths", { client, name }),
+  inventoryPromoteFallback: (client: string | null, name: string, fallbackIndex: number) =>
+    invoke<void>("inventory_promote_fallback", { client, name, fallbackIndex }),
+  inventoryClientFleetCheck: (client: string | null) =>
+    invoke<ClientFleetCheck>("inventory_client_fleet_check", { client }),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>

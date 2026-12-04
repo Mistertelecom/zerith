@@ -297,6 +297,7 @@ pub fn run() {
             inventory::inventory_import_zabbix,
             inventory::inventory_import_batch,
             inventory::inventory_open_terminal,
+            inventory::inventory_live_summary,
             memory::memory_facts,
             memory::memory_curate_plan,
             memory::memory_curate_apply,

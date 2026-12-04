@@ -671,6 +671,7 @@ fn with_fake_router(
             vpn: None,
             transport: Some("telnet".into()),
             login_key: None,
+            ephemeral: false,
         },
         &exec,
     )
@@ -790,6 +791,7 @@ fn a_batch_of_six_routeros_prints_ends_on_the_prompt_fast() {
             vpn: None,
             transport: Some("telnet".into()),
             login_key: None,
+            ephemeral: false,
         },
         &exec,
     )
@@ -1013,6 +1015,7 @@ fn a_routeros_batch_with_a_slow_command_keeps_each_output_in_place() {
                 vpn: None,
                 transport: Some("telnet".into()),
                 login_key: None,
+                ephemeral: false,
             },
             exec,
         )
@@ -3173,6 +3176,7 @@ fn client_profile_round_trips_and_preserved_across_device_edits() {
             secret_ref: Some("net_client_acmenet".into()),
             jump_host: Some("198.18.0.1".into()),
             vpn: Some("wg-acme".into()),
+            snmp_community_ref: None,
         },
     )
     .unwrap();

@@ -172,7 +172,7 @@ impl Tool for NetSnmpTool {
 
     fn run(&self, args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         exec.check()?;
-        let (host, port) = resolve_target(args, ctx)?;
+        let (host, port, vault_comm_ref) = resolve_target(args, ctx)?;
         let version = opt_str(args, "version").unwrap_or("2c");
         let timeout_secs = args
             .get("timeout_secs")
@@ -201,7 +201,8 @@ impl Tool for NetSnmpTool {
             )));
         }
 
-        let (community, redact_community) = resolve_community(args, exec)?;
+        let (community, redact_community) =
+            resolve_community(args, vault_comm_ref.as_deref(), exec)?;
         let res = run_snmp_v2c(
             args,
             &host,
@@ -237,7 +238,7 @@ fn scrub(text: &str, secret: &str) -> String {
     }
 }
 
-fn resolve_target(args: &Value, ctx: &CallCtx<'_>) -> Result<(String, u16)> {
+fn resolve_target(args: &Value, ctx: &CallCtx<'_>) -> Result<(String, u16, Option<String>)> {
     let port = args
         .get("port")
         .and_then(Value::as_u64)
@@ -274,16 +275,20 @@ fn resolve_target(args: &Value, ctx: &CallCtx<'_>) -> Result<(String, u16)> {
                 found.display_qualified_name()
             )));
         }
-        return Ok((found.host, port));
+        return Ok((found.host, port, found.snmp_community_ref));
     }
 
     let host = opt_str(args, "host").ok_or_else(|| {
         ToolError::BadArguments("informe `device` (do inventário) ou `host`".into())
     })?;
-    Ok((host.trim().to_string(), port))
+    Ok((host.trim().to_string(), port, None))
 }
 
-fn resolve_community(args: &Value, exec: &Exec<'_>) -> Result<(String, bool)> {
+fn resolve_community(
+    args: &Value,
+    inventory_comm_ref: Option<&str>,
+    exec: &Exec<'_>,
+) -> Result<(String, bool)> {
     if let Some(sec_ref) = opt_str(args, "community_secret_ref") {
         let val = zerith_core::secrets::get_secret(sec_ref).map_err(|e| {
             ToolError::Failed(format!(
@@ -298,6 +303,15 @@ fn resolve_community(args: &Value, exec: &Exec<'_>) -> Result<(String, bool)> {
         let trimmed = comm.trim().to_string();
         exec.host.note_secret(&trimmed);
         return Ok((trimmed, true));
+    }
+    if let Some(sec_ref) = inventory_comm_ref {
+        if let Ok(val) = zerith_core::secrets::get_secret(sec_ref) {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                exec.host.note_secret(&trimmed);
+                return Ok((trimmed, true));
+            }
+        }
     }
     Ok(("public".to_string(), false))
 }
@@ -406,7 +420,7 @@ impl SnmpValue {
         )
     }
 
-    fn as_i64(&self) -> Option<i64> {
+    pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Integer(n) => Some(*n),
             Self::Counter32(n) | Self::Gauge32(n) | Self::TimeTicks(n) => Some(i64::from(*n)),
@@ -415,7 +429,7 @@ impl SnmpValue {
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Integer(n) if *n >= 0 => Some(*n as u64),
             Self::Counter32(n) | Self::Gauge32(n) | Self::TimeTicks(n) => Some(u64::from(*n)),
@@ -424,7 +438,7 @@ impl SnmpValue {
         }
     }
 
-    fn as_display(&self) -> String {
+    pub(crate) fn as_display(&self) -> String {
         match self {
             Self::Integer(n) => n.to_string(),
             Self::OctetString(b) => format_octet_string(b),
@@ -881,7 +895,7 @@ fn snmp_error_label(code: i32) -> &'static str {
     }
 }
 
-struct SnmpV2Client {
+pub(crate) struct SnmpV2Client {
     socket: UdpSocket,
     target: SocketAddr,
     community: String,
@@ -890,7 +904,12 @@ struct SnmpV2Client {
 }
 
 impl SnmpV2Client {
-    fn connect(host: &str, port: u16, community: String, timeout: Duration) -> Result<Self> {
+    pub(crate) fn connect(
+        host: &str,
+        port: u16,
+        community: String,
+        timeout: Duration,
+    ) -> Result<Self> {
         let target = (host, port)
             .to_socket_addrs()
             .map_err(|e| ToolError::Failed(format!("DNS/endereço SNMP '{host}:{port}': {e}")))?
@@ -928,10 +947,11 @@ impl SnmpV2Client {
         non_rep_or_err: i32,
         max_reps_or_idx: i32,
         varbinds: Vec<(Vec<u32>, SnmpValue)>,
+        retries: usize,
         exec: &Exec<'_>,
     ) -> Result<SnmpMessage> {
         let mut last_err = None;
-        for attempt in 0..2 {
+        for attempt in 0..=retries {
             exec.check()?;
             self.next_id = self.next_id.wrapping_add(1).max(1);
             let req_id = self.next_id;
@@ -994,20 +1014,34 @@ impl SnmpV2Client {
                     }
                 }
             }
-            if attempt == 0 {
+            if attempt < retries {
                 continue;
             }
         }
         Err(last_err.unwrap_or_else(|| ToolError::Failed("timeout SNMP".into())))
     }
 
-    fn get(&mut self, oids: &[Vec<u32>], exec: &Exec<'_>) -> Result<Vec<(Vec<u32>, SnmpValue)>> {
+    pub(crate) fn probe_get(
+        &mut self,
+        oids: &[Vec<u32>],
+        exec: &Exec<'_>,
+    ) -> Result<Vec<(Vec<u32>, SnmpValue)>> {
         let vbs = oids.iter().map(|o| (o.clone(), SnmpValue::Null)).collect();
-        let resp = self.exchange(PduKind::GetRequest, 0, 0, vbs, exec)?;
+        let resp = self.exchange(PduKind::GetRequest, 0, 0, vbs, 0, exec)?;
         Ok(resp.varbinds)
     }
 
-    fn walk(
+    pub(crate) fn get(
+        &mut self,
+        oids: &[Vec<u32>],
+        exec: &Exec<'_>,
+    ) -> Result<Vec<(Vec<u32>, SnmpValue)>> {
+        let vbs = oids.iter().map(|o| (o.clone(), SnmpValue::Null)).collect();
+        let resp = self.exchange(PduKind::GetRequest, 0, 0, vbs, 1, exec)?;
+        Ok(resp.varbinds)
+    }
+
+    pub(crate) fn walk(
         &mut self,
         base: &[u32],
         max_varbinds: usize,
@@ -1021,6 +1055,7 @@ impl SnmpV2Client {
                 0,
                 0,
                 vec![(cursor.clone(), SnmpValue::Null)],
+                1,
                 exec,
             )?;
             let Some((oid, val)) = resp.varbinds.into_iter().next() else {
@@ -1035,7 +1070,7 @@ impl SnmpV2Client {
         Ok(out)
     }
 
-    fn bulkwalk(
+    pub(crate) fn bulkwalk(
         &mut self,
         base: &[u32],
         max_reps: i32,
@@ -1050,6 +1085,7 @@ impl SnmpV2Client {
                 0,
                 max_reps,
                 vec![(cursor.clone(), SnmpValue::Null)],
+                1,
                 exec,
             )?;
             if resp.varbinds.is_empty() {

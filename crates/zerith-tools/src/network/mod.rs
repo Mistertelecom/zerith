@@ -541,6 +541,8 @@ pub struct DeviceEntry {
     pub secret_ref: Option<String>,
     #[serde(default)]
     pub enable_secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snmp_community_ref: Option<String>,
     #[serde(default)]
     pub identity_file: Option<String>,
     pub jump_host: Option<String>,
@@ -566,6 +568,7 @@ impl Default for DeviceEntry {
             baud_rate: 9600,
             secret_ref: None,
             enable_secret_ref: None,
+            snmp_community_ref: None,
             identity_file: None,
             jump_host: None,
             legacy_ssh: false,
@@ -606,6 +609,8 @@ pub struct ClientProfile {
     pub name: String,
     pub user: Option<String>,
     pub secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snmp_community_ref: Option<String>,
     pub jump_host: Option<String>,
     pub vpn: Option<String>,
 }
@@ -644,6 +649,10 @@ pub fn derive_client_secret_ref_name(client: &str) -> String {
     } else {
         format!("net_client_{c}")
     }
+}
+
+pub fn derive_client_snmp_secret_ref_name(client: &str) -> String {
+    format!("{}_snmp", derive_client_secret_ref_name(client))
 }
 
 pub fn parse_inventory_file(
@@ -748,6 +757,18 @@ fn apply_client_defaults(dev: &mut DeviceEntry, clients: &[ClientProfile]) {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
+    if dev
+        .snmp_community_ref
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        dev.snmp_community_ref = prof
+            .snmp_community_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
 }
 
 /// Loads devices from global `<root>/inventory.toml` and `<workspace>/.zerith/inventory.toml`.
@@ -807,6 +828,10 @@ pub fn derive_secret_ref_name(client: Option<&str>, name: &str) -> String {
     }
 }
 
+pub fn derive_snmp_secret_ref_name(client: Option<&str>, name: &str) -> String {
+    format!("{}_snmp", derive_secret_ref_name(client, name))
+}
+
 fn read_inventory_file(inventory_path: &Path) -> std::result::Result<InventoryFile, String> {
     if !inventory_path.is_file() {
         return Ok(InventoryFile::default());
@@ -849,6 +874,10 @@ pub fn upsert_client_profile(
             .filter(|s| !s.is_empty()),
         secret_ref: profile
             .secret_ref
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        snmp_community_ref: profile
+            .snmp_community_ref
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         jump_host: profile
@@ -1148,7 +1177,7 @@ fn legacy_ssh_options() -> Vec<String> {
 /// OpenSSH refused an old device's algorithms ("Unable to negotiate ...
 /// no matching host key type found. Their offer: ssh-rsa"): the session
 /// never opened, and the legacy options would let it.
-fn ssh_needs_legacy(output: &str) -> bool {
+pub(super) fn ssh_needs_legacy(output: &str) -> bool {
     let low = output.to_ascii_lowercase();
     low.contains("unable to negotiate")
         || (low.contains("no matching") && low.contains("their offer"))
@@ -2075,6 +2104,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "identity_file": {"type": "string", "description": "SSH private key passed as `ssh -i`"},
                 "enable_secret_ref": {"type": "string"},
                 "enable_password": {"type": "string", "description": "upsert: stored in the vault as enable_secret_ref"},
+                "snmp_community_ref": {"type": "string", "description": "nome do segredo no cofre com a comunidade SNMP RO"},
+                "snmp_community": {"type": "string", "description": "upsert/upsert_client: comunidade SNMP RO vai direto para o cofre e vira snmp_community_ref"},
                 "legacy_ssh": {"type": "boolean"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "description": {"type": "string"},
@@ -2926,6 +2957,7 @@ fn resolve_connect_device(args: &Value, ctx: &CallCtx<'_>) -> Result<DeviceEntry
         baud_rate: baud_override.unwrap_or(9600),
         secret_ref: opt_str(args, "secret_ref").map(str::to_string),
         enable_secret_ref: opt_str(args, "enable_secret_ref").map(str::to_string),
+        snmp_community_ref: opt_str(args, "snmp_community_ref").map(str::to_string),
         identity_file: opt_str(args, "identity_file").map(str::to_string),
         jump_host: opt_str(args, "jump_host").map(str::to_string),
         legacy_ssh: args["legacy_ssh"].as_bool().unwrap_or(false),
@@ -3571,12 +3603,30 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                     }
                 }
             }
+            let mut snmp_community_ref = opt_str(args, "snmp_community_ref")
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().and_then(|c| c.snmp_community_ref.clone()));
+            if let Some(comm) = opt_str(args, "snmp_community") {
+                let own = derive_client_snmp_secret_ref_name(&client_name);
+                let s_name = snmp_community_ref.clone().unwrap_or_else(|| own.clone());
+                refuse_foreign_vault_entry(&s_name, &own)?;
+                match zerith_core::secrets::set_secret(&s_name, comm) {
+                    Ok(()) => {
+                        snmp_community_ref = Some(s_name.clone());
+                        vault_note.push_str(&format!(" + SNMP RO no cofre (`{s_name}`)"));
+                    }
+                    Err(e) => {
+                        vault_note.push_str(&format!(" (aviso SNMP cofre: {e})"));
+                    }
+                }
+            }
             let profile = ClientProfile {
                 name: client_name.clone(),
                 user: opt_str(args, "user")
                     .map(str::to_string)
                     .or_else(|| existing.as_ref().and_then(|c| c.user.clone())),
                 secret_ref,
+                snmp_community_ref,
                 jump_host: opt_str(args, "jump_host")
                     .map(str::to_string)
                     .or_else(|| existing.as_ref().and_then(|c| c.jump_host.clone())),
@@ -3687,6 +3737,39 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 .unwrap_or_default();
 
             let inv_path = inventory_target_path(args, ctx.workspace, &root);
+            let existing_dev = read_inventory_file(&inv_path)
+                .map_err(ToolError::Failed)?
+                .devices
+                .into_iter()
+                .find(|d| {
+                    d.name.trim().eq_ignore_ascii_case(&name)
+                        && d.client
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case(client.as_deref().unwrap_or("").trim())
+                });
+            let mut snmp_community_ref = opt_str(args, "snmp_community_ref")
+                .map(str::to_string)
+                .or_else(|| {
+                    existing_dev
+                        .as_ref()
+                        .and_then(|d| d.snmp_community_ref.clone())
+                });
+            if let Some(comm) = opt_str(args, "snmp_community") {
+                let own = derive_snmp_secret_ref_name(client.as_deref(), &name);
+                let s_name = snmp_community_ref.clone().unwrap_or_else(|| own.clone());
+                refuse_foreign_vault_entry(&s_name, &own)?;
+                match zerith_core::secrets::set_secret(&s_name, comm) {
+                    Ok(()) => {
+                        snmp_community_ref = Some(s_name.clone());
+                        vault_note.push_str(&format!(" + SNMP RO no cofre (`{s_name}`)"));
+                    }
+                    Err(e) => {
+                        vault_note.push_str(&format!(" (aviso SNMP cofre: {e})"));
+                    }
+                }
+            }
             let existing_clients =
                 load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
             let client_has_default_user = client.as_deref().is_some_and(|c| {
@@ -3724,6 +3807,7 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 baud_rate: args["baud_rate"].as_u64().unwrap_or(9600) as u32,
                 secret_ref,
                 enable_secret_ref,
+                snmp_community_ref,
                 identity_file: opt_str(args, "identity_file").map(str::to_string),
                 jump_host: opt_str(args, "jump_host").map(str::to_string),
                 legacy_ssh: args["legacy_ssh"].as_bool().unwrap_or(false),
@@ -4122,12 +4206,12 @@ pub fn banner_requests_password(text: &str) -> bool {
 /// and of the line: a banner/MOTD with `#` or `>` in a sentence
 /// (`Welcome to router #1 > authorized use only`) or a row of `#####` is
 /// not a prompt.
-const LOGIN_EXPECT: &str = r"(?im)((user\s*name|username|login|login as|user|password|passphrase[^\n]*)\s*:|^[^\s#>$%]*\w\S*( ?\([^)\n]*\))?\s?[>#$%]|^\[[^\]\n]+\])\s*\z";
+pub(super) const LOGIN_EXPECT: &str = r"(?im)((user\s*name|username|login|login as|user|password|passphrase[^\n]*)\s*:|^[^\s#>$%]*\w\S*( ?\([^)\n]*\))?\s?[>#$%]|^\[[^\]\n]+\])\s*\z";
 
 /// The prompt is the user (non-privileged) mode of a vendor with
 /// `enable`/`super`: `R1>`, `ZXAN>`, `MA5800-X7>`, `User>`; Huawei VRP
 /// `<HW>`.
-fn in_user_mode(vendor: Vendor, prompt: &str) -> bool {
+pub(super) fn in_user_mode(vendor: Vendor, prompt: &str) -> bool {
     let p = prompt.trim();
     match vendor {
         Vendor::HuaweiVrp => p.starts_with('<') && p.ends_with('>'),
@@ -4304,6 +4388,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
                 vpn: dev.vpn.clone(),
                 transport: Some(dev.transport.as_str().into()),
                 login_key: Some(login_key(dev)),
+                ephemeral: false,
             },
             exec,
         )
@@ -4602,8 +4687,13 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             last_detail: Some(format!("net_connect ({state})")),
         },
     );
+    let snmp_hint = if alive && logged_in && dev.snmp_community_ref.is_none() {
+        "\n[SNMP: se ainda não houver comunidade RO configurada, verifique primeiro as existentes para reaproveitar via net_inventory(snmp_community) ou ofereça criar comunidade RO 'zerith*72' com aprovação]"
+    } else {
+        ""
+    };
     Ok(format!(
-        "{vpn_status_note}{device_note}{id} {state} {}{}\n{banner}",
+        "{vpn_status_note}{device_note}{id} {state} {}{}{snmp_hint}\n{banner}",
         connect_summary(&dev),
         if alive { "" } else { " — sessão encerrou" }
     ))
@@ -4928,6 +5018,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
 }
 
 mod diff;
+pub mod live;
 mod path;
 mod probe;
 pub mod state;
@@ -4936,6 +5027,11 @@ mod tests;
 
 pub use diff::{compute_hierarchical_net_diff, sanitize_config_line_on_demand};
 use diff::{load_config_input, net_diff};
+pub use live::{
+    collect_device_live_summary, DeviceLiveSummary, LiveAlert, LiveBgpPeer, LiveBgpSummary,
+    LiveInterface, LiveInternetCheck, LiveSnmpStatus, LiveSystemInfo, LiveUplink,
+    DEFAULT_ZERITH_SNMP_RO_COMMUNITY,
+};
 pub use path::{
     binary_search_mtu, build_scp_args, compute_rtt_jitter_stats, discover_local_serial_ports,
     parse_ping_output, RttStats,

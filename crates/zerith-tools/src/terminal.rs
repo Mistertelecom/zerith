@@ -112,6 +112,8 @@ struct TermMeta {
     prompt: Arc<Mutex<Option<(String, Regex)>>>,
     /// Last non-empty line a read handed back (see [`live_device_session`]).
     last_line: Arc<Mutex<String>>,
+    /// Hidden background probe/summary sessions that must not appear in UI or crash notices.
+    ephemeral: bool,
     /// Prevents reporting a manual close or reporting the same non-zero exit twice.
     crash_reported: Arc<AtomicBool>,
 }
@@ -433,6 +435,7 @@ pub fn list_active_terminals() -> Vec<TerminalSnapshot> {
         .unwrap_or_default();
     let mut out: Vec<TerminalSnapshot> = entries
         .into_iter()
+        .filter(|m| !m.ephemeral)
         .map(|m| {
             let idle_secs = m
                 .last_used
@@ -463,8 +466,9 @@ pub fn list_active_terminals() -> Vec<TerminalSnapshot> {
 /// keeps the network tools offered while it does.
 pub fn terminal_open_for(session: &str) -> bool {
     meta_table().lock().is_ok_and(|m| {
-        m.values()
-            .any(|t| t.owner.as_deref() == Some(session) && t.alive.load(Ordering::SeqCst))
+        m.values().any(|t| {
+            !t.ephemeral && t.owner.as_deref() == Some(session) && t.alive.load(Ordering::SeqCst)
+        })
     })
 }
 
@@ -558,13 +562,17 @@ pub fn close_terminal(id: &str) -> std::result::Result<(), String> {
         t.remove(id)
     };
     if let Some(term) = removed {
+        let eph = term.meta.ephemeral;
         drop(term);
-        notify_changed();
+        if !eph {
+            notify_changed();
+        }
         return Ok(());
     }
     // If currently in flight inside send/batch, mark dead so it drops on return.
     if let Ok(m) = meta_table().lock() {
         if let Some(meta) = m.get(id) {
+            let eph = meta.ephemeral;
             meta.crash_reported.store(true, Ordering::SeqCst);
             meta.alive.store(false, Ordering::SeqCst);
             if let Ok(mut w) = meta.input.lock() {
@@ -572,7 +580,9 @@ pub fn close_terminal(id: &str) -> std::result::Result<(), String> {
                 let _ = w.flush();
             }
             drop(m);
-            notify_changed();
+            if !eph {
+                notify_changed();
+            }
             return Ok(());
         }
     }
@@ -816,7 +826,7 @@ fn capture_terminal_crashes(t: &mut HashMap<String, Term>) {
         let Some(session) = term.owner.as_deref() else {
             continue;
         };
-        if term.meta.crash_reported.load(Ordering::SeqCst) {
+        if term.meta.ephemeral || term.meta.crash_reported.load(Ordering::SeqCst) {
             continue;
         }
         let Some(code) = term.proc.exit_code() else {
@@ -900,9 +910,9 @@ fn reap() {
             }
         }
     }
-    let removed = !dropped.is_empty();
+    let removed_visible = dropped.iter().any(|t| !t.meta.ephemeral);
     drop(dropped);
-    if removed {
+    if removed_visible {
         notify_changed();
     }
     // Past the reopen window a closed session is only an error message.
@@ -937,6 +947,8 @@ pub(crate) struct OpenSpec<'a> {
     /// jump host, client, VPN, vendor). A later `net_connect` with the same
     /// key reuses the session (see [`live_device_session`]).
     pub login_key: Option<String>,
+    /// True for internal short-lived probes/live summaries hidden from UI/history.
+    pub ephemeral: bool,
 }
 
 /// A `net_connect` terminal of this conversation opened with the same
@@ -1014,6 +1026,7 @@ pub(crate) fn open_with_meta(
     let fill = buf.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let alive_reader = alive.clone();
+    let ephemeral_reader = spec.ephemeral;
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         while let Ok(n) = out.read(&mut chunk) {
@@ -1028,7 +1041,9 @@ pub(crate) fn open_with_meta(
             }
         }
         alive_reader.store(false, Ordering::SeqCst);
-        notify_changed();
+        if !ephemeral_reader {
+            notify_changed();
+        }
     });
     // Loads `terminals.json` first, so `NEXT_TERM` starts past its ids.
     drop(remembered());
@@ -1055,24 +1070,27 @@ pub(crate) fn open_with_meta(
         busy,
         prompt: Arc::default(),
         last_line: Arc::default(),
+        ephemeral: spec.ephemeral,
         crash_reported: Arc::default(),
     };
     if let Ok(mut m) = meta_table().lock() {
         m.insert(id.clone(), meta.clone());
     }
-    remembered().insert(
-        id.clone(),
-        Remembered {
-            owner: exec.host.session(),
-            command: meta.command.clone(),
-            vendor: meta.vendor.clone(),
-            device: meta.device.clone(),
-            role: meta.role.clone(),
-            reopen: None,
-            last_used: meta.last_used.clone(),
-        },
-    );
-    notify_changed();
+    if !meta.ephemeral {
+        remembered().insert(
+            id.clone(),
+            Remembered {
+                owner: exec.host.session(),
+                command: meta.command.clone(),
+                vendor: meta.vendor.clone(),
+                device: meta.device.clone(),
+                role: meta.role.clone(),
+                reopen: None,
+                last_used: meta.last_used.clone(),
+            },
+        );
+        notify_changed();
+    }
     let term = Term {
         meta: meta.clone(),
         owner: exec.host.session(),
@@ -1101,7 +1119,9 @@ pub(crate) fn open_with_meta(
     if still_alive {
         lock().insert(id.clone(), term);
     }
-    notify_changed();
+    if !meta.ephemeral {
+        notify_changed();
+    }
     Ok((id, text, still_alive))
 }
 
@@ -1131,6 +1151,7 @@ fn open(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             vpn: None,
             transport: None,
             login_key: None,
+            ephemeral: false,
         },
         exec,
     )?;

@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeft,
   Building2,
   Check,
   ChevronDown,
@@ -13,6 +14,7 @@ import {
   CircleCheck,
   Copy,
   Cpu,
+  Globe,
   KeyRound,
   MessageSquare,
   MoreHorizontal,
@@ -37,6 +39,7 @@ import {
   onInventoryProbe,
   type ClientGroup,
   type DeviceForm,
+  type DeviceLiveSummary,
   type DeviceProbeResult,
   type DeviceRow,
   type ZabbixPreset,
@@ -933,13 +936,608 @@ function ImportPanel(props: {
   );
 }
 
+function formatRate(rx: number | null, tx: number | null): string | null {
+  if (rx == null && tx == null) return null;
+  const fmt = (v: number | null) => (v == null ? "-" : v >= 10 ? v.toFixed(1) : v.toFixed(2));
+  return `RX ${fmt(rx)} / TX ${fmt(tx)} Mbps`;
+}
+
+function formatSpeed(mbps: number | null): string | null {
+  if (mbps == null || mbps <= 0) return null;
+  if (mbps >= 1000) {
+    const gbps = mbps / 1000;
+    return `${Number.isInteger(gbps) ? gbps : gbps.toFixed(1)}G`;
+  }
+  return `${mbps}M`;
+}
+
+function usageTone(pct: number): string {
+  if (pct >= 85) return "bad";
+  if (pct >= 70) return "warn";
+  return "ok";
+}
+
+function DeviceLiveDashboard(props: {
+  selected: { client: string | null; name: string; row: DeviceRow };
+  summary: DeviceLiveSummary | null;
+  loading: boolean;
+  error: string | null;
+  onBack: () => void;
+  onRefresh: () => void;
+  onConnect: () => void;
+  onOpenChat?: (prompt: string) => void;
+}) {
+  const { selected, summary, loading, error } = props;
+  const [ifaceFilter, setIfaceFilter] = useState<"top" | "up" | "issues" | "all">("top");
+
+  useEffect(() => {
+    setIfaceFilter("top");
+  }, [selected.client, selected.name]);
+
+  const Icon = roleIcon(selected.row.role);
+  const qualified = selected.client ? `${selected.client}/${selected.name}` : selected.name;
+  const realHost = summary?.system.hostname ?? selected.row.observed_hostname;
+  const showRealHost =
+    realHost && realHost.trim().toLowerCase() !== selected.name.trim().toLowerCase()
+      ? realHost
+      : null;
+
+  const inet = summary?.internet;
+  const inetVal = !summary
+    ? "—"
+    : inet?.reachable === true
+      ? inet.avg_rtt_ms != null
+        ? `${inet.avg_rtt_ms.toFixed(1)} ms`
+        : "Online"
+      : inet?.reachable === false
+        ? "Sem saída"
+        : "Indisponível";
+  const inetTone = !summary
+    ? ""
+    : inet?.reachable === true
+      ? inet.loss_pct && inet.loss_pct > 0
+        ? "warn"
+        : (inet.avg_rtt_ms ?? 0) >= 120
+          ? "warn"
+          : "ok"
+      : inet?.reachable === false
+        ? "bad"
+        : "";
+
+  const rttScale = Math.max(150, inet?.max_rtt_ms ?? 0);
+  const rttMinPct =
+    inet?.min_rtt_ms != null ? Math.min(100, (inet.min_rtt_ms / rttScale) * 100) : null;
+  const rttAvgPct =
+    inet?.avg_rtt_ms != null ? Math.min(100, (inet.avg_rtt_ms / rttScale) * 100) : null;
+  const rttMaxPct =
+    inet?.max_rtt_ms != null ? Math.min(100, (inet.max_rtt_ms / rttScale) * 100) : null;
+
+  const upTotal = summary?.uplinks.length ?? 0;
+  const upOnline = summary?.uplinks.filter((u) => u.oper_up).length ?? 0;
+  const uplinkTone = !summary || upTotal === 0 ? "" : upOnline === upTotal ? "ok" : "bad";
+
+  const hasIssues = summary?.alerts.some((a) => a.severity === "danger") ?? false;
+  const hasWarn = summary?.alerts.some((a) => a.severity === "warn") ?? false;
+  const heroDot = loading && !summary ? "testing" : hasIssues ? "bad" : hasWarn ? "warn" : summary ? "ok" : "unknown";
+
+  const maxBgpPrefixes = summary?.bgp
+    ? Math.max(1, ...summary.bgp.peers.map((p) => p.prefixes_received ?? 0))
+    : 1;
+
+  const issueCount = summary
+    ? summary.interfaces.filter((i) => (i.admin_up && !i.oper_up) || i.errors > 0).length
+    : 0;
+  const filteredIfaces = summary
+    ? ifaceFilter === "up"
+      ? summary.interfaces.filter((i) => i.oper_up)
+      : ifaceFilter === "issues"
+        ? summary.interfaces.filter((i) => (i.admin_up && !i.oper_up) || i.errors > 0)
+        : ifaceFilter === "all"
+          ? summary.interfaces
+          : summary.interfaces.slice(0, 10)
+    : [];
+
+  const snmpPrompt =
+    `No equipamento \`${qualified}\` (${selected.row.vendor}, ${selected.row.host}:${selected.row.port}), ` +
+    `verifique primeiro por comando somente leitura se já existe uma comunidade SNMP RO configurada (se existir, reaproveite e salve via \`net_inventory\` com \`snmp_community\`). ` +
+    `Caso NÃO exista nenhuma comunidade RO ativa, peça minha aprovação e configure com segurança apenas a comunidade somente-leitura \`zerith*72\`, salvando a referência no cofre via \`net_inventory\` e testando com \`net_snmp\`.`;
+
+  return (
+    <div className="inv-dash" aria-label={`Dashboard ao vivo de ${selected.name}`}>
+      <div className="inv-dash-topbar">
+        <button type="button" className="btn btn-sm inv-dash-back" onClick={props.onBack}>
+          <ArrowLeft size={14} strokeWidth={2} /> Voltar ao Inventário
+        </button>
+        <span className="inv-dash-ephemeral-tag">
+          <span className={"inv-dash-led " + (loading ? "warn" : "live")} />
+          Ao vivo em RAM · nenhum dado salvo em disco
+        </span>
+      </div>
+
+      <header className="inv-dash-hero">
+        <div className="inv-dash-hero-left">
+          <div className="inv-dash-ico">
+            <Icon size={22} strokeWidth={1.75} />
+            <span className={"inv-dot " + heroDot} />
+          </div>
+          <div className="inv-dash-title">
+            <div className="inv-dash-title-row">
+              <h2>{selected.name}</h2>
+              {showRealHost ? <span className="inv-real-host">({showRealHost})</span> : null}
+              <span className="inv-chip">{vendorLabel(selected.row.vendor)}</span>
+            </div>
+            <div className="inv-dash-sub">
+              {selected.client ? <span>{selected.client}</span> : null}
+              <code>
+                {selected.row.host}:{selected.row.port}
+              </code>
+              {selected.row.site ? <span>{selected.row.site}</span> : null}
+            </div>
+            {summary?.system.os || selected.row.detected_os ? (
+              <span className="inv-dash-os">{summary?.system.os ?? selected.row.detected_os}</span>
+            ) : null}
+          </div>
+        </div>
+        <div className="inv-dash-actions">
+          {summary ? (
+            <span
+              className={
+                "inv-live-pill " +
+                (summary.source === "unavailable" ? "bad" : hasIssues ? "warn" : "ok")
+              }
+              title={summary.snmp.note}
+            >
+              {summary.source.toUpperCase()} · {summary.collected_ms} ms
+            </span>
+          ) : null}
+          <button type="button" className="btn btn-sm" disabled={loading} onClick={props.onRefresh}>
+            <RefreshCw size={13} strokeWidth={2} className={loading ? "inv-spin" : ""} />{" "}
+            {loading ? "Coletando…" : "Atualizar"}
+          </button>
+          <button type="button" className="btn btn-sm btn-primary" onClick={props.onConnect}>
+            <Terminal size={13} strokeWidth={2} /> Conectar
+          </button>
+          {props.onOpenChat ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                props.onOpenChat?.(
+                  `Conecte no equipamento \`${qualified}\` (${selected.row.vendor}, ${selected.row.host}:${selected.row.port}) e me dê um diagnóstico rápido.`,
+                )
+              }
+            >
+              <MessageSquare size={13} strokeWidth={2} /> Chat
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {loading && !summary ? (
+        <>
+          <div className="pn-loading">
+            <span className="spinner" /> Coletando interfaces, links uplinks, latência para internet e BGP em tempo real…
+          </div>
+          <div className="inv-skel-grid">
+            <div className="inv-skel-box" />
+            <div className="inv-skel-box" />
+            <div className="inv-skel-box" />
+            <div className="inv-skel-box" />
+          </div>
+        </>
+      ) : null}
+
+      {error ? (
+        <div className="toast bad" role="alert">
+          <CircleAlert size={15} strokeWidth={2} />
+          <span>{error}</span>
+        </div>
+      ) : null}
+
+      {summary ? (
+        <>
+          <div className="inv-live-alerts">
+            {summary.alerts.length > 0 ? (
+              summary.alerts.map((a, idx) => (
+                <div key={`${a.title}-${idx}`} className={"inv-live-alert " + a.severity}>
+                  <CircleAlert size={16} strokeWidth={2} style={{ flex: "none", marginTop: 1 }} />
+                  <div className="inv-live-alert-body">
+                    <strong>{a.title}</strong>
+                    <span>{a.detail}</span>
+                  </div>
+                </div>
+              ))
+            ) : summary.source !== "unavailable" ? (
+              <div className="inv-live-alert ok">
+                <CircleCheck size={16} strokeWidth={2} style={{ flex: "none", marginTop: 1 }} />
+                <div className="inv-live-alert-body">
+                  <strong>Tudo operacional</strong>
+                  <span>Sem quedas de uplink, falhas BGP ou perda significativa detectadas agora.</span>
+                </div>
+              </div>
+            ) : null}
+            {summary.warnings.map((w, i) => (
+              <div key={`w-${i}`} className="inv-live-alert warn">
+                <CircleAlert size={15} strokeWidth={2} style={{ flex: "none", marginTop: 1 }} />
+                <div className="inv-live-alert-body">
+                  <strong>Observação</strong>
+                  <span>{w}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="inv-dash-kpis">
+            <div className={"inv-dash-kpi " + inetTone}>
+              <div className="inv-dash-kpi-head">
+                <span className="inv-dash-kpi-lbl">
+                  <Globe size={13} strokeWidth={2} /> Internet ({inet?.target ?? "1.1.1.1"})
+                </span>
+                {inet?.loss_pct != null ? (
+                  <span className={"inv-live-pill " + (inet.loss_pct === 0 ? "ok" : "bad")}>
+                    {inet.loss_pct}% perda
+                  </span>
+                ) : null}
+              </div>
+              <span className={"inv-dash-kpi-val " + inetTone}>{inetVal}</span>
+              {rttMinPct != null && rttMaxPct != null && rttAvgPct != null ? (
+                <div className="inv-rtt-bar" title={`min ${inet?.min_rtt_ms?.toFixed(1)} ms · avg ${inet?.avg_rtt_ms?.toFixed(1)} ms · max ${inet?.max_rtt_ms?.toFixed(1)} ms`}>
+                  <div
+                    className="inv-rtt-range"
+                    style={{ left: `${rttMinPct}%`, width: `${Math.max(4, rttMaxPct - rttMinPct)}%` }}
+                  />
+                  <div className="inv-rtt-marker" style={{ left: `${rttAvgPct}%` }} />
+                </div>
+              ) : null}
+              <span className="inv-dash-kpi-sub">
+                {inet?.note
+                  ? inet.note
+                  : inet?.min_rtt_ms != null && inet?.max_rtt_ms != null
+                    ? `Min ${inet.min_rtt_ms.toFixed(1)} · Max ${inet.max_rtt_ms.toFixed(1)} ms (do roteador)`
+                    : "Ping direto a partir do equipamento"}
+              </span>
+            </div>
+
+            <div className={"inv-dash-kpi " + uplinkTone}>
+              <div className="inv-dash-kpi-head">
+                <span className="inv-dash-kpi-lbl">
+                  <Route size={13} strokeWidth={2} /> Links / Uplinks
+                </span>
+                {upTotal > 0 ? (
+                  <span className={"inv-live-pill " + uplinkTone}>
+                    {upOnline === upTotal ? "REDUNDÂNCIA OK" : "DEGRADADO"}
+                  </span>
+                ) : null}
+              </div>
+              <span className={"inv-dash-kpi-val " + uplinkTone}>
+                {upTotal > 0 ? `${upOnline}/${upTotal} online` : "—"}
+              </span>
+              {upTotal > 0 ? (
+                <div className="inv-kpi-dots">
+                  {summary.uplinks.slice(0, 4).map((u) => (
+                    <span key={u.name} className="inv-kpi-dot-chip" title={u.description ?? u.reason}>
+                      <span className={"inv-dash-led " + (u.oper_up ? "ok" : "bad")} />
+                      {u.name}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="inv-dash-kpi-sub">Nenhum link WAN identificado automaticamente</span>
+              )}
+            </div>
+
+            {summary.bgp ? (
+              <div
+                className={
+                  "inv-dash-kpi " +
+                  (summary.bgp.established_peers === summary.bgp.total_peers ? "ok" : "bad")
+                }
+              >
+                <div className="inv-dash-kpi-head">
+                  <span className="inv-dash-kpi-lbl">
+                    <Network size={13} strokeWidth={2} /> BGP
+                  </span>
+                  {summary.bgp.local_as ? (
+                    <span className="inv-chip">AS {summary.bgp.local_as}</span>
+                  ) : null}
+                </div>
+                <span
+                  className={
+                    "inv-dash-kpi-val " +
+                    (summary.bgp.established_peers === summary.bgp.total_peers ? "ok" : "bad")
+                  }
+                >
+                  {summary.bgp.established_peers}/{summary.bgp.total_peers} Estab
+                </span>
+                <div className="inv-meter-track">
+                  <div
+                    className={
+                      "inv-meter-fill " +
+                      (summary.bgp.established_peers === summary.bgp.total_peers ? "ok" : "bad")
+                    }
+                    style={{
+                      width: `${Math.round((summary.bgp.established_peers / Math.max(1, summary.bgp.total_peers)) * 100)}%`,
+                    }}
+                  />
+                </div>
+                <span className="inv-dash-kpi-sub">
+                  {summary.bgp.total_prefixes_received.toLocaleString("pt-BR")} prefixos recebidos
+                </span>
+              </div>
+            ) : null}
+
+            <div className="inv-dash-kpi">
+              <div className="inv-dash-kpi-head">
+                <span className="inv-dash-kpi-lbl">
+                  <Activity size={13} strokeWidth={2} /> Sistema & Interfaces
+                </span>
+                {summary.system.uptime ? <span className="inv-chip">Up {summary.system.uptime}</span> : null}
+              </div>
+              <span className="inv-dash-kpi-val">
+                {summary.total_interfaces > 0
+                  ? `${summary.up_interfaces}/${summary.total_interfaces} UP`
+                  : "—"}
+              </span>
+              {summary.system.cpu_pct != null || summary.system.mem_pct != null ? (
+                <div className="inv-meter-group">
+                  {summary.system.cpu_pct != null ? (
+                    <div className="inv-meter-row">
+                      <div className="inv-meter-lbl">
+                        <span>CPU</span>
+                        <span>{summary.system.cpu_pct}%</span>
+                      </div>
+                      <div className="inv-meter-track">
+                        <div
+                          className={"inv-meter-fill " + usageTone(summary.system.cpu_pct)}
+                          style={{ width: `${summary.system.cpu_pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                  {summary.system.mem_pct != null ? (
+                    <div className="inv-meter-row">
+                      <div className="inv-meter-lbl">
+                        <span>Memória</span>
+                        <span>{summary.system.mem_pct}%</span>
+                      </div>
+                      <div className="inv-meter-track">
+                        <div
+                          className={"inv-meter-fill " + usageTone(summary.system.mem_pct)}
+                          style={{ width: `${summary.system.mem_pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <span className="inv-dash-kpi-sub">{summary.snmp.note}</span>
+              )}
+            </div>
+          </div>
+
+          {summary.snmp.needs_setup ? (
+            <div className="inv-snmp-banner">
+              <div className="inv-snmp-banner-text">
+                <strong>SNMP somente-leitura não configurado neste equipamento:</strong> ative ou reaproveite uma comunidade RO para coletar Mbps em tempo real, CPU, memória e erros de porta sem abrir SSH toda vez.
+              </div>
+              {props.onOpenChat ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => props.onOpenChat?.(snmpPrompt)}
+                >
+                  Ativar SNMP RO (zerith*72) com IA
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          <section className="inv-dash-panel">
+            <div className="inv-live-sec-head">
+              <h4>
+                <Route size={15} strokeWidth={2} /> Links / Uplinks ({summary.uplinks.length})
+              </h4>
+            </div>
+            {summary.uplinks.length === 0 ? (
+              <div className="inv-dash-sub">Nenhuma rota padrão ou interface WAN detectada automaticamente.</div>
+            ) : (
+              <div className="inv-dash-uplinks">
+                {summary.uplinks.map((u) => {
+                  const spdLabel = formatSpeed(u.speed_mbps);
+                  const rxBar =
+                    u.rx_mbps != null && u.speed_mbps && u.speed_mbps > 0
+                      ? Math.min(100, Math.max(2, (u.rx_mbps / u.speed_mbps) * 100))
+                      : null;
+                  const txBar =
+                    u.tx_mbps != null && u.speed_mbps && u.speed_mbps > 0
+                      ? Math.min(100, Math.max(2, (u.tx_mbps / u.speed_mbps) * 100))
+                      : null;
+                  return (
+                    <div key={u.name} className={"inv-uplink-card" + (!u.oper_up ? " down" : "")}>
+                      <div className="inv-uplink-top">
+                        <div className="inv-uplink-name">
+                          <span className={"inv-dash-led " + (u.oper_up ? "ok" : "bad")} />
+                          <strong>{u.name}</strong>
+                          {u.is_default_route ? <span className="inv-chip">ROTA PADRÃO</span> : null}
+                          {spdLabel ? <span className="inv-chip">{spdLabel}</span> : null}
+                        </div>
+                        <span className={"inv-live-pill " + (u.oper_up ? "ok" : "bad")}>
+                          {u.oper_up ? "ONLINE" : u.admin_up ? "OFFLINE" : "ADMIN DOWN"}
+                        </span>
+                      </div>
+                      <div className="inv-uplink-desc">{u.description ?? u.reason}</div>
+                      <div className="inv-live-meta-line">
+                        {u.ip ? <code>IP {u.ip}</code> : null}
+                        {u.gateway ? <code>GW {u.gateway}</code> : null}
+                        {u.errors > 0 ? <span className="inv-rtt warn">{u.errors} erros</span> : null}
+                      </div>
+                      {u.rx_mbps != null || u.tx_mbps != null ? (
+                        <div className="inv-meter-group">
+                          {u.rx_mbps != null ? (
+                            <div className="inv-meter-row">
+                              <div className="inv-meter-lbl">
+                                <span>RX</span>
+                                <span>{u.rx_mbps.toFixed(2)} Mbps</span>
+                              </div>
+                              {rxBar != null ? (
+                                <div className="inv-meter-track">
+                                  <div className="inv-meter-fill rx" style={{ width: `${rxBar}%` }} />
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                          {u.tx_mbps != null ? (
+                            <div className="inv-meter-row">
+                              <div className="inv-meter-lbl">
+                                <span>TX</span>
+                                <span>{u.tx_mbps.toFixed(2)} Mbps</span>
+                              </div>
+                              {txBar != null ? (
+                                <div className="inv-meter-track">
+                                  <div className="inv-meter-fill tx" style={{ width: `${txBar}%` }} />
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {summary.bgp ? (
+            <section className="inv-dash-panel">
+              <div className="inv-live-sec-head">
+                <h4>
+                  <Network size={15} strokeWidth={2} /> Sessões BGP & Prefixos Recebidos ({summary.bgp.established_peers}/{summary.bgp.total_peers})
+                </h4>
+                <span className="inv-chip">
+                  Total: {summary.bgp.total_prefixes_received.toLocaleString("pt-BR")} prefixos
+                </span>
+              </div>
+              <div className="inv-bgp-list">
+                {summary.bgp.peers.map((p) => {
+                  const pfxPct =
+                    p.prefixes_received != null
+                      ? Math.min(100, Math.max(4, Math.round((p.prefixes_received / maxBgpPrefixes) * 100)))
+                      : null;
+                  return (
+                    <div key={p.ip} className={"inv-bgp-row" + (!p.established ? " down" : "")}>
+                      <div className="inv-bgp-peer">
+                        <span className={"inv-dash-led " + (p.established ? "ok" : "bad")} />
+                        <code>{p.ip}</code>
+                        {p.description ? <span className="inv-dash-os">{p.description}</span> : null}
+                      </div>
+                      <span className="inv-dash-sub">
+                        {p.remote_as ? `AS ${p.remote_as}` : "AS —"}
+                      </span>
+                      <div>
+                        <span className={"inv-live-pill " + (p.established ? "ok" : "bad")}>
+                          {p.state}
+                        </span>
+                      </div>
+                      <div className="inv-bgp-pfx">
+                        <span>
+                          {p.prefixes_received != null
+                            ? `${p.prefixes_received.toLocaleString("pt-BR")} pfx`
+                            : "—"}
+                        </span>
+                        {pfxPct != null ? (
+                          <div className="inv-meter-track">
+                            <div className="inv-meter-fill ok" style={{ width: `${pfxPct}%` }} />
+                          </div>
+                        ) : null}
+                      </div>
+                      <span className="inv-dash-os">{p.uptime ?? "—"}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+
+          <section className="inv-dash-panel">
+            <div className="inv-live-sec-head">
+              <h4>
+                <Activity size={15} strokeWidth={2} /> Principais Interfaces ({summary.up_interfaces}/{summary.total_interfaces} UP)
+              </h4>
+              {summary.interfaces.length > 0 ? (
+                <div className="inv-filter-pills">
+                  {(
+                    [
+                      ["top", "Principais"],
+                      ["up", "UP"],
+                      ...(issueCount > 0 ? ([["issues", `Problemas (${issueCount})`]] as const) : []),
+                      ["all", `Todas (${summary.interfaces.length})`],
+                    ] as const
+                  ).map(([id, lbl]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={"btn btn-sm " + (ifaceFilter === id ? "btn-primary" : "btn-ghost")}
+                      onClick={() => setIfaceFilter(id)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            {filteredIfaces.length === 0 ? (
+              <div className="inv-dash-sub">Nenhuma interface neste filtro.</div>
+            ) : (
+              <div className="inv-dash-ifaces">
+                {filteredIfaces.map((iface) => {
+                  const spdLabel = formatSpeed(iface.speed_mbps);
+                  const traffic = formatRate(iface.rx_mbps, iface.tx_mbps);
+                  const stateLbl = iface.oper_up ? "UP" : iface.admin_up ? "DOWN" : "ADM DOWN";
+                  const stateCls = iface.oper_up ? "ok" : iface.admin_up ? "bad" : "";
+                  const downIssue = iface.admin_up && !iface.oper_up;
+                  return (
+                    <div key={iface.name} className={"inv-iface-card" + (downIssue ? " down" : "")}>
+                      <div className="inv-iface-top">
+                        <div className="inv-iface-name">
+                          <span className={"inv-dash-led " + (iface.oper_up ? "ok" : iface.admin_up ? "bad" : "")} />
+                          <strong>{iface.name}</strong>
+                          {iface.is_uplink ? <span className="inv-chip">UPLINK</span> : null}
+                          {spdLabel ? <span className="inv-chip">{spdLabel}</span> : null}
+                        </div>
+                        <span className={"inv-live-pill " + stateCls}>{stateLbl}</span>
+                      </div>
+                      <div className="inv-live-meta-line">
+                        {iface.description ? <span>{iface.description}</span> : null}
+                        {iface.ip ? <code>{iface.ip}</code> : null}
+                        {traffic ? <span>{traffic}</span> : null}
+                        {iface.errors > 0 ? <span className="inv-rtt warn">{iface.errors} erros</span> : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <div className="inv-live-foot">
+            Resumo efêmero em tempo real (RAM) — nenhum dado de monitoramento é gravado em disco.
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 function DeviceLine(props: {
   d: DeviceRow;
   client: string | null;
+  selected?: boolean;
   menuOpen: boolean;
   probe?: DeviceProbeResult;
   testing?: boolean;
   connecting?: boolean;
+  onSelect: () => void;
   onTest: () => void;
   onConnect: () => void;
   onOpenInChat?: () => void;
@@ -983,9 +1581,21 @@ function DeviceLine(props: {
   const subParts = [d.detected_os, d.site, d.description].filter(Boolean);
 
   return (
-    <div className={"inv-device-wrap" + (menuOpen ? " menu-open" : "")}>
+    <div className={"inv-device-wrap" + (props.selected ? " selected" : "") + (menuOpen ? " menu-open" : "")}>
       <div className="inv-device">
-        <div className="inv-device-left">
+        <div
+          className="inv-device-left clickable"
+          role="button"
+          tabIndex={0}
+          title={`Clique para abrir o resumo ao vivo de ${d.name}`}
+          onClick={props.onSelect}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              props.onSelect();
+            }
+          }}
+        >
           <div className="inv-device-ico" title={statusTip}>
             <Icon size={16} strokeWidth={1.8} />
             <span className={"inv-dot " + statusTone} />
@@ -1200,7 +1810,44 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [testingKeys, setTestingKeys] = useState<Set<string>>(new Set());
   const [connectingKey, setConnectingKey] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [selectedDevice, setSelectedDevice] = useState<{
+    client: string | null;
+    name: string;
+    row: DeviceRow;
+  } | null>(null);
+  const [liveSummary, setLiveSummary] = useState<DeviceLiveSummary | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const liveReqRef = useRef(0);
   const autoProbedRef = useRef(false);
+
+  const loadLiveSummary = useCallback((client: string | null, name: string) => {
+    const reqId = ++liveReqRef.current;
+    setLiveLoading(true);
+    setLiveError(null);
+    void api
+      .inventoryLiveSummary(client, name)
+      .then((res) => {
+        if (liveReqRef.current !== reqId) return;
+        setLiveSummary(res);
+      })
+      .catch((e) => {
+        if (liveReqRef.current !== reqId) return;
+        setLiveError(String(e));
+      })
+      .finally(() => {
+        if (liveReqRef.current === reqId) setLiveLoading(false);
+      });
+  }, []);
+
+  const selectDevice = useCallback(
+    (client: string | null, row: DeviceRow) => {
+      setSelectedDevice({ client, name: row.name, row });
+      setLiveSummary(null);
+      loadLiveSummary(client, row.name);
+    },
+    [loadLiveSummary],
+  );
 
   const openTerminal = async (client: string | null, name: string, trackKey: string) => {
     setConnectingKey(trackKey);
@@ -1328,6 +1975,21 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
     };
   }, [openMenu]);
 
+  useEffect(() => {
+    if (!selectedDevice || openMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        liveReqRef.current++;
+        setSelectedDevice(null);
+        setLiveSummary(null);
+        setLiveError(null);
+        setLiveLoading(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedDevice, openMenu]);
+
   const shown = useMemo(() => {
     if (!groups) return [];
     const effectiveReach = (d: DeviceRow, client: string | null) => {
@@ -1417,8 +2079,37 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
       return next;
     });
 
+  const selectedKey = selectedDevice
+    ? deviceKey(selectedDevice.client, selectedDevice.name)
+    : null;
+
   return (
-    <div className="page pn">
+    <div className="inv-layout">
+      {selectedDevice ? (
+        <DeviceLiveDashboard
+          selected={selectedDevice}
+          summary={liveSummary}
+          loading={liveLoading}
+          error={liveError}
+          onBack={() => {
+            liveReqRef.current++;
+            setSelectedDevice(null);
+            setLiveSummary(null);
+            setLiveError(null);
+            setLiveLoading(false);
+          }}
+          onRefresh={() => loadLiveSummary(selectedDevice.client, selectedDevice.name)}
+          onConnect={() =>
+            void openTerminal(
+              selectedDevice.client,
+              selectedDevice.name,
+              deviceKey(selectedDevice.client, selectedDevice.name),
+            )
+          }
+          onOpenChat={props.onOpenInChat}
+        />
+      ) : (
+      <div className="page pn">
       {error ? (
         <div className="toast bad" role="alert">
           <CircleAlert size={16} strokeWidth={1.75} />
@@ -1644,15 +2335,18 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                     const key = `${g.name}/${d.name}`;
                     const pKey = deviceKey(g.client, d.name);
                     const qualified = g.client ? `${g.client}/${d.name}` : d.name;
+                    const isSelected = selectedKey === pKey;
                     return (
                       <DeviceLine
                         key={key}
                         d={d}
                         client={g.client}
+                        selected={isSelected}
                         menuOpen={openMenu === key}
                         probe={probes[pKey]}
                         testing={testingKeys.has(pKey) || groupTesting}
                         connecting={connectingKey === pKey}
+                        onSelect={() => selectDevice(g.client, d)}
                         onTest={() => void runProbe(g.client, d.name, pKey)}
                         onConnect={() => void openTerminal(g.client, d.name, pKey)}
                         onOpenInChat={
@@ -1679,6 +2373,8 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             </Card>
           );
         })
+      )}
+      </div>
       )}
     </div>
   );

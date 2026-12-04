@@ -381,8 +381,13 @@ export interface ClientGroup {
   default_vpn?: string | null;
   default_secret_ref?: string | null;
   default_secret_set?: boolean;
-  vpn_status?: ClientVpnStatus;
+  vpn_status?: ClientVpnStatus | null;
   devices: DeviceRow[];
+}
+
+export interface ClientVpnEntry {
+  client: string | null;
+  vpn_status: ClientVpnStatus;
 }
 
 export interface ZabbixPreset {
@@ -398,7 +403,7 @@ export interface DeviceProbeResult {
   name: string;
   host: string;
   port: number;
-  reachable: boolean;
+  reachable: boolean | null;
   rtt_ms: number | null;
   banner: string | null;
   detail: string;
@@ -844,6 +849,8 @@ export const api = {
   clearCooldown: (accountId: string) =>
     invoke<void>("clear_cooldown", { accountId }),
   inventoryList: () => invoke<ClientGroup[]>("inventory_list"),
+  inventoryVpnStatus: (force = false) =>
+    invoke<ClientVpnEntry[]>("inventory_vpn_status", { force }),
   /** Grava a senha na entrada do cofre que o próprio equipamento indica; "" apaga. */
   inventorySetPassword: (client: string | null, name: string, password: string) =>
     invoke<void>("inventory_set_password", { client, name, password }),
@@ -1414,6 +1421,14 @@ export function onWorkflowDone(
 
 export function onWorkflowsChanged(handler: () => void): Promise<UnlistenFn> {
   return listen<void>("workflows:changed", () => handler()).catch(
+    () => () => undefined,
+  );
+}
+
+export function onInventoryProbe(
+  handler: (res: DeviceProbeResult) => void,
+): Promise<UnlistenFn> {
+  return listen<DeviceProbeResult>("inventory:probe", (e) => handler(e.payload)).catch(
     () => () => undefined,
   );
 }

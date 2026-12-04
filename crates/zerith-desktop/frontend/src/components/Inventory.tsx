@@ -2,7 +2,7 @@
 // Cria, edita e remove equipamentos (inventory.toml global). Sem segredo:
 // de cada senha aparece o nome da entrada do cofre e se ela está preenchida,
 // nunca o valor; a senha vai direto para o cofre.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Building2,
@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  onInventoryProbe,
   type ClientGroup,
   type DeviceForm,
   type DeviceProbeResult,
@@ -255,7 +256,7 @@ const VENDORS = [
   "ubiquiti_airos", "ubiquiti_unifi", "linux", "generic",
 ];
 const ROLES = ["core", "border", "distribution", "access", "firewall", "olt", "bng", "switch", "cpe", "lab", "server"];
-const TRANSPORTS = ["ssh", "telnet"];
+const TRANSPORTS = ["ssh", "telnet", "serial"];
 
 function emptyForm(client: string | null): DeviceForm {
   return {
@@ -956,20 +957,28 @@ function DeviceLine(props: {
   const reachable = probe ? probe.reachable : d.last_reachable ?? null;
   const rttMs = probe ? probe.rtt_ms : d.last_rtt_ms ?? null;
   const age = probe ? "agora" : formatAge(d.last_seen_at);
+  const detailText = probe?.detail ?? d.last_detail ?? null;
+  const isProbing = Boolean(testing && !probe);
   const showHostname =
     d.observed_hostname &&
     d.observed_hostname.trim().toLowerCase() !== d.name.trim().toLowerCase()
       ? d.observed_hostname
       : null;
 
-  const statusTone = testing ? "testing" : reachable === true ? "ok" : reachable === false ? "bad" : "unknown";
-  const statusTip = testing
-    ? "Testando alcance TCP/SSH..."
+  const statusTone = isProbing
+    ? "testing"
+    : reachable === true
+      ? "ok"
+      : reachable === false
+        ? "bad"
+        : "unknown";
+  const statusTip = isProbing
+    ? "Testando alcance..."
     : reachable === true
       ? `Online${rttMs != null ? ` · ${rttMs} ms` : ""}${age ? ` (${age})` : ""}${d.detected_os ? ` · ${d.detected_os}` : ""}`
       : reachable === false
-        ? `Offline${age ? ` (${age})` : ""}${probe?.detail || d.last_detail ? ` · ${probe?.detail ?? d.last_detail}` : ""}`
-        : "Sem checagem recente — clique em Testar ou conecte no equipamento";
+        ? `Offline${age ? ` (${age})` : ""}${detailText ? ` · ${detailText}` : ""}`
+        : detailText || "Não verificado ainda — clique em Testar";
 
   const subParts = [d.detected_os, d.site, d.description].filter(Boolean);
 
@@ -996,12 +1005,20 @@ function DeviceLine(props: {
               {d.transport !== "ssh" ? (
                 <span className="inv-chip">{d.transport.toUpperCase()}</span>
               ) : null}
-              {testing ? (
+              {isProbing ? (
                 <span className="inv-rtt">testando…</span>
-              ) : reachable === true && rttMs != null ? (
-                <span className="inv-rtt ok">{rttMs} ms</span>
+              ) : reachable === true ? (
+                <span className="inv-rtt ok" title={detailText ?? undefined}>
+                  {rttMs != null ? `${rttMs} ms` : "online"}
+                </span>
               ) : reachable === false ? (
-                <span className="inv-rtt bad">offline</span>
+                <span className="inv-rtt bad" title={detailText ?? undefined}>
+                  offline
+                </span>
+              ) : detailText ? (
+                <span className="inv-rtt warn" title={detailText}>
+                  {d.jump_host ? "via jump" : d.transport === "serial" ? "serial" : "não verificado"}
+                </span>
               ) : null}
             </div>
             {subParts.length > 0 ? (
@@ -1183,6 +1200,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [testingKeys, setTestingKeys] = useState<Set<string>>(new Set());
   const [connectingKey, setConnectingKey] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const autoProbedRef = useRef(false);
 
   const openTerminal = async (client: string | null, name: string, trackKey: string) => {
     setConnectingKey(trackKey);
@@ -1196,44 +1214,99 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
     }
   };
 
-  const runProbe = async (client: string | null, name: string | null, trackKey: string) => {
-    setTestingKeys((prev) => new Set(prev).add(trackKey));
-    try {
-      const results = await api.inventoryTest(client, name);
-      setProbes((prev) => {
-        const next = { ...prev };
-        for (const r of results) {
-          next[deviceKey(r.client, r.name)] = r;
-        }
-        return next;
-      });
-      if (results.length > 0) {
-        const up = results.filter((r) => r.reachable).length;
-        setNotice(
-          results.length === 1
-            ? results[0].detail
-            : `Teste de conexão: ${up}/${results.length} online.`,
-        );
+  const runProbe = useCallback(
+    async (client: string | null, name: string | null, trackKey: string, silent = false) => {
+      if (trackKey === "*") {
+        setProbes({});
       }
-      load();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setTestingKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(trackKey);
-        return next;
-      });
-    }
-  };
+      setTestingKeys((prev) => new Set(prev).add(trackKey));
+      try {
+        const results = await api.inventoryTest(client, name);
+        setProbes((prev) => {
+          const next = { ...prev };
+          for (const r of results) {
+            next[deviceKey(r.client, r.name)] = r;
+          }
+          return next;
+        });
+        if (!silent && results.length > 0) {
+          const up = results.filter((r) => r.reachable === true).length;
+          const down = results.filter((r) => r.reachable === false).length;
+          const unverified = results.length - up - down;
+          setNotice(
+            results.length === 1
+              ? results[0].detail
+              : unverified > 0
+                ? `Teste: ${up} online, ${down} offline, ${unverified} não verificável(eis).`
+                : `Teste de conexão: ${up}/${results.length} online.`,
+          );
+        }
+      } catch (e) {
+        if (!silent) setError(String(e));
+      } finally {
+        setTestingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(trackKey);
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  const refreshVpnStatus = useCallback((force = false) => {
+    void api
+      .inventoryVpnStatus(force)
+      .then((entries) => {
+        setGroups((prev) => {
+          if (!prev) return prev;
+          return prev.map((g) => {
+            const cKey = (g.client ?? "").trim().toLowerCase();
+            const hit = entries.find(
+              (e) => (e.client ?? "").trim().toLowerCase() === cKey,
+            );
+            return hit ? { ...g, vpn_status: hit.vpn_status } : g;
+          });
+        });
+      })
+      .catch(() => undefined);
+  }, []);
 
   const load = useCallback(() => {
     setError(null);
     api
       .inventoryList()
-      .then(setGroups)
+      .then((list) => {
+        setGroups(list);
+        if (list.some((g) => !g.vpn_status)) {
+          refreshVpnStatus(false);
+        }
+        if (!autoProbedRef.current && list.some((g) => g.devices.length > 0)) {
+          const now = Math.floor(Date.now() / 1000);
+          const stale = list.some((g) =>
+            g.devices.some((d) => !d.last_seen_at || now - d.last_seen_at > 60),
+          );
+          if (stale) {
+            autoProbedRef.current = true;
+            void runProbe(null, null, "*", true);
+          }
+        }
+      })
       .catch((e) => setError(String(e)));
+  }, [refreshVpnStatus, runProbe]);
+
+  useEffect(() => {
+    const offPromise = onInventoryProbe((res) => {
+      setProbes((prev) => ({
+        ...prev,
+        [deviceKey(res.client, res.name)]: res,
+      }));
+    });
+    return () => {
+      void offPromise.then((u) => u());
+    };
   }, []);
+
   useEffect(load, [load]);
 
   useEffect(() => {
@@ -1416,13 +1489,22 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             onClick={() => void runProbe(null, null, "*")}
             title="Testa alcance TCP/SSH de todos os equipamentos"
           >
-            <Activity size={14} strokeWidth={2} className={testingAll ? "inv-spin" : ""} /> Testar tudo
+            <Activity size={14} strokeWidth={2} className={testingAll ? "inv-spin" : ""} />{" "}
+            {testingAll ? "Verificando…" : "Testar tudo"}
           </button>
         ) : null}
         <button type="button" className="btn btn-sm" onClick={() => setImportOpen((v) => !v)}>
           <Upload size={14} strokeWidth={2} /> Importar
         </button>
-        <button type="button" className="btn btn-sm" onClick={load} title="Recarregar inventário">
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => {
+            load();
+            refreshVpnStatus(true);
+          }}
+          title="Recarregar inventário e VPN"
+        >
           <RefreshCw size={14} strokeWidth={2} />
         </button>
         <button type="button" className="btn btn-sm btn-primary" onClick={() => setEditor(emptyForm(null))}>

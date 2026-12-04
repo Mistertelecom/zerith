@@ -4947,6 +4947,6 @@ pub use probe::{
 use probe::{net_backup, net_broadcast, net_probe};
 pub use state::{
     evaluate_client_vpn_status, extract_hostname_from_output, extract_os_from_output,
-    load_device_states, record_device_observation, ClientVpnStatus, DeviceObservation,
-    DeviceObservedState,
+    load_device_states, record_device_observation, record_device_observations_batch,
+    ClientVpnStatus, DeviceObservation, DeviceObservedState,
 };

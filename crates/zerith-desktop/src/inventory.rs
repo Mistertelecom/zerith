@@ -14,10 +14,11 @@ use zerith_core::secrets::{Configured, SecretStore};
 use crate::state::AppState;
 
 const WG_CACHE_TTL: Duration = Duration::from_secs(15);
-static WG_CACHE: OnceLock<Mutex<Option<(Instant, Vec<zerith_tools::network::SystemTunnel>)>>> =
-    OnceLock::new();
+type WgCacheEntry = (Instant, Vec<zerith_tools::network::SystemTunnel>);
+type WgCache = Mutex<Option<WgCacheEntry>>;
+static WG_CACHE: OnceLock<WgCache> = OnceLock::new();
 
-fn wg_cache() -> &'static Mutex<Option<(Instant, Vec<zerith_tools::network::SystemTunnel>)>> {
+fn wg_cache() -> &'static WgCache {
     WG_CACHE.get_or_init(Default::default)
 }
 

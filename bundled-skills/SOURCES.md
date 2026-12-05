@@ -19,6 +19,11 @@ uma skill na tela Skills depois de ver o que ela contém.
 | systematic-debugging, verification-before-completion, writing-plans, test-driven-development | https://github.com/obra/superpowers (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.superpowers`; texto adaptado ao Zerith |
 | thinking-scientific-method, thinking-pre-mortem | https://github.com/tjboudreaux/cc-thinking-skills (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.cc-thinking-skills`; texto adaptado ao Zerith |
 | engineering-discipline | https://github.com/multica-ai/andrej-karpathy-skills (princípios) | main (06/12/2026) | MIT; texto reescrito e adaptado ao Zerith |
+| rust-best-practices, rust-review, rust-port | https://github.com/morganlinton/BeautifulRust (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.beautifulrust` |
+| brainstorming, requesting-code-review, receiving-code-review, subagent-driven-development | https://github.com/obra/superpowers (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.superpowers`; referências a `superpowers:*` adaptadas |
+| thinking-five-whys-plus, thinking-kepner-tregoe, thinking-map-territory, thinking-reversibility, thinking-ooda | https://github.com/tjboudreaux/cc-thinking-skills (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.cc-thinking-skills` |
+| pg-indexing, pg-query-patterns, pg-online-migrations, pg-transactions-and-locking, db-explain | https://github.com/rafapeixer/db-skills (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.db-skills` |
+| subnet-calculator, fwrule-analyzer, rfc-lookup, bgp-registry-intel, eve-lab-topology-design | https://github.com/supachai-j/netpaw (pasta `skills/<nome>`) | main (06/12/2026) | Apache-2.0, ver `LICENSE.netpaw`; requer os servidores MCP netpaw-* |
 
 As três últimas tratam de interface gráfica: `ui-ux-pro-max` traz regras de
 UI/UX e guias por stack (inclusive PySide6, WPF, WinUI e Avalonia) e um

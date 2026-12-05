@@ -203,8 +203,8 @@ export const Composer = memo(function Composer(props: {
   // Every level is offered; a provider that lacks one gets the strongest it
   // accepts (`max` becomes `high` on OpenAI-compatible servers).
   const effortOptions = [
-    { value: "auto", label: tr(lang, "Auto (ajusta esforço conforme a tarefa sem quebrar cache)", "Auto (adapts effort to task without breaking cache)"), short: "Auto" },
-    { value: "off", label: tr(lang, "Off (padrão)", "Off (default)"), short: "Off" },
+    { value: "auto", label: tr(lang, "Auto (padrão: ajusta o esforço à tarefa sem quebrar cache)", "Auto (default: adapts effort to the task without breaking cache)"), short: "Auto" },
+    { value: "off", label: tr(lang, "Off (sem raciocínio estendido)", "Off (no extended reasoning)"), short: "Off" },
     { value: "low", label: tr(lang, "Baixo", "Low"), short: tr(lang, "Baixo", "Low") },
     { value: "medium", label: tr(lang, "Médio", "Medium"), short: tr(lang, "Médio", "Medium") },
     { value: "high", label: tr(lang, "Alto", "High"), short: tr(lang, "Alto", "High") },
@@ -1016,7 +1016,7 @@ export const Composer = memo(function Composer(props: {
               {props.onEffort || props.onToggleOrchestrator ? (
                 <TurnOptionsMenu
                   lang={lang}
-                  effort={props.effort ?? "off"}
+                  effort={props.effort ?? "auto"}
                   effortOptions={effortOptions}
                   onEffort={props.onEffort}
                   orchestrator={!!props.orchestrator}

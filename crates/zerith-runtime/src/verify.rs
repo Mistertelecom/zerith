@@ -211,6 +211,23 @@ pub(crate) fn project_commands(root: &Path) -> Vec<Vec<String>> {
     seen
 }
 
+/// The verification commands declared at the project root, joined for display
+/// in the system prompt. No monorepo subprojects: a bare `npm run build`
+/// detected in `frontend/` would name the wrong working directory, and the
+/// prompt is not the place for a guess.
+pub(crate) fn root_commands(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_commands_at(root, &mut out);
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for c in out {
+        let toks = tokens(&c);
+        if !toks.is_empty() && !seen.contains(&toks) {
+            seen.push(toks);
+        }
+    }
+    seen.into_iter().map(|t| t.join(" ")).collect()
+}
+
 /// The narrowest test command for each edited file, from the nearest
 /// manifest at or above it inside `root`: `cargo test -p <crate>`, `go test
 /// ./<pkg>/...`, `pytest <the test file>` or, for code, `pytest <its tests

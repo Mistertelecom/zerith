@@ -36,15 +36,10 @@ pub struct Job {
     pub digest: TurnDigest,
 }
 
-/// Starts the review on its own thread when the turn had a signal. Returns
-/// at once: the answer is never held back by it.
+/// Starts the review on its own thread when the turn had a signal or a
+/// periodic nudge is due. Returns at once: the answer is never held back.
 pub fn spawn(job: Job) {
     if !job.settings.learning.enabled {
-        return;
-    }
-    let signals = learn::gate(&job.digest);
-    if signals.is_empty() {
-        eprintln!("zerith-desktop: aprender: turno sem sinal, nenhuma revisão");
         return;
     }
     std::thread::spawn(move || {
@@ -52,6 +47,12 @@ pub fn spawn(job: Job) {
             return;
         };
         if store.session(&job.session_id).ok().flatten().is_none() {
+            return;
+        }
+        let signals = learn::gate(&job.digest);
+        let nudge = learn::due_nudge(&store, &job.session_id, &job.digest);
+        if signals.is_empty() && nudge.is_none() {
+            eprintln!("zerith-desktop: aprender: turno sem sinal, nenhuma revisão");
             return;
         }
         let Some((client, model)) =
@@ -64,7 +65,7 @@ pub fn spawn(job: Job) {
             model: &model,
             record: Some((&store, &job.session_id)),
         };
-        let Some(out) = run_for_existing_session(&store, &job, &reviewer) else {
+        let Some(out) = run_for_existing_session(&store, &job, &reviewer, nudge) else {
             return;
         };
         eprintln!(
@@ -89,7 +90,12 @@ pub fn spawn(job: Job) {
     });
 }
 
-fn run_for_existing_session(store: &Store, job: &Job, reviewer: &dyn Reviewer) -> Option<Outcome> {
+fn run_for_existing_session(
+    store: &Store,
+    job: &Job,
+    reviewer: &dyn Reviewer,
+    nudge: Option<learn::Nudge>,
+) -> Option<Outcome> {
     store.session(&job.session_id).ok().flatten()?;
     struct GuardedReviewer<'a> {
         store: &'a Store,
@@ -120,7 +126,7 @@ fn run_for_existing_session(store: &Store, job: &Job, reviewer: &dyn Reviewer) -
         session_id: &job.session_id,
         inner: reviewer,
     };
-    let out = learn::after_turn(&job.digest, &pass, &guarded, &Cancel::default());
+    let out = learn::after_turn_with_nudge(&job.digest, &pass, &guarded, &Cancel::default(), nudge);
     store.session(&job.session_id).ok().flatten()?;
     Some(out)
 }
@@ -252,7 +258,7 @@ mod tests {
             delete_inside: true,
             calls: Cell::new(0),
         };
-        assert!(run_for_existing_session(&store, &job, &r1).is_none());
+        assert!(run_for_existing_session(&store, &job, &r1, None).is_none());
         assert_eq!(r1.calls.get(), 1);
         let mem = SqliteMemory::open(&db).unwrap();
         assert!(mem.list(&job.scope, 10).unwrap().is_empty());
@@ -265,7 +271,7 @@ mod tests {
             delete_inside: false,
             calls: Cell::new(0),
         };
-        assert!(run_for_existing_session(&store, &job, &r2).is_none());
+        assert!(run_for_existing_session(&store, &job, &r2, None).is_none());
         assert_eq!(r2.calls.get(), 0);
     }
 }

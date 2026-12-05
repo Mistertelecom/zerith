@@ -289,6 +289,11 @@ type Reads = HashMap<PathBuf, SystemTime>;
 /// every file it already knows.
 static READS: Mutex<Option<HashMap<String, Reads>>> = Mutex::new(None);
 
+/// Files each session has read **in full** (every line), with the mtime seen.
+/// A whole-file overwrite needs this, not a one-page read.
+type FullReads = HashMap<PathBuf, SystemTime>;
+static FULL_READS: Mutex<Option<HashMap<String, FullReads>>> = Mutex::new(None);
+
 /// Files being edited right now (see [`Host::lock_path`]).
 static EDITING: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
 static EDIT_FREED: std::sync::Condvar = std::sync::Condvar::new();
@@ -486,6 +491,52 @@ impl Host {
         };
         let key = Self::key(path);
         self.with_reads(|r| r.insert(key, mtime));
+    }
+
+    /// Records a read that covered the whole file, for whole-file overwrites.
+    pub fn note_full_read(&self, path: &Path) {
+        let Some(sid) = self.session() else {
+            return;
+        };
+        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            return;
+        };
+        let key = Self::key(path);
+        if let Ok(mut g) = FULL_READS.lock() {
+            g.get_or_insert_with(HashMap::new)
+                .entry(sid)
+                .or_default()
+                .insert(key, mtime);
+        }
+    }
+
+    /// Err when `path` exists and this session never read it in full, or it
+    /// changed since that read. `force: true` in `write_file` bypasses this.
+    pub fn check_full_read(&self, path: &Path) -> Result<()> {
+        if self.session().is_none() {
+            return Ok(());
+        }
+        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            // Missing file: creating it is always allowed.
+            return Ok(());
+        };
+        let key = Self::key(path);
+        let seen = FULL_READS.lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|m| m.get(&self.session()?))
+                .and_then(|r| r.get(&key).copied())
+        });
+        match seen {
+            Some(seen) if seen == mtime => Ok(()),
+            Some(_) => Err(ToolError::Failed(format!(
+                "{} mudou depois da leitura completa; releia o arquivo inteiro com read_file antes de sobrescrevê-lo",
+                path.display()
+            ))),
+            None => Err(ToolError::Failed(format!(
+                "para sobrescrever {} inteiro, leia o arquivo inteiro com read_file (sem offset/limit) antes; para mudanças pontuais use edit_file/multi_edit/apply_patch. Se já leu tudo e quer sobrescrever assim mesmo, envie force=true",
+                path.display()
+            ))),
+        }
     }
 
     /// Files this session has read or written (canonical paths; empty on an

@@ -339,6 +339,67 @@ skill: a reusable procedure, pitfall or fix discovered BY THE WORK of this turn 
 
 A turn that touched devices, servers or a project usually leaves at least one entity or project fact. An empty answer, {"memory":[],"skill":{"op":"none"}}, is right only when nothing durable came up."#;
 
+/// A turn-only signal never opens `gate` (a short talk turn that reveals a
+/// preference, a run of tool calls that solved a reusable problem). After this
+/// many user turns the review runs anyway, like Hermes' memory nudge.
+pub const MEMORY_NUDGE_TURNS: u64 = 10;
+/// Tools calls, accumulated across turns, that trigger the skill half of the
+/// periodic review even without a correction.
+pub const SKILL_NUDGE_TOOL_CALLS: u64 = 10;
+
+const MEMORY_NUDGE_KEY: &str = "learn.memory_turns";
+const SKILL_NUDGE_KEY: &str = "learn.skill_tools";
+
+/// Why a review ran without a gate signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nudge {
+    Memory,
+    Skills,
+}
+
+/// Uses the per-session counters in the store to decide whether this turn is
+/// due for a periodic review. Read/increment failures mean "not due": learning
+/// is an aid and must never fail the turn.
+pub fn due_nudge(store: &Store, session_id: &str, digest: &TurnDigest) -> Option<Nudge> {
+    let counter = |key: &str| {
+        store
+            .setting(key)
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mkey = format!("{MEMORY_NUDGE_KEY}.{session_id}");
+    let skey = format!("{SKILL_NUDGE_KEY}.{session_id}");
+    let turns = counter(&mkey).saturating_add(1);
+    let tools = counter(&skey).saturating_add(digest.tools.len() as u64);
+    let memory_due = turns >= MEMORY_NUDGE_TURNS;
+    let skills_due = tools >= SKILL_NUDGE_TOOL_CALLS;
+    if memory_due {
+        let _ = store.set_setting(&mkey, "0");
+    } else {
+        let _ = store.set_setting(&mkey, &turns.to_string());
+    }
+    if skills_due {
+        let _ = store.set_setting(&skey, "0");
+    } else {
+        let _ = store.set_setting(&skey, &tools.to_string());
+    }
+    if memory_due {
+        // The combined review below also covers skills, so one call is enough.
+        Some(Nudge::Memory)
+    } else if skills_due {
+        Some(Nudge::Skills)
+    } else {
+        None
+    }
+}
+
+/// Appended when the periodic skill review is the reason for the call: the
+/// gate-based review waits for a correction, this one hunts for something to
+/// write down, like Hermes' active background review.
+const SKILL_NUDGE_NOTE: &str = "PERIODIC SKILL REVIEW: this review was triggered by accumulated tool work, not by a user correction. Be ACTIVE: if this turn solved a reusable problem, patch the skill that was loaded or create a class-level skill with the commands, pitfalls and how to verify. A no-op is right only when the work repeated something already written down.";
+
 /// Where the review may write. `None` fields turn that half off.
 pub struct Pass<'a> {
     pub memory: Option<(&'a dyn MemoryBackend, &'a Scope)>,
@@ -387,16 +448,40 @@ pub fn after_turn(
     reviewer: &dyn Reviewer,
     cancel: &Cancel,
 ) -> Outcome {
+    after_turn_with_nudge(digest, pass, reviewer, cancel, None)
+}
+
+/// Same as [`after_turn`], plus the periodic nudge decided by
+/// [`due_nudge`]. A nudge runs the review even when `gate` is empty and, for
+/// skills, appends the "be active" instruction to the system prompt.
+pub fn after_turn_with_nudge(
+    digest: &TurnDigest,
+    pass: &Pass,
+    reviewer: &dyn Reviewer,
+    cancel: &Cancel,
+    nudge: Option<Nudge>,
+) -> Outcome {
+    let mut signals = gate(digest);
+    if let Some(n) = nudge {
+        signals.push(match n {
+            Nudge::Memory => "revisão periódica",
+            Nudge::Skills => "revisão periódica de skills",
+        });
+    }
     let mut out = Outcome {
-        signals: gate(digest),
+        signals,
         ..Outcome::default()
     };
     if out.signals.is_empty() || (pass.memory.is_none() && pass.skills.is_none()) {
         return out;
     }
     let (prompt, shown) = render(digest, &out.signals, pass);
+    let system = match nudge {
+        Some(Nudge::Skills) => format!("{REVIEW_PROMPT}\n\n{SKILL_NUDGE_NOTE}"),
+        _ => REVIEW_PROMPT.to_string(),
+    };
     out.reviewed = true;
-    let text = match reviewer.review(REVIEW_PROMPT, &prompt, cancel) {
+    let text = match reviewer.review(&system, &prompt, cancel) {
         Ok(t) => t,
         Err(e) => {
             out.error = Some(e);
@@ -899,6 +984,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::path::Path;
+    use zerith_sessions::SessionSource;
 
     struct Canned {
         calls: Cell<usize>,
@@ -999,6 +1085,51 @@ mod tests {
         work.tools.clear();
         work.steps = MIN_STEPS;
         assert!(!gate(&work).is_empty());
+    }
+
+    #[test]
+    fn periodic_nudges_fire_on_their_counters() {
+        let store = Store::open_in_memory().unwrap();
+        let s = store.create_session("t", SessionSource::Native).unwrap();
+        let mut d = TurnDigest::new("oi");
+        for _ in 0..MEMORY_NUDGE_TURNS - 1 {
+            assert_eq!(due_nudge(&store, &s.id, &d), None);
+        }
+        assert_eq!(due_nudge(&store, &s.id, &d), Some(Nudge::Memory));
+        // The nudge reset the counter: the next turn is quiet again.
+        assert_eq!(due_nudge(&store, &s.id, &d), None);
+
+        d.tools = (0..SKILL_NUDGE_TOOL_CALLS)
+            .map(|i| ToolTrace {
+                name: format!("tool-{i}"),
+                ok: true,
+                error: String::new(),
+                output: String::new(),
+            })
+            .collect();
+        assert_eq!(due_nudge(&store, &s.id, &d), Some(Nudge::Skills));
+        // A new turn starts from zero: the same digest is not re-counted.
+        let quiet = TurnDigest::new("oi");
+        assert_eq!(due_nudge(&store, &s.id, &quiet), None);
+    }
+
+    #[test]
+    fn a_periodic_nudge_runs_the_review_without_a_gate_signal() {
+        let digest = TurnDigest::new("oi");
+        assert!(gate(&digest).is_empty());
+        let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
+        let scope = zerith_memory::Scope::user("t");
+        let pass = Pass {
+            memory: Some((&mem, &scope)),
+            skills: None,
+            session_id: "s",
+        };
+        let r = Canned::new(r#"{"memory":[],"skill":{"op":"none"}}"#);
+        let out =
+            after_turn_with_nudge(&digest, &pass, &r, &Cancel::default(), Some(Nudge::Memory));
+        assert!(out.reviewed);
+        assert_eq!(r.calls.get(), 1);
+        assert!(out.signals.contains(&"revisão periódica"));
     }
 
     #[test]

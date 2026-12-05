@@ -200,6 +200,13 @@ pub const HISTORY_LIMIT: usize = 40;
 /// token, so the number stays predictable without a tokenizer dependency.
 pub const MEMORY_BUDGET_CHARS: usize = 2000;
 
+/// Confirmed preferences (how the person wants to be served) always ride,
+/// even when the request does not mention them: they are the "user profile"
+/// the Hermes USER.md carries in every session. Entities and plain facts stay
+/// subject to the FTS match, so a printer in a project note is not noise in a
+/// switch turn.
+pub const PROFILE_BUDGET_CHARS: usize = 800;
+
 /// How many facts one turn asks the backend for. Recall is a ranking, not a
 /// dump; the budget trims what the ranking offered.
 pub const MEMORY_HITS: usize = 12;
@@ -655,6 +662,22 @@ fn env_summary() -> &'static str {
         .as_str()
 }
 
+/// What the code workspace says about verifying itself, as a stable prompt
+/// section: the commands come from the project's own files, so "run the tests"
+/// means the same for the model and the stop nudge. Empty outside a code
+/// project, so a plain chat folder adds nothing.
+fn coding_workspace_block(dir: &std::path::Path) -> Option<String> {
+    let commands = crate::verify::root_commands(dir);
+    if commands.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = commands.iter().take(6).map(|c| format!("`{c}`")).collect();
+    Some(format!(
+        "# Workspace de código\nEste diretório é um projeto de software. Localize o código com `read_file`, `grep` ou `repo_map` antes de mudar; depois de mudar, rode a verificação do próprio projeto e corrija o que falhar. Comandos detectados: {}.\nNão pare em stub, plano ou um único comando: entregue o artefato funcionando e diga o que rodou e o resultado.",
+        shown.join(", ")
+    ))
+}
+
 pub fn build_prompt_context_with_skill_query(
     _title: &str,
     ctx: TurnContext<'_>,
@@ -678,6 +701,12 @@ pub fn build_prompt_context_with_skill_query(
     };
     static_system.push_str("\n\n");
     static_system.push_str(env_summary());
+    if let Some(d) = &dir {
+        if let Some(block) = coding_workspace_block(d) {
+            static_system.push_str("\n\n");
+            static_system.push_str(&block);
+        }
+    }
     if let Some(a) = ctx.agent {
         static_system.push_str(&format!("\n\n# Agente: {}\n\n{}", a.name, a.instructions));
     }
@@ -893,16 +922,34 @@ pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &st
                 zerith_memory::FactKind::Instruction | zerith_memory::FactKind::Decision
             )
     });
+    // Preferences the person confirmed are the profile: short, stable and
+    // worth every turn. Inferred ones still need a matching request.
+    let profile = recent.iter().filter(|f| {
+        matches!(f.kind, zerith_memory::FactKind::Preference)
+            && f.confidence == zerith_memory::Confidence::Confirmed
+    });
     let hits = memory.recall(scope, query, MEMORY_HITS).unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
     let mut block = String::from("# O que você já sabe sobre o usuário\n");
     let mut used = block.len();
+    let mut profile_used = 0usize;
     let mut injected = Vec::new();
-    for fact in rules.cloned().chain(hits.into_iter().map(|h| h.fact)) {
+    let facts = rules
+        .cloned()
+        .map(|f| (f, false))
+        .chain(profile.cloned().map(|f| (f, true)))
+        .chain(hits.into_iter().map(|h| (h.fact, false)));
+    for (fact, is_profile) in facts {
         if fact.superseded_by.is_some() || !seen.insert(fact.id) {
             continue;
         }
         let line = format!("- [{}] {}\n", fact.confidence.as_str(), fact.text.trim());
+        if is_profile {
+            if profile_used + line.len() > PROFILE_BUDGET_CHARS {
+                continue;
+            }
+            profile_used += line.len();
+        }
         if used + line.len() > MEMORY_BUDGET_CHARS {
             break;
         }
@@ -1623,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn preferences_join_when_the_prompt_matches_and_rules_always() {
+    fn confirmed_preferences_always_join_and_rules_always() {
         let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
         let s = Scope::user("t");
         let c = zerith_memory::Confidence::Confirmed;
@@ -1647,7 +1694,7 @@ mod tests {
         .unwrap();
         mem.remember(
             &s,
-            FactKind::Preference,
+            FactKind::Fact,
             "Impressora 3D: Elegoo Centauri Carbon",
             c,
             None,
@@ -1663,17 +1710,34 @@ mod tests {
         .unwrap();
         let block = recall_block(&mem, &s, "acesse o switch cisco");
         assert!(block.contains("nunca execute em produção"), "{block}");
+        // The confirmed preference is the user profile: it rides even when the
+        // request is about something else.
+        assert!(block.contains("prefere respostas curtas"), "{block}");
         assert!(!block.contains("Elegoo"), "{block}");
         assert!(!block.contains("Rex"), "{block}");
         assert!(!block.contains("VPS"), "{block}");
         assert!(
             recall_block(&mem, &s, "fatiar no orcaslicer para a impressora 3d").contains("Elegoo")
         );
-        assert!(
-            recall_block(&mem, &s, "quero respostas curtas").contains("prefere respostas curtas")
-        );
         assert!(recall_block(&mem, &s, "gato").contains("Rex"));
         assert!(recall_block(&mem, &s, "reinicie o minecraft na vps").contains("1.2.7.234"));
+    }
+
+    #[test]
+    fn inferred_preferences_still_need_a_matching_request() {
+        let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("t");
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "talvez prefira respostas em tópicos",
+            zerith_memory::Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+        let block = recall_block(&mem, &s, "acesse o switch cisco");
+        assert!(!block.contains("tópicos"), "{block}");
+        assert!(recall_block(&mem, &s, "respostas em tópicos").contains("tópicos"));
     }
 
     #[test]
@@ -3475,6 +3539,46 @@ mod gateway_tests {
             "{}",
             scratch.static_system
         );
+    }
+
+    #[test]
+    fn a_code_workspace_names_its_verification_commands() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let code = build_prompt_context(
+            "t",
+            TurnContext {
+                project_dir: Some(dir),
+                no_project_instructions: true,
+                ..TurnContext::default()
+            },
+            false,
+            "s",
+            "oi",
+        );
+        assert!(
+            code.static_system.contains("# Workspace de código"),
+            "{}",
+            code.static_system
+        );
+        assert!(
+            code.static_system.contains("cargo test"),
+            "{}",
+            code.static_system
+        );
+
+        let plain = tempfile::tempdir().unwrap();
+        let chat = build_prompt_context(
+            "t",
+            TurnContext {
+                project_dir: Some(plain.path()),
+                no_project_instructions: true,
+                ..TurnContext::default()
+            },
+            false,
+            "s",
+            "oi",
+        );
+        assert!(!chat.static_system.contains("# Workspace de código"));
     }
 
     #[test]

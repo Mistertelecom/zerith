@@ -117,4 +117,19 @@ for (const blocks of [delegated.blocks, reopened]) {
   assert.equal(child?.state, "limited");
   assert.deepEqual(child?.changes, [change]);
 }
+// order of thought and tools: reasoning chunks and calls stay in event order
+const timelineState = run(emptyTurn, [
+  { type: "reasoning", text: "passo 1" },
+  { type: "toolCall", id: "a", name: "shell", args: "{}" },
+  { type: "toolResult", id: "a", name: "shell", ok: true, preview: "" },
+  { type: "reasoning", text: "passo 2" },
+  { type: "reasoning", text: " continua" },
+  { type: "toolCall", id: "b", name: "shell", args: "{}" },
+]);
+assert.deepEqual(asst(timelineState.blocks[0]).timeline, [
+  { kind: "reasoning", text: "passo 1" },
+  { kind: "tool", id: "a" },
+  { kind: "reasoning", text: "passo 2 continua" },
+  { kind: "tool", id: "b" },
+]);
 console.log("turn ok");

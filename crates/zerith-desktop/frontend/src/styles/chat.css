@@ -458,6 +458,31 @@
   align-self: flex-start;
   max-width: 100%;
 }
+/* Reasoning inside the activity timeline: one row, full width, with the first
+   line as a preview while collapsed. */
+.think.inline {
+  width: 100%;
+}
+.think.inline .think-head {
+  width: 100%;
+  margin-left: 0;
+}
+.think-peek {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--label-tertiary);
+  font-weight: 400;
+  font-size: var(--fs-small);
+}
+.activity-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
 .think-head {
   display: inline-flex;
   align-items: center;

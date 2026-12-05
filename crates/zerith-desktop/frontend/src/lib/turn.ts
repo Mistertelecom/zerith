@@ -3,6 +3,10 @@
 // Self-check: scripts/turn.check.ts.
 import type { AgentFileChange, ChatMessage, LearnedItem, Question, Todo, TurnEvent } from "./api";
 
+export type TimelineItem =
+  | { kind: "reasoning"; text: string }
+  | { kind: "tool"; id: string };
+
 export type Block =
   /** `id`: the stored row (history), for "Editar". */
   | { kind: "user"; text: string; id?: number }
@@ -11,6 +15,8 @@ export type Block =
       text: string;
       reasoning: string;
       tools: ToolRow[];
+      /** Live event order: reasoning chunks and tool ids as they arrived. */
+      timeline?: TimelineItem[];
       error?: string;
       streaming: boolean;
       /** Row id of the stored answer (`done.stored` / history): keys its diff. */
@@ -111,7 +117,13 @@ function assistant(state: TurnState): Block & { kind: "assistant" } {
   const blocks = (state.blocks = [...state.blocks]);
   for (let i = blocks.length - 1; i >= 0; i--) {
     const b = blocks[i];
-    if (b.kind === "assistant") return (blocks[i] = { ...b, tools: [...b.tools] }) as Block & { kind: "assistant" };
+    if (b.kind === "assistant") {
+      return (blocks[i] = {
+        ...b,
+        tools: [...b.tools],
+        timeline: b.timeline ? [...b.timeline] : undefined,
+      }) as Block & { kind: "assistant" };
+    }
   }
   const created = {
     kind: "assistant" as const,
@@ -138,11 +150,23 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       a.text += ev.text;
       return state;
     }
-    case "reasoning":
-      assistant(state).reasoning += ev.text;
+    case "reasoning": {
+      const a = assistant(state);
+      a.reasoning += ev.text;
+      const run = (a.timeline ??= []);
+      const last = run[run.length - 1];
+      if (last?.kind === "reasoning") {
+        // Replace, do not mutate: the previous block keeps its own array.
+        run[run.length - 1] = { kind: "reasoning", text: last.text + ev.text };
+      } else {
+        run.push({ kind: "reasoning", text: ev.text });
+      }
       return state;
+    }
     case "toolCall": {
-      assistant(state).tools.push({ id: ev.id, name: ev.name, args: ev.args });
+      const a = assistant(state);
+      a.tools.push({ id: ev.id, name: ev.name, args: ev.args });
+      (a.timeline ??= []).push({ kind: "tool", id: ev.id });
       return state;
     }
     case "toolResult": {
@@ -211,16 +235,16 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
     }
     case "skillsLoaded": {
       const a = assistant(state);
-      a.tools = [
-        ...a.tools,
-        ...ev.names.map((name, i) => ({
-          id: `skill-preload-${a.tools.length + i}`,
-          name: "skill",
-          args: JSON.stringify({ name }),
-          ok: true,
-          preview: "Pré-carregada: o pedido combina com esta skill.",
-        })),
-      ];
+      const added = ev.names.map((name, i) => ({
+        id: `skill-preload-${a.tools.length + i}`,
+        name: "skill",
+        args: JSON.stringify({ name }),
+        ok: true,
+        preview: "Pré-carregada: o pedido combina com esta skill.",
+      }));
+      a.tools = [...a.tools, ...added];
+      const run = (a.timeline ??= []);
+      for (const t of added) run.push({ kind: "tool", id: t.id });
       return state;
     }
     case "notice":

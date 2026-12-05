@@ -949,6 +949,119 @@ fn a_repeated_multi_edit_is_reported_as_already_applied() {
     assert_eq!(text, "x = 10\ny = 20\n");
 }
 
+#[test]
+fn a_negative_offset_reads_the_tail_and_outline_lists_symbols() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    std::fs::write(
+        dir.path().join("a.py"),
+        "def alpha():\n    return 1\n\ndef beta():\n    return 2\n",
+    )
+    .unwrap();
+    let tail = reg
+        .call(
+            "read_file",
+            &json!({"path": "a.py", "offset": -2}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(tail.contains("4\tdef beta():"), "{tail}");
+    assert!(tail.contains("5\t    return 2"), "{tail}");
+    assert!(!tail.contains("def alpha"), "{tail}");
+
+    let outline = reg
+        .call(
+            "read_file",
+            &json!({"path": "a.py", "outline": true}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(
+        outline.contains("def alpha():") && outline.contains("def beta():"),
+        "{outline}"
+    );
+    assert!(
+        !outline.contains("return 1"),
+        "outline must not include bodies: {outline}"
+    );
+}
+
+#[test]
+fn write_file_needs_a_full_read_unless_forced() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-full-read", std::sync::Arc::new(NoServices));
+    std::fs::write(dir.path().join("a.txt"), "um\ndois\ntres\n").unwrap();
+    reg.host().note_read(dir.path().join("a.txt").as_path());
+    reg.call("read_file", &json!({"path": "a.txt", "limit": 1}), &ctx(&p))
+        .unwrap();
+
+    let err = reg
+        .call(
+            "write_file",
+            &json!({"path": "a.txt", "content": "novo\n"}),
+            &ctx(&p),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("leia o arquivo inteiro"), "{err}");
+
+    reg.call(
+        "write_file",
+        &json!({"path": "a.txt", "content": "novo\n", "force": true}),
+        &ctx(&p),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "novo\n"
+    );
+}
+
+#[test]
+fn replace_files_previews_and_applies_all_or_nothing() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-replace", std::sync::Arc::new(NoServices));
+    std::fs::write(dir.path().join("a.py"), "cor = 'azul'\n").unwrap();
+    std::fs::write(dir.path().join("b.py"), "cor = 'azul'\n").unwrap();
+    for f in ["a.py", "b.py"] {
+        reg.call("read_file", &json!({"path": f}), &ctx(&p))
+            .unwrap();
+    }
+    let edits = json!([
+        {"path": "a.py", "old_string": "'azul'", "new_string": "'verde'"},
+        {"path": "b.py", "old_string": "'azul'", "new_string": "'verde'"}
+    ]);
+    let preview = reg
+        .call(
+            "replace_files",
+            &json!({"edits": edits, "preview": true}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(
+        preview.contains("prévia") && preview.contains("[diff]"),
+        "{preview}"
+    );
+    assert!(std::fs::read_to_string(dir.path().join("a.py"))
+        .unwrap()
+        .contains("azul"));
+
+    reg.call("replace_files", &json!({"edits": edits}), &ctx(&p))
+        .unwrap();
+    for f in ["a.py", "b.py"] {
+        assert!(std::fs::read_to_string(dir.path().join(f))
+            .unwrap()
+            .contains("verde"));
+    }
+}
+
 /// apply_patch: several files in one call, all or nothing; a file never read
 /// cannot be changed; a path the policy forbids stops the whole patch.
 #[test]

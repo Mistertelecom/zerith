@@ -489,13 +489,15 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             }
         }
     }
-    execute(
+    let mut msg = execute(
         plan,
         format!("patch aplicado:\n{}", summary.join("\n")),
         &moved_from,
         ctx,
         exec,
-    )
+    )?;
+    msg.push_str(&crate::builtin::verify_note(args, ctx, exec));
+    Ok(msg)
 }
 
 /// One planned change of [`execute`].
@@ -615,6 +617,30 @@ pub(crate) fn execute(
         edit.finish();
     }
     let mut msg = head;
+    // What changed, in the same compact unified diff the edit tools return:
+    // the model can confirm the patch landed where it meant without re-reading
+    // every file.
+    let mut diff_text = String::new();
+    for (p, before) in &originals {
+        let Some(before) = before else { continue };
+        let Ok(after) = std::fs::read(p) else {
+            continue;
+        };
+        let (Ok(before), Ok(after)) = (std::str::from_utf8(before), std::str::from_utf8(&after))
+        else {
+            continue;
+        };
+        if before == after {
+            continue;
+        }
+        if let Some(d) = crate::host::file_diff(before, after) {
+            diff_text.push_str(&format!("\n{}:\n{}", p.display(), d.trim_end()));
+        }
+    }
+    if !diff_text.is_empty() {
+        msg.push_str("\n\n[diff]");
+        msg.push_str(&diff_text);
+    }
     for (p, pc) in checked {
         let mut extras = Vec::new();
         if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &p) {
@@ -667,9 +693,11 @@ fn action(args: &Value, ctx: &CallCtx<'_>) -> Result<Option<Action>> {
 pub(crate) fn tool() -> Box<dyn Tool> {
     make_with(
         "apply_patch",
-        "Aplica em uma chamada só mudanças em vários arquivos (criar, alterar, mover, apagar), tudo ou nada: se um trecho não bate, nenhum arquivo muda. Os arquivos alterados ou apagados precisam ter sido lidos antes. Para uma troca simples num arquivo, edit_file basta.",
+        "Aplica em uma chamada só mudanças em vários arquivos (criar, alterar, mover, apagar), tudo ou nada: se um trecho não bate, nenhum arquivo muda. Os arquivos alterados ou apagados precisam ter sido lidos antes. Devolve o diff e aceita verify_cmd. Para uma troca simples num arquivo, edit_file basta.",
         json!({"type": "object", "properties": {
-            "patch": {"type": "string", "description": "o patch inteiro. Formato: `*** Begin Patch`, depois um ou mais blocos `*** Add File: caminho` (cada linha com +), `*** Delete File: caminho`, ou `*** Update File: caminho` (opcional `*** Move to: novo`) seguido de trechos `@@ linha de referência opcional` com linhas ` contexto`, `-removida` e `+nova` (3 linhas de contexto ao redor de cada mudança); termine com `*** End Patch`."}
+            "patch": {"type": "string", "description": "o patch inteiro. Formato: `*** Begin Patch`, depois um ou mais blocos `*** Add File: caminho` (cada linha com +), `*** Delete File: caminho`, ou `*** Update File: caminho` (opcional `*** Move to: novo`) seguido de trechos `@@ linha de referência opcional` com linhas ` contexto`, `-removida` e `+nova` (3 linhas de contexto ao redor de cada mudança); termine com `*** End Patch`."},
+            "verify_cmd": {"type": "string", "description": "comando de verificação opcional executado após o patch (ex.: cargo test -p x)"},
+            "verify_timeout_secs": {"type": "integer", "description": "timeout do verify_cmd em segundos (padrão 30, faixa 5..=120)"}
         }, "required": ["patch"]}),
         "a lista de arquivos alterados (A criado, M alterado, R movido, D apagado)",
         Permission::Write,
@@ -808,6 +836,37 @@ fn tail() {}
         .to_string();
         assert!(err.contains("ambíguo"), "{err}");
         assert!(err.contains("2, 5"), "{err}");
+    }
+
+    #[test]
+    fn a_patch_result_carries_the_file_diff() {
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(scratch).unwrap();
+        std::fs::write(dir.path().join("a.rs"), "um\n").unwrap();
+        let pol = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let reg = crate::Registry::new();
+        let ctx = CallCtx {
+            workspace: pol.workspace.as_path(),
+            policy: &pol,
+            memory: None,
+            scope: None,
+        };
+        reg.call("read_file", &json!({"path": "a.rs"}), &ctx)
+            .unwrap();
+        let out = reg
+            .call(
+                "apply_patch",
+                &json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n-um\n+UM\n*** End Patch\n"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.contains("[diff]"), "{out}");
+        assert!(out.contains("-um") && out.contains("+UM"), "{out}");
     }
 
     #[test]

@@ -151,7 +151,10 @@ pub enum RunEvent {
         /// The model the child runs on: the window shows who is doing the work.
         model: String,
     },
-    SubagentChange { id: String, change: zerith_tools::AgentFileChange },
+    SubagentChange {
+        id: String,
+        change: zerith_tools::AgentFileChange,
+    },
     /// The turn is blocked until `QuestionSender::answer(id, ..)` is called.
     Question {
         id: u64,

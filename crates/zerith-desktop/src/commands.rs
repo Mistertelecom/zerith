@@ -213,7 +213,11 @@ pub async fn session_messages(
                     reasoning: m.reasoning,
                     tool_name: m.tool_name,
                     tool_calls: m.tool_calls,
-                    subagent_activity: m.raw.as_ref().and_then(|raw| raw.get("subagent_activity")).cloned(),
+                    subagent_activity: m
+                        .raw
+                        .as_ref()
+                        .and_then(|raw| raw.get("subagent_activity"))
+                        .cloned(),
                 })
                 .collect()
         })

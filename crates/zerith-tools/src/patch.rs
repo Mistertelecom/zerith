@@ -559,7 +559,10 @@ pub(crate) fn execute(
             (p, before)
         })
         .collect();
-    let tracked: Vec<_> = originals.iter().filter_map(|(path, _)| exec.host.track_file_edit(path)).collect();
+    let tracked: Vec<_> = originals
+        .iter()
+        .filter_map(|(path, _)| exec.host.track_file_edit(path))
+        .collect();
     let mut checked = Vec::new();
     let mut done = 0usize;
     let applied: std::io::Result<()> = (|| {

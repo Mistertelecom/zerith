@@ -1407,7 +1407,7 @@ impl Services for Runtime {
             .max_turns
             .map(|n| n as usize)
             .or(settings.routing.subagent_max_steps)
-            .unwrap_or_else(|| match resolved.allow {
+            .unwrap_or(match resolved.allow {
                 Allow::ReadOnly => DEFAULT_READ_ONLY_CHILD_STEPS,
                 _ => DEFAULT_CHILD_STEPS,
             })
@@ -1473,7 +1473,10 @@ impl Services for Runtime {
                     summary: if state == "running" {
                         one_line(summary)
                     } else {
-                        zerith_security::redact(summary).chars().take(2400).collect()
+                        zerith_security::redact(summary)
+                            .chars()
+                            .take(2400)
+                            .collect()
                     },
                     model: child_model.clone(),
                 });

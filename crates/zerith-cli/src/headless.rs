@@ -855,7 +855,9 @@ pub fn learn_after(
     if !settings.learning.enabled {
         return Vec::new();
     }
-    if learn::gate(digest).is_empty() {
+    let signals = learn::gate(digest);
+    let nudge = learn::due_nudge(store, session_id, digest);
+    if signals.is_empty() && nudge.is_none() {
         eprintln!("zerith: aprender: turno sem sinal, nenhuma revisão");
         return Vec::new();
     }
@@ -873,7 +875,7 @@ pub fn learn_after(
         model: &rm,
         record: Some((store, session_id)),
     };
-    let out = learn::after_turn(digest, &pass, &reviewer, cancel);
+    let out = learn::after_turn_with_nudge(digest, &pass, &reviewer, cancel, nudge);
     eprintln!(
         "zerith: aprender: revisão com {rm} (sinais: {}){}",
         out.signals.join("; "),

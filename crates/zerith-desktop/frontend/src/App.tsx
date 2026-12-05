@@ -288,7 +288,7 @@ export default function App() {
     );
   const [mode, setMode] = useState<string>("default");
   const [effort, setEffortState] = useState<string>(
-    () => localStorage.getItem(EFFORT_KEY) || "off",
+    () => localStorage.getItem(EFFORT_KEY) || "auto",
   );
   const setEffort = useCallback((v: string) => {
     setEffortState(v);

@@ -162,7 +162,9 @@ pub fn run_agent_turn(
                 store, ctx.memory, ctx.scope, session_id, prompt, payload,
             )?;
             on_event(RunEvent::Delta(report.text.clone()));
-            on_event(RunEvent::Done { stored: Some(report.message_id) });
+            on_event(RunEvent::Done {
+                stored: Some(report.message_id),
+            });
             return Ok(report);
         }
     }

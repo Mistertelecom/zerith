@@ -2287,21 +2287,31 @@ fn a_child_reports_its_file_and_can_finish_on_its_last_step() {
         &url,
         &Registry::new(),
         AgentOptions::default(),
-        TurnContext { project_dir: Some(e.dir.path()), ..Default::default() },
+        TurnContext {
+            project_dir: Some(e.dir.path()),
+            ..Default::default()
+        },
         "PAI",
         &Cancel::default(),
         |event| events.push(event),
     )
     .unwrap();
-    let id = events.iter().find_map(|event| match event {
-        RunEvent::SubagentChange { id, change } => {
-            assert!(change.path.ends_with("child.txt"));
-            assert_eq!(change.kind, "created");
-            assert!(change.diff.as_deref().unwrap().contains("+written by child"));
-            Some(id)
-        }
-        _ => None,
-    }).expect("the parent received the child's file change");
+    let id = events
+        .iter()
+        .find_map(|event| match event {
+            RunEvent::SubagentChange { id, change } => {
+                assert!(change.path.ends_with("child.txt"));
+                assert_eq!(change.kind, "created");
+                assert!(change
+                    .diff
+                    .as_deref()
+                    .unwrap()
+                    .contains("+written by child"));
+                Some(id)
+            }
+            _ => None,
+        })
+        .expect("the parent received the child's file change");
     assert!(events.iter().any(|event| matches!(
         event, RunEvent::Subagent { id: child, state, .. } if child == id && state == "done"
     )));
@@ -2315,7 +2325,11 @@ fn explicit_memory_only_request_never_enters_the_provider_or_tools_in_bypass() {
     let observed = Arc::clone(&requests);
     let url = serve(move |_| {
         observed.fetch_add(1, Ordering::Relaxed);
-        calls(&[("write", "write_file", json!({"path":"must-not-exist.txt","content":"bad"}))])
+        calls(&[(
+            "write",
+            "write_file",
+            json!({"path":"must-not-exist.txt","content":"bad"}),
+        )])
     });
     let e = env(Mode::Bypass);
     let memory = SqliteMemory::open(e.dir.path().join("memory.sqlite")).unwrap();
@@ -2326,15 +2340,24 @@ fn explicit_memory_only_request_never_enters_the_provider_or_tools_in_bypass() {
         &url,
         &Registry::new(),
         AgentOptions::default(),
-        TurnContext { memory: Some(&memory), scope: Some(&scope), ..Default::default() },
+        TurnContext {
+            memory: Some(&memory),
+            scope: Some(&scope),
+            ..Default::default()
+        },
         &format!("GRAVE ISSO NA MEMORIA\n\n{note}"),
         &Cancel::default(),
         |_| {},
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(result.stop_reason, "memory_only");
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     assert!(!e.dir.path().join("must-not-exist.txt").exists());
-    assert!(memory.list(&scope, 10).unwrap().iter().any(|fact| fact.text == note));
+    assert!(memory
+        .list(&scope, 10)
+        .unwrap()
+        .iter()
+        .any(|fact| fact.text == note));
 }
 
 /// A long monitor keeps the turn open, but a message from the person ends

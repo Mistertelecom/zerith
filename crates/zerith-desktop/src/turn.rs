@@ -110,7 +110,10 @@ pub enum TurnEvent {
         summary: String,
         model: String,
     },
-    SubagentChange { id: String, change: zerith_tools::AgentFileChange },
+    SubagentChange {
+        id: String,
+        change: zerith_tools::AgentFileChange,
+    },
     Question {
         id: u64,
         questions: Vec<QuestionView>,
@@ -530,10 +533,16 @@ fn run_with_loaded(
         |ev| {
             digest.observe(&ev);
             match &ev {
-                RunEvent::Subagent { id, name, model, state, summary } => {
-                    let entry = subagent_activity.entry(id.clone()).or_insert_with(|| {
-                        serde_json::json!({"id": id, "changes": []})
-                    });
+                RunEvent::Subagent {
+                    id,
+                    name,
+                    model,
+                    state,
+                    summary,
+                } => {
+                    let entry = subagent_activity
+                        .entry(id.clone())
+                        .or_insert_with(|| serde_json::json!({"id": id, "changes": []}));
                     entry["name"] = name.as_str().into();
                     if !model.is_empty() {
                         entry["model"] = model.as_str().into();
@@ -542,9 +551,9 @@ fn run_with_loaded(
                     entry["summary"] = summary.as_str().into();
                 }
                 RunEvent::SubagentChange { id, change } => {
-                    let entry = subagent_activity.entry(id.clone()).or_insert_with(|| {
-                        serde_json::json!({"id": id, "changes": []})
-                    });
+                    let entry = subagent_activity
+                        .entry(id.clone())
+                        .or_insert_with(|| serde_json::json!({"id": id, "changes": []}));
                     if let Some(changes) = entry["changes"].as_array_mut() {
                         changes.push(serde_json::json!(change));
                     }
@@ -573,9 +582,9 @@ fn run_with_loaded(
             digest.answer = r.text.clone();
             if !subagent_activity.is_empty() {
                 let cards: Vec<_> = subagent_activity.into_values().collect();
-                if let Err(error) = store.set_subagent_activity(
-                    session_id, r.message_id, &serde_json::json!(cards),
-                ) {
+                if let Err(error) =
+                    store.set_subagent_activity(session_id, r.message_id, &serde_json::json!(cards))
+                {
                     eprintln!("zerith-desktop: subagent activity could not be saved: {error}");
                 }
             }

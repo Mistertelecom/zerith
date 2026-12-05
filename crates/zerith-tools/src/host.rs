@@ -57,7 +57,10 @@ impl FileVersion {
             Err(_) => return Self::Opaque,
         };
         let mut bytes = Vec::new();
-        if file.take(FILE_PREVIEW_BYTES + 1).read_to_end(&mut bytes).is_err()
+        if file
+            .take(FILE_PREVIEW_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
             || bytes.len() as u64 > FILE_PREVIEW_BYTES
             || bytes.contains(&0)
         {
@@ -82,14 +85,24 @@ fn file_diff(before: &str, after: &str) -> Option<String> {
     let old: Vec<_> = before.lines().collect();
     let new: Vec<_> = after.lines().collect();
     let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let end = old[start..].iter().rev().zip(new[start..].iter().rev())
-        .take_while(|(a, b)| a == b).count();
+    let end = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
     let old = &old[start..old.len() - end];
     let new = &new[start..new.len() - end];
     if old.is_empty() && new.is_empty() {
         return None;
     }
-    let mut diff = format!("@@ -{},{} +{},{} @@\n", start + usize::from(!old.is_empty()), old.len(), start + usize::from(!new.is_empty()), new.len());
+    let mut diff = format!(
+        "@@ -{},{} +{},{} @@\n",
+        start + usize::from(!old.is_empty()),
+        old.len(),
+        start + usize::from(!new.is_empty()),
+        new.len()
+    );
     for (sign, lines) in [('-', old), ('+', new)] {
         for line in lines.iter().take(40) {
             diff.push(sign);
@@ -129,7 +142,11 @@ impl FileEdit {
         (self.hook)(AgentFileChange {
             path: self.path.display().to_string(),
             kind,
-            diff: self.before.text().zip(after.text()).and_then(|(a, b)| file_diff(a, b)),
+            diff: self
+                .before
+                .text()
+                .zip(after.text())
+                .and_then(|(a, b)| file_diff(a, b)),
         });
     }
 }
@@ -155,11 +172,17 @@ pub enum HostEvent {
         /// The model the child runs on (empty when it could not be known).
         model: String,
     },
-    SubagentChange { id: String, change: AgentFileChange },
+    SubagentChange {
+        id: String,
+        change: AgentFileChange,
+    },
     /// The session's task list changed; the loop reloads and publishes it.
     Tasks,
     /// Incremental stdout/stderr or terminal output while a tool runs.
-    ToolProgress { tool: String, chunk: String },
+    ToolProgress {
+        tool: String,
+        chunk: String,
+    },
 }
 
 pub type LiveHook = Arc<dyn Fn(HostEvent) + Send + Sync>;

@@ -787,10 +787,11 @@ fn the_step_limit_stops_a_model_that_never_stops_calling_tools() {
 }
 
 /// On the next-to-last step the turn asks for a wrap-up; a model that obeys
-/// answers with a tidy summary and no tool call. The task was still cut, and
-/// the report must say so even though the text reads like a finished answer.
+/// answers with a tidy summary and no tool call. The last request may complete
+/// the task normally, so the report says it finished instead of reporting the
+/// step limit. A tool call made on that last request is still a cut turn.
 #[test]
-fn a_wrap_up_on_the_last_step_still_reports_the_step_limit() {
+fn a_wrap_up_on_the_last_step_can_finish_the_task() {
     let dir = workspace();
     std::fs::write(dir.path().join("a.txt"), "A").unwrap();
     let c = || calls(&[("c", "read_file", json!({"path": "a.txt"}))]);
@@ -820,7 +821,8 @@ fn a_wrap_up_on_the_last_step_still_reports_the_step_limit() {
         |_| {},
     )
     .unwrap();
-    assert_eq!(report.stop_reason, "max_steps", "{}", report.text);
+    assert_eq!(report.stop_reason, "done", "{}", report.text);
+    assert!(report.text.contains("Fiz metade"));
 }
 
 #[test]

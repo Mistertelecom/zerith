@@ -171,55 +171,66 @@ impl Client {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<Self> {
-        let program = which(command).unwrap_or_else(|| command.into());
-        let mut spawn = Command::new(program);
-        // A stdio server is a console program: no window of its own.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            spawn.creation_flags(0x0800_0000);
-        }
-        let mut child = spawn
-            .args(args)
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| McpError::Spawn {
-                cmd: command.to_string(),
-                source: e,
-            })?;
-        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
-            (Some(i), Some(o)) => (i, o),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(McpError::Protocol("no stdio pipes".into()));
+        let spawn = || -> Result<Self> {
+            let program = which(command).unwrap_or_else(|| command.into());
+            let mut spawn = Command::new(program);
+            // A stdio server is a console program: no window of its own.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                spawn.creation_flags(0x0800_0000);
             }
-        };
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
-                    break;
+            let mut child = spawn
+                .args(args)
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| McpError::Spawn {
+                    cmd: command.to_string(),
+                    source: e,
+                })?;
+            let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+                (Some(i), Some(o)) => (i, o),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(McpError::Protocol("no stdio pipes".into()));
                 }
-            }
-        });
-        Self::handshake(Self {
-            transport: Transport::Stdio {
-                child,
-                stdin,
-                lines,
-            },
-            next_id: AtomicU64::new(1),
-            timeout,
-            name: name.to_string(),
-            era: Era::Legacy,
-            version: protocol::LEGACY_PROTOCOL_VERSION.to_string(),
-            request_headers: Vec::new(),
-        })
+            };
+            let (tx, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Self {
+                transport: Transport::Stdio {
+                    child,
+                    stdin,
+                    lines,
+                },
+                next_id: AtomicU64::new(1),
+                timeout,
+                name: name.to_string(),
+                era: Era::Legacy,
+                version: protocol::LEGACY_PROTOCOL_VERSION.to_string(),
+                request_headers: Vec::new(),
+            })
+        };
+        let first = spawn()?;
+        match Self::handshake(first) {
+            // A legacy stdio server may die on the `server/discover` probe
+            // instead of answering "method not found" (some SDKs abort on an
+            // unknown request). The process is gone, so start a fresh one and
+            // go straight to `initialize`.
+            Err(McpError::Closed) => Self::initialize_legacy(spawn()?),
+            other => other,
+        }
     }
 
     /// Connects to a Streamable HTTP endpoint (one URL, POST per message).
@@ -317,7 +328,15 @@ impl Client {
         }
         client.era = Era::Legacy;
         client.version = protocol::LEGACY_PROTOCOL_VERSION.to_string();
-        client.request(
+        client.initialize_legacy()
+    }
+
+    /// The pre-2026 handshake, on a live process: `initialize`, then the
+    /// `notifications/initialized` notification.
+    fn initialize_legacy(mut self) -> Result<Self> {
+        self.era = Era::Legacy;
+        self.version = protocol::LEGACY_PROTOCOL_VERSION.to_string();
+        self.request(
             "initialize",
             Some(json!({
                 "protocolVersion": protocol::LEGACY_PROTOCOL_VERSION,
@@ -325,8 +344,8 @@ impl Client {
                 "clientInfo": { "name": "zerith", "version": zerith_core::VERSION },
             })),
         )?;
-        client.notify("notifications/initialized")?;
-        Ok(client)
+        self.notify("notifications/initialized")?;
+        Ok(self)
     }
 
     /// The revision family this server speaks.

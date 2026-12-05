@@ -278,6 +278,11 @@ impl Library {
         }
         std::fs::remove_dir_all(&current).ok();
         copy_dir(from, &current)?;
+        // The index and the Skills screen read the manifest, not the copied
+        // file: refreshing the header here is what makes a changed trigger
+        // text take effect without remove/reinstall.
+        m.skills[idx].description = fresh.frontmatter.description.clone();
+        m.skills[idx].license = fresh.frontmatter.license.clone().unwrap_or_default();
         m.skills[idx].previous_dir = Some(backup);
         m.skills[idx].installed_at = crate::catalog::now_ms();
         self.save(&m)?;
@@ -651,6 +656,31 @@ mod tests {
         let r = lib.seed_disabled(&bundle);
         eprintln!("{r:?}");
         r.unwrap();
+    }
+
+    #[test]
+    fn update_refreshes_the_manifest_header() {
+        let root = unique("update-root");
+        let src = unique("update-src");
+        write_skill(&src, "demo", "body a");
+        let lib = Library::open(root.join("lib")).unwrap();
+        lib.install(&src, "t").unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: demo\ndescription: novo gatilho\nlicense: MIT\n---\n\nbody b\n",
+        )
+        .unwrap();
+        let fresh = lib.update("demo", &src).unwrap();
+        assert_eq!(fresh.frontmatter.description, "novo gatilho");
+        let row = lib
+            .manifest()
+            .unwrap()
+            .skills
+            .into_iter()
+            .find(|s| s.name == "demo")
+            .unwrap();
+        assert_eq!(row.description, "novo gatilho");
+        assert_eq!(row.license, "MIT");
     }
 
     #[test]

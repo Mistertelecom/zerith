@@ -825,7 +825,7 @@ pub fn build_prompt_context_with_skill_query(
             // Which thinking skill to load, named only when it is installed:
             // a domain-heavy library otherwise buries the procedure under a
             // hundred device skills and BM25 never surfaces it on "corrija isso".
-            let routes = thinking_skill_routes(&names_sorted);
+            let routes = skill_routes(&names_sorted);
             if !routes.is_empty() {
                 dyn_parts.push(routes);
             }
@@ -1766,26 +1766,85 @@ mod tests {
 /// when installed. A library with a hundred network/device skills would
 /// otherwise never surface these on a plain "corrija isso": the route is
 /// explicit so the trigger does not depend on BM25 luck.
-fn thinking_skill_routes(installed: &[String]) -> String {
+fn skill_routes(installed: &[String]) -> String {
     let has = |n: &str| installed.iter().any(|x| x == n);
     let mut lines: Vec<&str> = Vec::new();
+    if has("brainstorming") {
+        lines.push(
+            "- Feature/ideia nova ou requisito vago: `brainstorming` ANTES de planejar ou codar.",
+        );
+    }
     if has("systematic-debugging") {
         lines.push("- Bug, teste falhando ou comportamento inesperado: carregue `systematic-debugging` ANTES de propor a correção.");
     }
     if has("thinking-scientific-method") {
         lines.push("- Bug com mais de uma causa plausível: use `thinking-scientific-method` para ranquear hipóteses e testar a mais barata primeiro.");
     }
+    if has("thinking-kepner-tregoe") {
+        lines.push("- Defeito seletivo (só um cliente, horário ou equipamento): `thinking-kepner-tregoe` (IS/IS-NOT).");
+    }
+    if has("thinking-map-territory") {
+        lines.push("- Documentação/config diz uma coisa e o comportamento real outra: `thinking-map-territory`; vale o observado.");
+    }
+    if has("thinking-five-whys-plus") {
+        lines.push(
+            "- Causa imediata localizada mas a raiz sistêmica não: `thinking-five-whys-plus`.",
+        );
+    }
+    if has("thinking-ooda") {
+        lines.push(
+            "- Incidente em andamento sob pressão: `thinking-ooda` (agir com ~70% e reobservar).",
+        );
+    }
     if has("writing-plans") {
         lines.push("- Tarefa com 3+ passos ou requisitos: carregue `writing-plans` e monte o plano com `task_plan` antes de editar.");
+    }
+    if has("subagent-driven-development") {
+        lines.push("- Plano com tarefas independentes: `subagent-driven-development` (um `agent` por tarefa, revisão entre elas).");
     }
     if has("test-driven-development") {
         lines.push("- Vai implementar ou corrigir comportamento: `test-driven-development` (teste falhando primeiro).");
     }
+    if has("rust-best-practices") {
+        lines.push("- Qualquer código Rust (novo, refactor, debug): `rust-best-practices` antes de editar.");
+    }
+    if has("rust-review") {
+        lines.push("- Revisar Rust/crate/diff antes de PR: `rust-review`, com achados `file:line` e correção.");
+    }
     if has("thinking-pre-mortem") {
         lines.push("- Deploy, migração, mudança de rede ou decisão cara de reverter: `thinking-pre-mortem` antes de executar.");
     }
+    if has("thinking-reversibility") {
+        lines.push("- Decisão de arquitetura: `thinking-reversibility` separa porta de mão dupla de compromisso caro.");
+    }
     if has("verification-before-completion") {
         lines.push("- Antes de dizer que terminou/corrigiu: `verification-before-completion` (rode a verificação e leia a saída).");
+    }
+    if has("requesting-code-review") {
+        lines.push("- Antes de merge/PR: `requesting-code-review` (revisor independente com contexto do diff).");
+    }
+    if has("subnet-calculator") {
+        lines.push("- Sub-rede, wildcard, VLSM ou “mesma rede?”: `subnet-calculator` (números vêm da ferramenta, não de memória).");
+    }
+    if has("fwrule-analyzer") {
+        lines.push(
+            "- Regras de firewall sombreadas/conflitantes: `fwrule-analyzer` antes de opinar.",
+        );
+    }
+    if has("bgp-registry-intel") {
+        lines.push("- RPKI/RDAP/prefixos anunciados/PeeringDB: `bgp-registry-intel`.");
+    }
+    if has("rfc-lookup") {
+        lines.push("- Citar RFC/seção: `rfc-lookup`, nunca de memória.");
+    }
+    if has("eve-lab-topology-design") {
+        lines.push("- Lab EVE-NG/`.unl`: `eve-lab-topology-design` valida órfãos, links e partições antes de montar.");
+    }
+    if has("pg-indexing") || has("pg-query-patterns") || has("pg-online-migrations") {
+        lines.push("- SQL/Postgres (consulta lenta, índice, migração, lock): carregue a skill `pg-*` correspondente antes de escrever SQL.");
+    }
+    if has("db-explain") {
+        lines.push("- Explicar um SELECT lento no banco real: `db-explain` (read-only, sem aplicar mudança).");
     }
     if has("engineering-discipline") {
         lines.push("- Requisito ambíguo ou risco de inflar o diff: `engineering-discipline` (suposições explícitas, mudança cirúrgica).");
@@ -3586,16 +3645,20 @@ mod gateway_tests {
     }
 
     #[test]
-    fn thinking_routes_name_only_installed_skills() {
+    fn skill_routes_name_only_installed_skills() {
         let names = vec![
             "systematic-debugging".to_string(),
+            "rust-best-practices".to_string(),
+            "pg-indexing".to_string(),
             "network-consulting".to_string(),
         ];
-        let routes = thinking_skill_routes(&names);
+        let routes = skill_routes(&names);
         assert!(routes.contains("systematic-debugging"), "{routes}");
+        assert!(routes.contains("rust-best-practices"), "{routes}");
+        assert!(routes.contains("pg-*"), "{routes}");
         assert!(!routes.contains("test-driven-development"), "{routes}");
         assert!(!routes.contains("network-consulting"), "{routes}");
-        assert!(thinking_skill_routes(&["network-consulting".to_string()]).is_empty());
+        assert!(skill_routes(&["network-consulting".to_string()]).is_empty());
     }
 
     #[test]

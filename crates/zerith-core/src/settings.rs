@@ -447,6 +447,10 @@ pub struct RoutingSettings {
     pub main_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_model: Option<String>,
+    /// Optional default number of model requests for a delegated task.
+    /// An agent definition's maxTurns takes precedence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_max_steps: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explore_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -6,6 +6,7 @@
 use crate::migrations::{self, now_ms};
 use crate::types::{Message, NewMessage, Role, Session, SessionSource};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -243,6 +244,17 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Persist the desktop's delegation cards without adding anything to the
+    /// model's messages or replacing other metadata on the answer.
+    pub fn set_subagent_activity(&self, session_id: &str, message_id: i64, activity: &Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET raw = json_set(COALESCE(raw, '{}'), '$.subagent_activity', json(?1))
+             WHERE session_id = ?2 AND id = ?3 AND role = 'assistant'",
+            params![activity.to_string(), session_id, message_id],
+        )?;
+        Ok(())
     }
 
     pub fn messages(&self, session_id: &str, limit: usize, offset: usize) -> Result<Vec<Message>> {

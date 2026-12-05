@@ -202,8 +202,12 @@ fn commit(
     crate::lint::check(path, out)?;
     let pc = crate::postcheck::before(ctx.workspace, path);
     exec.host.before_write(path)?;
+    let tracked = exec.host.track_file_edit(path);
     super::write_atomic(path, out)?;
     let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, path);
+    if let Some(edit) = tracked {
+        edit.finish();
+    }
     exec.host.note_read(path);
     if let Some(n) = fmt_note {
         msg.push_str(&n);

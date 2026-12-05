@@ -1,7 +1,7 @@
 // What the transcript becomes while a turn runs. Pure functions over the event
 // stream: the transcript is a list of blocks, and a turn changes the last one.
 // Self-check: scripts/turn.check.ts.
-import type { ChatMessage, LearnedItem, Question, Todo, TurnEvent } from "./api";
+import type { AgentFileChange, ChatMessage, LearnedItem, Question, Todo, TurnEvent } from "./api";
 
 export type Block =
   /** `id`: the stored row (history), for "Editar". */
@@ -43,6 +43,7 @@ export type Block =
       state: string;
       summary: string;
       steps: string[];
+      changes?: AgentFileChange[];
       startedAt: number;
       updatedAt: number;
     };
@@ -351,6 +352,14 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       }
       return state;
     }
+    case "subagentChange": {
+      state.blocks = state.blocks.map((b) =>
+        b.kind === "subagent" && b.id === ev.id
+          ? { ...b, changes: [...(b.changes ?? []), ev.change] }
+          : b,
+      );
+      return state;
+    }
     case "done": {
       const a = assistant(state);
       a.streaming = false;
@@ -494,6 +503,22 @@ export function toBlocks(list: ChatMessage[]): Block[] {
     if (m.content) a.text = a.text ? `${a.text}\n\n${m.content}` : m.content;
     if (m.reasoning) a.reasoning = a.reasoning ? `${a.reasoning}\n\n${m.reasoning}` : m.reasoning;
     if (m.role === "assistant") a.stored = m.id;
+    if (Array.isArray(m.subagent_activity)) {
+      for (const child of m.subagent_activity) {
+        out.push({
+          kind: "subagent",
+          id: child.id,
+          name: child.name ?? "subagente",
+          model: child.model ?? "",
+          state: child.state === "running" ? "cancelled" : child.state ?? "cancelled",
+          summary: child.summary ?? "",
+          steps: [],
+          changes: child.changes,
+          startedAt: 0,
+          updatedAt: 0,
+        });
+      }
+    }
   }
   return out.filter((b) => b.kind !== "assistant" || b.text || b.tools.length || b.reasoning);
 }

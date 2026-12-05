@@ -101,4 +101,20 @@ const liveTool = (liveState.blocks[0] as Extract<Block, { kind: "assistant" }>).
 assert.equal(liveTool.progress?.length, 4000);
 liveState = applyEvent(liveState, { type: "steered", text: "foco no BGP" });
 assert.deepEqual(liveState.blocks[1], { kind: "note", text: "Direcionado: foco no BGP" });
+const agent = { id: "sub-1", name: "executor: patch", model: "model", summary: "working" };
+const change = { path: "src/main.rs", kind: "modified" as const, diff: "-old\n+new\n" };
+const delegated = run(emptyTurn, [
+  { type: "subagent", ...agent, state: "running" },
+  { type: "subagentChange", id: agent.id, change },
+  { type: "subagent", ...agent, state: "limited", summary: "partial" },
+]);
+const reopened = toBlocks([{
+  id: 11, role: "assistant", content: "Partial.", reasoning: null, tool_name: null,
+  subagent_activity: [{ ...agent, state: "limited", summary: "partial", changes: [change] }],
+}]);
+for (const blocks of [delegated.blocks, reopened]) {
+  const child = blocks.find((b) => b.kind === "subagent");
+  assert.equal(child?.state, "limited");
+  assert.deepEqual(child?.changes, [change]);
+}
 console.log("turn ok");

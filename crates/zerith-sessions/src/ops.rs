@@ -8,8 +8,8 @@ use rusqlite::{params, OptionalExtension, ToSql};
 use serde::{Deserialize, Serialize};
 
 use crate::migrations::now_ms;
-use crate::store::{new_id, row_to_session, Result, Store, StoreError};
-use crate::types::{Session, SessionSource};
+use crate::store::{new_id, row_to_message, row_to_session, Result, Store, StoreError};
+use crate::types::{Message, Session, SessionSource};
 
 const SESSION_COLS: &str = "s.id, s.title, s.source, s.source_id, s.source_profile, s.model, s.provider, s.created_at, s.updated_at, s.archived";
 
@@ -49,15 +49,60 @@ pub fn fts_query(q: &str) -> Option<String> {
 impl Store {
     /// Messages whose content matches `query`, best match first.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageHit>> {
+        self.search_messages_filtered(query, limit, None)
+    }
+
+    /// Same as [`Store::search_messages`], optionally leaving out a source
+    /// (the tool hides `subagent` children from discovery: their text is the
+    /// child's, not the conversation's).
+    pub fn search_messages_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_source: Option<SessionSource>,
+    ) -> Result<Vec<MessageHit>> {
+        let Some(q) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut st = self.conn().prepare(
+            "SELECT m.session_id, m.id, snippet(messages_fts, 0, '[', ']', '…', 12)
+             FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.rowid
+             JOIN sessions s ON s.id = m.session_id
+             WHERE messages_fts MATCH ?1 AND m.superseded = 0
+               AND (?2 IS NULL OR s.source != ?2)
+             ORDER BY bm25(messages_fts) LIMIT ?3",
+        )?;
+        let rows = st.query_map(
+            params![q, exclude_source.map(SessionSource::as_str), limit as i64],
+            |r| {
+                Ok(MessageHit {
+                    session_id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    snippet: r.get(2)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Search restricted to one session, best match first.
+    pub fn search_messages_in(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>> {
         let Some(q) = fts_query(query) else {
             return Ok(Vec::new());
         };
         let mut st = self.conn().prepare(
             "SELECT m.session_id, m.id, snippet(messages_fts, 0, '[', ']', '…', 12)
              FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
-             WHERE messages_fts MATCH ?1 AND m.superseded = 0 ORDER BY bm25(messages_fts) LIMIT ?2",
+             WHERE messages_fts MATCH ?1 AND m.session_id = ?2 AND m.superseded = 0
+             ORDER BY bm25(messages_fts) LIMIT ?3",
         )?;
-        let rows = st.query_map(params![q, limit as i64], |r| {
+        let rows = st.query_map(params![q, session_id, limit as i64], |r| {
             Ok(MessageHit {
                 session_id: r.get(0)?,
                 message_id: r.get(1)?,
@@ -65,6 +110,36 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// `radius` messages before and after `message_id`, oldest first: what the
+    /// model reads when a search hit is not enough.
+    pub fn messages_around(
+        &self,
+        session_id: &str,
+        message_id: i64,
+        radius: usize,
+    ) -> Result<Vec<Message>> {
+        let n = radius.clamp(1, 20) as i64;
+        let mut st = self.conn().prepare(
+            "SELECT id, session_id, role, content, tool_name, tool_calls, reasoning, token_count, created_at, raw
+             FROM messages WHERE session_id = ?1 AND superseded = 0 AND id <= ?2
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let mut before: Vec<Message> = st
+            .query_map(params![session_id, message_id, n + 1], row_to_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        before.reverse();
+        let mut st = self.conn().prepare(
+            "SELECT id, session_id, role, content, tool_name, tool_calls, reasoning, token_count, created_at, raw
+             FROM messages WHERE session_id = ?1 AND superseded = 0 AND id > ?2
+             ORDER BY id LIMIT ?3",
+        )?;
+        before.extend(
+            st.query_map(params![session_id, message_id, n], row_to_message)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        Ok(before)
     }
 
     /// Sessions whose title or any message matches, most recent first.

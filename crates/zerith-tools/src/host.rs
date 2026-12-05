@@ -78,7 +78,7 @@ impl FileVersion {
     }
 }
 
-fn file_diff(before: &str, after: &str) -> Option<String> {
+pub(crate) fn file_diff(before: &str, after: &str) -> Option<String> {
     if zerith_security::mentions_secret(before) || zerith_security::mentions_secret(after) {
         return None;
     }
@@ -268,8 +268,9 @@ pub trait Services: Send + Sync {
         None
     }
 
-    /// Searches past session messages by text/FTS query.
-    fn session_search(&self, _query: &str, _limit: usize) -> std::result::Result<String, String> {
+    /// Searches or reads past session messages. The args are the tool's:
+    /// `query`, `session_id`, `around_message_id`, `limit`, `window`.
+    fn session_search(&self, _args: &Value) -> std::result::Result<String, String> {
         Err("busca em sessões indisponível neste contexto".into())
     }
 }
@@ -291,6 +292,11 @@ static READS: Mutex<Option<HashMap<String, Reads>>> = Mutex::new(None);
 /// Files being edited right now (see [`Host::lock_path`]).
 static EDITING: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
 static EDIT_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Failed edit matches per session and file: after the third, the model is
+/// told to stop varying the same `old_string` and re-read the file instead of
+/// burning turns on near misses (Hermes does the same per path).
+static EDIT_FAILS: Mutex<Option<HashMap<String, HashMap<PathBuf, u32>>>> = Mutex::new(None);
 
 /// Releases a file held by [`Host::lock_path`] when the edit ends.
 pub struct PathGuard(PathBuf);
@@ -390,9 +396,9 @@ impl Host {
         self.events.take()
     }
 
-    pub fn session_search(&self, query: &str, limit: usize) -> Result<String> {
+    pub fn session_search(&self, args: &Value) -> Result<String> {
         let (_, svc) = self.bound()?;
-        svc.session_search(query, limit).map_err(ToolError::Failed)
+        svc.session_search(args).map_err(ToolError::Failed)
     }
 
     /// Records that the model loaded a skill, with the `allowed-tools` it
@@ -487,6 +493,39 @@ impl Host {
     pub fn seen_paths(&self) -> Vec<PathBuf> {
         self.with_reads(|r| r.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Counts one failed match for `path` and returns the running total for
+    /// this session. Unbound hosts always answer 1.
+    pub fn note_edit_failure(&self, path: &Path) -> u32 {
+        let Some(sid) = self.session() else {
+            return 1;
+        };
+        let key = Self::key(path);
+        let Ok(mut g) = EDIT_FAILS.lock() else {
+            return 1;
+        };
+        let map = g
+            .get_or_insert_with(HashMap::new)
+            .entry(sid)
+            .or_default()
+            .entry(key)
+            .or_insert(0);
+        *map = map.saturating_add(1);
+        *map
+    }
+
+    /// A successful edit clears the miss counter for that file.
+    pub fn clear_edit_failures(&self, path: &Path) {
+        let Some(sid) = self.session() else {
+            return;
+        };
+        let key = Self::key(path);
+        if let Ok(mut g) = EDIT_FAILS.lock() {
+            if let Some(map) = g.as_mut().and_then(|m| m.get_mut(&sid)) {
+                map.remove(&key);
+            }
+        }
     }
 
     /// Registers the hook run before `write_file` / `edit_file` mutate a

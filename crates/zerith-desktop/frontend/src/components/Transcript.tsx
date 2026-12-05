@@ -30,6 +30,7 @@ import {
   ListTodo,
   Loader2,
   MessageCircleQuestionMark,
+  Minimize2,
   MinusCircle,
   Network,
   Pencil,
@@ -2517,6 +2518,120 @@ const InlineThink = memo(function InlineThink({
   );
 });
 
+/// `[ACP] Compressed <ranges> → N block(s), ~T tokens saved.` — a context
+/// compaction notice from the proxy. It used to print as a full paragraph in
+/// the middle of the answer; now it is one modest line.
+interface CompactionItem {
+  range: string;
+  blocks: number;
+  tokens: number;
+}
+
+const COMPACTION_RE =
+  /^(?:\s*💾\s*)?\[ACP\]\s+(?:Compressed|Compacted)\s+(.+?)\s*(?:→|->)\s*(\d+)\s*block\(s\)(?:,\s*~?([\d.,]+)\s*tokens?\s+saved)?/i;
+
+function parseCompactionLine(line: string): CompactionItem | null {
+  const m = COMPACTION_RE.exec(line.trim());
+  if (!m) return null;
+  return {
+    range: m[1].trim(),
+    blocks: Number(m[2]) || 0,
+    tokens: Number((m[3] ?? "0").replace(/[.,]/g, "")) || 0,
+  };
+}
+
+type CompactPart =
+  | { kind: "md"; text: string }
+  | { kind: "compact"; items: CompactionItem[] };
+
+function splitCompaction(text: string): CompactPart[] {
+  if (!text.includes("[ACP]")) return [{ kind: "md", text }];
+  const out: CompactPart[] = [];
+  let md: string[] = [];
+  let items: CompactionItem[] = [];
+  const flushMd = () => {
+    if (md.join("\n").trim()) out.push({ kind: "md", text: md.join("\n") });
+    md = [];
+  };
+  const flushItems = () => {
+    if (items.length) out.push({ kind: "compact", items });
+    items = [];
+  };
+  for (const line of text.split("\n")) {
+    const hit = parseCompactionLine(line);
+    if (hit) {
+      flushMd();
+      items.push(hit);
+      continue;
+    }
+    // Blank lines between compact notices do not break the group.
+    if (!line.trim() && items.length) continue;
+    flushItems();
+    md.push(line);
+  }
+  flushItems();
+  flushMd();
+  return out.length ? out : [{ kind: "md", text }];
+}
+
+const CompactionNote = memo(function CompactionNote({ items }: { items: CompactionItem[] }) {
+  const [open, setOpen] = useState(false);
+  const total = items.reduce((n, i) => n + i.tokens, 0);
+  const blocks = items.reduce((n, i) => n + i.blocks, 0);
+  const tokens =
+    total >= 1000 ? `${Math.round(total / 1000)} mil` : total > 0 ? String(total) : "";
+  return (
+    <div className="compaction-note">
+      <button
+        type="button"
+        className="compaction-note-head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Minimize2 size={13} strokeWidth={2} />
+        <span>Contexto compactado</span>
+        {tokens ? <span className="compaction-meta">~{tokens} tokens</span> : null}
+        {blocks > 0 ? <span className="compaction-meta">{blocks} bloco(s)</span> : null}
+        <ChevronRight size={13} strokeWidth={2} className="chev" />
+      </button>
+      {open ? (
+        <div className="compaction-list">
+          {items.map((it, i) => (
+            <div key={i}>
+              {it.range}
+              {it.tokens ? ` · ~${it.tokens.toLocaleString("pt-BR")} tokens` : ""}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+const CompactionAware = memo(function CompactionAware({
+  text,
+  streaming,
+}: {
+  text: string;
+  streaming: boolean;
+}) {
+  const parts = useMemo(() => splitCompaction(text), [text]);
+  if (parts.length === 1 && parts[0].kind === "md") {
+    return <Markdown text={text} streaming={streaming} />;
+  }
+  return (
+    <>
+      {parts.map((p, i) =>
+        p.kind === "md" ? (
+          <Markdown key={i} text={p.text} streaming={streaming} />
+        ) : (
+          <CompactionNote key={i} items={p.items} />
+        ),
+      )}
+    </>
+  );
+});
+
 const TASK_NOISE_TOOLS = new Set(["task_plan", "task_create", "task_update"]);
 const READ_SUMMARY_TOOLS = new Set([
   ...BURST_READ_TOOLS,
@@ -2994,7 +3109,7 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
               if (item.kind === "text") {
                 return (
                   <div key={`t-${idx}`} className="activity-text">
-                    <Markdown text={item.text} streaming={false} />
+                    <CompactionAware text={item.text} streaming={false} />
                   </div>
                 );
               }
@@ -3083,7 +3198,7 @@ const AssistantBlock = memo(function AssistantBlock(props: {
           />
         ) : null}
         {finalText ? (
-          <Markdown text={finalText} streaming={b.streaming} />
+          <CompactionAware text={finalText} streaming={b.streaming} />
         ) : thinking && !b.reasoning && !(props.tasks?.length ?? 0) ? (
           <span className="thinking-live" role="status">
             <Brain size={14} strokeWidth={2} />
@@ -3381,7 +3496,7 @@ export const Transcript = memo(function Transcript(props: {
                         {goalBadge.label}
                       </span>
                     ) : null}
-                    <Markdown text={b.text} streaming={false} />
+                    <CompactionAware text={b.text} streaming={false} />
                   </div>,
                 );
                 continue;

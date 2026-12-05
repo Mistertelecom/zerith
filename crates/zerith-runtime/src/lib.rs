@@ -822,6 +822,13 @@ pub fn build_prompt_context_with_skill_query(
                     }
                 }
             }
+            // Which thinking skill to load, named only when it is installed:
+            // a domain-heavy library otherwise buries the procedure under a
+            // hundred device skills and BM25 never surfaces it on "corrija isso".
+            let routes = thinking_skill_routes(&names_sorted);
+            if !routes.is_empty() {
+                dyn_parts.push(routes);
+            }
         }
     }
 
@@ -1753,6 +1760,43 @@ mod tests {
         let block = recall_block(&mem, &Scope::user("t"), "x");
         assert!(block.len() <= MEMORY_BUDGET_CHARS + 128, "{}", block.len());
     }
+}
+
+/// The working-method skills that should be loaded for a task, named only
+/// when installed. A library with a hundred network/device skills would
+/// otherwise never surface these on a plain "corrija isso": the route is
+/// explicit so the trigger does not depend on BM25 luck.
+fn thinking_skill_routes(installed: &[String]) -> String {
+    let has = |n: &str| installed.iter().any(|x| x == n);
+    let mut lines: Vec<&str> = Vec::new();
+    if has("systematic-debugging") {
+        lines.push("- Bug, teste falhando ou comportamento inesperado: carregue `systematic-debugging` ANTES de propor a correção.");
+    }
+    if has("thinking-scientific-method") {
+        lines.push("- Bug com mais de uma causa plausível: use `thinking-scientific-method` para ranquear hipóteses e testar a mais barata primeiro.");
+    }
+    if has("writing-plans") {
+        lines.push("- Tarefa com 3+ passos ou requisitos: carregue `writing-plans` e monte o plano com `task_plan` antes de editar.");
+    }
+    if has("test-driven-development") {
+        lines.push("- Vai implementar ou corrigir comportamento: `test-driven-development` (teste falhando primeiro).");
+    }
+    if has("thinking-pre-mortem") {
+        lines.push("- Deploy, migração, mudança de rede ou decisão cara de reverter: `thinking-pre-mortem` antes de executar.");
+    }
+    if has("verification-before-completion") {
+        lines.push("- Antes de dizer que terminou/corrigiu: `verification-before-completion` (rode a verificação e leia a saída).");
+    }
+    if has("engineering-discipline") {
+        lines.push("- Requisito ambíguo ou risco de inflar o diff: `engineering-discipline` (suposições explícitas, mudança cirúrgica).");
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "[Skills de raciocínio] Para este tipo de tarefa, carregue a skill indicada antes de agir:\n{}",
+        lines.join("\n")
+    )
 }
 
 /// What to tell the model about the working-method tools it was given. Only
@@ -3539,6 +3583,19 @@ mod gateway_tests {
             "{}",
             scratch.static_system
         );
+    }
+
+    #[test]
+    fn thinking_routes_name_only_installed_skills() {
+        let names = vec![
+            "systematic-debugging".to_string(),
+            "network-consulting".to_string(),
+        ];
+        let routes = thinking_skill_routes(&names);
+        assert!(routes.contains("systematic-debugging"), "{routes}");
+        assert!(!routes.contains("test-driven-development"), "{routes}");
+        assert!(!routes.contains("network-consulting"), "{routes}");
+        assert!(thinking_skill_routes(&["network-consulting".to_string()]).is_empty());
     }
 
     #[test]

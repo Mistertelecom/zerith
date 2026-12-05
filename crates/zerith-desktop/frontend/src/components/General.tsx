@@ -5,7 +5,7 @@ import { Card, Row, Segmented, Switch } from "./ui";
 import { UpdateRow } from "./Update";
 
 import { LANG_OPTIONS, setLang, translateText, tr, useLang, type Lang } from "../lib/i18n";
-import { setToolsView, useToolsView, type ToolsView } from "../lib/uiPrefs";
+import { setShowReasoning, setToolsView, useShowReasoning, useToolsView, type ToolsView } from "../lib/uiPrefs";
 
 const THEMES = [
   ["dark", "Escuro"],
@@ -100,6 +100,7 @@ export function GeneralTab(props: GeneralProps) {
   const limit = limits.find((l) => l.name === props.profile);
   const lang = useLang();
   const toolsView = useToolsView();
+  const showReasoning = useShowReasoning();
 
   const copy = useCallback(() => {
     setBusy(true);
@@ -187,6 +188,20 @@ export function GeneralTab(props: GeneralProps) {
               ["detailed", tr(lang, "Detalhado", "Detailed")],
             ] as const}
             onPick={(v) => setToolsView(v as ToolsView)}
+          />
+        </Row>
+        <Row
+          label={tr(lang, "Mostrar raciocínio", "Show reasoning")}
+          hint={tr(
+            lang,
+            "Desligado, cada trecho de pensamento fica recolhido numa linha; ligado, os trechos já abrem expandidos.",
+            "Off, each reasoning chunk stays folded into one line; on, chunks open expanded.",
+          )}
+        >
+          <Switch
+            label={tr(lang, "Mostrar raciocínio", "Show reasoning")}
+            checked={showReasoning}
+            onChange={setShowReasoning}
           />
         </Row>
       </Card>

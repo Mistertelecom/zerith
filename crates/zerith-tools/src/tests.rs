@@ -879,6 +879,76 @@ impl crate::host::Services for NoServices {
     }
 }
 
+#[test]
+fn an_edit_result_carries_the_diff_and_stops_after_three_misses() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-edit-diff", std::sync::Arc::new(NoServices));
+    std::fs::write(dir.path().join("a.py"), "a = 1\nb = 2\n").unwrap();
+    reg.call("read_file", &json!({"path": "a.py"}), &ctx(&p))
+        .unwrap();
+    let out = reg
+        .call(
+            "edit_file",
+            &json!({"path": "a.py", "old_string": "a = 1\n", "new_string": "a = 10\n"}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(out.contains("[diff]"), "{out}");
+    assert!(out.contains("-a = 1") && out.contains("+a = 10"), "{out}");
+
+    // Re-sending the edit that already landed is a no-op, not a miss.
+    let again = reg
+        .call(
+            "edit_file",
+            &json!({"path": "a.py", "old_string": "a = 1\n", "new_string": "a = 10\n"}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(again.contains("já aplicado"), "{again}");
+
+    // A genuinely wrong old_string escalates after the third miss.
+    for n in 1..=3 {
+        let err = reg
+            .call(
+                "edit_file",
+                &json!({"path": "a.py", "old_string": "a = 99", "new_string": "a = 100"}),
+                &ctx(&p),
+            )
+            .unwrap_err()
+            .to_string();
+        if n == 3 {
+            assert!(err.contains("falha #3"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_multi_edit_is_reported_as_already_applied() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-multi-done", std::sync::Arc::new(NoServices));
+    std::fs::write(dir.path().join("a.py"), "x = 1\ny = 2\n").unwrap();
+    reg.call("read_file", &json!({"path": "a.py"}), &ctx(&p))
+        .unwrap();
+    let args = json!({
+        "path": "a.py",
+        "edits": [
+            {"old_string": "x = 1\n", "new_string": "x = 10\n"},
+            {"old_string": "y = 2\n", "new_string": "y = 20\n"}
+        ]
+    });
+    reg.call("multi_edit", &args, &ctx(&p)).unwrap();
+    let again = reg.call("multi_edit", &args, &ctx(&p)).unwrap();
+    assert!(again.contains("já aplicado"), "{again}");
+    let text = std::fs::read_to_string(dir.path().join("a.py")).unwrap();
+    assert_eq!(text, "x = 10\ny = 20\n");
+}
+
 /// apply_patch: several files in one call, all or nothing; a file never read
 /// cannot be changed; a path the policy forbids stops the whole patch.
 #[test]

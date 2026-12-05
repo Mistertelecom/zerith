@@ -254,12 +254,15 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "session_search",
-            "Busca mensagens e decisões em sessões anteriores salvas no histórico.",
+            "Busca e lê o histórico de conversas anteriores. Sem `session_id`: procura por `query` e devolve as sessões/mensagens mais relevantes. Com `session_id`: lê as últimas mensagens (ou procura `query` só nessa sessão). Com `session_id` + `around_message_id`: abre uma janela ao redor daquela mensagem para ver o contexto completo.",
             json!({"type": "object", "properties": {
-                "query": {"type": "string", "description": "termos a procurar nas mensagens"},
-                "limit": {"type": "integer", "description": "máximo de resultados (padrão 10, máx 30)"}
-            }, "required": ["query"]}),
-            "trechos de conversas anteriores com id e título da sessão",
+                "query": {"type": "string", "description": "termos a procurar; omita ao ler uma sessão"}, 
+                "session_id": {"type": "string", "description": "id da sessão (o prefixo devolvido na busca serve)"},
+                "around_message_id": {"type": "integer", "description": "id da mensagem central (veio no resultado da busca)"},
+                "limit": {"type": "integer", "description": "máximo de resultados/mensagens (padrão 10, máx 30)"},
+                "window": {"type": "integer", "description": "com around_message_id: mensagens antes e depois (padrão 5, máx 20)"}
+            }}),
+            "resultados com id de sessão, título e trecho; ao ler, mensagens numeradas com papel",
             Permission::Read,
             5,
             |_, _| Ok(None),
@@ -1727,12 +1730,14 @@ fn memory_forget(args: &Value, ctx: &CallCtx<'_>) -> Result<String> {
 }
 
 fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
-    let query = str_arg(args, "query")?.trim();
-    if query.is_empty() {
-        return Err(ToolError::BadArguments("query está vazia".into()));
+    let query = args["query"].as_str().unwrap_or("").trim();
+    let session = args["session_id"].as_str().unwrap_or("").trim();
+    if query.is_empty() && session.is_empty() {
+        return Err(ToolError::BadArguments(
+            "informe `query` (buscar) ou `session_id` (ler uma sessão)".into(),
+        ));
     }
-    let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
-    exec.host.session_search(query, limit)
+    exec.host.session_search(args)
 }
 
 #[cfg(test)]

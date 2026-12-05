@@ -84,7 +84,7 @@ const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Read-only tools: what `explore` and `plan` get.
 pub const READ_ONLY_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
 
-const COMMON: &str = "Você roda isolado: quem o chamou só vê a sua mensagem final, então termine com um resumo objetivo e completo do resultado. Você não pode fazer perguntas ao usuário.";
+const COMMON: &str = "Você roda isolado: quem o chamou só vê a sua mensagem final, então termine com um resumo objetivo e completo do resultado, liderando pelos resultados e sem repetir o passo a passo. Você não pode fazer perguntas ao usuário.";
 
 // --- the concurrency gate ---------------------------------------------------
 
@@ -880,7 +880,9 @@ pub(crate) fn run_child_with(
             // ends with a summary, not the `[parado: limite` note.
             if report.stop_reason == "max_steps" {
                 // The note is not an answer: hand back what the child did say.
-                let partial = last_real_text(&store, &session.id).unwrap_or_default();
+                // A child's summary is context for the parent, not a transcript:
+                // past a point it costs the parent's window more than it adds.
+                let partial = cap_summary(last_real_text(&store, &session.id).unwrap_or_default());
                 let msg = format!(
                     "o subagente atingiu o limite de {} passos sem concluir{}",
                     spec.max_steps,
@@ -895,7 +897,7 @@ pub(crate) fn run_child_with(
                 };
                 return Err(ChildError::StepLimit(msg, saved));
             }
-            let mut text = report.text;
+            let mut text = cap_summary(report.text);
             if let Some(wt_note) = wt_guard.and_then(WorktreeGuard::finish) {
                 text.push_str(&wt_note);
             }
@@ -1702,22 +1704,69 @@ impl Services for Runtime {
         self.skills_root.clone()
     }
 
-    fn session_search(&self, query: &str, limit: usize) -> Result<String, String> {
+    fn session_search(&self, args: &Value) -> Result<String, String> {
         let store = Store::open(self.db()?).map_err(|e| e.to_string())?;
-        search_store_messages(&store, query, limit)
+        search_store_messages(&store, args)
     }
 }
 
-pub(crate) fn search_store_messages(
-    store: &Store,
-    query: &str,
-    limit: usize,
-) -> Result<String, String> {
-    let hits = store
-        .search_messages(query, limit)
+/// Discovery (`query` only), read (`session_id`), scroll
+/// (`session_id` + `around_message_id`) or search inside one session
+/// (`session_id` + `query`). Hides `subagent` children from discovery: their
+/// text belongs to the child, not to the conversation the person had.
+pub(crate) fn search_store_messages(store: &Store, args: &Value) -> Result<String, String> {
+    let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
+    let query = args["query"].as_str().unwrap_or("").trim();
+    let Some(sid) = args["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        if query.is_empty() {
+            return Err("informe `query` ou `session_id`".into());
+        }
+        let hits = store
+            .search_messages_filtered(query, limit, Some(zerith_sessions::SessionSource::Subagent))
+            .map_err(|e| e.to_string())?;
+        return Ok(format_hits(store, &hits));
+    };
+    let Some(session) = store.session(sid).map_err(|e| e.to_string())? else {
+        return Err(format!("sessão não encontrada: {sid}"));
+    };
+    let short: String = session.id.chars().take(8).collect();
+    let header = format!("[sessão \"{}\" · {short}]", session.title);
+    if let Some(mid) = args["around_message_id"].as_i64() {
+        let window = args["window"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+        let msgs = store
+            .messages_around(&session.id, mid, window)
+            .map_err(|e| e.to_string())?;
+        if msgs.is_empty() {
+            return Ok(format!("{header}\nnada ao redor da mensagem #{mid}"));
+        }
+        return Ok(format!("{header}\n{}", format_messages(&msgs)));
+    }
+    if !query.is_empty() {
+        let hits = store
+            .search_messages_in(&session.id, query, limit)
+            .map_err(|e| e.to_string())?;
+        if hits.is_empty() {
+            return Ok(format!("{header}\nnenhuma mensagem com esses termos"));
+        }
+        let lines: Vec<String> = hits
+            .iter()
+            .map(|h| format!("[{}] {}", h.message_id, one_line(&h.snippet)))
+            .collect();
+        return Ok(format!("{header}\n{}", lines.join("\n")));
+    }
+    let msgs = store
+        .recent_messages(&session.id, limit)
         .map_err(|e| e.to_string())?;
+    Ok(format!("{header}\n{}", format_messages(&msgs)))
+}
+
+fn format_hits(store: &Store, hits: &[zerith_sessions::MessageHit]) -> String {
     if hits.is_empty() {
-        return Ok("nenhuma mensagem encontrada em sessões anteriores".into());
+        return "nenhuma mensagem encontrada em sessões anteriores".into();
     }
     let mut titles: HashMap<String, String> = HashMap::new();
     let mut lines = Vec::with_capacity(hits.len());
@@ -1736,9 +1785,48 @@ pub(crate) fn search_store_messages(
         };
         let short: String = hit.session_id.chars().take(8).collect();
         let snippet = one_line(&hit.snippet);
-        lines.push(format!("[{short} · \"{title}\"] {snippet}"));
+        lines.push(format!(
+            "[{short} · \"{title}\"] [#{}] {snippet}",
+            hit.message_id
+        ));
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
+}
+
+fn format_messages(msgs: &[zerith_sessions::Message]) -> String {
+    msgs.iter()
+        .map(|m| {
+            let who = match m.tool_name.as_deref() {
+                Some(tool) => format!("{} ({tool})", m.role.as_str()),
+                None => m.role.as_str().to_string(),
+            };
+            format!("#{} {who}: {}", m.id, clip_chars(&m.content, 600))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// A child summary this long (or longer) crowds the parent's context without
+/// adding useful detail; Hermes caps it too.
+const CHILD_SUMMARY_CHARS: usize = 12_000;
+
+fn cap_summary(text: String) -> String {
+    if text.chars().count() <= CHILD_SUMMARY_CHARS {
+        return text;
+    }
+    let cut: String = text.chars().take(CHILD_SUMMARY_CHARS).collect();
+    format!(
+        "{cut}\n\n[resumo cortado em {CHILD_SUMMARY_CHARS} caracteres; o restante está na sessão do subagente]"
+    )
 }
 
 #[cfg(test)]
@@ -1758,9 +1846,96 @@ mod session_search_tests {
                 &NewMessage::new(Role::User, "Verificar sessão BGP neighbor 192.0.2.1"),
             )
             .unwrap();
-        let res = search_store_messages(&store, "BGP", 10).unwrap();
+        let res = search_store_messages(&store, &serde_json::json!({"query": "BGP", "limit": 10}))
+            .unwrap();
         assert!(res.contains("Auditoria BGP AS65001"), "{res}");
         assert!(res.contains("192.0.2.1"), "{res}");
+    }
+
+    #[test]
+    fn session_search_reads_searches_and_scrolls_one_session() {
+        let store = Store::open_in_memory().unwrap();
+        let s = store
+            .create_session("Plano de migração", SessionSource::Native)
+            .unwrap();
+        let mut ids = Vec::new();
+        for text in [
+            "primeira mensagem",
+            "segunda: decidir janela",
+            "terceira: BGP confirmado",
+            "quarta: rollback",
+            "quinta: encerrar",
+        ] {
+            ids.push(
+                store
+                    .append(&s.id, &NewMessage::new(Role::User, text))
+                    .unwrap(),
+            );
+        }
+        // Read: newest messages, numbered.
+        let read =
+            search_store_messages(&store, &serde_json::json!({"session_id": s.id, "limit": 2}))
+                .unwrap();
+        assert!(read.contains("quinta: encerrar"), "{read}");
+        assert!(!read.contains("primeira mensagem"), "{read}");
+
+        // Scroll: one around the middle message.
+        let around = search_store_messages(
+            &store,
+            &serde_json::json!({
+                "session_id": s.id, "around_message_id": ids[2], "window": 1
+            }),
+        )
+        .unwrap();
+        assert!(around.contains("segunda: decidir janela"), "{around}");
+        assert!(around.contains("terceira: BGP confirmado"), "{around}");
+        assert!(around.contains("quarta: rollback"), "{around}");
+        assert!(!around.contains("primeira mensagem"), "{around}");
+        assert!(!around.contains("quinta: encerrar"), "{around}");
+
+        // Search inside the session.
+        let inside = search_store_messages(
+            &store,
+            &serde_json::json!({"session_id": s.id, "query": "rollback"}),
+        )
+        .unwrap();
+        assert!(inside.contains("quarta:"), "{inside}");
+        assert!(inside.contains("[rollback]"), "{inside}");
+        assert!(!inside.contains("terceira"), "{inside}");
+    }
+
+    #[test]
+    fn a_huge_child_summary_is_capped() {
+        let big = "x".repeat(CHILD_SUMMARY_CHARS + 10);
+        let out = cap_summary(big);
+        assert!(out.contains("resumo cortado"), "{out}");
+        assert!(out.chars().count() < CHILD_SUMMARY_CHARS + 200);
+    }
+
+    #[test]
+    fn discovery_hides_subagent_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let parent = store
+            .create_session("Conversa principal sobre BGP", SessionSource::Native)
+            .unwrap();
+        store
+            .append(
+                &parent.id,
+                &NewMessage::new(Role::User, "configurar BGP no vizinho"),
+            )
+            .unwrap();
+        let child = store
+            .create_session("filho: BGP interno", SessionSource::Subagent)
+            .unwrap();
+        store
+            .append(
+                &child.id,
+                &NewMessage::new(Role::User, "BGP do filho não deve aparecer"),
+            )
+            .unwrap();
+        let res = search_store_messages(&store, &serde_json::json!({"query": "BGP"})).unwrap();
+        assert!(res.contains("Conversa principal"), "{res}");
+        assert!(!res.contains("filho: BGP interno"), "{res}");
     }
 }
 

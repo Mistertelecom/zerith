@@ -483,6 +483,19 @@
   gap: 2px;
   min-width: 0;
 }
+/* Commentary the model wrote between tool calls; the final answer stays below
+   the activity card. */
+.activity-text {
+  margin: 2px 0;
+  color: var(--label-secondary);
+  font-size: var(--fs-ui);
+}
+.tool-duration {
+  flex: none;
+  font-size: var(--fs-small);
+  color: var(--label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
 .think-head {
   display: inline-flex;
   align-items: center;

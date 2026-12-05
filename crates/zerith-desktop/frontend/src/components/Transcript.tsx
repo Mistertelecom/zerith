@@ -1,7 +1,7 @@
 import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, jobsApi, learnApi, type LearnedItem, type Todo } from "../lib/api";
 import { tr, useLang, type Lang } from "../lib/i18n";
-import { useToolsView } from "../lib/uiPrefs";
+import { useShowReasoning, useToolsView } from "../lib/uiPrefs";
 import {
   Activity,
   AlertTriangle,
@@ -2092,7 +2092,15 @@ function summarizeNetTool(name: string, argsObj: Record<string, unknown>): strin
   return null;
 }
 
-const ToolLine = memo(function ToolLine({ row, sessionId }: { row: ToolRow; sessionId?: string | null }) {
+const ToolLine = memo(function ToolLine({
+  row,
+  sessionId,
+  nowMs,
+}: {
+  row: ToolRow;
+  sessionId?: string | null;
+  nowMs?: number;
+}) {
   const lang = useLang();
   const [open, setOpen] = useState(false);
   const Icon = useMemo(() => toolIcon(row.name), [row.name]);
@@ -2174,6 +2182,11 @@ const ToolLine = memo(function ToolLine({ row, sessionId }: { row: ToolRow; sess
   const fileBase = rawPath ? (rawPath.split(/[\\/]/).pop() ?? rawPath) : "";
   const label = toolActionLabel(row.name, lang);
   const firstLine = lineRange ? Number(lineRange.match(/\d+/)?.[0]) || undefined : undefined;
+  const command = useMemo(() => (argsObj ? commandOf(argsObj) : null), [argsObj]);
+  const duration =
+    row.startedAt != null
+      ? Math.max(0, (row.finishedAt ?? nowMs ?? Date.now()) - row.startedAt)
+      : null;
   return (
     <div className={`tool ${state}` + (open ? " open" : "")}>
       <div className="tool-row">
@@ -2208,6 +2221,10 @@ const ToolLine = memo(function ToolLine({ row, sessionId }: { row: ToolRow; sess
             {diffStats.removed > 0 ? <span className="tool-stat-del">−{diffStats.removed}</span> : null}
           </span>
         ) : null}
+        {duration != null && duration >= 1000 ? (
+          <span className="tool-duration">{formatElapsed(duration)}</span>
+        ) : null}
+        {command ? <CopyButton text={command} /> : null}
         <span className="tool-state" role="img" aria-label={STATE_LABEL[state]}>
           {state === "run" ? (
             <span className="spinner" />
@@ -2239,7 +2256,8 @@ const ToolLine = memo(function ToolLine({ row, sessionId }: { row: ToolRow; sess
 });
 
 type ActivityItem =
-  | { kind: "reasoning"; text: string }
+  | { kind: "reasoning"; text: string; startedAt?: number; finishedAt?: number }
+  | { kind: "text"; text: string }
   | { kind: "single"; tool: ToolRow; index: number }
   | { kind: "burst"; mode: "read" | "command"; items: { tool: ToolRow; index: number }[] };
 
@@ -2253,7 +2271,16 @@ function orderedActivity(b: Block & { kind: "assistant" }): ActivityItem[] {
     const seen = new Set<string>();
     for (const item of b.timeline) {
       if (item.kind === "reasoning") {
-        if (item.text.trim()) raw.push({ kind: "reasoning", text: item.text });
+        if (item.text.trim()) {
+          raw.push({
+            kind: "reasoning",
+            text: item.text,
+            startedAt: item.startedAt,
+            finishedAt: item.finishedAt,
+          });
+        }
+      } else if (item.kind === "text") {
+        if (item.text.trim()) raw.push({ kind: "text", text: item.text });
       } else {
         const hit = byId.get(item.id);
         if (hit) {
@@ -2270,7 +2297,31 @@ function orderedActivity(b: Block & { kind: "assistant" }): ActivityItem[] {
     if (b.reasoning.trim()) raw.push({ kind: "reasoning", text: b.reasoning });
     for (const hit of byId.values()) raw.push({ kind: "single", ...hit });
   }
-  return groupActivity(raw);
+  // The text after the last tool is the final answer and is rendered below the
+  // activity card; only commentary that precedes a tool belongs in the timeline.
+  let lastTool = -1;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i].kind === "single" || raw[i].kind === "burst") lastTool = i;
+  }
+  const visible = lastTool >= 0 ? raw.filter((it, i) => it.kind !== "text" || i < lastTool) : raw;
+  return groupActivity(visible);
+}
+
+/// The answer text shown below the activity: the last text run after the last
+/// tool. Older blocks (history) have no timeline and keep `text` whole.
+function finalAnswerText(b: Block & { kind: "assistant" }): string {
+  const run = b.timeline;
+  if (!run?.length) return b.text;
+  let sawTool = false;
+  for (let i = run.length - 1; i >= 0; i--) {
+    const it = run[i];
+    if (it.kind === "tool") {
+      sawTool = true;
+      break;
+    }
+    if (it.kind === "text" && it.text.trim()) return it.text;
+  }
+  return sawTool ? "" : b.text;
 }
 
 /// Runs of three or more successful reads/commands fold into one row, exactly
@@ -2316,13 +2367,22 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
   items,
   mode = "read",
   sessionId,
+  streaming,
+  nowMs,
 }: {
   items: { tool: ToolRow; index: number }[];
   mode?: "read" | "command";
   sessionId?: string | null;
+  streaming?: boolean;
+  nowMs?: number;
 }) {
   const lang = useLang();
   const [open, setOpen] = useState(false);
+  // A burst opened while it was running closes when the turn ends: the chat
+  // keeps one summary row instead of the whole command log.
+  useEffect(() => {
+    if (!streaming) setOpen(false);
+  }, [streaming]);
   const command = mode === "command";
   const summary = useMemo(() => {
     const names: string[] = [];
@@ -2384,7 +2444,12 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
       {open ? (
         <div className="tool-burst-body">
           {items.map(({ tool, index }) => (
-            <ToolLine key={`${tool.id}-${index}`} row={tool} sessionId={sessionId} />
+            <ToolLine
+              key={`${tool.id}-${index}`}
+              row={tool}
+              sessionId={sessionId}
+              nowMs={nowMs}
+            />
           ))}
         </div>
       ) : null}
@@ -2398,12 +2463,25 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
 const InlineThink = memo(function InlineThink({
   text,
   streaming = false,
+  startedAt,
+  finishedAt,
+  nowMs,
 }: {
   text: string;
   streaming?: boolean;
+  startedAt?: number;
+  finishedAt?: number;
+  nowMs?: number;
 }) {
   const lang = useLang();
-  const [open, setOpen] = useState(false);
+  const showAll = useShowReasoning();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  useEffect(() => setUserOpen(null), [showAll]);
+  const open = userOpen ?? showAll;
+  const elapsed =
+    startedAt != null
+      ? Math.max(0, (finishedAt ?? nowMs ?? Date.now()) - startedAt)
+      : null;
   const peek = useMemo(() => {
     const line = text
       .split(/\r?\n/)
@@ -2416,12 +2494,16 @@ const InlineThink = memo(function InlineThink({
       <button
         type="button"
         className="think-head"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setUserOpen((v) => !(v ?? open))}
         aria-expanded={open}
       >
         <Brain size={14} strokeWidth={2} />
         <span className="think-label">
-          {streaming ? tr(lang, "Pensando…", "Thinking…") : tr(lang, "Pensou", "Thought")}
+          {streaming
+            ? tr(lang, "Pensando…", "Thinking…")
+            : elapsed != null && elapsed >= 1000
+              ? tr(lang, `Pensou · ${formatElapsed(elapsed)}`, `Thought · ${formatElapsed(elapsed)}`)
+              : tr(lang, "Pensou", "Thought")}
         </span>
         {!open && peek ? <span className="think-peek">{peek}</span> : null}
         <ChevronRight size={14} strokeWidth={2} className="chev" />
@@ -2729,6 +2811,12 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
     setUserDrawerOpen(null);
   }, [toolsView]);
 
+  // Finished: fall back to the user's default view (compact closes it), so a
+  // drawer opened mid-turn does not leave a wall of rows in the transcript.
+  useEffect(() => {
+    if (!b.streaming) setUserDrawerOpen(null);
+  }, [b.streaming]);
+
   useEffect(() => {
     if (!b.streaming || b.startedAt == null) return;
     setNowMs(Date.now());
@@ -2897,7 +2985,17 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
                     key={`r-${idx}`}
                     text={item.text}
                     streaming={b.streaming && idx === activity.length - 1}
+                    startedAt={item.startedAt}
+                    finishedAt={item.finishedAt}
+                    nowMs={nowMs}
                   />
+                );
+              }
+              if (item.kind === "text") {
+                return (
+                  <div key={`t-${idx}`} className="activity-text">
+                    <Markdown text={item.text} streaming={false} />
+                  </div>
                 );
               }
               if (item.kind === "burst") {
@@ -2907,6 +3005,8 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
                     items={item.items}
                     mode={item.mode}
                     sessionId={props.sessionId}
+                    streaming={b.streaming}
+                    nowMs={nowMs}
                   />
                 );
               }
@@ -2915,6 +3015,7 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
                   key={`${item.tool.id}-${item.index}`}
                   row={item.tool}
                   sessionId={props.sessionId}
+                  nowMs={nowMs}
                 />
               );
             })}
@@ -2935,10 +3036,14 @@ const AssistantBlock = memo(function AssistantBlock(props: {
   onCommentDiffLine?: (fileRel: string, line: number | undefined, code: string, note: string) => void;
 }) {
   const lang = useLang();
-  const [showReasoning, setShowReasoning] = useState(false);
-  const toggleReasoning = useCallback(() => setShowReasoning((v) => !v), []);
+  const showAll = useShowReasoning();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  useEffect(() => setUserOpen(null), [showAll]);
+  const showReasoning = userOpen ?? showAll;
+  const toggleReasoning = useCallback(() => setUserOpen(!showReasoning), [showReasoning]);
   const b = props.block;
-  const thinking = b.streaming && !b.text && b.tools.length === 0;
+  const finalText = finalAnswerText(b);
+  const thinking = b.streaming && !finalText && b.tools.length === 0;
   const hasActivity = b.tools.length > 0 || (props.tasks?.length ?? 0) > 0;
   return (
     <div className="msg-assistant">
@@ -2964,7 +3069,7 @@ const AssistantBlock = memo(function AssistantBlock(props: {
             </button>
             {showReasoning ? (
               <div className="think-body">
-                <Markdown text={b.reasoning} streaming={b.streaming && !b.text} />
+                <Markdown text={b.reasoning} streaming={b.streaming && !finalText} />
               </div>
             ) : null}
           </div>
@@ -2977,8 +3082,8 @@ const AssistantBlock = memo(function AssistantBlock(props: {
             thinking={thinking}
           />
         ) : null}
-        {b.text ? (
-          <Markdown text={b.text} streaming={b.streaming} />
+        {finalText ? (
+          <Markdown text={finalText} streaming={b.streaming} />
         ) : thinking && !b.reasoning && !(props.tasks?.length ?? 0) ? (
           <span className="thinking-live" role="status">
             <Brain size={14} strokeWidth={2} />
@@ -3006,9 +3111,9 @@ const AssistantBlock = memo(function AssistantBlock(props: {
             onCommentLine={props.onCommentDiffLine}
           />
         ) : null}
-        {b.text && !b.streaming ? (
+        {finalText && !b.streaming ? (
           <div className="msg-actions">
-            <CopyButton text={b.text} label={tr(lang, "Copiar", "Copy")} />
+            <CopyButton text={finalText} label={tr(lang, "Copiar", "Copy")} />
             {props.onBranch && b.stored ? (
               <button
                 className="copy-btn"

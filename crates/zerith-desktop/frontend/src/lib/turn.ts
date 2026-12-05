@@ -4,7 +4,8 @@
 import type { AgentFileChange, ChatMessage, LearnedItem, Question, Todo, TurnEvent } from "./api";
 
 export type TimelineItem =
-  | { kind: "reasoning"; text: string }
+  | { kind: "reasoning"; text: string; startedAt?: number; finishedAt?: number }
+  | { kind: "text"; text: string }
   | { kind: "tool"; id: string };
 
 export type Block =
@@ -61,6 +62,9 @@ export interface ToolRow {
   ok?: boolean;
   preview?: string;
   progress?: string;
+  /** Epoch ms, live turns only: the row shows how long the call took. */
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 export interface TurnState {
@@ -137,6 +141,14 @@ function assistant(state: TurnState): Block & { kind: "assistant" } {
   return created;
 }
 
+/** A reasoning run ends when text or a tool starts: freeze its duration. */
+function closeReasoning(run: TimelineItem[]): void {
+  const last = run[run.length - 1];
+  if (last?.kind === "reasoning" && last.finishedAt === undefined) {
+    run[run.length - 1] = { ...last, finishedAt: Date.now() };
+  }
+}
+
 /** Applies one event. Never mutates `prev`: returns a new state that shares
  * every block the event did not touch. */
 export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
@@ -148,6 +160,11 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       if (a.tools.length > (a.toolsAtText ?? 0) && a.text && !/\s$/.test(a.text)) a.text += "\n\n";
       a.toolsAtText = a.tools.length;
       a.text += ev.text;
+      const run = (a.timeline ??= []);
+      closeReasoning(run);
+      const last = run[run.length - 1];
+      if (last?.kind === "text") run[run.length - 1] = { kind: "text", text: last.text + ev.text };
+      else run.push({ kind: "text", text: ev.text });
       return state;
     }
     case "reasoning": {
@@ -157,16 +174,18 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       const last = run[run.length - 1];
       if (last?.kind === "reasoning") {
         // Replace, do not mutate: the previous block keeps its own array.
-        run[run.length - 1] = { kind: "reasoning", text: last.text + ev.text };
+        run[run.length - 1] = { ...last, text: last.text + ev.text };
       } else {
-        run.push({ kind: "reasoning", text: ev.text });
+        run.push({ kind: "reasoning", text: ev.text, startedAt: Date.now() });
       }
       return state;
     }
     case "toolCall": {
       const a = assistant(state);
-      a.tools.push({ id: ev.id, name: ev.name, args: ev.args });
-      (a.timeline ??= []).push({ kind: "tool", id: ev.id });
+      const run = (a.timeline ??= []);
+      closeReasoning(run);
+      a.tools.push({ id: ev.id, name: ev.name, args: ev.args, startedAt: Date.now() });
+      run.push({ kind: "tool", id: ev.id });
       return state;
     }
     case "toolResult": {
@@ -187,9 +206,24 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
         }
       }
       if (i >= 0) {
-        a.tools[i] = { ...a.tools[i], ok: ev.ok, preview: ev.preview };
+        a.tools[i] = {
+          ...a.tools[i],
+          ok: ev.ok,
+          preview: ev.preview,
+          startedAt: a.tools[i].startedAt ?? Date.now(),
+          finishedAt: Date.now(),
+        };
       } else {
-        a.tools.push({ id: ev.id, name: ev.name, args: "", ok: ev.ok, preview: ev.preview });
+        const now = Date.now();
+        a.tools.push({
+          id: ev.id,
+          name: ev.name,
+          args: "",
+          ok: ev.ok,
+          preview: ev.preview,
+          startedAt: now,
+          finishedAt: now,
+        });
       }
       return state;
     }
@@ -229,7 +263,11 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       }
       if (idx >= 0) {
         const next = ((a.tools[idx].progress ?? "") + ev.chunk).slice(-4000);
-        a.tools[idx] = { ...a.tools[idx], progress: next };
+        a.tools[idx] = {
+          ...a.tools[idx],
+          progress: next,
+          startedAt: a.tools[idx].startedAt ?? Date.now(),
+        };
       }
       return state;
     }
@@ -241,6 +279,8 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
         args: JSON.stringify({ name }),
         ok: true,
         preview: "Pré-carregada: o pedido combina com esta skill.",
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
       }));
       a.tools = [...a.tools, ...added];
       const run = (a.timeline ??= []);

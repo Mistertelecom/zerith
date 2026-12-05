@@ -126,10 +126,33 @@ const timelineState = run(emptyTurn, [
   { type: "reasoning", text: " continua" },
   { type: "toolCall", id: "b", name: "shell", args: "{}" },
 ]);
-assert.deepEqual(asst(timelineState.blocks[0]).timeline, [
-  { kind: "reasoning", text: "passo 1" },
-  { kind: "tool", id: "a" },
-  { kind: "reasoning", text: "passo 2 continua" },
-  { kind: "tool", id: "b" },
+assert.deepEqual(
+  asst(timelineState.blocks[0]).timeline?.map((it) =>
+    it.kind === "reasoning" ? { kind: "reasoning", text: it.text } : it,
+  ),
+  [
+    { kind: "reasoning", text: "passo 1" },
+    { kind: "tool", id: "a" },
+    { kind: "reasoning", text: "passo 2 continua" },
+    { kind: "tool", id: "b" },
+  ],
+);
+
+// text between tools is kept as its own timeline segment; the last one is the
+// final answer, so the activity card can show commentary in order.
+const textState = run(emptyTurn, [
+  { type: "delta", text: "Vou verificar." },
+  { type: "toolCall", id: "a", name: "shell", args: "{}" },
+  { type: "toolResult", id: "a", name: "shell", ok: true, preview: "" },
+  { type: "delta", text: "Agora ajusto." },
+  { type: "toolCall", id: "b", name: "shell", args: "{}" },
+  { type: "toolResult", id: "b", name: "shell", ok: true, preview: "" },
+  { type: "delta", text: "Pronto." },
 ]);
+const textTimeline = asst(textState.blocks[0]).timeline!;
+assert.deepEqual(
+  textTimeline.map((it) => it.kind),
+  ["text", "tool", "text", "tool", "text"],
+);
+assert.equal((textTimeline[4] as { text: string }).text, "Pronto.");
 console.log("turn ok");

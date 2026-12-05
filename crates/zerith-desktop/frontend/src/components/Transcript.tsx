@@ -1225,6 +1225,18 @@ const BURST_READ_TOOLS = new Set([
   "diagnostics",
   "view_image",
 ]);
+/// Consecutive shell/exec calls become one "Executou N comandos" row: a turn
+/// that probes a device twenty times must not print twenty lines.
+const BURST_COMMAND_TOOLS = new Set([
+  "shell",
+  "bash",
+  "powershell",
+  "remote_shell",
+  "monitor",
+  "execute_code",
+  "terminal_send",
+  "terminal_batch",
+]);
 // ponytail: teto de linhas do diff montado dos argumentos; um write_file enorme
 // mostra só o começo (a caixa já rola). Subir se fizer falta.
 const MAX_DIFF_ROWS = 400;
@@ -2226,63 +2238,120 @@ const ToolLine = memo(function ToolLine({ row, sessionId }: { row: ToolRow; sess
   );
 });
 
-type ToolRenderItem =
+type ActivityItem =
+  | { kind: "reasoning"; text: string }
   | { kind: "single"; tool: ToolRow; index: number }
-  | { kind: "burst"; items: { tool: ToolRow; index: number }[] };
+  | { kind: "burst"; mode: "read" | "command"; items: { tool: ToolRow; index: number }[] };
 
-function groupTools(tools: ToolRow[]): ToolRenderItem[] {
-  const out: ToolRenderItem[] = [];
-  let i = 0;
-  while (i < tools.length) {
-    if (tools[i].ok === true && BURST_READ_TOOLS.has(tools[i].name)) {
-      const run: { tool: ToolRow; index: number }[] = [];
-      while (i < tools.length && tools[i].ok === true && BURST_READ_TOOLS.has(tools[i].name)) {
-        run.push({ tool: tools[i], index: i });
-        i += 1;
-      }
-      if (run.length >= 3) {
-        out.push({ kind: "burst", items: run });
+/// The activity in the order it happened: reasoning chunks and tool calls as
+/// the turn produced them. History rows have no timeline, so they fall back to
+/// reasoning followed by tools.
+function orderedActivity(b: Block & { kind: "assistant" }): ActivityItem[] {
+  const byId = new Map(b.tools.map((tool, index) => [tool.id, { tool, index }]));
+  const raw: ActivityItem[] = [];
+  if (b.timeline?.length) {
+    const seen = new Set<string>();
+    for (const item of b.timeline) {
+      if (item.kind === "reasoning") {
+        if (item.text.trim()) raw.push({ kind: "reasoning", text: item.text });
       } else {
-        for (const r of run) out.push({ kind: "single", tool: r.tool, index: r.index });
+        const hit = byId.get(item.id);
+        if (hit) {
+          raw.push({ kind: "single", ...hit });
+          seen.add(item.id);
+        }
       }
-    } else {
-      out.push({ kind: "single", tool: tools[i], index: i });
+    }
+    // A result that arrived before its call (or a preload) still shows.
+    for (const [id, hit] of byId) {
+      if (!seen.has(id)) raw.push({ kind: "single", ...hit });
+    }
+  } else {
+    if (b.reasoning.trim()) raw.push({ kind: "reasoning", text: b.reasoning });
+    for (const hit of byId.values()) raw.push({ kind: "single", ...hit });
+  }
+  return groupActivity(raw);
+}
+
+/// Runs of three or more successful reads/commands fold into one row, exactly
+/// like a burst; reasoning between them breaks the run.
+function groupActivity(items: ActivityItem[]): ActivityItem[] {
+  const out: ActivityItem[] = [];
+  let i = 0;
+  while (i < items.length) {
+    const it = items[i];
+    const mode =
+      it.kind === "single" && it.tool.ok === true
+        ? BURST_READ_TOOLS.has(it.tool.name)
+          ? "read"
+          : BURST_COMMAND_TOOLS.has(it.tool.name)
+            ? "command"
+            : null
+        : null;
+    if (!mode) {
+      out.push(it);
+      i += 1;
+      continue;
+    }
+    const run: { tool: ToolRow; index: number }[] = [];
+    while (i < items.length) {
+      const n = items[i];
+      if (n.kind !== "single" || n.tool.ok !== true) break;
+      const m = BURST_READ_TOOLS.has(n.tool.name)
+        ? "read"
+        : BURST_COMMAND_TOOLS.has(n.tool.name)
+          ? "command"
+          : null;
+      if (m !== mode) break;
+      run.push({ tool: n.tool, index: n.index });
       i += 1;
     }
+    if (run.length >= 3) out.push({ kind: "burst", mode, items: run });
+    else for (const r of run) out.push({ kind: "single", ...r });
   }
   return out;
 }
 
 const ToolBurstGroup = memo(function ToolBurstGroup({
   items,
+  mode = "read",
   sessionId,
 }: {
   items: { tool: ToolRow; index: number }[];
+  mode?: "read" | "command";
   sessionId?: string | null;
 }) {
   const lang = useLang();
   const [open, setOpen] = useState(false);
+  const command = mode === "command";
   const summary = useMemo(() => {
     const names: string[] = [];
     for (const { tool } of items) {
       const p = parseArgs(tool.args);
       const o = p && typeof p === "object" ? (p as Record<string, unknown>) : null;
-      const raw =
-        (typeof o?.pattern === "string" && o.pattern) ||
-        (typeof o?.query === "string" && o.query) ||
-        (typeof o?.path === "string" && o.path) ||
-        (typeof o?.file_path === "string" && o.file_path) ||
-        (typeof o?.filePath === "string" && o.filePath) ||
-        "";
-      const short = raw ? (raw.split(/[\\/]/).pop() ?? raw) : tool.name;
+      let raw = "";
+      if (command) {
+        raw = commandOf(o) ?? "";
+        raw = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? raw;
+      } else {
+        raw =
+          (typeof o?.pattern === "string" && o.pattern) ||
+          (typeof o?.query === "string" && o.query) ||
+          (typeof o?.path === "string" && o.path) ||
+          (typeof o?.file_path === "string" && o.file_path) ||
+          (typeof o?.filePath === "string" && o.filePath) ||
+          "";
+        raw = raw ? (raw.split(/[\\/]/).pop() ?? raw) : tool.name;
+      }
+      const short = raw.length > 48 ? raw.slice(0, 47) + "…" : raw;
       if (short && !names.includes(short)) names.push(short);
       if (names.length >= 3) break;
     }
     const extra = items.length - names.length;
     return names.length
-      ? names.join(", ") + (extra > 0 ? ` +${extra}` : "")
+      ? names.join(" · ") + (extra > 0 ? ` +${extra}` : "")
       : "";
-  }, [items]);
+  }, [items, command]);
 
   return (
     <div className={"tool-burst" + (open ? " open" : "")}>
@@ -2293,10 +2362,12 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
         onClick={() => setOpen((v) => !v)}
       >
         <span className="tool-icon">
-          <Search size={14} strokeWidth={2} />
+          {command ? <Terminal size={14} strokeWidth={2} /> : <Search size={14} strokeWidth={2} />}
         </span>
         <span className="tool-name">
-          {tr(lang, `Explorou ${items.length} itens`, `Explored ${items.length} items`)}
+          {command
+            ? tr(lang, `Executou ${items.length} comandos`, `Ran ${items.length} commands`)
+            : tr(lang, `Explorou ${items.length} itens`, `Explored ${items.length} items`)}
         </span>
         {summary ? (
           <span className="tool-arg" title={summary}>
@@ -2315,6 +2386,49 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
           {items.map(({ tool, index }) => (
             <ToolLine key={`${tool.id}-${index}`} row={tool} sessionId={sessionId} />
           ))}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+/// One reasoning chunk, in place in the activity timeline. Collapsed to a
+/// single line; opening shows the whole chunk. This is what makes the turn
+/// read in order instead of "all reasoning, then every tool".
+const InlineThink = memo(function InlineThink({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  const lang = useLang();
+  const [open, setOpen] = useState(false);
+  const peek = useMemo(() => {
+    const line = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    return line ? (line.length > 110 ? line.slice(0, 109) + "…" : line) : "";
+  }, [text]);
+  return (
+    <div className={"think inline" + (open ? " open" : "") + (streaming ? " live" : "")}>
+      <button
+        type="button"
+        className="think-head"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <Brain size={14} strokeWidth={2} />
+        <span className="think-label">
+          {streaming ? tr(lang, "Pensando…", "Thinking…") : tr(lang, "Pensou", "Thought")}
+        </span>
+        {!open && peek ? <span className="think-peek">{peek}</span> : null}
+        <ChevronRight size={14} strokeWidth={2} className="chev" />
+      </button>
+      {open ? (
+        <div className="think-body">
+          <Markdown text={text} streaming={streaming} />
         </div>
       ) : null}
     </div>
@@ -2598,8 +2712,6 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
   block: Block & { kind: "assistant" };
   tasks?: Todo[];
   sessionId?: string | null;
-  showReasoning: boolean;
-  onToggleReasoning: () => void;
   thinking: boolean;
 }) {
   const lang = useLang();
@@ -2645,7 +2757,10 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
     () => summarizeTools(b.tools, hasSteps, lang),
     [b.tools, hasSteps, lang],
   );
-  const toolGroups = useMemo(() => groupTools(b.tools), [b.tools]);
+  const activity = useMemo(
+    () => orderedActivity(b),
+    [b.tools, b.timeline, b.reasoning],
+  );
 
   const drawerOpen = userDrawerOpen ?? (toolsView === "detailed");
   const stepsOpen = userStepsOpen ?? hasActiveSteps;
@@ -2774,51 +2889,35 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
 
       {hasTools && drawerOpen ? (
         <div className="activity-drawer-body">
-          {b.reasoning ? (
-            <div
-              className={
-                "think" +
-                (props.showReasoning ? " open" : "") +
-                (props.thinking ? " live" : "")
+          <div className="activity-timeline">
+            {activity.map((item, idx) => {
+              if (item.kind === "reasoning") {
+                return (
+                  <InlineThink
+                    key={`r-${idx}`}
+                    text={item.text}
+                    streaming={b.streaming && idx === activity.length - 1}
+                  />
+                );
               }
-            >
-              <button
-                type="button"
-                className="think-head"
-                onClick={props.onToggleReasoning}
-                aria-expanded={props.showReasoning}
-              >
-                <Brain size={14} strokeWidth={2} />
-                <span className="think-label">
-                  {props.thinking
-                    ? tr(lang, "Pensando…", "Thinking…")
-                    : tr(lang, "Raciocínio", "Reasoning")}
-                </span>
-                <ChevronRight size={14} strokeWidth={2} className="chev" />
-              </button>
-              {props.showReasoning ? (
-                <div className="think-body">
-                  <Markdown text={b.reasoning} streaming={b.streaming && !b.text} />
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-          <div className="tools">
-            {toolGroups.map((g, gIdx) =>
-              g.kind === "burst" ? (
-                <ToolBurstGroup
-                  key={`burst-${g.items[0].tool.id}-${g.items[0].index}-${gIdx}`}
-                  items={g.items}
-                  sessionId={props.sessionId}
-                />
-              ) : (
+              if (item.kind === "burst") {
+                return (
+                  <ToolBurstGroup
+                    key={`burst-${item.items[0].tool.id}-${item.items[0].index}`}
+                    items={item.items}
+                    mode={item.mode}
+                    sessionId={props.sessionId}
+                  />
+                );
+              }
+              return (
                 <ToolLine
-                  key={`${g.tool.id}-${g.index}`}
-                  row={g.tool}
+                  key={`${item.tool.id}-${item.index}`}
+                  row={item.tool}
                   sessionId={props.sessionId}
                 />
-              ),
-            )}
+              );
+            })}
           </div>
         </div>
       ) : null}
@@ -2875,8 +2974,6 @@ const AssistantBlock = memo(function AssistantBlock(props: {
             block={b}
             tasks={props.tasks}
             sessionId={props.sessionId}
-            showReasoning={showReasoning}
-            onToggleReasoning={toggleReasoning}
             thinking={thinking}
           />
         ) : null}

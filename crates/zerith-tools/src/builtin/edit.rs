@@ -492,6 +492,144 @@ fn find_unique_whitespace_span(buf: &str, old: &str) -> WhitespaceFallback {
     }
 }
 
+pub(super) fn replace_files(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let entries = args["edits"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| ToolError::BadArguments("edits precisa ser um array não vazio".into()))?;
+    let preview = args["preview"].as_bool().unwrap_or(false);
+    let crlf = |t: &str| t.replace("\r\n", "\n").replace('\n', "\r\n");
+    // Group by file, preserving the caller's order for the summary.
+    let mut order: Vec<std::path::PathBuf> = Vec::new();
+    let mut by_path: std::collections::HashMap<std::path::PathBuf, Vec<&Value>> =
+        std::collections::HashMap::new();
+    for (idx, item) in entries.iter().enumerate() {
+        let p = ctx.resolve(item["path"].as_str().ok_or_else(|| {
+            ToolError::BadArguments(format!("edits[{idx}].path precisa ser string"))
+        })?);
+        if item["old_string"].as_str().is_none() || item["new_string"].as_str().is_none() {
+            return Err(ToolError::BadArguments(format!(
+                "edits[{idx}] precisa de old_string e new_string"
+            )));
+        }
+        if !by_path.contains_key(&p) {
+            order.push(p.clone());
+        }
+        by_path.entry(p).or_default().push(item);
+    }
+    let mut paths = order.clone();
+    paths.sort();
+    let _held: Vec<_> = paths.iter().map(|p| crate::Host::lock_path(p)).collect();
+
+    let mut writes = Vec::new();
+    let mut summary = Vec::new();
+    let mut diffs = Vec::new();
+    for p in &order {
+        exec.host.check_editable(p)?;
+        let raw = std::fs::read(p)?;
+        let Ok(mut buf) = String::from_utf8(raw) else {
+            return Err(ToolError::Failed(format!(
+                "{} não é UTF-8; use multi_edit para arquivo legado (Latin-1)",
+                p.display()
+            )));
+        };
+        let before = buf.clone();
+        let has_crlf = buf.contains("\r\n");
+        let mut changed = false;
+        for (idx, item) in by_path[p].iter().enumerate() {
+            let raw_old = item["old_string"].as_str().unwrap_or("");
+            let raw_new = item["new_string"].as_str().unwrap_or("");
+            let replace_all = item["replace_all"].as_bool().unwrap_or(false);
+            if raw_old.is_empty() {
+                return Err(ToolError::BadArguments(format!(
+                    "edits[{idx}].old_string está vazio"
+                )));
+            }
+            let (old_s, new_s) = match (buf.matches(raw_old).count(), has_crlf) {
+                (0, true) => (crlf(raw_old), crlf(raw_new)),
+                (_, true) => (raw_old.to_string(), crlf(raw_new)),
+                _ => (raw_old.to_string(), raw_new.to_string()),
+            };
+            let n = buf.matches(&old_s).count();
+            if n == 1 || (replace_all && n >= 1) {
+                buf = if replace_all {
+                    buf.replace(&old_s, &new_s)
+                } else {
+                    buf.replacen(&old_s, &new_s, 1)
+                };
+                changed = true;
+            } else if n > 1 {
+                return Err(ToolError::Failed(format!(
+                    "{}: old_string aparece {n} vezes (use replace_all=true ou dê mais contexto)",
+                    p.display()
+                )));
+            } else if !replace_all {
+                match find_unique_whitespace_span(&buf, raw_old) {
+                    WhitespaceFallback::Applied(start, end) => {
+                        let reindented = reindent_replacement(&buf[start..end], raw_old, raw_new);
+                        let rep = if has_crlf {
+                            crlf(&reindented)
+                        } else {
+                            reindented
+                        };
+                        buf.replace_range(start..end, &rep);
+                        changed = true;
+                    }
+                    WhitespaceFallback::Ambiguous(k) => {
+                        return Err(ToolError::Failed(format!(
+                            "{}: {k} trechos compatíveis com espaços normalizados (ambíguo)",
+                            p.display()
+                        )));
+                    }
+                    WhitespaceFallback::None => {
+                        if already_applied(&buf, raw_new) {
+                            continue;
+                        }
+                        return Err(ToolError::Failed(missed(p, &buf, raw_old, exec)));
+                    }
+                }
+            } else if already_applied(&buf, raw_new) {
+                continue;
+            } else {
+                return Err(ToolError::Failed(missed(p, &buf, raw_old, exec)));
+            }
+        }
+        if changed {
+            summary.push(format!("M {}", p.display()));
+            if preview {
+                if let Some(d) = crate::host::file_diff(&before, &buf) {
+                    diffs.push(format!("{}:\n{}", p.display(), d.trim_end()));
+                }
+            } else {
+                writes.push(crate::patch::Step::Write(p.clone(), buf.into_bytes()));
+            }
+        }
+    }
+    if summary.is_empty() {
+        return Ok("já aplicado: nenhuma das edições mudaria os arquivos".into());
+    }
+    if preview {
+        return Ok(format!(
+            "prévia (nada gravado):\n{}\n\n[diff]{}",
+            summary.join("\n"),
+            if diffs.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", diffs.join("\n"))
+            }
+        ));
+    }
+    let mut msg = crate::patch::execute(
+        writes,
+        format!("replace_files:\n{}", summary.join("\n")),
+        &std::collections::HashMap::new(),
+        ctx,
+        exec,
+    )?;
+    msg.push_str(&super::verify_note(args, ctx, exec));
+    Ok(msg)
+}
+
 pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
     let _held = crate::Host::lock_path(&path);
@@ -612,50 +750,7 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
         path.display()
     );
     let mut msg = commit(&path, Some(&before), &out_bytes, msg, ctx, exec)?;
-    if let Some(cmd) = args["verify_cmd"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let timeout_secs = args["verify_timeout_secs"]
-            .as_u64()
-            .unwrap_or(30)
-            .clamp(5, 120);
-        let verdict = ctx
-            .policy
-            .check_tool("shell", &zerith_security::Action::Shell(cmd.to_string()));
-        if verdict != zerith_security::Verdict::Allow {
-            msg.push_str(&format!(
-                "\n\n[verificação: `{cmd}` não executado — política exige aprovação para shell]"
-            ));
-        } else {
-            let shell_args = serde_json::json!({
-                "command": cmd,
-                "timeout_secs": timeout_secs,
-            });
-            match super::shell_without_snapshot(&shell_args, ctx, exec) {
-                Ok(out) => {
-                    let trimmed: String = out.chars().take(4_000).collect();
-                    msg.push_str(&format!("\n\n[verificação: {cmd} (exit 0)]\n{trimmed}"));
-                }
-                Err(ToolError::Failed(err_out)) => {
-                    let exit_line = err_out
-                        .lines()
-                        .next()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or("exit 1");
-                    let trimmed: String = err_out.chars().take(4_000).collect();
-                    msg.push_str(&format!(
-                        "\n\n[verificação: {cmd} ({exit_line})]\n{trimmed}"
-                    ));
-                }
-                Err(e) => {
-                    msg.push_str(&format!("\n\n[verificação: {cmd} (erro)]\n{e}"));
-                }
-            }
-        }
-    }
+    msg.push_str(&super::verify_note(args, ctx, exec));
     Ok(msg)
 }
 

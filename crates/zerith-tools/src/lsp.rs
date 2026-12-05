@@ -845,6 +845,39 @@ fn format_hover(val: &Value) -> String {
     }
 }
 
+fn format_call_hierarchy(val: &Value, workspace: &Path, incoming: bool) -> String {
+    let Some(arr) = val.as_array() else {
+        return "nenhuma chamada encontrada".into();
+    };
+    if arr.is_empty() {
+        return if incoming {
+            "nenhum chamador encontrado".into()
+        } else {
+            "o símbolo não chama outros símbolos".into()
+        };
+    }
+    let mut lines = Vec::new();
+    for item in arr.iter().take(100) {
+        let node = if incoming { &item["from"] } else { &item["to"] };
+        let name = node["name"].as_str().unwrap_or("");
+        let uri = node["uri"].as_str().unwrap_or("");
+        let path = uri_to_display_path(uri, workspace);
+        let line = node["selectionRange"]["start"]["line"]
+            .as_u64()
+            .or_else(|| node["range"]["start"]["line"].as_u64())
+            .map(|l| l + 1);
+        let calls = item["fromRanges"].as_array().map_or(1, Vec::len);
+        let hit = match (path.is_empty(), line) {
+            (false, Some(l)) => format!("{path}:{l} {name}"),
+            (false, None) => format!("{path} {name}"),
+            (true, Some(l)) => format!("L{l} {name}"),
+            (true, None) => name.to_string(),
+        };
+        lines.push(format!("{hit} ({calls} chamada(s))"));
+    }
+    lines.join("\n")
+}
+
 fn format_workspace_symbols(arr: &[Value], workspace: &Path) -> String {
     if arr.is_empty() {
         return "nenhum símbolo encontrado".into();
@@ -1057,12 +1090,12 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
     vec![Box::new(LspTool {
         spec: ToolSpec {
             name: "lsp".into(),
-            description: "Consulta o Language Server de um arquivo. diagnostics: erros e avisos de tipo/compilação. definition: onde o símbolo na posição foi definido. implementation: implementações do símbolo. references: todos os usos dele. hover: tipo e documentação na posição. symbols: símbolos do arquivo (incluindo aninhados), ou do workspace com `query` (`path` indica a linguagem). rename: renomeia o símbolo em todo o workspace usando `new_name`.".into(),
+            description: "Consulta o Language Server de um arquivo. diagnostics: erros e avisos de tipo/compilação. definition: onde o símbolo na posição foi definido. type_definition: o tipo do símbolo na posição. implementation: implementações do símbolo. references: todos os usos dele. callers/callees: quem chama / o que o símbolo chama. hover: tipo e documentação na posição. symbols: símbolos do arquivo (incluindo aninhados), ou do workspace com `query` (`path` indica a linguagem). rename: renomeia o símbolo em todo o workspace usando `new_name`.".into(),
             parameters: json!({"type": "object", "properties": {
-                "action": {"type": "string", "enum": ["diagnostics", "definition", "references", "symbols", "hover", "implementation", "rename"]},
+                "action": {"type": "string", "enum": ["diagnostics", "definition", "type_definition", "references", "callers", "callees", "symbols", "hover", "implementation", "rename"]},
                 "path": {"type": "string"},
-                "line": {"type": "integer", "description": "definition/references/hover/implementation/rename: linha, 1-based"},
-                "character": {"type": "integer", "description": "definition/references/hover/implementation/rename: coluna, 0-based"},
+                "line": {"type": "integer", "description": "definition/type_definition/references/callers/callees/hover/implementation/rename: linha, 1-based"},
+                "character": {"type": "integer", "description": "definition/type_definition/references/callers/callees/hover/implementation/rename: coluna, 0-based"},
                 "query": {"type": "string", "description": "symbols: busca no workspace"},
                 "new_name": {"type": "string", "description": "rename: novo nome do símbolo"}
             }, "required": ["action", "path"]}),
@@ -1080,13 +1113,16 @@ fn run_lsp(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     match args["action"].as_str().unwrap_or("") {
         "diagnostics" => run_lsp_diagnostics(args, ctx, exec),
         "definition" => run_lsp_definition(args, ctx, exec),
+        "type_definition" => run_lsp_type_definition(args, ctx, exec),
         "references" => run_lsp_references(args, ctx, exec),
+        "callers" => run_lsp_calls(args, ctx, exec, true),
+        "callees" => run_lsp_calls(args, ctx, exec, false),
         "symbols" => run_lsp_symbols(args, ctx, exec),
         "hover" => run_lsp_hover(args, ctx, exec),
         "implementation" => run_lsp_implementation(args, ctx, exec),
         "rename" => run_lsp_rename(args, ctx, exec),
         other => Err(ToolError::BadArguments(format!(
-            "action precisa ser diagnostics, definition, references, symbols, hover, implementation ou rename, não {other:?}"
+            "action precisa ser diagnostics, definition, type_definition, references, callers, callees, symbols, hover, implementation ou rename, não {other:?}"
         ))),
     }
 }
@@ -1147,6 +1183,53 @@ fn run_lsp_definition(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<S
         )
         .map_err(ToolError::Failed)?;
     Ok(format_locations(&res))
+}
+
+fn run_lsp_type_definition(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
+    let path = ctx.resolve(str_arg(args, "path")?);
+    let (line, character) = position_args(args)?;
+    let (sess, _, uri) = session_for(ctx.workspace, &path)?;
+    let res = sess
+        .request(
+            "textDocument/typeDefinition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+            Duration::from_secs(8),
+        )
+        .map_err(ToolError::Failed)?;
+    Ok(format_locations(&res))
+}
+
+/// `callers` (incoming) or `callees` (outgoing) around the symbol at the
+/// position: two LSP requests, prepare then the direction.
+fn run_lsp_calls(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>, incoming: bool) -> Result<String> {
+    let path = ctx.resolve(str_arg(args, "path")?);
+    let (line, character) = position_args(args)?;
+    let (sess, _, uri) = session_for(ctx.workspace, &path)?;
+    let prepared = sess
+        .request(
+            "textDocument/prepareCallHierarchy",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+            Duration::from_secs(8),
+        )
+        .map_err(ToolError::Failed)?;
+    let Some(item) = prepared.as_array().and_then(|a| a.first()) else {
+        return Ok("nenhum símbolo chamável nesta posição".into());
+    };
+    let method = if incoming {
+        "callHierarchy/incomingCalls"
+    } else {
+        "callHierarchy/outgoingCalls"
+    };
+    let res = sess
+        .request(method, json!({ "item": item }), Duration::from_secs(8))
+        .map_err(ToolError::Failed)?;
+    Ok(format_call_hierarchy(&res, ctx.workspace, incoming))
 }
 
 fn run_lsp_references(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
@@ -1583,6 +1666,24 @@ mod tests {
             doc_syms,
             "L3 Config\n  L4 port\n  L7 load\n    L9 inner_helper"
         );
+    }
+
+    #[test]
+    fn call_hierarchy_names_the_callers_with_file_and_line() {
+        let val = json!([{
+            "from": {
+                "name": "run_turn",
+                "uri": "file:///C:/repo/src/lib.rs",
+                "range": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 5}},
+                "selectionRange": {"start": {"line": 9, "character": 4}, "end": {"line": 9, "character": 8}}
+            },
+            "fromRanges": [
+                {"start": {"line": 30, "character": 1}, "end": {"line": 30, "character": 9}}
+            ]
+        }]);
+        let out = format_call_hierarchy(&val, std::path::Path::new("C:/repo"), true);
+        assert!(out.contains("src/lib.rs:10 run_turn"), "{out}");
+        assert!(out.contains("1 chamada(s)"), "{out}");
     }
 
     #[test]

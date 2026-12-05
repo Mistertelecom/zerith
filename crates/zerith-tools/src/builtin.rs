@@ -15,7 +15,7 @@ mod search;
 pub(crate) use edit::reindent_replacement;
 pub(crate) use search::walk_files;
 
-use edit::{edit_file, multi_edit};
+use edit::{edit_file, multi_edit, replace_files};
 use search::{glob, grep, list_dir, repo_map};
 
 type RunFn = fn(&Value, &CallCtx<'_>, &Exec<'_>) -> Result<String>;
@@ -81,15 +81,52 @@ fn tool(
     })
 }
 
+fn replace_action(args: &Value, ctx: &CallCtx<'_>) -> Result<Option<Action>> {
+    let edits = args["edits"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| ToolError::BadArguments("edits precisa ser um array não vazio".into()))?;
+    let mut chosen: Option<(u8, std::path::PathBuf)> = None;
+    for (idx, item) in edits.iter().enumerate() {
+        let p = ctx.resolve(item["path"].as_str().ok_or_else(|| {
+            ToolError::BadArguments(format!("edits[{idx}].path precisa ser string"))
+        })?);
+        let rank = match ctx
+            .policy
+            .check_tool("replace_files", &Action::Write(p.clone()))
+        {
+            zerith_security::Verdict::Deny(_) => 3,
+            zerith_security::Verdict::Ask(_)
+                if !ctx.policy.inside_workspace(&p) || ctx.policy.is_own_control(&p) =>
+            {
+                2
+            }
+            zerith_security::Verdict::Ask(_) => 1,
+            zerith_security::Verdict::Allow => 0,
+        };
+        if chosen.as_ref().is_none_or(|(best, _)| rank > *best) {
+            chosen = Some((rank, p));
+            if rank == 3 {
+                break;
+            }
+        }
+    }
+    let target = chosen
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    Ok(Some(Action::Write(target)))
+}
+
 pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
     vec![
         tool(
             "read_file",
-            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. Também lê o texto de PDFs (datasheet, manual), página por página: aí offset/limit contam páginas.",
+            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê o texto de PDFs (datasheet, manual), página por página: aí offset/limit contam páginas.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
-                "offset": {"type": "integer", "description": "primeira linha (1 = início)"},
+                "offset": {"type": "integer", "description": "primeira linha (1 = início); negativo = últimas N linhas"},
                 "limit": {"type": "integer", "description": "máximo de linhas (padrão 2000)"},
+                "outline": {"type": "boolean", "description": "lista só os símbolos do arquivo, com a linha"},
                 "symbol": {"type": "string", "description": "Read only this definition (function, method, class, struct...) instead of offset/limit: `name`, or `Parent.name` to pick the one inside a class/impl. Rust, Python, JS/TS, Go, C/C++."}
             }, "required": ["path"]}),
             "linhas no formato \"N\\ttexto\"",
@@ -112,9 +149,10 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "write_file",
-            "Creates or overwrites a file with the given content; for a partial change to an existing file use edit_file. A long new file (several hundred lines) is one long wait with nothing on screen and is lost whole if the reply is cut: write a working skeleton first (imports, types, function signatures, entry point) and fill it in with edit_file or multi_edit, a few functions per call.",
+            "Creates or overwrites a file with the given content; for a partial change to an existing file use edit_file. An existing file must have been read in full first (read_file without offset/limit); `force: true` overrides that after you are sure. A long new file (several hundred lines) is one long wait with nothing on screen and is lost whole if the reply is cut: write a working skeleton first (imports, types, function signatures, entry point) and fill it in with edit_file or multi_edit, a few functions per call.",
             json!({"type": "object", "properties": {
-                "path": {"type": "string"}, "content": {"type": "string"}
+                "path": {"type": "string"}, "content": {"type": "string"},
+                "force": {"type": "boolean", "description": "sobrescrever mesmo sem leitura integral prévia"}
             }, "required": ["path", "content"]}),
             "o número de bytes escritos",
             Permission::Write,
@@ -156,6 +194,26 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
             130,
             write_action,
             multi_edit,
+        ),
+        tool(
+            "replace_files",
+            "Aplica a mesma lista de substituições em vários arquivos, tudo ou nada. Use para renomear um campo/string em vários arquivos de uma vez; com preview=true devolve só o diff, sem gravar. Aceita verify_cmd.",
+            json!({"type": "object", "properties": {
+                "edits": {"type": "array", "items": {"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                    "replace_all": {"type": "boolean"}
+                }, "required": ["path", "old_string", "new_string"]}},
+                "preview": {"type": "boolean", "description": "só mostra o diff; não grava"},
+                "verify_cmd": {"type": "string", "description": "comando de verificação opcional após gravar"},
+                "verify_timeout_secs": {"type": "integer", "description": "timeout do verify_cmd em segundos (padrão 30, faixa 5..=120)"}
+            }, "required": ["edits"]}),
+            "resumo por arquivo e diff (ou prévia); resultado do verify_cmd quando informado",
+            Permission::Write,
+            130,
+            replace_action,
+            replace_files,
         ),
         tool(
             "list_dir",
@@ -508,17 +566,34 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     exec.host.note_read(&path);
+    let total = text.lines().count();
+    if args["outline"].as_bool().unwrap_or(false) {
+        let syms = search::extract_file_symbols(&path.to_string_lossy(), text, 400);
+        if syms.is_empty() {
+            return Ok("[outline: nenhum símbolo reconhecido]\n".into());
+        }
+        let mut out = format!("[outline: {} símbolo(s)]\n", syms.len());
+        for (line, sig) in syms {
+            out.push_str(&format!("{line}\t{sig}\n"));
+        }
+        return Ok(out);
+    }
     let (offset, limit) = match args["symbol"].as_str().filter(|s| !s.trim().is_empty()) {
         Some(sym) => {
             let (a, b) = crate::syntax::find_symbol(&path, text, sym).map_err(ToolError::Failed)?;
             (a, b - a + 1)
         }
-        None => (
-            args["offset"].as_u64().unwrap_or(1).max(1) as usize,
-            args["limit"].as_u64().unwrap_or(2000).max(1) as usize,
-        ),
+        None => {
+            let raw = args["offset"].as_i64().unwrap_or(1);
+            let limit = args["limit"].as_u64().unwrap_or(2000).max(1) as usize;
+            if raw < 0 {
+                let n = raw.unsigned_abs() as usize;
+                (total.saturating_sub(n) + 1, n.max(1))
+            } else {
+                (raw.max(1) as usize, limit)
+            }
+        }
     };
-    let total = text.lines().count();
     if total > 0 && offset > total {
         return Ok(format!(
             "[offset {offset} além do fim do arquivo ({total} linhas)]\n"
@@ -570,6 +645,15 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
     }
     if total == 0 {
         out.push_str("[arquivo vazio]\n");
+    }
+    if args["symbol"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .is_none()
+        && offset == 1
+        && last >= total
+    {
+        exec.host.note_full_read(&path);
     }
     Ok(out)
 }
@@ -651,8 +735,13 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
 fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
     let content = str_arg(args, "content")?;
+    let force = args["force"].as_bool().unwrap_or(false);
     let _held = crate::Host::lock_path(&path);
-    exec.host.check_editable(&path)?;
+    if force {
+        exec.host.check_editable(&path)?;
+    } else {
+        exec.host.check_full_read(&path)?;
+    }
     crate::lint::check(&path, content.as_bytes())?;
     let pc = crate::postcheck::before(ctx.workspace, &path);
     exec.host.before_write(&path)?;
@@ -667,6 +756,7 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     }
     // The model knows what it just wrote; a follow-up edit needs no re-read.
     exec.host.note_read(&path);
+    exec.host.note_full_read(&path);
     let mut msg = format!("{} bytes escritos em {}", content.len(), path.display());
     if let Some(n) = fmt_note {
         msg.push_str(&n);
@@ -779,6 +869,51 @@ pub(crate) fn shell_without_snapshot(
     exec: &Exec<'_>,
 ) -> Result<String> {
     shell_exec(args, ctx, exec, false)
+}
+
+/// Runs the optional inline `verify_cmd` of an edit tool and returns the note
+/// appended to its result (empty when there is no command).
+pub(crate) fn verify_note(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> String {
+    let Some(cmd) = args["verify_cmd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    let timeout_secs = args["verify_timeout_secs"]
+        .as_u64()
+        .unwrap_or(30)
+        .clamp(5, 120);
+    let verdict = ctx
+        .policy
+        .check_tool("shell", &zerith_security::Action::Shell(cmd.to_string()));
+    if verdict != zerith_security::Verdict::Allow {
+        return format!(
+            "\n\n[verificação: `{cmd}` não executado — política exige aprovação para shell]"
+        );
+    }
+    let shell_args = serde_json::json!({
+        "command": cmd,
+        "timeout_secs": timeout_secs,
+    });
+    match shell_without_snapshot(&shell_args, ctx, exec) {
+        Ok(out) => {
+            let trimmed: String = out.chars().take(4_000).collect();
+            format!("\n\n[verificação: {cmd} (exit 0)]\n{trimmed}")
+        }
+        Err(ToolError::Failed(err_out)) => {
+            let exit_line = err_out
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .unwrap_or("exit 1");
+            let trimmed: String = err_out.chars().take(4_000).collect();
+            format!("\n\n[verificação: {cmd} ({exit_line})]\n{trimmed}")
+        }
+        Err(e) => format!("\n\n[verificação: {cmd} (erro)]\n{e}"),
+    }
 }
 
 /// The inventory devices a hand-made `ssh`/`plink` in `cmd` points at (the

@@ -110,6 +110,7 @@ pub enum TurnEvent {
         summary: String,
         model: String,
     },
+    SubagentChange { id: String, change: zerith_tools::AgentFileChange },
     Question {
         id: u64,
         questions: Vec<QuestionView>,
@@ -226,6 +227,7 @@ fn shape(ev: RunEvent) -> Option<TurnEvent> {
             summary,
             model,
         },
+        RunEvent::SubagentChange { id, change } => TurnEvent::SubagentChange { id, change },
         RunEvent::Question { id, questions } => TurnEvent::Question {
             id,
             questions: questions.iter().map(QuestionView::of).collect(),
@@ -312,6 +314,36 @@ pub fn run(
     on: &mut dyn FnMut(TurnEvent),
 ) -> Result<TurnOutcome, String> {
     let store = Store::open(&setup.db).map_err(|e| e.to_string())?;
+    if let Some(payload) = zerith_runtime::memory_request::payload(prompt) {
+        if cancel.is_cancelled() {
+            return Ok(TurnOutcome::Cancelled);
+        }
+        let memory = (!setup.memory_paused)
+            .then(|| SqliteMemory::open(&setup.db).ok())
+            .flatten();
+        let scope = zerith_memory::Scope::workspace(&setup.workspace);
+        let report = zerith_runtime::memory_request::save_turn(
+            &store,
+            memory.as_ref().map(|m| m as &dyn MemoryBackend),
+            Some(&scope),
+            session_id,
+            prompt,
+            payload,
+        )
+        .map_err(|e| e.to_string())?;
+        on(TurnEvent::Done {
+            stored: Some(report.message_id),
+            user_message_id: report.user_message_id,
+            text: report.text,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            saved_tokens: 0,
+            model_used: None,
+        });
+        return Ok(TurnOutcome::Done);
+    }
     let paths = zerith_core::Paths::with_root(&setup.root);
     let cfg = zerith_core::Settings::load(&paths, Some(&setup.workspace)).settings;
     // Usually already up (started with the app). One that died restarts in the
@@ -460,6 +492,7 @@ fn run_with_loaded(
         (h, now)
     });
     let mut digest = zerith_runtime::learn::TurnDigest::new(&prompt);
+    let mut subagent_activity = std::collections::BTreeMap::<String, serde_json::Value>::new();
     let result = run_agent_turn(
         store,
         client,
@@ -496,6 +529,28 @@ fn run_with_loaded(
         cancel,
         |ev| {
             digest.observe(&ev);
+            match &ev {
+                RunEvent::Subagent { id, name, model, state, summary } => {
+                    let entry = subagent_activity.entry(id.clone()).or_insert_with(|| {
+                        serde_json::json!({"id": id, "changes": []})
+                    });
+                    entry["name"] = name.as_str().into();
+                    if !model.is_empty() {
+                        entry["model"] = model.as_str().into();
+                    }
+                    entry["state"] = state.as_str().into();
+                    entry["summary"] = summary.as_str().into();
+                }
+                RunEvent::SubagentChange { id, change } => {
+                    let entry = subagent_activity.entry(id.clone()).or_insert_with(|| {
+                        serde_json::json!({"id": id, "changes": []})
+                    });
+                    if let Some(changes) = entry["changes"].as_array_mut() {
+                        changes.push(serde_json::json!(change));
+                    }
+                }
+                _ => {}
+            }
             if let Some(ev) = shape(ev) {
                 on(ev);
             }
@@ -516,6 +571,14 @@ fn run_with_loaded(
     match result {
         Ok(r) => {
             digest.answer = r.text.clone();
+            if !subagent_activity.is_empty() {
+                let cards: Vec<_> = subagent_activity.into_values().collect();
+                if let Err(error) = store.set_subagent_activity(
+                    session_id, r.message_id, &serde_json::json!(cards),
+                ) {
+                    eprintln!("zerith-desktop: subagent activity could not be saved: {error}");
+                }
+            }
             // The sidebar draws the provider's logo from these columns.
             let provider = r
                 .account_id

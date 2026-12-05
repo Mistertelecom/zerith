@@ -653,11 +653,15 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     crate::lint::check(&path, content.as_bytes())?;
     let pc = crate::postcheck::before(ctx.workspace, &path);
     exec.host.before_write(&path)?;
+    let tracked = exec.host.track_file_edit(&path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     write_atomic(&path, content.as_bytes())?;
     let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
+    if let Some(edit) = tracked {
+        edit.finish();
+    }
     // The model knows what it just wrote; a follow-up edit needs no re-read.
     exec.host.note_read(&path);
     let mut msg = format!("{} bytes escritos em {}", content.len(), path.display());

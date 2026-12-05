@@ -3306,6 +3306,25 @@
   color: var(--label-secondary);
 }
 
+.subagent-file-changes {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.subagent-file-changes summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.subagent-file-changes pre {
+  max-height: 18rem;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--line-faint);
+  border-radius: 6px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .activity-live-dot,
   .step-spin,

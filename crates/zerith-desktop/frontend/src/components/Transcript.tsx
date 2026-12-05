@@ -356,10 +356,13 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
     block.state === "running" ||
     block.state === "done" ||
     block.state === "failed" ||
+    block.state === "limited" ||
     block.state === "cancelled"
       ? block.state
       : "done";
-  const hasDetails = block.steps.length > 0 || Boolean(block.summary);
+  const changes = block.changes ?? [];
+  const files = new Set(changes.map((change) => change.path)).size;
+  const hasDetails = block.steps.length > 0 || Boolean(block.summary) || files > 0;
   const modelLabel = block.model ? shortSubagentModel(block.model) : "";
   const displayName = title || role;
 
@@ -389,8 +392,13 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
           ) : null}
           {st === "failed" ? (
             <span className="subagent-item-err">{tr(lang, "falhou", "failed")}</span>
+          ) : st === "limited" ? (
+            <span className="subagent-item-muted">{tr(lang, "limite atingido", "step limit")}</span>
           ) : st === "cancelled" ? (
             <span className="subagent-item-muted">{tr(lang, "cancelado", "cancelled")}</span>
+          ) : null}
+          {files > 0 ? (
+            <span className="subagent-item-muted">{files} {files === 1 ? tr(lang, "arquivo", "file") : tr(lang, "arquivos", "files")}</span>
           ) : null}
           {hasDetails ? (
             <ChevronRight size={13} strokeWidth={2} className="chev" />
@@ -422,6 +430,26 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
       ) : null}
       {open && hasDetails ? (
         <div className="subagent-item-body">
+          {changes.length > 0 ? (
+            <div className="subagent-file-changes">
+              <strong>{tr(lang, "Edições registradas", "Recorded edits")}</strong>
+              {changes.map((change, idx) => {
+                const label = change.kind === "created"
+                  ? tr(lang, "Criado", "Created")
+                  : change.kind === "deleted"
+                    ? tr(lang, "Removido", "Deleted")
+                    : tr(lang, "Editado", "Edited");
+                return (
+                  <details key={idx}>
+                    <summary>{label} · <code>{change.path}</code></summary>
+                    {change.diff ? <pre>{change.diff}</pre> : (
+                      <p>{tr(lang, "Sem prévia textual para esta alteração.", "No text preview for this edit.")}</p>
+                    )}
+                  </details>
+                );
+              })}
+            </div>
+          ) : null}
           {block.steps.length > 0 ? (
             <>
               <ul className="subagent-steps">
@@ -456,6 +484,8 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
     () => blocks.filter((b) => b.state === "failed").length,
     [blocks],
   );
+  const limitedCount = blocks.filter((b) => b.state === "limited").length;
+  const cancelledCount = blocks.filter((b) => b.state === "cancelled").length;
   const hasRunning = runningCount > 0;
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const prevRunningRef = useRef(hasRunning);
@@ -467,17 +497,15 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
     }
   }, [hasRunning]);
 
-  const open = userOpen ?? hasRunning;
+  const open = userOpen ?? (hasRunning || limitedCount > 0 || failedCount > 0);
   const count = blocks.length;
   const heading = hasRunning
     ? count === 1
       ? tr(lang, "Subagente em andamento", "Subagent in progress")
       : tr(lang, `Iniciou ${count} subagentes`, `Started ${count} subagents`)
     : count === 1
-      ? failedCount > 0
-        ? tr(lang, "Subagente falhou", "Subagent failed")
-        : tr(lang, "Concluiu 1 subagente", "Finished 1 subagent")
-      : tr(lang, `Concluiu ${count} subagentes`, `Finished ${count} subagents`);
+      ? tr(lang, "1 subagente", "1 subagent")
+      : tr(lang, `${count} subagentes`, `${count} subagents`);
 
   return (
     <div
@@ -495,7 +523,13 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
       >
         {hasRunning ? <span className="activity-live-dot" aria-hidden /> : null}
         <span className="subagent-group-title">{heading}</span>
-        {failedCount > 0 && count > 1 ? (
+        {limitedCount > 0 ? (
+          <span className="subagent-item-muted">{tr(lang, `${limitedCount} parciais`, `${limitedCount} partial`)}</span>
+        ) : null}
+        {cancelledCount > 0 ? (
+          <span className="subagent-item-muted">{tr(lang, `${cancelledCount} cancelados`, `${cancelledCount} cancelled`)}</span>
+        ) : null}
+        {failedCount > 0 ? (
           <span className="activity-fail-pill">
             <AlertTriangle size={12} strokeWidth={2} aria-hidden />
             <span>

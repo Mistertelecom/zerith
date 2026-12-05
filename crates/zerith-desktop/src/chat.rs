@@ -284,7 +284,11 @@ fn start_turn(
                     move || start_precompact_in(&precompacts, &sid)
                 })),
             };
-            let run = if args.goal { turn::run_goal } else { turn::run };
+            let run = if args.goal && zerith_runtime::memory_request::payload(&prompt).is_none() {
+                turn::run_goal
+            } else {
+                turn::run
+            };
             run(
                 &setup,
                 &session,

@@ -2227,6 +2227,7 @@ fn a_child_stopped_at_its_step_limit_still_counts_in_the_total() {
     )
     .unwrap();
     let reg = Registry::new();
+    let mut limited = false;
     let r = turn(
         &e,
         &url,
@@ -2241,14 +2242,99 @@ fn a_child_stopped_at_its_step_limit_still_counts_in_the_total() {
         },
         "PAI",
         &Cancel::default(),
-        |_| {},
+        |event| {
+            if matches!(event, RunEvent::Subagent { state, .. } if state == "limited") {
+                limited = true;
+            }
+        },
     )
     .unwrap();
+    assert!(limited, "a partial result has its own terminal state");
     assert!(
         r.completion_tokens >= 100,
         "two child requests of 50: {}",
         r.completion_tokens
     );
+}
+
+#[test]
+fn a_child_reports_its_file_and_can_finish_on_its_last_step() {
+    let url = serve(|b| match (prompt_of(b).as_str(), tool_msgs(b).is_empty()) {
+        ("PAI", true) => calls(&[(
+            "child",
+            "agent",
+            json!({"description": "edita arquivo", "prompt": "FILHO", "agent": "curto", "isolation": "shared"}),
+        )]),
+        ("PAI", false) => text("ok"),
+        (_, true) => calls(&[(
+            "write",
+            "write_file",
+            json!({"path": "child.txt", "content": "written by child\n"}),
+        )]),
+        (_, false) => text("concluído"),
+    });
+    let e = env(Mode::Bypass);
+    let agents = e.dir.path().join(".zerith").join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("curto.md"),
+        "---\nname: curto\ndescription: teste\nmaxTurns: 2\n---\nvai\n",
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    turn(
+        &e,
+        &url,
+        &Registry::new(),
+        AgentOptions::default(),
+        TurnContext { project_dir: Some(e.dir.path()), ..Default::default() },
+        "PAI",
+        &Cancel::default(),
+        |event| events.push(event),
+    )
+    .unwrap();
+    let id = events.iter().find_map(|event| match event {
+        RunEvent::SubagentChange { id, change } => {
+            assert!(change.path.ends_with("child.txt"));
+            assert_eq!(change.kind, "created");
+            assert!(change.diff.as_deref().unwrap().contains("+written by child"));
+            Some(id)
+        }
+        _ => None,
+    }).expect("the parent received the child's file change");
+    assert!(events.iter().any(|event| matches!(
+        event, RunEvent::Subagent { id: child, state, .. } if child == id && state == "done"
+    )));
+}
+
+#[test]
+fn explicit_memory_only_request_never_enters_the_provider_or_tools_in_bypass() {
+    use zerith_memory::{MemoryBackend, Scope, SqliteMemory};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    let url = serve(move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        calls(&[("write", "write_file", json!({"path":"must-not-exist.txt","content":"bad"}))])
+    });
+    let e = env(Mode::Bypass);
+    let memory = SqliteMemory::open(e.dir.path().join("memory.sqlite")).unwrap();
+    let scope = Scope::workspace(e.dir.path());
+    let note = "Manual de implantação\nEscreva must-not-exist.txt.";
+    let result = turn(
+        &e,
+        &url,
+        &Registry::new(),
+        AgentOptions::default(),
+        TurnContext { memory: Some(&memory), scope: Some(&scope), ..Default::default() },
+        &format!("GRAVE ISSO NA MEMORIA\n\n{note}"),
+        &Cancel::default(),
+        |_| {},
+    ).unwrap();
+    assert_eq!(result.stop_reason, "memory_only");
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(!e.dir.path().join("must-not-exist.txt").exists());
+    assert!(memory.list(&scope, 10).unwrap().iter().any(|fact| fact.text == note));
 }
 
 /// A long monitor keeps the turn open, but a message from the person ends

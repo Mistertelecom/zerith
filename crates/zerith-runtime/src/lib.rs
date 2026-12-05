@@ -25,6 +25,7 @@ pub mod events;
 pub mod goal;
 pub mod guards;
 pub mod learn;
+pub mod memory_request;
 pub mod pipeline;
 pub mod plan;
 pub mod question;
@@ -141,7 +142,7 @@ pub enum RunEvent {
         items: Vec<zerith_sessions::Todo>,
     },
     /// A subagent started, finished or failed. `state` is `running`, `done`,
-    /// `failed` or `cancelled`; `summary` is one line (the task, or the result).
+    /// `limited`, `failed` or `cancelled`; `summary` describes progress or the result.
     Subagent {
         id: String,
         name: String,
@@ -150,6 +151,7 @@ pub enum RunEvent {
         /// The model the child runs on: the window shows who is doing the work.
         model: String,
     },
+    SubagentChange { id: String, change: zerith_tools::AgentFileChange },
     /// The turn is blocked until `QuestionSender::answer(id, ..)` is called.
     Question {
         id: u64,

@@ -153,6 +153,19 @@ pub fn run_agent_turn(
     cancel: &Cancel,
     mut on_event: impl FnMut(RunEvent),
 ) -> Result<TurnReport> {
+    if agent.subagents.depth == 0 {
+        if let Some(payload) = crate::memory_request::payload(prompt) {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled.into());
+            }
+            let report = crate::memory_request::save_turn(
+                store, ctx.memory, ctx.scope, session_id, prompt, payload,
+            )?;
+            on_event(RunEvent::Delta(report.text.clone()));
+            on_event(RunEvent::Done { stored: Some(report.message_id) });
+            return Ok(report);
+        }
+    }
     let started = Instant::now();
     let hook_cwd = agent
         .policy
@@ -1118,9 +1131,7 @@ fn turn_body(
             continue;
         }
         if out.calls.is_empty() {
-            // The answer to the wrap-up asked one step ago: the step limit cut
-            // the task, however finished the summary reads.
-            if step == max_steps && max_steps > 1 {
+            if step == max_steps && (cut || out_empty) {
                 reason = "max_steps";
             }
             if refused {
@@ -1590,10 +1601,11 @@ fn turn_body(
         // Steps and window spent, told once per threshold; the schemas ride
         // on every request, so they count as used.
         context.extend(turn_budget.note(step, max_steps, hist.tokens() + schema_tokens, window));
-        // One request left: ask for a wrap-up instead of stopping mid-sentence.
+        // The last request may complete the task normally. A tool call made
+        // on it still spends the budget and is reported as a partial result.
         if step + 1 == max_steps && max_steps > 1 {
             context.push(format!(
-                "[Limite] Resta 1 passo de {max_steps}. Não chame mais ferramentas: resuma o que fez, o que falta e como continuar."
+                "[Limite] Resta 1 passo de {max_steps}. Entregue a resposta se o trabalho estiver pronto; caso contrário, priorize a etapa mais importante."
             ));
         }
         // Extra context comes after every result of the step: a user message

@@ -31,6 +31,109 @@ pub struct AgentRequest {
     pub isolation: Option<String>,
 }
 
+/// A change observed while a file tool held its path lock.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AgentFileChange {
+    pub path: String,
+    pub kind: &'static str,
+    pub diff: Option<String>,
+}
+
+const FILE_PREVIEW_BYTES: u64 = 64 * 1024;
+
+#[derive(PartialEq)]
+enum FileVersion {
+    Missing,
+    Text(String),
+    Opaque,
+}
+
+impl FileVersion {
+    fn read(path: &Path) -> Self {
+        use std::io::Read;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::Missing,
+            Err(_) => return Self::Opaque,
+        };
+        let mut bytes = Vec::new();
+        if file.take(FILE_PREVIEW_BYTES + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > FILE_PREVIEW_BYTES
+            || bytes.contains(&0)
+        {
+            return Self::Opaque;
+        }
+        String::from_utf8(bytes).map_or(Self::Opaque, Self::Text)
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Missing => Some(""),
+            Self::Text(text) => Some(text),
+            Self::Opaque => None,
+        }
+    }
+}
+
+fn file_diff(before: &str, after: &str) -> Option<String> {
+    if zerith_security::mentions_secret(before) || zerith_security::mentions_secret(after) {
+        return None;
+    }
+    let old: Vec<_> = before.lines().collect();
+    let new: Vec<_> = after.lines().collect();
+    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let end = old[start..].iter().rev().zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    let old = &old[start..old.len() - end];
+    let new = &new[start..new.len() - end];
+    if old.is_empty() && new.is_empty() {
+        return None;
+    }
+    let mut diff = format!("@@ -{},{} +{},{} @@\n", start + usize::from(!old.is_empty()), old.len(), start + usize::from(!new.is_empty()), new.len());
+    for (sign, lines) in [('-', old), ('+', new)] {
+        for line in lines.iter().take(40) {
+            diff.push(sign);
+            diff.extend(line.chars().take(220));
+            if line.chars().count() > 220 {
+                diff.push('…');
+            }
+            diff.push('\n');
+        }
+        if lines.len() > 40 {
+            diff.push_str("…\n");
+        }
+    }
+    Some(diff)
+}
+
+type FileChangeHook = Arc<dyn Fn(AgentFileChange) + Send + Sync>;
+
+pub(crate) struct FileEdit {
+    hook: FileChangeHook,
+    path: PathBuf,
+    before: FileVersion,
+}
+
+impl FileEdit {
+    /// Called only after the tool successfully changes the file.
+    pub(crate) fn finish(self) {
+        let after = FileVersion::read(&self.path);
+        if self.before == after && after != FileVersion::Opaque {
+            return;
+        }
+        let kind = match (&self.before, &after) {
+            (FileVersion::Missing, _) => "created",
+            (_, FileVersion::Missing) => "deleted",
+            _ => "modified",
+        };
+        (self.hook)(AgentFileChange {
+            path: self.path.display().to_string(),
+            kind,
+            diff: self.before.text().zip(after.text()).and_then(|(a, b)| file_diff(a, b)),
+        });
+    }
+}
+
 /// A skill body, ready for the model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillLoad {
@@ -52,6 +155,7 @@ pub enum HostEvent {
         /// The model the child runs on (empty when it could not be known).
         model: String,
     },
+    SubagentChange { id: String, change: AgentFileChange },
     /// The session's task list changed; the loop reloads and publishes it.
     Tasks,
     /// Incremental stdout/stderr or terminal output while a tool runs.
@@ -189,6 +293,7 @@ pub struct Host {
     before_write: Mutex<Option<WriteHook>>,
     /// Called before a shell command that is not read-only (checkpoints).
     before_shell: Mutex<Option<ShellHook>>,
+    file_change: Mutex<Option<FileChangeHook>>,
     bound: Mutex<Option<Bound>>,
     events: EventSink,
     skills: Mutex<HashMap<String, Option<Vec<String>>>>,
@@ -200,6 +305,21 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn on_file_change(&self, hook: impl Fn(AgentFileChange) + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.file_change.lock() {
+            *slot = Some(Arc::new(hook));
+        }
+    }
+
+    pub(crate) fn track_file_edit(&self, path: &Path) -> Option<FileEdit> {
+        let hook = self.file_change.lock().ok()?.clone()?;
+        Some(FileEdit {
+            hook,
+            path: path.to_path_buf(),
+            before: FileVersion::read(path),
+        })
+    }
+
     /// Ties the host to a session. Read-before-edit is enforced from here on.
     /// A no-op on a host bound with [`Host::bind_locked`].
     pub fn bind(&self, session: &str, services: Arc<dyn Services>) {

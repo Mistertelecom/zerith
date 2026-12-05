@@ -77,7 +77,8 @@ pub(crate) fn share(mw: &mut Vec<Box<dyn Middleware + Send + Sync>>) -> Vec<Shar
 /// Deepest chain of subagents: root -> child -> grandchild.
 pub const MAX_DEPTH: usize = 2;
 /// Steps a child may take when nothing says otherwise.
-pub const DEFAULT_CHILD_STEPS: usize = 20;
+pub const DEFAULT_CHILD_STEPS: usize = 60;
+const DEFAULT_READ_ONLY_CHILD_STEPS: usize = 24;
 /// How long a background child may run.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Read-only tools: what `explore` and `plan` get.
@@ -646,6 +647,19 @@ pub(crate) fn run_child_with(
         &spec.model
     };
     let steps_total = std::cell::Cell::new(0usize);
+    if let Some((id, _)) = &spec.announce {
+        let id = id.clone();
+        let approvals = spec.approvals.clone();
+        let parent_sink = sink.clone();
+        spec.registry.host().on_file_change(move |change| {
+            let id = id.clone();
+            if let Some(gate) = &approvals {
+                gate.relay(RunEvent::SubagentChange { id, change });
+            } else if let Some(sink) = &parent_sink {
+                sink.push(HostEvent::SubagentChange { id, change });
+            }
+        });
+    }
     // One child turn; a SubagentStop hook that blocks runs another on the
     // same session, with its reason as the prompt.
     let mut turn = |prompt: &str| {
@@ -730,24 +744,29 @@ pub(crate) fn run_child_with(
                             (None, None) => {}
                         }
                     }
-                    if let (
-                        RunEvent::Subagent {
-                            id,
-                            name,
-                            state,
-                            summary,
-                            model,
-                        },
-                        Some(s),
-                    ) = (e, &sink)
-                    {
-                        s.push(HostEvent::Subagent {
-                            id,
-                            name,
-                            state,
-                            summary,
-                            model,
-                        });
+                    match (e, &sink) {
+                        (RunEvent::SubagentChange { id, change }, Some(s)) => {
+                            s.push(HostEvent::SubagentChange { id, change });
+                        }
+                        (
+                            RunEvent::Subagent {
+                                id,
+                                name,
+                                state,
+                                summary,
+                                model,
+                            },
+                            Some(s),
+                        ) => {
+                            s.push(HostEvent::Subagent {
+                                id,
+                                name,
+                                state,
+                                summary,
+                                model,
+                            });
+                        }
+                        _ => {}
                     }
                 },
             )
@@ -1282,6 +1301,9 @@ pub(crate) fn flush(
                 summary,
                 model,
             }),
+            HostEvent::SubagentChange { id, change } => {
+                on_event(RunEvent::SubagentChange { id, change });
+            }
             HostEvent::Tasks => tasks = true,
             HostEvent::ToolProgress { tool, chunk } => {
                 on_event(RunEvent::ToolProgress {
@@ -1384,7 +1406,12 @@ impl Services for Runtime {
             .def
             .max_turns
             .map(|n| n as usize)
-            .unwrap_or(DEFAULT_CHILD_STEPS);
+            .or(settings.routing.subagent_max_steps)
+            .unwrap_or_else(|| match resolved.allow {
+                Allow::ReadOnly => DEFAULT_READ_ONLY_CHILD_STEPS,
+                _ => DEFAULT_CHILD_STEPS,
+            })
+            .clamp(1, 250);
         let name = resolved.name.clone();
         let description = req.description.clone();
         let bg_cancel = Cancel::default();
@@ -1443,7 +1470,11 @@ impl Services for Runtime {
                     id: id.clone(),
                     name: format!("{name}: {description}"),
                     state: state.into(),
-                    summary: one_line(summary),
+                    summary: if state == "running" {
+                        one_line(summary)
+                    } else {
+                        zerith_security::redact(summary).chars().take(2400).collect()
+                    },
                     model: child_model.clone(),
                 });
             }
@@ -1476,12 +1507,14 @@ impl Services for Runtime {
                     announce("cancelled", &text);
                     Ok(text)
                 }
-                Err(e) => {
-                    if let ChildError::StepLimit(_, s) = &e {
-                        if let Ok(mut t) = totals.lock() {
-                            t.add(*s);
-                        }
+                Err(ChildError::StepLimit(text, s)) => {
+                    if let Ok(mut t) = totals.lock() {
+                        t.add(s);
                     }
+                    announce("limited", &text);
+                    Ok(format!("[resultado parcial: limite de passos]\n{text}"))
+                }
+                Err(e) => {
                     let state = if e == ChildError::Cancelled {
                         "cancelled"
                     } else {

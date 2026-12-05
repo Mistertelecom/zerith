@@ -35,6 +35,12 @@ export interface ProviderView {
   auth: string;
 }
 
+export interface AgentFileChange {
+  path: string;
+  kind: "created" | "modified" | "deleted";
+  diff?: string | null;
+}
+
 export interface ChatMessage {
   id?: number;
   role: string;
@@ -43,6 +49,14 @@ export interface ChatMessage {
   tool_name: string | null;
   /** The stored `tool_calls` JSON, when the core sends it. */
   tool_calls?: unknown;
+  subagent_activity?: {
+    id: string;
+    name?: string;
+    model?: string;
+    state?: string;
+    summary?: string;
+    changes: AgentFileChange[];
+  }[];
   /** A compaction summary (stored as a user row): drawn as a folded note. */
   summary?: boolean;
 }
@@ -122,6 +136,7 @@ export type TurnEvent =
       /** The model the child runs on (empty when unknown). */
       model: string;
     }
+  | { type: "subagentChange"; id: string; change: AgentFileChange }
   | { type: "question"; id: number; questions: Question[] }
   | {
       type: "route";

@@ -22,7 +22,7 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
                 "prompt": {"type": "string", "description": "a tarefa completa e o formato esperado da resposta"},
                 "agent": {"type": "string", "description": "executor, explore, plan, general, engenheiro-infra, workflow-architect ou outro agente definido (padrão: general)"},
                 "model": {"type": "string"},
-                "isolation": {"type": "string", "enum": ["worktree"], "description": "use \"worktree\" para isolar alterações em um git worktree temporário"},
+                "isolation": {"type": "string", "enum": ["shared", "worktree"], "description": "Use shared para herdar a pasta de trabalho da conversa (padrao; nao exige Git). Use worktree somente quando for necess�rio criar um checkout Git tempor�rio em um reposit�rio v�lido."},
                 "run_in_background": {"type": "boolean", "description": "devolve um id na hora; busque com agent_manage action=result"}
             }, "required": ["description", "prompt"]}),
             "o texto final do subagente",

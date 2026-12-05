@@ -1,7 +1,9 @@
 # Skills que vêm com o Zerith
 
-Estas skills são conteúdo de terceiros, copiado sem alterações. O Zerith não
-as escreveu. Cada uma mantém a licença do autor, que você pode ler junto dela.
+Estas skills são conteúdo de terceiros. A maioria foi copiada sem alterações; as
+do pacote de pensamento (últimas linhas da tabela) foram adaptadas ao vocabulário
+e às ferramentas do Zerith, mantendo o procedimento original. O Zerith não as
+escreveu; cada uma mantém a licença do autor.
 
 Elas entram **desativadas e não revisadas**: nada é executado até você ativar
 uma skill na tela Skills depois de ver o que ela contém.
@@ -14,6 +16,9 @@ uma skill na tela Skills depois de ver o que ela contém.
 | ui-ux-pro-max | https://github.com/nextlevelbuilder/ui-ux-pro-max-skill (pasta `.claude/skills/ui-ux-pro-max`) | 5b829a2 | MIT, `LICENSE.txt` dentro da skill (copiado da raiz do repositório) |
 | native-feel-cross-platform-desktop | https://github.com/yetone/native-feel-skill (`SKILL.md`, `references/`, `checklists/`) | 9bd88c6 | MIT, `LICENSE.txt` dentro da skill |
 | apple-design | https://github.com/dickwu/apple-design-skill (`SKILL.md`, `references/`, `scripts/`) | ab027f0 | MIT, `LICENSE.txt` dentro da skill |
+| systematic-debugging, verification-before-completion, writing-plans, test-driven-development | https://github.com/obra/superpowers (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.superpowers`; texto adaptado ao Zerith |
+| thinking-scientific-method, thinking-pre-mortem | https://github.com/tjboudreaux/cc-thinking-skills (pasta `skills/<nome>`) | main (06/12/2026) | MIT, ver `LICENSE.cc-thinking-skills`; texto adaptado ao Zerith |
+| engineering-discipline | https://github.com/multica-ai/andrej-karpathy-skills (princípios) | main (06/12/2026) | MIT; texto reescrito e adaptado ao Zerith |
 
 As três últimas tratam de interface gráfica: `ui-ux-pro-max` traz regras de
 UI/UX e guias por stack (inclusive PySide6, WPF, WinUI e Avalonia) e um

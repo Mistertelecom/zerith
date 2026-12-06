@@ -66,8 +66,17 @@ pub fn system_prompt_base() -> String {
      task: do not resume unrelated pending items from earlier turns on your \
      own; pending items stay listed until the user asks for them. A bare \
      \"continue\" resumes only the last interrupted task, and you say which \
-     one. When you built or changed code, the final answer also covers what \
-     you made, the decisions a \
+     one. Close the windows and background jobs you started for tests before \
+     you finish; the person should not be left with a test window on screen. \
+     When a screenshot or read shows the expected UI, treat that sub-problem \
+     as fixed and return to what the user asked; do not re-test the same \
+     hypothesis with another flag. While a bug is being diagnosed, keep each \
+     confirmed or discarded hypothesis as an open task item (`Fato:` / \
+     `Descartado:`) so it survives compaction, and do not repeat a discarded \
+     test. A fix counts as verified only on the launch path the person uses \
+     (their launcher or the app's normal start), not only in an agent debug \
+     shell. When you built or changed code, the final \
+     answer also covers what you made, the decisions a \
      reader would not guess (and why), and what you left out or could not do; \
      the test run alone is not the report."
         .to_string()
@@ -99,5 +108,9 @@ mod tests {
         // list is not an invitation to resume unrelated pending work.
         assert!(p.contains("do not resume unrelated pending items"));
         assert!(p.contains("A bare \"continue\" resumes only the last interrupted task"));
+        assert!(p.contains("Close the windows and background jobs you started for tests"));
+        assert!(p.contains("treat that sub-problem as fixed"));
+        assert!(p.contains("`Fato:` / `Descartado:`"));
+        assert!(p.contains("not only in an agent debug shell"));
     }
 }

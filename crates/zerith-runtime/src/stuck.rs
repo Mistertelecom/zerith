@@ -7,7 +7,9 @@
 //! - mesma ação bem-sucedida repetida (`shell`, `agent`, edições);
 //! - mesma chamada falhando de novo (aviso a partir de [`FAIL_WARN`]);
 //! - ciclos de período 2 a 4 (A,B,A,B,A,B) sem edição de arquivo no meio;
-//! - a mesma resposta de texto (ou quase) em passos seguidos.
+//! - a mesma resposta de texto (ou quase) em passos seguidos;
+//! - plano ausente depois de 12 chamadas, e plano parado depois de 3 edições
+//!   (o checklist precisa ser estado externo, não algo re-derivado a cada passo).
 //!
 //! Editar arquivo com sucesso zera as falhas, os ciclos e as repetições de
 //! `shell`: editar e rodar o teste de novo é o laço de correção, não travamento.
@@ -128,6 +130,11 @@ fn is_probe_command(name: &str, args: &str) -> bool {
 /// variant, and before the stronger stop-testing note.
 const PROBE_NOTICE: u32 = 6;
 const PROBE_STOP: u32 = 12;
+/// Tool calls without a checklist before the turn asks for one. Twelve is
+/// past a quick look and well before a 60-step exploration.
+const PLAN_EARLY_CALLS: u32 = 12;
+/// Edits without a task update before the checklist is called stale.
+const PLAN_STALE_EDITS: u32 = 3;
 
 #[derive(Default)]
 pub(crate) struct Stuck {
@@ -145,6 +152,16 @@ pub(crate) struct Stuck {
     /// Diagnostic shell commands this turn (process/CDP/flags/crash probes):
     /// varied experiments are still experiments, not progress.
     probes: u32,
+    /// Calls this turn, and whether a checklist exists or was written in it.
+    /// A long turn that never externalizes its plan re-derives it every step.
+    plan_calls: u32,
+    has_plan: bool,
+    plan_seen: bool,
+    /// Successful edits since the last task tool: a plan that never changes
+    /// while files do is stale, and the next step is chosen from memory.
+    edits_since_plan: u32,
+    early_plan_nudge: bool,
+    stale_plan_nudge: bool,
     last_text: String,
     text_repeats: u8,
     /// Logins a device refused this turn (wrong user or password).
@@ -430,7 +447,9 @@ impl Stuck {
     pub fn observe(&mut self, name: &str, args: &str, ok: bool) -> Vec<String> {
         let s = sig(name, args);
         let mut out = Vec::new();
+        self.plan_calls = self.plan_calls.saturating_add(1);
         if ok && (is_edit(name) || changes_workspace(name, args)) {
+            self.edits_since_plan = self.edits_since_plan.saturating_add(1);
             self.fails.clear();
             self.execs.retain(|(n, _), _| {
                 !matches!(
@@ -449,6 +468,37 @@ impl Stuck {
         // that changes nothing (Get-Process, a CDP call) must not reset it.
         if ok && is_edit(name) {
             self.probes = 0;
+        }
+        // A checklist write is progress for the plan counters, whatever its
+        // status: the model is keeping the state current.
+        if ok
+            && matches!(
+                name,
+                "task_plan" | "task_create" | "task_update" | "task_list"
+            )
+        {
+            self.plan_seen = true;
+            self.edits_since_plan = 0;
+        }
+        if !self.has_plan
+            && !self.plan_seen
+            && self.edits_since_plan == 0
+            && self.plan_calls >= PLAN_EARLY_CALLS
+            && !self.early_plan_nudge
+        {
+            self.early_plan_nudge = true;
+            out.push(format!(
+                "[Plano] Você já fez {PLAN_EARLY_CALLS} chamadas sem um checklist. Se a tarefa tem 3+ passos, registre-o agora com `task_plan` (uma etapa `in_progress`) e mantenha-o atualizado; se é uma resposta única, ignore este aviso."
+            ));
+        }
+        if (self.has_plan || self.plan_seen)
+            && self.edits_since_plan >= PLAN_STALE_EDITS
+            && !self.stale_plan_nudge
+        {
+            self.stale_plan_nudge = true;
+            out.push(format!(
+                "[Plano] Você editou {PLAN_STALE_EDITS} arquivos desde o último `task_plan`/`task_update`. Se a etapa atual terminou, marque-a como `completed` e mova a próxima para `in_progress` antes de continuar; se ainda não terminou, siga nela."
+            ));
         }
         // A new experiment can be a new idea; ten variants of the same probe
         // are not. This is advisory: the model can still run another command,
@@ -572,6 +622,12 @@ impl Stuck {
             }
         }
         out
+    }
+
+    /// Tells the detector that the session already has an open checklist,
+    /// even before this turn touches it.
+    pub fn note_plan_exists(&mut self, yes: bool) {
+        self.has_plan = yes;
     }
 
     /// A device refused the login: say so on every refusal, so the model
@@ -855,7 +911,11 @@ mod tests {
             for lap in 0..4 {
                 for n in &names {
                     for w in s.observe(n, "{}", true) {
-                        warns.push((lap, w));
+                        // Twelve calls without a plan also earns its own note;
+                        // this test is about the cycle warning only.
+                        if w.contains("repetem o mesmo ciclo") {
+                            warns.push((lap, w));
+                        }
                     }
                 }
             }
@@ -984,6 +1044,63 @@ Permission denied, please try again.";
         // Editing the file clears the repeat counter for read_file.
         s.observe("edit_file", r#"{"path":"app.py"}"#, true);
         assert!(s.observe("read_file", r, true).is_empty());
+    }
+
+    #[test]
+    fn twelve_calls_without_a_plan_ask_for_one_once() {
+        let mut s = Stuck::default();
+        for i in 0..11 {
+            let args = format!(r#"{{"path":"file-{i}.rs"}}"#);
+            assert!(
+                s.observe("read_file", &args, true)
+                    .iter()
+                    .all(|n| !n.contains("task_plan")),
+                "no plan nudge before twelve calls ({i})"
+            );
+        }
+        let notes = s.observe("read_file", r#"{"path":"file-11.rs"}"#, true);
+        assert!(notes.iter().any(|n| n.contains("task_plan")), "{notes:?}");
+        let more = s.observe("read_file", r#"{"path":"file-12.rs"}"#, true);
+        assert!(
+            more.iter().all(|n| !n.contains("task_plan")),
+            "only once: {more:?}"
+        );
+    }
+
+    #[test]
+    fn an_existing_plan_suppresses_the_early_plan_nudge() {
+        let mut s = Stuck::default();
+        s.note_plan_exists(true);
+        for i in 0..12 {
+            let args = format!(r#"{{"path":"file-{i}.rs"}}"#);
+            let notes = s.observe("read_file", &args, true);
+            assert!(
+                notes.iter().all(|n| !n.contains("registre-o agora")),
+                "call {i}: {notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_edits_since_the_last_task_update_warn_the_plan_is_stale() {
+        let mut s = Stuck::default();
+        s.note_plan_exists(true);
+        for i in 0..2 {
+            let notes = s.observe("edit_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
+            assert!(
+                notes.iter().all(|n| !n.contains("editou")),
+                "edit {i}: {notes:?}"
+            );
+        }
+        let notes = s.observe("edit_file", r#"{"path":"f2.rs"}"#, true);
+        assert!(notes.iter().any(|n| n.contains("task_update")), "{notes:?}");
+        // One reminder per turn: the model has been told; repeating it is noise.
+        let more = s.observe("edit_file", r#"{"path":"f3.rs"}"#, true);
+        assert!(more.iter().all(|n| !n.contains("editou")), "{more:?}");
+        // A real task update resets the edit counter.
+        s.observe("task_update", r#"{"id":1,"status":"completed"}"#, true);
+        let after = s.observe("edit_file", r#"{"path":"g0.rs"}"#, true);
+        assert!(after.iter().all(|n| !n.contains("editou")), "{after:?}");
     }
 
     #[test]

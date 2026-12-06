@@ -763,6 +763,13 @@ fn turn_body(
     let mut reason = "done";
     // Repetições, falhas idênticas, ciclos e texto repetido: avisa o modelo.
     let mut stuck = crate::stuck::Stuck::default();
+    // A checklist from an earlier turn is still the plan; the detector must
+    // not ask for a new one after twelve read-only calls.
+    stuck.note_plan_exists(
+        store
+            .todo_list(session_id)
+            .is_ok_and(|items| !items.is_empty()),
+    );
     // Passos e contexto gastos, ditos ao modelo a 50/75/90%.
     let mut turn_budget = crate::budget::Budget::default();
     // What of the subagents' spend was already reported as Usage.
@@ -812,6 +819,12 @@ fn turn_body(
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
     let mut verify_nudged = false;
+    // A wire-level compaction notice from the billion-context proxy: the
+    // proxy wrote it, not the model. Its plan may have been folded away, so
+    // re-anchor the open tasks after each notice, and never let the notice
+    // end the turn.
+    let mut acp_seen = false;
+    let mut acp_resumes = 0u8;
     // The last step that actually changed something or ran a command: what
     // makes a turn eligible for extra steps past its budget.
     let mut last_progress_step = 0usize;
@@ -870,6 +883,25 @@ fn turn_body(
                     for item in &mut hist.items {
                         item.msg.thinking_blocks.clear();
                     }
+                }
+            }
+        }
+
+        // The proxy can compact the wire context on its own, invisible to the
+        // store. If it did, put the live checklist back so the model
+        // continues from the plan instead of re-deriving it from scratch.
+        if acp_seen {
+            acp_seen = false;
+            if let Some(note) = open_tasks_note(store, session_id) {
+                if !hist.items.iter().any(|i| i.msg.content == note) {
+                    let id = store.append(
+                        session_id,
+                        &NewMessage {
+                            raw: Some(json!({"acp_reanchor": true})),
+                            ..NewMessage::new(Role::User, note.clone())
+                        },
+                    )?;
+                    hist.push(ChatMessage::synthetic_user(note), id);
                 }
             }
         }
@@ -1130,13 +1162,22 @@ fn turn_body(
                    "prompt_tokens": out.usage.as_ref().map(|u| u.prompt_tokens),
                    "completion_tokens": out.usage.as_ref().map(|u| u.completion_tokens)}),
         );
-        last = (id, out.text.clone(), out.reasoning.clone());
-        let text_loop = stuck.observe_text(&out.text);
-        hist.push(
-            ChatMessage::assistant(out.text, out.calls.clone())
-                .with_thinking_blocks(out.thinking_blocks),
-            id,
-        );
+        let acp_compacted = crate::compact::has_acp_notice(&out.text);
+        // The notice is for the transcript, not for the model: replaying it
+        // gives the model internal message ranges and turn-integrity warnings.
+        let visible = crate::compact::strip_acp_notices(&out.text);
+        acp_seen |= acp_compacted;
+        last = (id, visible.clone(), out.reasoning.clone());
+        let text_loop = stuck.observe_text(&visible);
+        // A notice-only response has no model content and no call: keep it in
+        // the transcript, but do not put an empty assistant turn on the wire.
+        if !visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted {
+            hist.push(
+                ChatMessage::assistant(visible.clone(), out.calls.clone())
+                    .with_thinking_blocks(out.thinking_blocks),
+                id,
+            );
+        }
         if out.calls.is_empty() && cut && !cut_calls && step < max_steps && cut_resumes < 2 {
             cut_resumes += 1;
             let note = "[Limite de saída] Sua última resposta foi cortada no limite de tokens e o                         trabalho não terminou. Não repita o que já escreveu: continue de onde parou.                         Para arquivos grandes, crie com write_file em partes (um arquivo curto e                         depois edit_file) em vez de colar tudo no texto."
@@ -1164,6 +1205,18 @@ fn turn_body(
                 },
             )?;
             hist.push(ChatMessage::synthetic_user(note), id);
+            continue;
+        }
+        // A proxy compaction notice is not an answer: the model may have said
+        // nothing else. Continue (twice at most) so a wire compaction cannot
+        // end the turn; the top of the loop re-anchors the open plan.
+        if out.calls.is_empty()
+            && acp_compacted
+            && visible.trim().is_empty()
+            && step < max_steps
+            && acp_resumes < 2
+        {
+            acp_resumes += 1;
             continue;
         }
         if out.calls.is_empty() {

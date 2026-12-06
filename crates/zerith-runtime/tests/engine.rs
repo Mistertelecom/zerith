@@ -1558,6 +1558,41 @@ fn a_malformed_tool_call_is_retried_once_more() {
 }
 
 #[test]
+fn an_acp_compaction_notice_does_not_end_the_turn_and_reanchors_open_tasks() {
+    // The billion-context proxy writes this line into the answer stream on a
+    // wire-level compaction. It is telemetry, not the model's answer.
+    let notice = "📦 [ACP] Compressed m02126–m02249 → 1 block(s), ~18617 tokens saved. \
+                  Inherited a pre-existing turn-integrity conflict this merge does not touch.";
+    let fake = serve(vec![text(notice), text("retomei o plano")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    store
+        .todo_create(&sid, "Backend: importar ícones", "")
+        .unwrap();
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, None),
+        quiet(),
+        AgentOptions::default(),
+        &sid,
+        "m",
+        "continue",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.text, "retomei o plano");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the notice must not finish the turn");
+    let wire = serde_json::to_string(&seen[1]).unwrap();
+    assert!(!wire.contains("[ACP]"), "{wire}");
+    assert!(
+        wire.contains("Open tasks still on your list"),
+        "the plan must come back after the wire compaction: {wire}"
+    );
+}
+
+#[test]
 fn a_402_that_names_what_the_credit_covers_is_retried_within_it() {
     let low = http(
         402,

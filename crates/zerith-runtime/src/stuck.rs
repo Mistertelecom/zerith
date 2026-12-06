@@ -20,6 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use zerith_providers::ToolCall;
+
 /// Falhas idênticas que disparam o aviso.
 pub(crate) const FAIL_WARN: u8 = 2;
 /// Falhas idênticas depois das quais a próxima chamada igual não executa.
@@ -135,6 +137,11 @@ const PROBE_STOP: u32 = 12;
 const PLAN_EARLY_CALLS: u32 = 12;
 /// Edits without a task update before the checklist is called stale.
 const PLAN_STALE_EDITS: u32 = 3;
+/// Reasoning shorter than this is ordinary narration, not a planning loop.
+const THINK_MIN: usize = 1_500;
+/// Long reasoning steps with an open plan but no edit/task update before the
+/// turn is told to execute or update the plan.
+const THINK_STREAK: u8 = 4;
 
 #[derive(Default)]
 pub(crate) struct Stuck {
@@ -162,6 +169,9 @@ pub(crate) struct Stuck {
     edits_since_plan: u32,
     early_plan_nudge: bool,
     stale_plan_nudge: bool,
+    /// Long reasoning steps with an open plan and no action: planning churn.
+    think_streak: u8,
+    think_warned: bool,
     last_text: String,
     text_repeats: u8,
     /// Logins a device refused this turn (wrong user or password).
@@ -474,7 +484,7 @@ impl Stuck {
         if ok
             && matches!(
                 name,
-                "task_plan" | "task_create" | "task_update" | "task_list"
+                "task_plan" | "task_create" | "task_update" | "task_list" | "exit_plan_mode"
             )
         {
             self.plan_seen = true;
@@ -628,6 +638,60 @@ impl Stuck {
     /// even before this turn touches it.
     pub fn note_plan_exists(&mut self, yes: bool) {
         self.has_plan = yes;
+    }
+
+    /// A write/execute call attempted before a checklist exists, after enough
+    /// reading to know the task is multi-step. `None` means "run it".
+    ///
+    /// The runtime only calls this when the host registered `enter_plan_mode`;
+    /// the refusal names the exact path (plan mode, approve, then execute).
+    pub fn plan_gate(&self, name: &str, args: &str) -> Option<String> {
+        if self.has_plan
+            || self.plan_seen
+            || self.plan_calls < PLAN_EARLY_CALLS
+            || !(is_edit(name) || changes_workspace(name, args))
+        {
+            return None;
+        }
+        Some(format!(
+            "[Plano obrigatório] Esta tarefa já fez {PLAN_EARLY_CALLS} chamadas de leitura e ainda não tem checklist. Antes de editar ou executar, chame `enter_plan_mode`, escreva o plano e use `exit_plan_mode` para o usuário aprovar; depois execute. A chamada `{name}` não foi executada."
+        ))
+    }
+
+    /// Planning churn: long reasoning on a step with an open plan but no
+    /// edit, test or task update. Unlike a repetition detector this looks at
+    /// state, not wording, so differently-worded re-plans still count.
+    /// Advisory only: reasoning budget and turn length are untouched.
+    pub fn observe_reasoning(&mut self, reasoning: &str, calls: &[ToolCall]) -> Option<String> {
+        let changed = calls.iter().any(|c| {
+            is_edit(&c.name)
+                || changes_workspace(&c.name, &c.arguments)
+                || is_test_run(&c.name, &c.arguments)
+                || matches!(
+                    c.name.as_str(),
+                    "task_plan"
+                        | "task_create"
+                        | "task_update"
+                        | "exit_plan_mode"
+                        | "enter_plan_mode"
+                )
+        });
+        if changed || !(self.has_plan || self.plan_seen) {
+            self.think_streak = 0;
+            return None;
+        }
+        if reasoning.chars().count() < THINK_MIN {
+            self.think_streak = 0;
+            return None;
+        }
+        self.think_streak = self.think_streak.saturating_add(1);
+        if self.think_streak >= THINK_STREAK && !self.think_warned {
+            self.think_warned = true;
+            return Some(format!(
+                "[Pensamento] Você está há {THINK_STREAK} passos com raciocínio longo e um plano aberto, sem editar, testar nem atualizar o checklist. Se já tem o diagnóstico, execute a etapa `in_progress` agora; se falta um dado, faça a chamada que o obtém. Não reescreva o plano."
+            ));
+        }
+        None
     }
 
     /// A device refused the login: say so on every refusal, so the model
@@ -1101,6 +1165,87 @@ Permission denied, please try again.";
         s.observe("task_update", r#"{"id":1,"status":"completed"}"#, true);
         let after = s.observe("edit_file", r#"{"path":"g0.rs"}"#, true);
         assert!(after.iter().all(|n| !n.contains("editou")), "{after:?}");
+    }
+
+    fn call(name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: format!("id-{name}"),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn planning_churn_warns_after_four_long_reasoning_steps_with_a_plan() {
+        let mut s = Stuck::default();
+        s.note_plan_exists(true);
+        let long = "gap: imports icons labels spacing ".repeat(80);
+        for i in 0..3 {
+            assert!(
+                s.observe_reasoning(&long, &[]).is_none(),
+                "step {i} is not the threshold"
+            );
+        }
+        let note = s.observe_reasoning(&long, &[]).expect("fourth step");
+        assert!(note.contains("[Pensamento]"), "{note}");
+        // One reminder per turn; an edit resets the streak but not the notice.
+        let edit = [call("edit_file", r#"{"path":"x"}"#)];
+        assert!(s.observe_reasoning(&long, &edit).is_none());
+        for _ in 0..4 {
+            assert!(s.observe_reasoning(&long, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn planning_churn_waits_for_a_plan() {
+        let mut s = Stuck::default();
+        let long = "gap: imports icons labels spacing ".repeat(80);
+        for _ in 0..6 {
+            assert!(s.observe_reasoning(&long, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn plan_gate_denies_a_write_after_twelve_reads_without_a_plan() {
+        let mut s = Stuck::default();
+        for i in 0..12 {
+            s.observe("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
+        }
+        let gate = s
+            .plan_gate("edit_file", r#"{"path":"x"}"#)
+            .expect("write must be gated");
+        assert!(gate.contains("enter_plan_mode"), "{gate}");
+        assert!(s.plan_gate("read_file", r#"{"path":"y"}"#).is_none());
+        assert!(s.plan_gate("shell", r#"{"command":"ls -la"}"#).is_none());
+        assert!(s
+            .plan_gate("write_file", r#"{"path":"y","content":"x"}"#)
+            .is_some());
+        // A checklist is the same gate, satisfied.
+        s.observe(
+            "task_plan",
+            r#"{"steps":[{"title":"a","status":"in_progress"}]}"#,
+            true,
+        );
+        assert!(s.plan_gate("edit_file", r#"{"path":"x"}"#).is_none());
+    }
+
+    #[test]
+    fn plan_gate_accepts_an_approved_plan_mode() {
+        let mut s = Stuck::default();
+        for i in 0..12 {
+            s.observe("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
+        }
+        s.observe("exit_plan_mode", r#"{"plan":"fazer"}"#, true);
+        assert!(s.plan_gate("edit_file", r#"{"path":"x"}"#).is_none());
+    }
+
+    #[test]
+    fn plan_gate_does_not_fire_before_twelve_calls() {
+        let mut s = Stuck::default();
+        for i in 0..11 {
+            s.observe("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
+        }
+        assert!(s.plan_gate("edit_file", r#"{"path":"x"}"#).is_none());
     }
 
     #[test]

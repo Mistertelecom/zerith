@@ -1169,6 +1169,8 @@ fn turn_body(
         acp_seen |= acp_compacted;
         last = (id, visible.clone(), out.reasoning.clone());
         let text_loop = stuck.observe_text(&visible);
+        let think_note =
+            stuck.observe_reasoning(out.reasoning.as_deref().unwrap_or(""), &out.calls);
         // A notice-only response has no model content and no call: keep it in
         // the transcript, but do not put an empty assistant turn on the wire.
         if !visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted {
@@ -1365,6 +1367,7 @@ fn turn_body(
         }
 
         let mut context: Vec<String> = text_loop.into_iter().collect();
+        context.extend(think_note);
         // Images `view_image` checked this step: sent as a real (non-synthetic)
         // message so the provider attaches them; only this exact text is.
         let mut images: Vec<String> = Vec::new();
@@ -1417,6 +1420,29 @@ fn turn_body(
                         &json!({"id": call.id, "name": call.name, "arguments": call.arguments}),
                     ),
                 );
+                // A long task with no checklist cannot start changing files:
+                // the plan is the gate, and plan mode is how it is approved.
+                // Only when the host offers that path (a subagent does not).
+                if agent
+                    .tools
+                    .is_some_and(|r| r.get("enter_plan_mode").is_some())
+                {
+                    if let Some(msg) = stuck.plan_gate(&call.name, &call.arguments) {
+                        log.emit("tool/plan_gate", json!({"id": call.id, "name": call.name}));
+                        prepared.push(crate::pipeline::Prepared {
+                            inv: crate::ToolInvocation {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                args: p_args(&call.arguments),
+                                session_id: session_id.to_string(),
+                                cwd: cwd.clone(),
+                            },
+                            settled: Some(crate::pipeline::ToolOutcome::new(false, msg)),
+                            rewritten_from: None,
+                        });
+                        continue;
+                    }
+                }
                 // Já falhou idêntica vezes demais: não executa (nem pede
                 // aprovação) e diz ao modelo para mudar de abordagem.
                 if let Some(msg) = stuck.blocked(&call.name, &call.arguments) {

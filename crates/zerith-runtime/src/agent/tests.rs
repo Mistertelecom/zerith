@@ -286,6 +286,7 @@ mod approval_grant_tests {
             "agent_manage",
             "áreas **disjuntas**",
             "duas vezes",
+            "resultado parcial: limite de passos",
             "Verificação",
             "arquivos tocados",
         ] {

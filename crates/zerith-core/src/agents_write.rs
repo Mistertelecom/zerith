@@ -142,8 +142,11 @@ pub fn validate_new(new: &NewAgent, creator: &Creator<'_>) -> Result<Vec<String>
         }
     }
     if let Some(n) = new.max_turns {
-        if n == 0 || n > 100 {
-            return Err("maxTurns deve ficar entre 1 e 100".into());
+        if n == 0 || n > 400 {
+            return Err(
+                "maxTurns deve ficar entre 1 e 400 (o loop prorroga o orçamento enquanto o agente produz trabalho)"
+                    .into(),
+            );
         }
     }
     if let Some(icon) = new.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

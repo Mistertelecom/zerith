@@ -23,7 +23,7 @@
 //! | `disallowedTools` | removed from whatever `tools` leaves |
 //! | `model` | preferred model; the host may override |
 //! | `permissionMode` | `default`, `acceptEdits`, `plan`, `dontAsk`, `bypassPermissions` |
-//! | `maxTurns` | step limit for this agent |
+//! | `maxTurns` | base step budget (the loop extends it while the agent keeps producing work; the cap is 1.5x) |
 //! | `skills` | skills preloaded for this agent |
 //! | `isolation` | `worktree`: run in its own git worktree (not run yet: warns, uses the workspace) |
 //! | `background` | run without blocking the parent |

@@ -76,9 +76,13 @@ pub(crate) fn share(mw: &mut Vec<Box<dyn Middleware + Send + Sync>>) -> Vec<Shar
 
 /// Deepest chain of subagents: root -> child -> grandchild.
 pub const MAX_DEPTH: usize = 2;
-/// Steps a child may take when nothing says otherwise.
-pub const DEFAULT_CHILD_STEPS: usize = 60;
-const DEFAULT_READ_ONLY_CHILD_STEPS: usize = 24;
+/// Steps a child may take when nothing says otherwise. The loop extends this
+/// budget while the child keeps producing work, so the number is a floor for a
+/// long task, not a guillotine.
+pub const DEFAULT_CHILD_STEPS: usize = 120;
+/// Read-only children inspect a lot and write nothing: they get fewer steps,
+/// but the loop's progress extension still applies.
+const DEFAULT_READ_ONLY_CHILD_STEPS: usize = 40;
 /// How long a background child may run.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Read-only tools: what `explore` and `plan` get.
@@ -706,11 +710,14 @@ pub(crate) fn run_child_with(
                     let progress = match (&e, &spec.announce) {
                         (RunEvent::Step { n }, Some(_)) => {
                             step = *n;
-                            Some(format!("passo {n} de {}", spec.max_steps))
+                            // The loop may extend the budget past the base on
+                            // productive turns: never show "61 de 60".
+                            Some(format!("passo {n} de {}", spec.max_steps.max(*n)))
                         }
-                        (RunEvent::ToolCall { name, .. }, Some(_)) => {
-                            Some(format!("passo {step} de {} · {name}", spec.max_steps))
-                        }
+                        (RunEvent::ToolCall { name, .. }, Some(_)) => Some(format!(
+                            "passo {step} de {} · {name}",
+                            spec.max_steps.max(step)
+                        )),
                         _ => None,
                     };
                     if let (Some(summary), Some((id, name))) = (progress, &spec.announce) {
@@ -884,7 +891,7 @@ pub(crate) fn run_child_with(
                 // past a point it costs the parent's window more than it adds.
                 let partial = cap_summary(last_real_text(&store, &session.id).unwrap_or_default());
                 let msg = format!(
-                    "o subagente atingiu o limite de {} passos sem concluir{}",
+                    "o subagente atingiu o limite de {} passos (orçamento base; o loop prorroga enquanto há progresso) sem concluir{}",
                     spec.max_steps,
                     if partial.is_empty() {
                         String::new()
@@ -1413,7 +1420,7 @@ impl Services for Runtime {
                 Allow::ReadOnly => DEFAULT_READ_ONLY_CHILD_STEPS,
                 _ => DEFAULT_CHILD_STEPS,
             })
-            .clamp(1, 250);
+            .clamp(1, 400);
         let name = resolved.name.clone();
         let description = req.description.clone();
         let bg_cancel = Cancel::default();
@@ -1581,11 +1588,11 @@ impl Services for Runtime {
             let mut lines: Vec<String> = children_of(session)
                 .iter()
                 .map(|(id, c)| {
+                    let steps = c.steps.load(Ordering::Relaxed);
                     format!(
-                        "{id} · {} · passo {} de {} · rodando{}",
+                        "{id} · {} · passo {steps} de {} · rodando{}",
                         c.name,
-                        c.steps.load(Ordering::Relaxed),
-                        c.max_steps,
+                        c.max_steps.max(steps),
                         if c.background { " (segundo plano)" } else { "" }
                     )
                 })

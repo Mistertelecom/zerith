@@ -786,6 +786,59 @@ fn the_step_limit_stops_a_model_that_never_stops_calling_tools() {
     assert_eq!(report.stop_reason, "max_steps");
 }
 
+/// A turn that keeps changing files at its step budget is still producing
+/// work: it gets a measured extension instead of being cut mid-task. A turn
+/// that only reads does not (the test above).
+#[test]
+fn a_turn_that_keeps_working_gets_extra_steps_past_its_budget() {
+    let dir = workspace();
+    let write = |id: &str, path: &str| {
+        calls(&[(id, "write_file", json!({"path": path, "content": "novo"}))])
+    };
+    let fake = serve(vec![
+        write("w1", "a.txt"),
+        write("w2", "b.txt"),
+        text("pronto"),
+    ]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let policy = Policy::new(
+        preset("workspace-write").unwrap(),
+        Mode::AcceptEdits,
+        dir.path(),
+    );
+    let reg = Registry::new();
+    let mut notes = Vec::new();
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        TurnContext::default(),
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&policy),
+            max_steps: 2,
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "faça",
+        &Cancel::default(),
+        |e| {
+            if let RunEvent::Notice { text } = e {
+                notes.push(text);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(report.stop_reason, "done", "{}", report.text);
+    assert_eq!(report.text, "pronto");
+    assert!(
+        notes.iter().any(|n| n.contains("orçamento estendido")),
+        "{notes:?}"
+    );
+    assert_eq!(fake.seen.lock().unwrap().len(), 3, "the turn went on");
+}
+
 /// On the next-to-last step the turn asks for a wrap-up; a model that obeys
 /// answers with a tidy summary and no tool call. The last request may complete
 /// the task normally, so the report says it finished instead of reporting the

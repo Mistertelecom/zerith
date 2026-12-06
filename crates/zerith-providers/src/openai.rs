@@ -529,6 +529,10 @@ pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
     b
 }
 
+/// Default answer budget on OpenRouter (see [`body_for`]); the same 32k the
+/// Anthropic requests carry.
+const OPENROUTER_MAX_TOKENS: u32 = 32_000;
+
 pub(crate) fn body_for(client: &Client, req: &ChatRequest, stream: bool) -> Value {
     let mut b = body(req, stream);
     // OpenAI's reasoning models reject `max_tokens` and other OpenAI models
@@ -543,6 +547,15 @@ pub(crate) fn body_for(client: &Client, req: &ChatRequest, stream: bool) -> Valu
                 obj.remove("reasoning_effort");
             }
         }
+    }
+    // OpenRouter reserves credit for the whole `max_tokens` of every request
+    // in flight; unset, it reserves the model's maximum (130k for DeepSeek),
+    // so a few parallel subagents exhaust the budget (402
+    // in_flight_budget_exhausted). An explicit cap (the low-credit retry) wins.
+    // ponytail: one cap for every model; read the model's own output limit
+    // from the OpenRouter catalog if a model needs more than 32k per answer.
+    if client.cfg.kind == ProviderKind::OpenRouter && req.max_tokens.is_none() {
+        b["max_tokens"] = json!(OPENROUTER_MAX_TOKENS);
     }
     if let Some(key) = req.prompt_cache_key.as_deref().filter(|k| !k.is_empty()) {
         if matches!(client.cfg.kind, ProviderKind::OpenAi | ProviderKind::Codex) {
@@ -806,6 +819,13 @@ mod tests {
         .prompt_cache_key("sess-42");
         let orb = body_for(&or, &creq, false);
         assert!(orb.get("prompt_cache_key").is_none());
+        // OpenRouter gets a bounded answer budget; an explicit one wins.
+        assert_eq!(orb["max_tokens"], 32_000);
+        assert_eq!(
+            body_for(&or, &creq.clone().max_tokens(900), false)["max_tokens"],
+            900
+        );
+        assert!(body_for(&openai, &req, false).get("max_tokens").is_none());
         assert_eq!(
             orb["messages"][0]["content"][0]["cache_control"],
             json!({"type": "ephemeral"})

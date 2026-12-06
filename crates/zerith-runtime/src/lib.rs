@@ -2383,6 +2383,16 @@ pub fn likely_skills(
         out.splice(0..0, lead);
         out.truncate(LIKELY_SKILLS);
     }
+    // A network map's screen: its own rules (status color, contrast,
+    // legibility at zoom) lead the generic design ones.
+    const MAP_UI: &str = "network-map-ui";
+    if zerith_skills::search::is_network_map_request(prompt)
+        && installed().iter().any(|(n, _)| n == MAP_UI)
+    {
+        out.retain(|n| n != MAP_UI);
+        out.insert(0, MAP_UI.to_string());
+        out.truncate(LIKELY_SKILLS);
+    }
     out
 }
 
@@ -2667,6 +2677,13 @@ mod skills_tests {
             "frontend-design",
         ];
         let pick = |p: &str| likely_skills(&lib, p, &[]);
+        let map =
+            pick("o design do mapa de rede ficou ruim: icones pequenos e cores que somem no fundo");
+        assert_eq!(
+            map.first().map(String::as_str),
+            Some("network-map-ui"),
+            "{map:?}"
+        );
         let ui_cases = [
             (
                 "crie uma interface desktop em PySide6 para monitorar OLTs",

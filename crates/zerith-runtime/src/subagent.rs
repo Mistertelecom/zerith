@@ -1164,6 +1164,37 @@ pub(crate) fn run_child_with(
 /// Times a SubagentStop hook may send one child back to work.
 const SUBAGENT_STOP_ROUNDS: usize = 3;
 
+/// The design skills a child gets when its delegation names none and its own
+/// prompt is UI work. In the field the parent loaded ui-ux-pro-max and
+/// impeccable 40 times, but none of its 16 children (the ones that wrote the
+/// CSS) got a single one, and the map came out with 2.5:1 text. One only:
+/// the child's preload budget is 3.6 KB, a second body would arrive as a
+/// cut fragment; the preload names the skill folder for the rest.
+fn design_skills_for(lib: Option<&zerith_skills::Library>, prompt: &str) -> Vec<String> {
+    let Some(lib) = lib else {
+        return Vec::new();
+    };
+    if !(zerith_skills::search::is_ui_request(prompt)
+        || zerith_skills::search::is_desktop_ui_request(prompt)
+        || zerith_skills::search::is_network_map_request(prompt))
+    {
+        return Vec::new();
+    }
+    const DESIGN: [&str; 6] = [
+        "network-map-ui",
+        "impeccable",
+        "ui-ux-pro-max",
+        "frontend-design",
+        "native-feel-cross-platform-desktop",
+        "apple-design",
+    ];
+    crate::likely_skills(lib, prompt, &[])
+        .into_iter()
+        .filter(|n| DESIGN.contains(&n.as_str()))
+        .take(1)
+        .collect()
+}
+
 /// A final text shorter than this, after at least `THIN_SUMMARY_MIN_STEPS`
 /// steps, is not a report ("OK — C:\Users\x" was a real one): the child is
 /// asked once for the full summary. A one-step answer may be short.
@@ -1946,7 +1977,11 @@ impl Services for Runtime {
             raw_model: Some(raw_model),
             def: Some(resolved.def),
             skills_root: self.skills_root.clone(),
-            skills: req.skills.clone(),
+            skills: if req.skills.is_empty() {
+                design_skills_for(self.skills_root.as_ref(), &req.prompt)
+            } else {
+                req.skills.clone()
+            },
             scope: None,
             max_steps: steps,
             depth,

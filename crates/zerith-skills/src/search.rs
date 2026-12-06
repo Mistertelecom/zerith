@@ -333,6 +333,39 @@ pub fn is_desktop_ui_request(text: &str) -> bool {
     has(DESKTOP) && (app || has(MAKE) || has(&["melhore", "melhorar", "review", "improve"]))
 }
 
+/// Whether `text` builds or reviews the screen of a network map or topology
+/// ("redesenhe o mapa da rede no app", "melhore o visual da topologia").
+/// A map word and a look word. Not "site"/"page": in an ISP "o mapa do site
+/// centro" is a POP, not a web page.
+pub fn is_network_map_request(text: &str) -> bool {
+    const MAP: &[&str] = &["mapa", "mapas", "map", "maps", "topologia", "topology"];
+    const LOOK: &[&str] = &[
+        "interface",
+        "ui",
+        "ux",
+        "tela",
+        "telas",
+        "design",
+        "layout",
+        "frontend",
+        "visual",
+        "icone",
+        "icones",
+        "icon",
+        "icons",
+        "contraste",
+        "contrast",
+        "tipografia",
+        "typography",
+        "cores",
+        "colors",
+        "legibilidade",
+    ];
+    let words = tokens(text);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    has(MAP) && has(LOOK)
+}
+
 /// How many skills the index holds (the enabled ones).
 pub fn count(lib: &Library) -> usize {
     index(lib).map_or(0, |i| i.docs.len())
@@ -967,6 +1000,24 @@ mod tests {
         ));
         assert!(!is_desktop_ui_request(
             "corrija o erro de compilação no parser em Rust"
+        ));
+    }
+
+    #[test]
+    fn a_network_map_screen_request_is_recognized() {
+        // The real request that produced the unreadable map.
+        assert!(is_network_map_request(
+            "icones de submapas ficaram pequenos demais, conexoes estao horriveis, design geral do mapa esta ruim"
+        ));
+        assert!(is_network_map_request(
+            "redesenhe a topologia no app com cores legíveis"
+        ));
+        // A map without a look word is network work, not a screen.
+        assert!(!is_network_map_request(
+            "qual o mapa de VLANs do site centro"
+        ));
+        assert!(!is_network_map_request(
+            "melhore o visual do formulário de login"
         ));
     }
 

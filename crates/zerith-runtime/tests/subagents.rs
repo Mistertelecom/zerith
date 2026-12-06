@@ -1537,6 +1537,62 @@ fn the_skill_tool_loads_a_body_on_demand_and_records_allowed_tools() {
 }
 
 #[test]
+fn a_ui_delegation_without_skills_still_gives_the_child_the_design_skill() {
+    // The parent names no skill; the child's prompt is map UI work.
+    let child_msgs: Arc<Mutex<String>> = Default::default();
+    let cm = child_msgs.clone();
+    let url = serve(move |b| {
+        if prompt_of(b) == "PAI" {
+            return if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({
+                        "description": "visual do mapa",
+                        "prompt": "Redesenhe o visual do mapa de rede: cores e ícones legíveis.",
+                        "agent": "explore"
+                    }),
+                )])
+            } else {
+                text("ok")
+            };
+        }
+        *cm.lock().unwrap() = serde_json::to_string(&messages(b)).unwrap();
+        text("feito")
+    });
+    let e = env(Mode::Default);
+    let src = e.dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("SKILL.md"),
+        "---\nname: network-map-ui\ndescription: mapa de rede legível, contraste, ícones\n---\n\nREGRAS-DO-MAPA\n",
+    )
+    .unwrap();
+    let lib = zerith_skills::Library::open(e.dir.path().join("skills")).unwrap();
+    lib.install(&src, "t").unwrap();
+    let reg = Registry::new();
+    turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext {
+            skills: Some(&lib),
+            ..TurnContext::default()
+        },
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let first = child_msgs.lock().unwrap();
+    assert!(first.contains("REGRAS-DO-MAPA"), "{first}");
+}
+
+#[test]
 fn a_delegation_can_preload_a_skill_for_the_child() {
     // The child's prompt never says "demo": the body comes from the `skills`
     // list the parent attached to the `agent` call.

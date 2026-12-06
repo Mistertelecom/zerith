@@ -1452,6 +1452,75 @@ fn the_skill_tool_loads_a_body_on_demand_and_records_allowed_tools() {
     );
 }
 
+#[test]
+fn a_delegation_can_preload_a_skill_for_the_child() {
+    // The child's prompt never says "demo": the body comes from the `skills`
+    // list the parent attached to the `agent` call.
+    let child_msgs: Arc<Mutex<String>> = Default::default();
+    let cm = child_msgs.clone();
+    let url = serve(move |b| {
+        if prompt_of(b) == "PAI" {
+            return if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({
+                        "description": "com skill",
+                        "prompt": "FILHO",
+                        "agent": "explore",
+                        "skills": ["demo"]
+                    }),
+                )])
+            } else {
+                text(tool_msgs(b)[0]["content"].as_str().unwrap())
+            };
+        }
+        *cm.lock().unwrap() = serde_json::to_string(&messages(b)).unwrap();
+        text("usei a skill")
+    });
+    let e = env(Mode::Default);
+    let src = e.dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("SKILL.md"),
+        "---\nname: demo\ndescription: d-demo\n---\n\nCORPO-SECRETO\n",
+    )
+    .unwrap();
+    let lib = zerith_skills::Library::open(e.dir.path().join("skills")).unwrap();
+    lib.install(&src, "t").unwrap();
+    let reg = Registry::new();
+    let mut events = Vec::new();
+    let report = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext {
+            skills: Some(&lib),
+            ..TurnContext::default()
+        },
+        "PAI",
+        &Cancel::default(),
+        |ev| events.push(ev),
+    )
+    .unwrap();
+    assert_eq!(report.text, "usei a skill");
+    // The body reached the child's context without a `skill` call.
+    let first = child_msgs.lock().unwrap();
+    assert!(first.contains("CORPO-SECRETO"), "{first}");
+    // And the person sees which skill the child started with.
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            RunEvent::Subagent { summary, .. } if summary.contains("skills pré-carregadas: demo")
+        )),
+        "{events:?}"
+    );
+}
+
 /// "Read TAREFA.md and do it": the prompt names no subject, so the skills
 /// ranked at the start are not the ones the task needs (the lab benchmark:
 /// zero skill calls in 100 steps of OSPF/Nexus work). After the first file

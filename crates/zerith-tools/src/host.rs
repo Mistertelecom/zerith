@@ -29,6 +29,9 @@ pub struct AgentRequest {
     pub background: bool,
     /// Optional workspace isolation mode (`"worktree"`).
     pub isolation: Option<String>,
+    /// Skills the caller wants preloaded into the child's context, by name.
+    /// They join the definition's pinned skills (same prompt budget).
+    pub skills: Vec<String>,
 }
 
 /// A change observed while a file tool held its path lock.

@@ -22,6 +22,7 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
                 "prompt": {"type": "string", "description": "a tarefa completa e o formato esperado da resposta"},
                 "agent": {"type": "string", "description": "executor, explore, plan, general, engenheiro-infra, workflow-architect ou outro agente definido (padrão: general)"},
                 "model": {"type": "string"},
+                "skills": {"type": "array", "items": {"type": "string"}, "description": "nomes de skills para já virem carregadas no contexto do subagente (quando a tarefa depende de um procedimento específico). Elas entram junto com as skills fixadas no agente, dentro do mesmo orçamento de prompt; não é preciso repetir o procedimento no prompt."},
                 "isolation": {"type": "string", "enum": ["shared", "worktree"], "description": "Use shared para herdar a pasta de trabalho da conversa (padrão, sem Git). Use worktree somente para criar um checkout Git temporário em um repositório válido."},
                 "run_in_background": {"type": "boolean", "description": "devolve um id na hora; busque com agent_manage action=result"}
             }, "required": ["description", "prompt"]}),
@@ -37,6 +38,17 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
                     model: opt_str(a, "model").map(str::to_string),
                     background: a["run_in_background"].as_bool().unwrap_or(false),
                     isolation: opt_str(a, "isolation").map(str::to_string),
+                    skills: a["skills"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 };
                 let (session, svc) = exec.host.bound()?;
                 svc.agent(&session, req, exec.cancel, exec.deadline, exec.host.sink())

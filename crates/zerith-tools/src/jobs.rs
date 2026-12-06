@@ -305,6 +305,8 @@ impl Jobs {
     /// cannot start under `JOB_OBJECT_UILIMIT_*`, so the window would be blank.
     /// The command still passed the policy before this point; the job only
     /// tracks/kills the tree. Shell commands keep [`Jobs::start`].
+    // Only `desktop_inspect launch` calls it, and that is Windows code.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn start_gui(
         &self,
         command: &str,

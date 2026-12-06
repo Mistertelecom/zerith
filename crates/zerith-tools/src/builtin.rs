@@ -1115,6 +1115,15 @@ fn gui_thread_hint(output: &str) -> Option<&'static str> {
     )
 }
 
+/// A foreground command that held the turn for over a minute (builds, SSH
+/// jobs, toolchain downloads ran 2-10 min): the turn could not answer or
+/// steer meanwhile, and most stopped turns stopped on one of these.
+fn slow_foreground_hint(elapsed: Duration) -> Option<&'static str> {
+    (elapsed >= Duration::from_secs(60)).then_some(
+        "[note: this command held the turn for over a minute. Next time run long builds, test suites, downloads or remote jobs with run_in_background: true; the job reports by itself when it ends and the turn stays free to do other work.]",
+    )
+}
+
 /// A GUI test run with a long timeout (`timeout 250 python -m unittest
 /// tests.test_app`): in the Parks session these runs took 76-300 s each
 /// and decided most of the 48 minutes. Long waits in a GUI test mean the
@@ -1448,7 +1457,9 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
         wait_loop_hint(cmd),
         recursive_search_hint(cmd),
         gui_thread_hint(&text),
-        slow_gui_test_hint(cmd, started.elapsed()),
+        // The GUI note is the more specific one for the same slowness.
+        slow_gui_test_hint(cmd, started.elapsed())
+            .or_else(|| slow_foreground_hint(started.elapsed())),
     ]
     .into_iter()
     .flatten()

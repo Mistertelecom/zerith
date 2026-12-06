@@ -24,7 +24,7 @@ impl Services for NoServices {
     ) -> Result<String, String> {
         Err("sem subagentes".into())
     }
-    fn agent_result(&self, _: &str, _: &str) -> Result<String, String> {
+    fn agent_result(&self, _: &str, _: &str, _: &Cancel, _: Instant) -> Result<String, String> {
         Err("sem subagentes".into())
     }
     fn tasks(&self, _: &str, _: &str, _: &Value) -> Result<String, String> {

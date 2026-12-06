@@ -1884,7 +1884,7 @@ pub(crate) fn tool_guidance(tools: &zerith_tools::Registry) -> String {
         );
         if has("agent_manage") {
             out.push_str(
-                " Um subagente em segundo plano pode ser acompanhado com `agent_manage` (`action`: `list`, `result`), corrigido com `send` e parado com `stop` (devolve o que ele já fez).",
+                " Vários `agent` na mesma mensagem já rodam em paralelo; `run_in_background` só quando você tem outro trabalho enquanto isso. Um subagente em segundo plano é recolhido com uma chamada `agent_manage action=result` (espera ele terminar), corrigido com `send` e parado com `stop` (devolve o que ele já fez). Não faça `list`/`sleep` em loop esperando.",
             );
         }
     }

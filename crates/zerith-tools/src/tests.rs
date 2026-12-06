@@ -863,7 +863,13 @@ impl crate::host::Services for NoServices {
     ) -> std::result::Result<String, String> {
         Err("sem agentes".into())
     }
-    fn agent_result(&self, _: &str, _: &str) -> std::result::Result<String, String> {
+    fn agent_result(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Cancel,
+        _: std::time::Instant,
+    ) -> std::result::Result<String, String> {
         Err("sem agentes".into())
     }
     fn tasks(

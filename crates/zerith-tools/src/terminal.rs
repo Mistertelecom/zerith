@@ -3303,7 +3303,13 @@ mod tests {
         ) -> std::result::Result<String, String> {
             Err("unused".into())
         }
-        fn agent_result(&self, _: &str, _: &str) -> std::result::Result<String, String> {
+        fn agent_result(
+            &self,
+            _: &str,
+            _: &str,
+            _: &zerith_providers::Cancel,
+            _: Instant,
+        ) -> std::result::Result<String, String> {
             Err("unused".into())
         }
         fn tasks(&self, _: &str, _: &str, _: &Value) -> std::result::Result<String, String> {

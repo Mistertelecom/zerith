@@ -119,17 +119,17 @@ mod approval_grant_tests {
             tx
         });
         let started = Instant::now();
-        let text = sleep_until_woken(30, &agent, &Cancel::default());
+        let text = sleep_until_woken(30, "s", &agent, &Cancel::default());
         assert!(started.elapsed() < Duration::from_secs(5), "woke early");
         assert!(text.contains("mensagem do usuário"), "{text}");
         let _tx = sender.join().unwrap();
         assert_eq!(rx.drain(false), vec!["pare e veja o log".to_string()]);
         // Time runs out when nothing happens; a stop ends it at once.
         let quiet = AgentOptions::default();
-        assert!(sleep_until_woken(1, &quiet, &Cancel::default()).contains("tempo cumprido"));
+        assert!(sleep_until_woken(1, "s", &quiet, &Cancel::default()).contains("tempo cumprido"));
         let c = Cancel::default();
         c.cancel();
-        assert!(sleep_until_woken(30, &quiet, &c).contains("cancelado"));
+        assert!(sleep_until_woken(30, "s", &quiet, &c).contains("cancelado"));
     }
 
     /// Only the exact line `view_image` writes becomes an attaching message.

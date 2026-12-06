@@ -24,7 +24,7 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
                 "model": {"type": "string"},
                 "skills": {"type": "array", "items": {"type": "string"}, "description": "nomes de skills para já virem carregadas no contexto do subagente (quando a tarefa depende de um procedimento específico). Elas entram junto com as skills fixadas no agente, dentro do mesmo orçamento de prompt; não é preciso repetir o procedimento no prompt."},
                 "isolation": {"type": "string", "enum": ["shared", "worktree"], "description": "Use shared para herdar a pasta de trabalho da conversa (padrão, sem Git). Use worktree somente para criar um checkout Git temporário em um repositório válido."},
-                "run_in_background": {"type": "boolean", "description": "devolve um id na hora; busque com agent_manage action=result"}
+                "run_in_background": {"type": "boolean", "description": "só se você tem outro trabalho enquanto ele roda (vários agent na mesma mensagem já rodam em paralelo sem isso). Devolve um id na hora; recolha com uma chamada agent_manage action=result, que espera ele terminar"}
             }, "required": ["description", "prompt"]}),
             "o texto final do subagente",
             Permission::Read,
@@ -61,15 +61,16 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
         // (openai/codex, Apache-2.0).
         make(
             "agent_manage",
-            "Acompanha subagentes desta conversa. result: estado ou texto final de um iniciado com run_in_background. list: os que ainda rodam (id, descrição, passos, estado). send: manda `message` a um em execução, que a lê no próximo passo (corrige o rumo sem pará-lo). stop: para ele e os filhos dele e devolve o que já produziu; o custo conta para esta conversa.",
+            "Acompanha subagentes desta conversa. result: espera um iniciado com run_in_background terminar e devolve o texto final (chame uma vez, não em loop). list: os que ainda rodam (id, descrição, passos, estado); com filhos em segundo plano rodando, espera até 30s por um terminar antes de responder. send: manda `message` a um em execução, que a lê no próximo passo (corrige o rumo sem pará-lo). stop: para ele e os filhos dele e devolve o que já produziu; o custo conta para esta conversa.",
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["result", "list", "send", "stop"]},
                 "id": {"type": "string", "description": "result/send/stop: id do subagente (sub-N)"},
                 "message": {"type": "string", "description": "send: o texto"}
             }, "required": ["action"]}),
-            "result: running ou o texto final; list: uma linha por subagente; send: confirmação; stop: o que ele já tinha produzido",
+            "result: o texto final (ou running se passou do tempo); list: uma linha por subagente; send: confirmação; stop: o que ele já tinha produzido",
             Permission::Read,
-            60,
+            // result waits for the child: same budget as a foreground `agent`.
+            900,
             true,
             manage,
         ),
@@ -88,12 +89,12 @@ fn manage(args: &Value, _: &crate::CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
 
 fn control(op: &str, args: &Value, exec: &Exec<'_>) -> Result<String> {
     let (session, svc) = exec.host.bound()?;
-    svc.agent_control(&session, op, args)
+    svc.agent_control(&session, op, args, exec.cancel, exec.deadline)
         .map_err(ToolError::Failed)
 }
 
 fn result(args: &Value, exec: &Exec<'_>) -> Result<String> {
     let (session, svc) = exec.host.bound()?;
-    svc.agent_result(&session, str_arg(args, "id")?)
+    svc.agent_result(&session, str_arg(args, "id")?, exec.cancel, exec.deadline)
         .map_err(ToolError::Failed)
 }

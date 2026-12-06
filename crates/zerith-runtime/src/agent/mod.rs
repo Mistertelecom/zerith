@@ -120,7 +120,6 @@ fn step_progress_tool(name: &str) -> bool {
             | "shell"
             | "execute_code"
             | "agent"
-            | "agent_manage"
     ) || name.starts_with("terminal_")
         || name.starts_with("net_")
 }
@@ -936,11 +935,16 @@ fn turn_body(
             req = req.reasoning_effort(effort);
         }
         if !defs.is_empty() {
-            let choice = if std::mem::take(&mut reply_now) && agent.subagents.depth == 0 {
-                "none"
-            } else {
-                "auto"
-            };
+            // Last step of the budget and no extension coming (nothing changed
+            // recently): the answer must be text. A read-only reviewer that
+            // spent its 40th step on one more read_file came back with only
+            // "[parado: limite de 40 passos]" and no review at all.
+            let extendable = extensions < MAX_STEP_EXTENSIONS
+                && last_progress_step > 0
+                && step.saturating_sub(last_progress_step) <= STEP_EXTENSION_WINDOW;
+            let last_word = step == max_steps && max_steps > 1 && !extendable;
+            let reply = std::mem::take(&mut reply_now) && agent.subagents.depth == 0;
+            let choice = if reply || last_word { "none" } else { "auto" };
             req = req.tools(defs.clone()).tool_choice(choice);
         }
         let mut failed = Vec::new();
@@ -1171,6 +1175,7 @@ fn turn_body(
         let text_loop = stuck.observe_text(&visible);
         let think_note =
             stuck.observe_reasoning(out.reasoning.as_deref().unwrap_or(""), &out.calls);
+        let pace_note = stuck.observe_step(&out.calls);
         // A notice-only response has no model content and no call: keep it in
         // the transcript, but do not put an empty assistant turn on the wire.
         if !visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted {
@@ -1368,6 +1373,7 @@ fn turn_body(
 
         let mut context: Vec<String> = text_loop.into_iter().collect();
         context.extend(think_note);
+        context.extend(pace_note);
         // Images `view_image` checked this step: sent as a real (non-synthetic)
         // message so the provider attaches them; only this exact text is.
         let mut images: Vec<String> = Vec::new();
@@ -1483,7 +1489,7 @@ fn turn_body(
                 }
                 if p.settled.is_none() && p.inv.name == "sleep" {
                     let secs = p.inv.args["seconds"].as_u64().unwrap_or(60);
-                    let text = sleep_until_woken(secs, agent, cancel);
+                    let text = sleep_until_woken(secs, session_id, agent, cancel);
                     p.settled = Some(crate::pipeline::ToolOutcome::new(true, text));
                 }
                 // A script's tool calls go through this same pipeline (and may
@@ -1727,7 +1733,7 @@ fn turn_body(
         // instead of being cut mid-task.
         if step + 1 == max_steps && max_steps > 1 {
             context.push(format!(
-                "[Orçamento] Resta 1 passo de {max_steps}. Se o trabalho estiver pronto, entregue a resposta agora; se ainda houver progresso real, continue — o orçamento é estendido enquanto o trabalho avança. Não recomece o que já fez."
+                "[Orçamento] Resta 1 passo de {max_steps}. Se o trabalho estiver pronto, entregue a resposta agora; se ainda houver progresso real (edição ou execução recente), continue — o orçamento é estendido enquanto o trabalho avança. Sem progresso recente, a próxima resposta vem sem ferramentas: escreva nela o resumo final (o que fez, o que achou, o que falta). Não recomece o que já fez."
             ));
         }
         // Extra context comes after every result of the step: a user message
@@ -2414,9 +2420,15 @@ fn verify_nudge(files: &[String], affected: &[String]) -> String {
 pub const SLEEP_MAX_SECS: u64 = 3600;
 
 /// `sleep`: waits without spending model turns, and wakes early when the
-/// person writes, a monitor prints, or the turn is stopped. Concept after
-/// Codex `sleep` (Apache-2.0) and Claude Code's wake-up idea; no code copied.
-fn sleep_until_woken(secs: u64, agent: &AgentOptions<'_>, cancel: &Cancel) -> String {
+/// person writes, a monitor prints, a background subagent finishes, or the
+/// turn is stopped. Concept after Codex `sleep` (Apache-2.0) and Claude
+/// Code's wake-up idea; no code copied.
+fn sleep_until_woken(
+    secs: u64,
+    session_id: &str,
+    agent: &AgentOptions<'_>,
+    cancel: &Cancel,
+) -> String {
     let secs = secs.clamp(1, SLEEP_MAX_SECS);
     let start = Instant::now();
     let end = start + Duration::from_secs(secs);
@@ -2429,6 +2441,9 @@ fn sleep_until_woken(secs: u64, agent: &AgentOptions<'_>, cancel: &Cancel) -> St
         }
         if agent.tools.is_some_and(|r| r.host().monitors_have_news()) {
             break "um monitor tem linhas novas";
+        }
+        if subagent::background_finished(session_id) {
+            break "um subagente em segundo plano terminou; busque com agent_manage action=result";
         }
         if Instant::now() >= end {
             break "tempo cumprido";

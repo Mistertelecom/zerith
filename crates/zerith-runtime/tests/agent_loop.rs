@@ -784,6 +784,10 @@ fn the_step_limit_stops_a_model_that_never_stops_calling_tools() {
         report.text
     );
     assert_eq!(report.stop_reason, "max_steps");
+    // Only reads, so no extension: the last request asks for text, not tools.
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen[0].1["tool_choice"], "auto");
+    assert_eq!(seen[1].1["tool_choice"], "none");
 }
 
 /// Warnings are not enough: a model that keeps alternating the same two
@@ -881,6 +885,8 @@ fn a_turn_that_keeps_working_gets_extra_steps_past_its_budget() {
         "{notes:?}"
     );
     assert_eq!(fake.seen.lock().unwrap().len(), 3, "the turn went on");
+    // It was writing, so its last budgeted step kept the tools.
+    assert_eq!(fake.seen.lock().unwrap()[1].1["tool_choice"], "auto");
 }
 
 /// On the next-to-last step the turn asks for a wrap-up; a model that obeys

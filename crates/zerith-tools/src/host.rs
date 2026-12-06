@@ -252,16 +252,26 @@ pub trait Services: Send + Sync {
         sink: EventSink,
     ) -> std::result::Result<String, String>;
 
-    /// The state or final text of a background subagent.
-    fn agent_result(&self, session: &str, id: &str) -> std::result::Result<String, String>;
+    /// The final text of a background subagent, waiting for it until
+    /// `deadline` or `cancel`; still running then: its state.
+    fn agent_result(
+        &self,
+        session: &str,
+        id: &str,
+        cancel: &Cancel,
+        deadline: Instant,
+    ) -> std::result::Result<String, String>;
 
     /// `agent_list`, `agent_send` or `agent_stop` on the subagents `session`
-    /// has running; returns the text the model reads.
+    /// has running; returns the text the model reads. `cancel` and `deadline`
+    /// bound the short wait `list` does for a background child to finish.
     fn agent_control(
         &self,
         _session: &str,
         _op: &str,
         _args: &Value,
+        _cancel: &Cancel,
+        _deadline: Instant,
     ) -> std::result::Result<String, String> {
         Err("subagentes indisponíveis neste contexto".into())
     }

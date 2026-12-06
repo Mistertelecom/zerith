@@ -142,6 +142,8 @@ const THINK_MIN: usize = 1_500;
 /// Long reasoning steps with an open plan but no edit/task update before the
 /// turn is told to execute or update the plan.
 const THINK_STREAK: u8 = 4;
+/// Single-read steps in a row before the turn is told to batch its reads.
+const SERIAL_READS: u8 = 5;
 
 #[derive(Default)]
 pub(crate) struct Stuck {
@@ -179,6 +181,10 @@ pub(crate) struct Stuck {
     /// Test commands that passed since the last edit: the same one failing
     /// next, with nothing changed in between, is a flaky test.
     passed_tests: std::collections::HashSet<Sig>,
+    /// Steps in a row that made a single read-only call: each one is a full
+    /// model round trip (~4 s, the whole prompt) for one file.
+    serial_reads: u8,
+    serial_warned: bool,
     /// Times each desktop program was started this turn, by any tool.
     launches: HashMap<String, u8>,
     /// Desktop-hostile calls already warned about this turn.
@@ -694,6 +700,26 @@ impl Stuck {
         None
     }
 
+    /// One read per step, step after step: says once per turn to batch the
+    /// independent reads in one answer (they run in parallel).
+    pub fn observe_step(&mut self, calls: &[ToolCall]) -> Option<String> {
+        let single_read = matches!(calls, [c] if matches!(
+            c.name.as_str(),
+            "read_file" | "grep" | "glob" | "list_dir"
+        ));
+        self.serial_reads = if single_read {
+            self.serial_reads.saturating_add(1)
+        } else {
+            0
+        };
+        (self.serial_reads >= SERIAL_READS && !self.serial_warned).then(|| {
+            self.serial_warned = true;
+            format!(
+                "[Ritmo] {SERIAL_READS} passos seguidos com uma única leitura cada. Cada passo custa uma ida ao modelo: peça na mesma resposta todas as leituras/buscas que já sabe que vai precisar; elas rodam em paralelo."
+            )
+        })
+    }
+
     /// A device refused the login: say so on every refusal, so the model
     /// asks the person instead of guessing other credentials (a production
     /// device can lock the account or raise an intrusion alarm). A warning,
@@ -1193,6 +1219,27 @@ Permission denied, please try again.";
         assert!(s.observe_reasoning(&long, &edit).is_none());
         for _ in 0..4 {
             assert!(s.observe_reasoning(&long, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn single_read_steps_in_a_row_earn_one_batching_note() {
+        let mut s = Stuck::default();
+        let one = [call("read_file", r#"{"path":"a"}"#)];
+        let two = [call("read_file", r#"{"path":"a"}"#), call("grep", "{}")];
+        // A batched step breaks the streak.
+        for _ in 0..SERIAL_READS - 1 {
+            assert!(s.observe_step(&one).is_none());
+        }
+        assert!(s.observe_step(&two).is_none());
+        for _ in 0..SERIAL_READS - 1 {
+            assert!(s.observe_step(&one).is_none());
+        }
+        let note = s.observe_step(&one).expect("fifth single read");
+        assert!(note.contains("[Ritmo]"), "{note}");
+        // Once per turn.
+        for _ in 0..SERIAL_READS {
+            assert!(s.observe_step(&one).is_none());
         }
     }
 

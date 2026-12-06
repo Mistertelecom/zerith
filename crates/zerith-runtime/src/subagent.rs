@@ -85,6 +85,9 @@ pub const DEFAULT_CHILD_STEPS: usize = 120;
 const DEFAULT_READ_ONLY_CHILD_STEPS: usize = 40;
 /// How long a background child may run.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// How long `agent_manage action=list` waits for a background child to
+/// finish before answering with the running ones.
+const LIST_WAIT: Duration = Duration::from_secs(30);
 /// A child that emits no event for this long is reported as stalled while it
 /// keeps running: the person sees the silence instead of a frozen spinner.
 const STALL_NOTICE: Duration = Duration::from_secs(2 * 60);
@@ -250,11 +253,11 @@ pub struct Resolved {
 fn builtin(name: &str) -> Option<(&'static str, Allow)> {
     Some(match name {
         "explore" => (
-            "Você é um subagente de exploração, somente leitura. Procure no código, leia o que for preciso e responda com achados concretos (caminhos e linhas). Não altere nada.",
+            "Você é um subagente de exploração, somente leitura. Procure no código, leia o que for preciso e responda com achados concretos (caminhos e linhas). Não altere nada. Faça leituras e buscas independentes na mesma resposta, em paralelo. Se a tarefa exige executar comandos, editar arquivos ou acessar rede/equipamentos, você não tem essas ferramentas: responda já na primeira resposta que ela precisa do agente executor, sem tentar contornar.",
             Allow::ReadOnly,
         ),
         "plan" => (
-            "Você é um subagente de planejamento, somente leitura. Estude o código e devolva um plano de implementação passo a passo: arquivos a mudar, ordem e riscos. Não altere nada.",
+            "Você é um subagente de planejamento, somente leitura. Estude o código e devolva um plano de implementação passo a passo: arquivos a mudar, ordem e riscos. Não altere nada. Faça leituras e buscas independentes na mesma resposta, em paralelo. Se a tarefa exige executar comandos, editar arquivos ou acessar rede/equipamentos, você não tem essas ferramentas: responda já na primeira resposta que ela precisa do agente executor, sem tentar contornar.",
             Allow::ReadOnly,
         ),
         "executor" => (
@@ -959,8 +962,24 @@ pub(crate) fn run_child_with(
         }))
     };
     let mut rounds = 0usize;
+    let mut asked_summary = false;
     let run = loop {
         let r = turn(&prompt);
+        // Worked for several steps, then answered "OK": the parent cannot
+        // review that. One more round on the same session asks for the
+        // report; the work itself is not redone.
+        if let Ok(Ok(report)) = &r {
+            if !asked_summary
+                && report.stop_reason == "done"
+                && steps_total.get() >= THIN_SUMMARY_MIN_STEPS
+                && report.text.trim().chars().count() < THIN_SUMMARY_CHARS
+                && !cancel.is_cancelled()
+            {
+                asked_summary = true;
+                prompt = THIN_SUMMARY_PROMPT.to_string();
+                continue;
+            }
+        }
         let Some(st) = &spec.settings else { break r };
         let stop_reason = match &r {
             Err(_) => "panic",
@@ -1080,9 +1099,9 @@ pub(crate) fn run_child_with(
         }),
         Ok(Err(e)) => Err(fail(e.to_string())),
         Ok(Ok(report)) => {
-            // Sent back by a SubagentStop hook: the report holds the last
-            // round only; the usage rows hold all of them.
-            let saved = if rounds > 0 {
+            // Sent back by a SubagentStop hook or asked for its summary: the
+            // report holds the last round only; the usage rows hold all.
+            let saved = if rounds > 0 || asked_summary {
                 spent(&store, &session.id)
             } else {
                 Saved {
@@ -1144,6 +1163,13 @@ pub(crate) fn run_child_with(
 
 /// Times a SubagentStop hook may send one child back to work.
 const SUBAGENT_STOP_ROUNDS: usize = 3;
+
+/// A final text shorter than this, after at least `THIN_SUMMARY_MIN_STEPS`
+/// steps, is not a report ("OK — C:\Users\x" was a real one): the child is
+/// asked once for the full summary. A one-step answer may be short.
+const THIN_SUMMARY_CHARS: usize = 200;
+const THIN_SUMMARY_MIN_STEPS: usize = 3;
+const THIN_SUMMARY_PROMPT: &str = "Sua mensagem final ficou curta demais para quem delegou revisar. Sem refazer o trabalho, escreva agora o resumo final: o que foi feito, arquivos criados/alterados (caminhos), comandos de verificação rodados com a saída/exit code, e o que ficou pendente ou falhou.";
 
 fn hook_errors(store: &Store, session: &str, event: HookEvent, errors: &[String]) {
     for err in errors {
@@ -1309,6 +1335,15 @@ pub(crate) fn join_background(
     }
     pump();
     out
+}
+
+/// Whether a background child of `session` finished and was not collected:
+/// `sleep` wakes on it, so the orchestrator never naps past a result.
+pub(crate) fn background_finished(session: &str) -> bool {
+    background().lock().is_ok_and(|m| {
+        m.values()
+            .any(|s| s.parent == session && s.result().is_some())
+    })
 }
 
 /// Stops and forgets every background child `session` still has. The turn
@@ -2066,7 +2101,13 @@ impl Services for Runtime {
         ))
     }
 
-    fn agent_result(&self, session: &str, id: &str) -> Result<String, String> {
+    fn agent_result(
+        &self,
+        session: &str,
+        id: &str,
+        cancel: &Cancel,
+        deadline: Instant,
+    ) -> Result<String, String> {
         let slot = background()
             .lock()
             .map_err(|_| "registro corrompido".to_string())?
@@ -2074,7 +2115,19 @@ impl Services for Runtime {
             .cloned()
             .filter(|s| s.parent == session)
             .ok_or_else(|| format!("subagente desconhecido: {id}"))?;
-        let Some(r) = slot.result() else {
+        // Wait for the child instead of answering "running" at once: an
+        // instant answer is what sent orchestrators into list/result loops.
+        // The pipeline pumps the child's approvals and progress meanwhile.
+        let done = loop {
+            if let Some(r) = slot.result() {
+                break Some(r);
+            }
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let Some(r) = done else {
             let running = format!("{id}: running");
             return Ok(
                 match agent_poll_note(&format!("{session}:result:{id}"), &running) {
@@ -2090,8 +2143,26 @@ impl Services for Runtime {
         r
     }
 
-    fn agent_control(&self, session: &str, op: &str, args: &Value) -> Result<String, String> {
+    fn agent_control(
+        &self,
+        session: &str,
+        op: &str,
+        args: &Value,
+        cancel: &Cancel,
+        deadline: Instant,
+    ) -> Result<String, String> {
         if op == "list" {
+            // A list while background children run and none has finished
+            // waits a little for one to finish: an instant identical answer
+            // is what made orchestrators poll list/sleep in a loop.
+            let until = deadline.min(Instant::now() + LIST_WAIT);
+            while children_of(session).iter().any(|(_, c)| c.background)
+                && !background_finished(session)
+                && !cancel.is_cancelled()
+                && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             let mut lines: Vec<String> = children_of(session)
                 .iter()
                 .map(|(id, c)| {

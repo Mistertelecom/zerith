@@ -1010,7 +1010,7 @@ fn a_background_agent_returns_an_id_and_agent_result_collects_it() {
                 // The id is in the first tool result: "sub-N iniciado ...".
                 let first = tool_msgs(b)[0]["content"].as_str().unwrap().to_string();
                 let id = first.split_whitespace().next().unwrap().to_string();
-                std::thread::sleep(Duration::from_millis(800));
+                // Asked at once, while the child still runs: result waits.
                 calls(&[("c2", "agent_result", json!({"id": id}))])
             }
             _ => text(&format!(
@@ -1018,7 +1018,7 @@ fn a_background_agent_returns_an_id_and_agent_result_collects_it() {
                 tool_msgs(b)[1]["content"].as_str().unwrap()
             )),
         },
-        _ => text("resultado do fundo"),
+        _ => slow("resultado do fundo", Duration::from_millis(600)),
     });
     let e = env(Mode::Default);
     let reg = Registry::new();
@@ -1036,7 +1036,91 @@ fn a_background_agent_returns_an_id_and_agent_result_collects_it() {
         |_| {},
     )
     .unwrap();
-    assert_eq!(r.text, "fim: resultado do fundo");
+    // `slow` streams " fim" after its pause: the whole text came back.
+    assert_eq!(r.text, "fim: resultado do fundo fim");
+}
+
+#[test]
+fn sleep_wakes_when_a_background_child_finishes() {
+    // The loop from the field: background child, then `sleep 60` to wait.
+    // The nap must end when the child does, not after 60 s.
+    let url = serve(|b| match prompt_of(b).as_str() {
+        "PAI" => match tool_msgs(b).len() {
+            0 => calls(&[(
+                "c1",
+                "agent",
+                json!({"description": "bg", "prompt": "BG", "agent": "explore", "run_in_background": true}),
+            )]),
+            1 => calls(&[("s1", "sleep", json!({"seconds": 60}))]),
+            _ => text(tool_msgs(b)[1]["content"].as_str().unwrap()),
+        },
+        _ => slow("pronto", Duration::from_millis(300)),
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let started = Instant::now();
+    let r = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(2),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "slept the full minute"
+    );
+    assert!(
+        r.text.contains("subagente em segundo plano terminou"),
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn a_child_that_worked_and_answered_ok_is_asked_once_for_its_summary() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let a2 = asked.clone();
+    let url = serve(move |b| match prompt_of(b).as_str() {
+        "PAI" if tool_msgs(b).is_empty() => calls(&[(
+            "c1",
+            "agent",
+            json!({"description": "faz", "prompt": "FILHO", "agent": "explore"}),
+        )]),
+        "PAI" => text(tool_msgs(b)[0]["content"].as_str().unwrap()),
+        // The child: three globs, then a bare "OK"; asked again, the report.
+        _ if saw(b, "Sua mensagem final ficou curta") => {
+            a2.fetch_add(1, Ordering::SeqCst);
+            text("RELATORIO: li 3 pastas, nada alterado")
+        }
+        _ if tool_msgs(b).len() < 3 => child_glob(Duration::ZERO),
+        _ => text("OK"),
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let r = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(2),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(r.text.contains("RELATORIO"), "{}", r.text);
 }
 
 #[test]
@@ -2931,8 +3015,10 @@ fn the_orchestrator_lists_a_background_child_and_writes_to_it() {
     )
     .unwrap();
     let list = listed.lock().unwrap().clone();
+    // `list` waits for a running background child instead of answering at
+    // once: it comes back with the child already finished.
     assert!(
-        list.contains("explore: fundo") && list.contains("segundo plano"),
+        list.contains("explore: fundo") && list.contains("terminou"),
         "{list}"
     );
     assert!(*child_saw.lock().unwrap(), "the note reached the child");

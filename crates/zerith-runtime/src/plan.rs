@@ -501,6 +501,8 @@ fn run_one(
         skills_root: zerith_skills::Library::open(paths.skills())
             .ok()
             .map(|l| l.with_plugins(&paths.root().join("plugins"))),
+        // A plan task names no skills; the definition's pinned ones still apply.
+        skills: Vec::new(),
         scope: scope.cloned(),
         max_steps: steps,
         depth: 1,

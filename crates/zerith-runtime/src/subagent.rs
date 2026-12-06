@@ -369,6 +369,8 @@ pub struct ChildSpec {
     pub def: Option<AgentDef>,
     /// The parent's skills, plugin folders included.
     pub skills_root: Option<zerith_skills::Library>,
+    /// Skills the caller named for this child: preloaded with the pinned ones.
+    pub skills: Vec<String>,
     pub scope: Option<Scope>,
     pub max_steps: usize,
     /// The child's own depth (1 for a direct child).
@@ -692,6 +694,17 @@ pub(crate) fn run_child_with(
     // Held until this return: dropping it stops the monitor.
     let _stall = stall_tx;
     let isolated = wt_guard.is_some();
+    // The delegation may name skills to preload; they join the definition's
+    // pinned ones, and the same prompt budget bounds both. A name that is not
+    // installed is simply absent from the library, never an error.
+    let mut def = spec.def.clone();
+    if let Some(d) = &mut def {
+        for name in &spec.skills {
+            if !d.skills.iter().any(|s| s == name) {
+                d.skills.push(name.clone());
+            }
+        }
+    }
     // `..default()` stays so a field added to `TurnContext` later is not a
     // compile error here.
     #[allow(clippy::needless_update)]
@@ -699,7 +712,7 @@ pub(crate) fn run_child_with(
         memory: memory.as_ref().map(|m| m as &dyn MemoryBackend),
         scope: spec.scope.as_ref(),
         skills: skills.as_ref(),
-        agent: spec.def.as_ref(),
+        agent: def.as_ref(),
         settings: spec.settings.as_ref(),
         project_dir: Some(&spec.policy.workspace),
         ..TurnContext::default()
@@ -877,6 +890,12 @@ pub(crate) fn run_child_with(
                                 "passo {step} de {} · {action} · {suffix}",
                                 spec.max_steps.max(step)
                             ))
+                        }
+                        // Skills already inlined by the prompt (pinned in the
+                        // definition or named by the caller): the person sees
+                        // why the child started with a procedure.
+                        (RunEvent::SkillsLoaded { names }, Some(_)) if !names.is_empty() => {
+                            Some(format!("skills pré-carregadas: {}", names.join(", ")))
                         }
                         _ => None,
                     };
@@ -1327,10 +1346,11 @@ pub(crate) fn abandon(session: &str) -> Vec<(String, String)> {
 pub struct Control {
     parent: String,
     name: String,
-    /// Agent definition name and the prompt it was given: a second identical
+    /// Agent definition name, prompt and attached skills: a second identical
     /// delegation joins this one instead of paying for the same task twice.
     agent: String,
     prompt: String,
+    skills: Vec<String>,
     background: bool,
     max_steps: usize,
     steps: AtomicUsize,
@@ -1348,6 +1368,7 @@ impl Control {
         name: String,
         agent: String,
         prompt: String,
+        skills: Vec<String>,
         background: bool,
         max_steps: usize,
     ) -> Arc<Self> {
@@ -1357,6 +1378,7 @@ impl Control {
             name,
             agent,
             prompt,
+            skills,
             background,
             max_steps,
             steps: AtomicUsize::new(0),
@@ -1840,7 +1862,7 @@ impl Services for Runtime {
         // follow that child instead of paying for the same task twice.
         if let Some((id, running)) = children_of(session)
             .into_iter()
-            .find(|(_, c)| c.agent == name && c.prompt == req.prompt)
+            .find(|(_, c)| c.agent == name && c.prompt == req.prompt && c.skills == req.skills)
         {
             return Ok(format!(
                 "{id} já está executando esta mesma tarefa ({}); use agent_manage action=list ou result — outra sessão não foi aberta",
@@ -1865,6 +1887,7 @@ impl Services for Runtime {
             raw_model: Some(raw_model),
             def: Some(resolved.def),
             skills_root: self.skills_root.clone(),
+            skills: req.skills.clone(),
             scope: None,
             max_steps: steps,
             depth,
@@ -1894,6 +1917,7 @@ impl Services for Runtime {
                 format!("{name}: {description}"),
                 name.clone(),
                 req.prompt.clone(),
+                req.skills.clone(),
                 req.background,
                 steps,
             )),
@@ -2661,6 +2685,7 @@ mod worktree_tests {
                     model: None,
                     background: false,
                     isolation: None,
+                    skills: Vec::new(),
                 },
                 &Cancel::default(),
                 Instant::now() + Duration::from_secs(10),

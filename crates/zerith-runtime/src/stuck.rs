@@ -78,6 +78,57 @@ fn is_poll(name: &str) -> bool {
     matches!(name, "sleep" | "process" | "shell_output" | "last_status")
 }
 
+/// A diagnostic shell command: inspecting processes, the WebView2/Chromium
+/// renderer, CDP, launch flags or crash dumps. These are the commands a model
+/// keeps re-running with one more flag when it is testing instead of deciding.
+/// Not every shell command is one: builds, tests and edits do not count.
+fn is_probe_command(name: &str, args: &str) -> bool {
+    if name != "shell" {
+        return false;
+    }
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(args) else {
+        return false;
+    };
+    let Some(command) = args["command"].as_str() else {
+        return false;
+    };
+    let command = command.to_ascii_lowercase();
+    const MARKS: &[&str] = &[
+        "get-process",
+        "get-ciminstance",
+        "get-nettcpconnection",
+        "get-winevent",
+        "get-processmitigation",
+        "get-mppreference",
+        "tasklist",
+        "wmic process",
+        "--remote-debugging",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-features=",
+        "--single-process",
+        "--no-zygote",
+        "--in-process-gpu",
+        "--disable-gpu-sandbox",
+        "cdp",
+        "devtools",
+        "renderer=",
+        "msedgewebview2",
+        "procdump",
+        "crashpad",
+        "werfault",
+        ".dmp",
+        "curl -s http://127.0.0.1",
+        "curl http://127.0.0.1",
+    ];
+    MARKS.iter().any(|mark| command.contains(mark))
+}
+
+/// Diagnostic commands before the turn asks for a summary instead of another
+/// variant, and before the stronger stop-testing note.
+const PROBE_NOTICE: u32 = 6;
+const PROBE_STOP: u32 = 12;
+
 #[derive(Default)]
 pub(crate) struct Stuck {
     fails: HashMap<Sig, u8>,
@@ -91,6 +142,9 @@ pub(crate) struct Stuck {
     /// Consecutive poll/wait calls (`sleep`, `process`, `shell_output`) without
     /// productive work in between (Hermes `process_registry_wait_policy`).
     poll_streak: u8,
+    /// Diagnostic shell commands this turn (process/CDP/flags/crash probes):
+    /// varied experiments are still experiments, not progress.
+    probes: u32,
     last_text: String,
     text_repeats: u8,
     /// Logins a device refused this turn (wrong user or password).
@@ -391,6 +445,26 @@ impl Stuck {
             self.poll_streak = 0;
             self.passed_tests.clear();
         }
+        // Only an edit is progress for the experiment counter: a shell probe
+        // that changes nothing (Get-Process, a CDP call) must not reset it.
+        if ok && is_edit(name) {
+            self.probes = 0;
+        }
+        // A new experiment can be a new idea; ten variants of the same probe
+        // are not. This is advisory: the model can still run another command,
+        // but it is told to summarize and decide instead of opening variant N.
+        if is_probe_command(name, args) {
+            self.probes = self.probes.saturating_add(1);
+            if self.probes == PROBE_NOTICE {
+                out.push(format!(
+                    "[Experimentos] Você já fez {PROBE_NOTICE} comandos de diagnóstico neste turno. Se o próximo teste não separa uma hipótese nova, pare de variar flags/scripts: resuma o que já sabe (o que renderizou, o que não renderizou e em qual contexto) e decida a correção ou pergunte."
+                ));
+            } else if self.probes == PROBE_STOP {
+                out.push(format!(
+                    "[Experimentos] {PROBE_STOP} comandos de diagnóstico neste turno. Pare de sondar agora: reporte a matriz de resultados e a hipótese em aberto; peça uma decisão em vez de abrir outra variante. Repetir o mesmo experimento com outra flag não é progresso."
+                ));
+            }
+        }
         // The Parks ONT app: a Tkinter suite passed, then failed with no
         // edit in between, and was run again and again (150 s a run). A
         // test that changes its answer on the same code is flaky: one more
@@ -423,6 +497,14 @@ impl Stuck {
         for prog in launched_programs(name, args) {
             let n = self.launches.entry(prog.clone()).or_insert(0);
             *n = n.saturating_add(1);
+            if *n == 1 && name == "shell" {
+                // A GUI app started by `shell` inherits the sandbox job, whose
+                // UI limits keep WebView2/Chromium renderers from starting:
+                // the tool has an interactive launch just for this.
+                out.push(format!(
+                    "[Desktop] `{prog}` foi iniciado pelo `shell`. Se ele abre uma janela/GUI, feche essa instância (desktop_inspect{{action:\"close\"}}) e relance com `desktop_inspect{{action:\"launch\"}}`: o shell roda no job do sandbox e o renderer do WebView2/Chromium pode não abrir (janela preta)."
+                ));
+            }
             if *n >= 3 {
                 out.push(format!(
                     "[Desktop] `{prog}` has been started {n}x this turn. Every start opens a window on the user's screen and the last ones may still be open. Use the copy already running (desktop_inspect read/windows), and test without a window (unit tests, a smoke mode) instead of reopening it."
@@ -590,7 +672,12 @@ mod tests {
         .to_string();
         let popen = popen.as_str();
         let launch = r#"{"action":"launch","command":"./dist/Parks-ONT.exe"}"#;
-        assert!(s.observe("shell", bg, true).is_empty());
+        // Starting a GUI app through `shell` gets the interactive-launch hint.
+        let first = s.observe("shell", bg, true);
+        assert!(
+            first.iter().all(|m| m.contains("desktop_inspect")),
+            "{first:?}"
+        );
         assert!(s.observe("execute_code", popen, true).is_empty());
         let w = s.observe("desktop_inspect", launch, true);
         assert!(
@@ -897,5 +984,50 @@ Permission denied, please try again.";
         // Editing the file clears the repeat counter for read_file.
         s.observe("edit_file", r#"{"path":"app.py"}"#, true);
         assert!(s.observe("read_file", r, true).is_empty());
+    }
+
+    #[test]
+    fn varied_diagnostic_commands_ask_for_a_summary_at_six_and_twelve() {
+        let mut s = Stuck::default();
+        for i in 0..5 {
+            let args = format!(r#"{{"command":"powershell Get-Process farol-{i}"}}"#);
+            assert!(s.observe("shell", &args, true).is_empty(), "probe {i}");
+        }
+        let w = s.observe(
+            "shell",
+            r#"{"command":"powershell Get-Process farol-5"}"#,
+            true,
+        );
+        assert!(
+            w.iter().any(|l| l.contains("Experimentos")),
+            "sixth probe: {w:?}"
+        );
+        // A normal build is not an experiment.
+        assert!(s
+            .observe("shell", r#"{"command":"cargo build"}"#, true)
+            .is_empty());
+        // An edit resets the count: the next probe starts over.
+        s.observe("edit_file", r#"{"path":"app.py"}"#, true);
+        assert!(s
+            .observe(
+                "shell",
+                r#"{"command":"powershell Get-Process farol-6"}"#,
+                true
+            )
+            .is_empty());
+        let mut s = Stuck::default();
+        for i in 0..11 {
+            let args = format!(r#"{{"command":"curl -s http://127.0.0.1:{i}"}}"#);
+            s.observe("shell", &args, true);
+        }
+        let w = s.observe(
+            "shell",
+            r#"{"command":"curl -s http://127.0.0.1:99"}"#,
+            true,
+        );
+        assert!(
+            w.iter().any(|l| l.contains("Pare de sondar")),
+            "twelfth probe: {w:?}"
+        );
     }
 }

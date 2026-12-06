@@ -345,21 +345,31 @@ impl History {
         // The person's own latest message, not a synthetic note (budget,
         // loop warning, verify nudge) that a long turn adds after it: the
         // task itself must never be dropped.
+        // The newest summary sits at index 0 and is the only record of the
+        // turns it replaced: dropping it to save a few tokens loses the
+        // conversation. With a prompt right after it, the old code drained
+        // `..1` and took the summary out.
+        let keep_first = usize::from(self.items.first().is_some_and(|i| i.summary_row.is_some()));
         let mut last_user = self.last_real_user().unwrap_or(0);
         while self.tokens() > budget {
             if last_user == 0 {
                 break;
             }
             // A turn runs to the next user message, so a tool call never
-            // loses its result to the cut.
-            let end = self.items[1..]
+            // loses its result to the cut. Start past the kept summary, but
+            // not at its following turn: that turn is the first to drop.
+            let search_from = (keep_first + 1).min(self.items.len());
+            let end = self.items[search_from..]
                 .iter()
                 .position(|i| i.msg.role == PRole::User)
-                .map(|p| 1 + p)
+                .map(|p| search_from + p)
                 .unwrap_or(self.items.len())
                 .min(last_user);
-            self.items.drain(..end);
-            last_user -= end;
+            if end <= keep_first {
+                break;
+            }
+            self.items.drain(keep_first..end);
+            last_user -= end - keep_first;
         }
         start_len - self.items.len()
     }
@@ -1554,6 +1564,43 @@ mod tests {
         );
         h.drop_oldest(1);
         assert!(h.items.iter().any(|i| i.msg.content.starts_with("TAREFA")));
+    }
+
+    /// The newest summary is all that is left of the turns it replaced. With
+    /// the prompt right after it, the old cut drained `..1` and dropped the
+    /// summary itself, so the model got no summary at all.
+    #[test]
+    fn drop_oldest_never_takes_the_summary_with_it() {
+        let summary = || Item {
+            msg: ChatMessage::synthetic_user(format!("{SUMMARY_HEADER}\nresumo antigo")),
+            lo: 1,
+            hi: 5,
+            summary_row: Some(9),
+        };
+        let mut h = History::new(
+            Vec::new(),
+            vec![summary(), Item::plain(ChatMessage::user("PERGUNTA FINAL"))],
+        );
+        assert_eq!(h.drop_oldest(1), 0, "nothing droppable but the summary");
+        assert_eq!(h.items.len(), 2);
+        assert!(h.items[0].msg.content.starts_with(SUMMARY_HEADER));
+        assert_eq!(h.items[1].msg.content, "PERGUNTA FINAL");
+
+        // A whole old turn between them goes; the summary and the prompt stay.
+        let big = "x".repeat(4000);
+        let mut h = History::new(
+            Vec::new(),
+            vec![
+                summary(),
+                Item::plain(ChatMessage::user(format!("antiga {big}"))),
+                Item::plain(ChatMessage::assistant(big.clone(), vec![])),
+                Item::plain(ChatMessage::user("PERGUNTA FINAL")),
+            ],
+        );
+        assert_eq!(h.drop_oldest(1), 2);
+        assert_eq!(h.items.len(), 2);
+        assert!(h.items[0].msg.content.starts_with(SUMMARY_HEADER));
+        assert_eq!(h.items[1].msg.content, "PERGUNTA FINAL");
     }
 
     /// The same `show running-config` twice: the older copy becomes the

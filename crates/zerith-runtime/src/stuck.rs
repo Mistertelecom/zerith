@@ -27,6 +27,11 @@ const EXEC_WARN: u8 = 3;
 /// Voltas completas de um ciclo que disparam o aviso.
 const CYCLE_LAPS: usize = 3;
 const MAX_PERIOD: usize = 4;
+/// Depois destes avisos de ciclo (ou passos de espera/texto repetido) o turno
+/// para de verdade: insistir depois disso só gasta o orçamento sem progresso.
+const GIVE_UP_CYCLES: u8 = 3;
+const GIVE_UP_POLLS: u8 = 8;
+const GIVE_UP_TEXT: u8 = 3;
 /// Chamadas guardadas para achar ciclos: folga sobre 3 voltas de período 4.
 const HISTORY: usize = 64;
 /// Texto mais curto que isso ("Vou ler o arquivo.") não conta como repetição.
@@ -47,7 +52,7 @@ fn sig(name: &str, args: &str) -> Sig {
 pub(crate) fn is_edit(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+        "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "replace_files"
     )
 }
 
@@ -81,6 +86,8 @@ pub(crate) struct Stuck {
     /// Chamadas vistas desde a última edição, e onde o último aviso de ciclo saiu.
     seen: usize,
     cycle_warned: usize,
+    /// Avisos que o modelo ignorou: passado o limite, o turno para.
+    cycle_warns: u8,
     /// Consecutive poll/wait calls (`sleep`, `process`, `shell_output`) without
     /// productive work in between (Hermes `process_registry_wait_policy`).
     poll_streak: u8,
@@ -350,6 +357,21 @@ impl Stuck {
         })
     }
 
+    /// O turno já ignorou avisos suficientes de que está repetindo o mesmo
+    /// ciclo sem progresso: parar agora entrega ao usuário um ponto claro em
+    /// vez de queimar o orçamento. `None`: seguir normalmente.
+    pub fn give_up(&self) -> Option<&'static str> {
+        if self.cycle_warns >= GIVE_UP_CYCLES {
+            Some("o mesmo ciclo de ferramentas se repetiu sem nenhuma edição")
+        } else if self.poll_streak >= GIVE_UP_POLLS {
+            Some("chamadas de espera/consulta em sequência sem avançar a tarefa")
+        } else if self.text_repeats >= GIVE_UP_TEXT {
+            Some("a resposta repetiu o mesmo texto em passos seguidos")
+        } else {
+            None
+        }
+    }
+
     /// Registra o resultado de uma chamada e devolve os avisos para o modelo.
     pub fn observe(&mut self, name: &str, args: &str, ok: bool) -> Vec<String> {
         let s = sig(name, args);
@@ -365,6 +387,7 @@ impl Stuck {
             self.calls.clear();
             self.seen = 0;
             self.cycle_warned = 0;
+            self.cycle_warns = 0;
             self.poll_streak = 0;
             self.passed_tests.clear();
         }
@@ -458,6 +481,7 @@ impl Stuck {
                 // Um aviso por volta, não um por chamada.
                 if self.seen >= self.cycle_warned + period {
                     self.cycle_warned = self.seen;
+                    self.cycle_warns = self.cycle_warns.saturating_add(1);
                     out.push(format!(
                         "[Loop Detectado] As últimas {} chamadas repetem o mesmo ciclo de {period} ferramentas ({laps} voltas) sem nenhuma edição de arquivo no meio. Repetir o ciclo não é progresso: use os resultados que já tem, mude de abordagem ou pergunte ao usuário.",
                         period * laps
@@ -804,6 +828,36 @@ mod tests {
         let mut u = Stuck::default();
         u.observe_text("Vou ler.");
         assert!(u.observe_text("Vou ler.").is_none());
+    }
+
+    #[test]
+    fn ignored_loop_warnings_eventually_end_the_turn() {
+        // Same 2-tool cycle, lap after lap: the warnings alone did not stop
+        // the model, so the detector says the turn is done.
+        let mut s = Stuck::default();
+        for _ in 0..6 {
+            s.observe("read_file", r#"{"path":"a"}"#, true);
+            s.observe("grep", r#"{"q":"x"}"#, true);
+        }
+        assert!(s.give_up().is_some());
+        // An edit is progress: the counters reset.
+        s.observe("edit_file", r#"{"path":"a"}"#, true);
+        assert!(s.give_up().is_none());
+
+        // Endless waiting without advancing the task.
+        let mut p = Stuck::default();
+        for _ in 0..GIVE_UP_POLLS {
+            p.observe("sleep", r#"{"seconds":1}"#, true);
+        }
+        assert!(p.give_up().is_some());
+
+        // The same answer, step after step.
+        let mut t = Stuck::default();
+        let line = "Vou verificar o arquivo de configuração e rodar os testes de novo.";
+        for _ in 0..4 {
+            t.observe_text(line);
+        }
+        assert!(t.give_up().is_some());
     }
 
     #[test]

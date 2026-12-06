@@ -786,6 +786,50 @@ fn the_step_limit_stops_a_model_that_never_stops_calling_tools() {
     assert_eq!(report.stop_reason, "max_steps");
 }
 
+/// Warnings are not enough: a model that keeps alternating the same two
+/// reads, lap after lap, ends the turn with a clear stopping point instead
+/// of spending the whole budget.
+#[test]
+fn a_model_that_ignores_loop_warnings_is_stopped() {
+    let dir = workspace();
+    std::fs::write(dir.path().join("a.txt"), "A").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "B").unwrap();
+    let responses: Vec<String> = (0..12)
+        .map(|i| {
+            let name = if i % 2 == 0 { "a.txt" } else { "b.txt" };
+            calls(&[("c", "read_file", json!({"path": name}))])
+        })
+        .collect();
+    let fake = serve(responses);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let policy = Policy::new(
+        preset("workspace-write").unwrap(),
+        Mode::Default,
+        dir.path(),
+    );
+    let reg = Registry::new();
+    let report = run_agent_turn(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        TurnContext::default(),
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&policy),
+            max_steps: 20,
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "leia",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.stop_reason, "stuck", "{}", report.text);
+    assert!(report.text.contains("Interrompi"), "{}", report.text);
+}
+
 /// A turn that keeps changing files at its step budget is still producing
 /// work: it gets a measured extension instead of being cut mid-task. A turn
 /// that only reads does not (the test above).

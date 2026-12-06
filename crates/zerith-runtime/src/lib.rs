@@ -305,9 +305,10 @@ pub struct TurnReport {
     pub saved_tokens: u64,
     pub account_id: Option<String>,
     pub model_used: Option<String>,
-    /// Why the loop ended: `done`, or `max_steps` when the step limit cut the
-    /// task. The text alone cannot tell: on the last step the model is asked
-    /// for a wrap-up, so a cut turn ends with a tidy summary.
+    /// Why the loop ended: `done`, `max_steps` when the step budget was spent,
+    /// or `stuck` when the model ignored the loop warnings. The text alone
+    /// cannot tell: on the last step the model is asked for a wrap-up, so a
+    /// cut turn ends with a tidy summary.
     pub stop_reason: &'static str,
 }
 

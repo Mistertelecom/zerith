@@ -1726,6 +1726,20 @@ fn turn_body(
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled.into());
         }
+        // The model ignored every "this is a loop" warning: stop turning the
+        // crank. The person gets a clear stopping point and can say "continue"
+        // with direction, instead of waiting an hour for no new result.
+        if let Some(why) = stuck.give_up() {
+            let note = format!(
+                "[parado: {why}. Interrompi para não repetir o mesmo ciclo sem resultado; diga como quer continuar ou o que mudar.]"
+            );
+            on_event(RunEvent::Delta(note.clone()));
+            let id = store.append(session_id, &NewMessage::new(Role::Assistant, note.clone()))?;
+            log.emit("turn/stuck", json!({"note": note}));
+            last = (id, note, None);
+            reason = "stuck";
+            break;
+        }
         if step == max_steps {
             let grant = (base_steps / 4).max(8);
             let recent = last_progress_step > 0

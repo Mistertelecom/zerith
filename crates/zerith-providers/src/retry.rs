@@ -58,22 +58,126 @@ fn jitter(bound: u64) -> u64 {
     h.finish() % bound.max(1)
 }
 
-/// Whether a failed send may be repeated, and how long the server asked us to
-/// wait. Only what provably did not reach the model is repeated: a refused
-/// connection or a failed DNS lookup, or a status the server answered with.
-/// An I/O error (reset, read timeout) may come after the body was sent; a
-/// second POST then bills the same request twice, so it goes to the caller.
-fn retryable(e: &ureq::Error) -> Option<Option<u64>> {
-    match e {
-        ureq::Error::Status(status, r) if matches!(*status, 408 | 429 | 500..=599) => {
-            Some(r.header("retry-after").and_then(parse_retry_after))
+/// One failed attempt, kept whole until the retry decision is made: the
+/// status, the server's hint and the body all matter (a 402 in-flight budget
+/// is not a 402 out of credits).
+struct Failure {
+    status: Option<u16>,
+    retry_after_ms: Option<u64>,
+    body: String,
+    transport: Option<String>,
+    kind: Option<ureq::ErrorKind>,
+}
+
+/// A 402 whose body names OpenRouter's concurrent-credits limit. The request
+/// itself is fine: it goes through once the calls already in flight settle.
+const IN_FLIGHT_MARK: &str = "in_flight_budget_exhausted";
+/// How long to wait when the 402 body carries no hint.
+const IN_FLIGHT_WAIT_MS: u64 = 15_000;
+/// Upper bound for an in-flight wait; the child's own stall watchdog still
+/// bounds the whole request.
+const IN_FLIGHT_MAX_WAIT_MS: u64 = 180_000;
+
+impl Failure {
+    fn of(err: ureq::Error) -> Self {
+        match err {
+            ureq::Error::Status(status, r) => {
+                let retry_after_ms = r.header("retry-after").and_then(parse_retry_after);
+                let body = r.into_string().unwrap_or_default();
+                Self {
+                    status: Some(status),
+                    retry_after_ms,
+                    body,
+                    transport: None,
+                    kind: None,
+                }
+            }
+            ureq::Error::Transport(t) => {
+                let kind = t.kind();
+                Self {
+                    status: None,
+                    retry_after_ms: None,
+                    body: String::new(),
+                    transport: Some(t.to_string()),
+                    kind: Some(kind),
+                }
+            }
         }
-        ureq::Error::Transport(t) => match t.kind() {
-            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => Some(None),
-            _ => None,
-        },
-        _ => None,
     }
+
+    /// Whether this attempt may be repeated, and how long to wait. Only what
+    /// provably did not reach the model is repeated: a refused connection or
+    /// a failed DNS lookup, or a status the server answered with. An I/O
+    /// error (reset, read timeout) may come after the body was sent; a second
+    /// POST then bills the same request twice, so it goes to the caller.
+    fn retry_in(&self, policy: &RetryPolicy, attempt: u32) -> Option<Duration> {
+        if attempt >= policy.max_retries {
+            return None;
+        }
+        let Some(status) = self.status else {
+            return matches!(
+                self.kind,
+                Some(ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns)
+            )
+            .then(|| policy.backoff(attempt));
+        };
+        let in_flight = status == 402 && self.body.contains(IN_FLIGHT_MARK);
+        if !(matches!(status, 408 | 429 | 500..=599) || in_flight) {
+            return None;
+        }
+        let hint = self
+            .retry_after_ms
+            .or_else(|| retry_after_from_body(&self.body));
+        if in_flight {
+            // A concurrency limit, not a refusal: wait what the server asks,
+            // within a bound. The request is the same, so no double billing.
+            return Some(Duration::from_millis(
+                hint.unwrap_or(IN_FLIGHT_WAIT_MS).min(IN_FLIGHT_MAX_WAIT_MS),
+            ));
+        }
+        match hint {
+            Some(ms) if ms > policy.max_retry_after_ms => None,
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => Some(policy.backoff(attempt)),
+        }
+    }
+
+    fn into_error(self) -> ProviderError {
+        match self.status {
+            Some(429) => ProviderError::RateLimited {
+                retry_after_ms: self
+                    .retry_after_ms
+                    .or_else(|| retry_after_from_body(&self.body)),
+                body: self.body,
+            },
+            Some(status) => ProviderError::Http {
+                status,
+                body: self.body,
+            },
+            None => ProviderError::Transport(self.transport.unwrap_or_default()),
+        }
+    }
+}
+
+/// OpenRouter returns a 402 whose body says "in_flight_budget_exhausted" and
+/// puts the hint in `error.metadata.headers`, not always in an HTTP header.
+fn retry_after_from_body(body: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let headers = v.pointer("/error/metadata/headers")?.as_object()?;
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("retry-after") {
+            continue;
+        }
+        if let Some(s) = value.as_str() {
+            if let Some(ms) = parse_retry_after(s) {
+                return Some(ms);
+            }
+        }
+        if let Some(n) = value.as_u64() {
+            return Some(n.saturating_mul(1000));
+        }
+    }
+    None
 }
 
 /// Seconds only; the HTTP-date form is rare from APIs and treated as absent.
@@ -153,20 +257,13 @@ where
             Ok(r) => return Ok(r),
             Err(e) => e,
         };
-        let wait = match retryable(&err) {
-            Some(after) if attempt < policy.max_retries => match after {
-                Some(ms) if ms > policy.max_retry_after_ms => None,
-                Some(ms) => Some(Duration::from_millis(ms)),
-                None => Some(policy.backoff(attempt)),
-            },
-            _ => None,
-        };
-        match wait {
+        let failure = Failure::of(err);
+        match failure.retry_in(policy, attempt) {
             Some(d) => {
                 sleep(d, cancel)?;
                 attempt += 1;
             }
-            None => return Err(map_err(err)),
+            None => return Err(failure.into_error()),
         }
     }
 }
@@ -174,17 +271,7 @@ where
 /// A 4xx/5xx is a provider answer, not a transport bug: keep the body so the
 /// caller can show what the endpoint actually said.
 pub(crate) fn map_err(e: ureq::Error) -> ProviderError {
-    match e {
-        ureq::Error::Status(429, r) => ProviderError::RateLimited {
-            retry_after_ms: r.header("retry-after").and_then(parse_retry_after),
-            body: r.into_string().unwrap_or_default(),
-        },
-        ureq::Error::Status(status, r) => ProviderError::Http {
-            status,
-            body: r.into_string().unwrap_or_default(),
-        },
-        other => ProviderError::Transport(other.to_string()),
-    }
+    Failure::of(e).into_error()
 }
 
 #[cfg(test)]
@@ -307,6 +394,110 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(1000),
             "cancellation took too long: {elapsed:?}"
+        );
+    }
+
+    /// One request per connection; answers with `responses` in order, then
+    /// 200. Returns the URL and how many requests arrived.
+    fn scripted(
+        responses: Vec<(String, String)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", l.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming().flatten() {
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                let mut sock = conn;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = r.read_exact(&mut vec![0; len]);
+                let (status, body) = responses
+                    .get(n)
+                    .cloned()
+                    .unwrap_or_else(|| ("200 OK".to_string(), "{}".to_string()));
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, hits)
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn a_402_in_flight_budget_retries_after_the_body_hint() {
+        use std::sync::atomic::Ordering;
+        let body = r#"{"error":{"message":"would exceed your available credits","code":402,"metadata":{"reason":"in_flight_budget_exhausted","headers":{"Retry-After":"0.05"}}}}"#;
+        let (url, hits) = scripted(vec![("402 Payment Required".into(), body.into())]);
+        let fast = RetryPolicy {
+            max_retries: 2,
+            base_ms: 1,
+            max_ms: 2,
+            // The hint is longer than this and still honored: it is a
+            // concurrency limit, not the "server asked too long" case.
+            max_retry_after_ms: 10,
+        };
+        let agent = ureq::AgentBuilder::new().build();
+        let started = std::time::Instant::now();
+        let r = send(&fast, &Cancel::default(), || {
+            let agent = agent.clone();
+            let url = url.clone();
+            move || agent.post(&url).send_string("{}")
+        });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "waited the body hint"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn a_402_that_is_not_about_in_flight_credits_surfaces_at_once() {
+        use std::sync::atomic::Ordering;
+        let body = r#"{"error":{"message":"insufficient credits"}}"#;
+        let (url, hits) = scripted(vec![("402 Payment Required".into(), body.into())]);
+        let fast = RetryPolicy {
+            max_retries: 3,
+            base_ms: 1,
+            max_ms: 2,
+            max_retry_after_ms: 10,
+        };
+        let agent = ureq::AgentBuilder::new().build();
+        let r = send(&fast, &Cancel::default(), || {
+            let agent = agent.clone();
+            let url = url.clone();
+            move || agent.post(&url).send_string("{}")
+        });
+        match r {
+            Err(ProviderError::Http { status, body }) => {
+                assert_eq!(status, 402);
+                assert!(body.contains("insufficient credits"), "{body}");
+            }
+            other => panic!("expected the provider error, got {other:?}"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a real refusal is not retried"
         );
     }
 }

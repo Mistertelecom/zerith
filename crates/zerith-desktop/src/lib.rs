@@ -182,6 +182,7 @@ pub fn run() {
             zerith_providers::models::warm_catalog(scheduler_root.join("cache"));
             chat::spawn_monitor_waker(app.handle().clone());
             cli_sync::spawn();
+            zerith_tools::prefetch_obscura();
             servers::spawn_monitor(app.handle().clone(), scheduler_root.clone());
             workflows::spawn_scheduler(app.handle().clone(), scheduler_root);
             let term_handle = app.handle().clone();
@@ -455,6 +456,7 @@ pub fn run() {
                 zerith_tools::kill_all_jobs();
                 zerith_tools::close_all_terminals();
                 zerith_tools::lsp::shutdown_all();
+                zerith_tools::stop_obscura();
                 use tauri::Manager;
                 let state = app.state::<state::AppState>();
                 state.invalidate_mcp_cache();

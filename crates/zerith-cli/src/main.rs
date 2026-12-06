@@ -36,7 +36,10 @@ use crate::headless::{load_settings, provider_config, resolve_model, ExitWith};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let r = run(&args);
+    // An Obscura server a command started dies with the command.
+    zerith_tools::stop_obscura();
+    match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // An error string can carry a response body, and a response body

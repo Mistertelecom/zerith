@@ -157,12 +157,15 @@ impl SecretsSettings {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BrowserEngine {
-    /// Uses Kitesurf for public web pages when configured or reachable,
-    /// and local Chromium for LAN/CGNAT/localhost URLs or as automatic fallback.
+    /// Obscura (headless, no Chrome) when its binary is installed; else
+    /// Kitesurf for public pages when configured, and local Chromium for
+    /// LAN/CGNAT/localhost URLs or as automatic fallback.
     #[default]
     Auto,
     /// Forces Cloudflare Kitesurf CDP engine.
     Kitesurf,
+    /// Forces Obscura, the bundled headless engine (no Chrome process).
+    Obscura,
     /// Forces local Chromium (Edge/Chrome) with persistent `<root>/browser-profile`.
     Chromium,
 }
@@ -172,6 +175,7 @@ impl BrowserEngine {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "kitesurf" => Some(Self::Kitesurf),
+            "obscura" => Some(Self::Obscura),
             "chromium" | "chrome" | "edge" => Some(Self::Chromium),
             _ => None,
         }
@@ -181,6 +185,7 @@ impl BrowserEngine {
         match self {
             Self::Auto => "auto",
             Self::Kitesurf => "kitesurf",
+            Self::Obscura => "obscura",
             Self::Chromium => "chromium",
         }
     }

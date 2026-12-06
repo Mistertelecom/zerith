@@ -3,7 +3,14 @@
 //! agent browser via `workerd` / CDP WebSocket) and a local **Chromium**
 //! (Edge/Chrome) instance with a persistent `<data>/browser-profile`.
 //!
+//! A third engine, **Obscura** (h4ckf0r0day/obscura, Apache-2.0), is a
+//! headless Rust/V8 browser with its own renderer: no Chrome process, ready
+//! in under a second. `browser action=install` downloads the pinned release
+//! into `<data>/obscura`; once there, `auto` uses it for every URL.
+//!
 //! Routing rules (`BrowserEngine::Auto`, default):
+//! - Obscura installed: every URL goes to it, falling back to local Chromium
+//!   when it fails (WebGL pages, a crash).
 //! - Local, LAN (RFC1918), ISP CGNAT (`100.64.0.0/10`) and `.local`/`.lan`
 //!   addresses always route to the local Chromium browser so device WebGUIs
 //!   (MikroTik WebFig, FortiGate, Huawei, Unifi, Zabbix, Proxmox) and local
@@ -25,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use zerith_core::{BrowserEngine, Paths, Settings};
 use zerith_providers::media::{b64_decode, b64_encode};
+use zerith_providers::sha256_hex;
 use zerith_security::Action;
 
 use crate::fntool::{make_with, opt_str, str_arg};
@@ -41,7 +49,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
     vec![make_with(
         "browser",
         "Controla um navegador via Chrome DevTools Protocol (CDP): abre páginas, lê o conteúdo, clica, digita, roda JavaScript, ajusta viewport responsivo e tira prints. \
-Suporta motor híbrido (`engine`): `auto` (padrão: usa Cloudflare Kitesurf para páginas públicas quando configurado e Chromium local para IPs de LAN/CGNAT/localhost ou como fallback automático), `kitesurf` (motor leve Wasm/Blitz) ou `chromium` (Edge/Chrome local com perfil persistente). \
+Motor (`engine`): `auto` (padrão: Obscura quando instalado, navegador headless próprio sem Chrome, abre em menos de 1 s e lê localhost/LAN; senão Kitesurf na web pública quando configurado e Chromium local; volta ao Chromium se o Obscura falhar), `obscura`, `kitesurf` ou `chromium` (Edge/Chrome local com perfil persistente, para WebGL ou login que precisa ficar salvo). install baixa o Obscura uma vez. \
+Use esta ferramenta para ver ou testar páginas e apps web (inclusive o app local em http://127.0.0.1:porta); não escreva scripts CDP/Playwright/Puppeteer nem abra chrome.exe pelo shell. \
 Fluxo: navigate {url} → snapshot (título, texto visível e lista numerada de elementos [n]) → click/type com ref=n → snapshot de novo para ver o resultado. \
 Login em painel (OLT, roteador, firewall): type o usuário e use fill_secret {ref do campo de senha, secret} para a senha; nunca peça a senha ao usuário nem a escreva com type. \
 screenshot salva o PNG (passe full_page=true para capturar páginas longas com scroll), anexa a imagem automaticamente para você inspecionar visualmente e devolve uma linha Markdown ![screenshot](caminho) para mostrar ao usuário. \
@@ -49,10 +58,10 @@ viewport altera a resolução da página (ex.: width=390, height=844 para mobile
 console lista erros/avisos de console JavaScript e exceções não tratadas capturadas desde o último navigate. \
 batch executa várias ações seguidas (`steps`: lista de objetos com o mesmo formato de `browser`, de 1 a 16 passos, ex.: navigate + console + viewport + screenshot + eval) numa única chamada.",
         json!({"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["navigate", "snapshot", "click", "type", "fill_secret", "press", "eval", "screenshot", "viewport", "console", "back", "close", "batch"]},
+            "action": {"type": "string", "enum": ["navigate", "snapshot", "click", "type", "fill_secret", "press", "eval", "screenshot", "viewport", "console", "back", "close", "install", "batch"]},
             "steps": {"type": "array", "description": "batch: sequência de 1 a 16 ações do browser (exceto batch e fill_secret) executadas em ordem numa única chamada", "items": {"type": "object"}},
             "secret": {"type": "string", "description": "fill_secret: nome do segredo no cofre do sistema (zerith secret set <nome>) ou nome de um equipamento do inventário com secret_ref; o valor é digitado no campo de senha sem passar por você"},
-            "engine": {"type": "string", "enum": ["auto", "kitesurf", "chromium"], "description": "motor CDP: auto (Kitesurf na web pública com fallback Chromium; Chromium direto em LAN/CGNAT/localhost), kitesurf ou chromium"},
+            "engine": {"type": "string", "enum": ["auto", "obscura", "kitesurf", "chromium"], "description": "motor CDP: auto (Obscura se instalado, senão Kitesurf/Chromium; volta ao Chromium em falha), obscura, kitesurf ou chromium"},
             "url": {"type": "string", "description": "navigate: endereço http(s)"},
             "ref": {"type": "integer", "description": "click/type: número [n] do elemento no último snapshot"},
             "selector": {"type": "string", "description": "click/type: seletor CSS, alternativa ao ref"},
@@ -186,7 +195,7 @@ fn validate_batch_steps(args: &Value) -> Result<&Vec<Value>> {
         let act = step["action"].as_str().ok_or_else(|| {
             ToolError::BadArguments(format!("steps[{idx}] precisa do campo string `action`"))
         })?;
-        if matches!(act, "batch" | "fill_secret") {
+        if matches!(act, "batch" | "fill_secret" | "install") {
             return Err(ToolError::BadArguments(format!(
                 "steps[{idx}]: `{act}` não é permitido dentro de `batch`"
             )));
@@ -197,7 +206,7 @@ fn validate_batch_steps(args: &Value) -> Result<&Vec<Value>> {
 
 fn bad_action(a: &str) -> ToolError {
     ToolError::BadArguments(format!(
-        "ação desconhecida: {a}; use navigate, snapshot, click, type, fill_secret, press, eval, screenshot, viewport, console, back, close ou batch"
+        "ação desconhecida: {a}; use navigate, snapshot, click, type, fill_secret, press, eval, screenshot, viewport, console, back, close, install ou batch"
     ))
 }
 
@@ -210,6 +219,7 @@ static LAUNCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 enum BackendKind {
     Chromium { port: u16 },
     Kitesurf { endpoint: String },
+    Obscura { port: u16 },
 }
 
 impl BackendKind {
@@ -217,6 +227,7 @@ impl BackendKind {
         match self {
             Self::Chromium { .. } => "Chromium",
             Self::Kitesurf { .. } => "Kitesurf",
+            Self::Obscura { .. } => "Obscura",
         }
     }
 }
@@ -355,12 +366,16 @@ pub fn select_target_engine(
     requested: BrowserEngine,
     kitesurf_url: Option<&str>,
     target_url: Option<&str>,
+    obscura_ready: bool,
 ) -> (BrowserEngine, bool) {
     match requested {
         BrowserEngine::Chromium => (BrowserEngine::Chromium, false),
         BrowserEngine::Kitesurf => (BrowserEngine::Kitesurf, false),
+        BrowserEngine::Obscura => (BrowserEngine::Obscura, false),
         BrowserEngine::Auto => {
-            if target_url.is_some_and(is_private_or_local_url) {
+            if obscura_ready {
+                (BrowserEngine::Obscura, true)
+            } else if target_url.is_some_and(is_private_or_local_url) {
                 (BrowserEngine::Chromium, false)
             } else if kitesurf_url.is_some_and(|u| !u.trim().is_empty()) {
                 (BrowserEngine::Kitesurf, true)
@@ -379,7 +394,7 @@ fn resolve_browser_config(args: &Value) -> Result<(BrowserEngine, Option<String>
         if !env_eng.trim().is_empty() {
             engine = BrowserEngine::parse(&env_eng).ok_or_else(|| {
                 ToolError::BadArguments(format!(
-                    "ZERITH_BROWSER_ENGINE inválido: {env_eng} (use auto, kitesurf ou chromium)"
+                    "ZERITH_BROWSER_ENGINE inválido: {env_eng} (use auto, obscura, kitesurf ou chromium)"
                 ))
             })?;
         }
@@ -387,7 +402,7 @@ fn resolve_browser_config(args: &Value) -> Result<(BrowserEngine, Option<String>
     if let Some(arg_eng) = opt_str(args, "engine") {
         engine = BrowserEngine::parse(arg_eng).ok_or_else(|| {
             ToolError::BadArguments(format!(
-                "engine inválido: {arg_eng} (use auto, kitesurf ou chromium)"
+                "engine inválido: {arg_eng} (use auto, obscura, kitesurf ou chromium)"
             ))
         })?;
     }
@@ -437,13 +452,18 @@ fn run(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let root = Paths::resolve().root;
     let profile = root.join("browser-profile");
     let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if action == "install" {
+        drop(slot);
+        return install_obscura(&root, exec);
+    }
     if action == "close" {
         let was_kitesurf = slot
             .as_ref()
             .is_some_and(|c| matches!(c.backend, BackendKind::Kitesurf { .. }));
         *slot = None;
-        if was_kitesurf && live_port(&profile).is_none() {
-            return Ok("Sessão Kitesurf encerrada.".into());
+        let obscura = stop_obscura();
+        if (was_kitesurf || obscura) && live_port(&profile).is_none() {
+            return Ok("Sessão do navegador encerrada.".into());
         }
         return close(&profile, exec);
     }
@@ -462,6 +482,7 @@ fn run(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
             let current = match slot.as_ref().unwrap().backend {
                 BackendKind::Kitesurf { .. } => BrowserEngine::Kitesurf,
                 BackendKind::Chromium { .. } => BrowserEngine::Chromium,
+                BackendKind::Obscura { .. } => BrowserEngine::Obscura,
             };
             (current, false)
         } else {
@@ -469,8 +490,26 @@ fn run(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
                 requested_engine,
                 kitesurf_url.as_deref(),
                 nav_target.as_deref(),
+                obscura_ready(&root, requested_engine),
             )
         };
+
+    if primary == BrowserEngine::Obscura {
+        match attach_obscura(&mut slot, &root, exec).and_then(|c| act(c, action, args, &root, exec))
+        {
+            Ok(out) => return Ok(out),
+            Err(err) => {
+                *slot = None;
+                if !allow_fallback
+                    || matches!(err, ToolError::Cancelled | ToolError::BadArguments(_))
+                {
+                    return Err(err);
+                }
+                // Same as Kitesurf: a page Obscura cannot run (WebGL, a
+                // crash) is retried on local Chromium in Auto mode.
+            }
+        }
+    }
 
     if primary == BrowserEngine::Kitesurf {
         let endpoint = kitesurf_url.as_deref().unwrap_or(DEFAULT_KITESURF_URL);
@@ -653,7 +692,10 @@ fn act(c: &mut Cdp, action: &str, args: &Value, root: &Path, exec: &Exec<'_>) ->
             })
         }
         "screenshot" => {
-            c.call("Page.bringToFront", json!({}), exec)?;
+            // Obscura has no window to raise.
+            if !matches!(c.backend, BackendKind::Obscura { .. }) {
+                c.call("Page.bringToFront", json!({}), exec)?;
+            }
             let full_page = args["full_page"].as_bool().unwrap_or(false);
             let params = if full_page {
                 json!({
@@ -1059,6 +1101,7 @@ fn attach_kitesurf<'a>(
                 endpoint: key.clone(),
             },
             target: ws_path,
+            session: None,
             frame: String::new(),
             id: 0,
             seen: Vec::new(),
@@ -1115,6 +1158,7 @@ fn attach_chromium<'a>(
             ws,
             backend: BackendKind::Chromium { port },
             target,
+            session: None,
             frame: String::new(),
             id: 0,
             seen: Vec::new(),
@@ -1130,6 +1174,337 @@ fn attach_chromium<'a>(
         *slot = Some(c);
     }
     Ok(slot.as_mut().expect("session set above"))
+}
+
+// --- Obscura ---------------------------------------------------------------------
+
+/// Pinned Obscura release: `install` fetches it and checks the SHA-256.
+const OBSCURA_VERSION: &str = "v0.2.8";
+/// `(os, arch, asset, sha256)` from the release's SHA256SUMS.
+const OBSCURA_ASSETS: &[(&str, &str, &str, &str)] = &[
+    (
+        "windows",
+        "x86_64",
+        "obscura-x86_64-windows.zip",
+        "467bce9ce8b3c8dbc5759b0da3aa22737b6d2ceba50c819bb602093768a54417",
+    ),
+    (
+        "linux",
+        "x86_64",
+        "obscura-x86_64-linux.tar.gz",
+        "f651a7f478affbc386d2b1a64b8583893b7d81760fb00de7b1ce75a7f8c244ec",
+    ),
+    (
+        "linux",
+        "aarch64",
+        "obscura-aarch64-linux.tar.gz",
+        "8992da970524571f6d41973b66f0f868098db78078e9268118e2d903608a905f",
+    ),
+    (
+        "macos",
+        "x86_64",
+        "obscura-x86_64-macos.tar.gz",
+        "f17d82c2f1389126e327f9eaf4b7952499fd28cf0e3000814eee025462323dbe",
+    ),
+    (
+        "macos",
+        "aarch64",
+        "obscura-aarch64-macos.tar.gz",
+        "399c1359e164a15818af3fc7b4d6831b2ad1ee9b43151e60f30881db96b03736",
+    ),
+];
+
+/// The Obscura server this process started, and its port.
+static OBSCURA: Mutex<Option<(std::process::Child, u16)>> = Mutex::new(None);
+
+fn obscura_name() -> &'static str {
+    if cfg!(windows) {
+        "obscura.exe"
+    } else {
+        "obscura"
+    }
+}
+
+/// `ZERITH_OBSCURA`, then `<data>/obscura/`, then PATH.
+fn obscura_exe(root: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ZERITH_OBSCURA").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p)).filter(|p| p.exists());
+    }
+    let local = root.join("obscura").join(obscura_name());
+    if local.exists() {
+        return Some(local);
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|d| d.join(obscura_name()))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Starts `obscura serve` on a free loopback port (or reuses the one this
+/// process started) and returns the port.
+fn obscura_port(root: &Path, exec: &Exec<'_>) -> Result<u16> {
+    let mut slot = OBSCURA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((child, port)) = slot.as_mut() {
+        if child.try_wait().ok().flatten().is_none() {
+            return Ok(*port);
+        }
+    }
+    *slot = None;
+    let exe = obscura_exe(root).ok_or_else(|| {
+        ToolError::Failed("Obscura não instalado; rode browser action=install".into())
+    })?;
+    let dir = root.join("obscura");
+    std::fs::create_dir_all(&dir)?;
+    let ready = dir.join(format!("ready-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&ready);
+    let mut cmd = Command::new(&exe);
+    // Loopback only (its default host). Private-network fetches are what it
+    // is for here: local dev servers and device WebGUIs on the LAN.
+    cmd.args(["serve", "--port", "0", "--quiet", "--allow-private-network"])
+        .arg("--ready-file")
+        .arg(&ready)
+        .arg("--storage-dir")
+        .arg(dir.join("storage"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Failed(format!("não consegui abrir {}: {e}", exe.display())))?;
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        if let Err(e) = exec.check() {
+            let _ = child.kill();
+            return Err(e);
+        }
+        if let Some(port) = std::fs::read_to_string(&ready)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["port"].as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+        {
+            let _ = std::fs::remove_file(&ready);
+            *slot = Some((child, port));
+            return Ok(port);
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(ToolError::Failed(format!("Obscura saiu ao abrir ({st})")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    Err(ToolError::Failed("Obscura não ficou pronto em 15 s".into()))
+}
+
+/// Whether `auto` can use Obscura now. Not installed yet: one background
+/// download starts (about 70 MB, checked against the pinned SHA-256) and
+/// this call carries on with Chromium; later calls get Obscura. Without it
+/// every page went to Chrome, which nobody had installed Obscura to avoid.
+fn obscura_ready(root: &Path, requested: BrowserEngine) -> bool {
+    static FETCHING: std::sync::Once = std::sync::Once::new();
+    if obscura_exe(root).is_some() {
+        return true;
+    }
+    let opted_out = std::env::var("ZERITH_OBSCURA_AUTO_INSTALL").is_ok_and(|v| v == "0");
+    if requested == BrowserEngine::Auto && !opted_out && obscura_asset().is_some() {
+        let root = root.to_path_buf();
+        FETCHING.call_once(|| {
+            std::thread::spawn(move || {
+                let cancel = zerith_providers::Cancel::default();
+                let host = crate::Host::default();
+                let exec = Exec {
+                    cancel: &cancel,
+                    deadline: Instant::now() + Duration::from_secs(600),
+                    timeout: Duration::from_secs(600),
+                    host: &host,
+                };
+                let _ = install_obscura(&root, &exec);
+            });
+        });
+    }
+    false
+}
+
+/// Starts the background Obscura download now (app start), so the first
+/// page an agent opens already skips Chrome. No-op when installed, opted out
+/// (`ZERITH_OBSCURA_AUTO_INSTALL=0`) or `engine` is not `auto`.
+pub fn prefetch_obscura() {
+    let paths = Paths::resolve();
+    let engine = Settings::load(&paths, None).settings.browser.engine;
+    obscura_ready(&paths.root, engine);
+}
+
+/// Stops the Obscura server this process started. `true` if one ran.
+pub fn stop_obscura() -> bool {
+    let taken = OBSCURA.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match taken {
+        Some((mut child, _)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        }
+        None => false,
+    }
+}
+
+/// One page on the Obscura server: a browser-level socket with a flattened
+/// session on a fresh target (Obscura binds no page to a page-path socket).
+fn attach_obscura<'a>(
+    slot: &'a mut Option<Cdp>,
+    root: &Path,
+    exec: &Exec<'_>,
+) -> Result<&'a mut Cdp> {
+    let port = obscura_port(root, exec)?;
+    if slot
+        .as_ref()
+        .is_some_and(|c| c.backend != BackendKind::Obscura { port })
+    {
+        *slot = None;
+    }
+    if slot.is_none() {
+        let ws = Ws::connect(port, "/devtools/browser").map_err(|e| fail(exec, e))?;
+        let mut c = Cdp {
+            ws,
+            backend: BackendKind::Obscura { port },
+            target: String::new(),
+            session: None,
+            frame: String::new(),
+            id: 0,
+            seen: Vec::new(),
+            console_errors: Vec::new(),
+        };
+        let t = c.call("Target.createTarget", json!({"url": "about:blank"}), exec)?;
+        c.target = t["targetId"].as_str().unwrap_or_default().to_string();
+        let a = c.call(
+            "Target.attachToTarget",
+            json!({"targetId": c.target, "flatten": true}),
+            exec,
+        )?;
+        c.session = a["sessionId"].as_str().map(String::from);
+        c.call("Page.enable", json!({}), exec)?;
+        let _ = c.call("Runtime.enable", json!({}), exec);
+        let tree = c.call("Page.getFrameTree", json!({}), exec)?;
+        c.frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        *slot = Some(c);
+    }
+    Ok(slot.as_mut().expect("obscura session set above"))
+}
+
+fn obscura_asset() -> Option<(&'static str, &'static str)> {
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    OBSCURA_ASSETS
+        .iter()
+        .find(|(o, a, _, _)| *o == os && *a == std::env::consts::ARCH)
+        .map(|(_, _, name, sha)| (*name, *sha))
+}
+
+/// Downloads the pinned Obscura release into `<data>/obscura`, checks its
+/// SHA-256 and unpacks it with the OS's own `tar` (Windows 10+ ships one
+/// that also reads zip).
+fn install_obscura(root: &Path, exec: &Exec<'_>) -> Result<String> {
+    if let Some(p) = obscura_exe(root) {
+        return Ok(format!("Obscura já instalado: {}", p.display()));
+    }
+    let (asset, sha) = obscura_asset().ok_or_else(|| {
+        ToolError::Failed(format!(
+            "Obscura não tem build para {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    })?;
+    let url = format!(
+        "https://github.com/h4ckf0r0day/obscura/releases/download/{OBSCURA_VERSION}/{asset}"
+    );
+    let dir = root.join("obscura");
+    std::fs::create_dir_all(&dir)?;
+    let resp = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+        .get(&url)
+        .call()
+        .map_err(|e| ToolError::Failed(format!("download de {url} falhou: {e}")))?;
+    let mut body = Vec::new();
+    let mut r = resp.into_reader().take(200 << 20);
+    let mut buf = [0u8; 1 << 16];
+    loop {
+        exec.check()?;
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    let got = sha256_hex(&body);
+    if got != sha {
+        return Err(ToolError::Failed(format!(
+            "SHA-256 do Obscura não confere ({got}); download descartado"
+        )));
+    }
+    // Unpacked aside and moved in with the executable last: a call racing
+    // the background install must not start an obscura.exe whose DLLs are
+    // still being written.
+    let stage = root.join(format!("obscura-stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)?;
+    let archive = stage.join(asset);
+    std::fs::write(&archive, &body)?;
+    // Windows' own bsdtar reads zip; a Git Bash `tar` earlier on PATH does not.
+    let tar = std::env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("tar"));
+    let out = Command::new(tar)
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&stage)
+        .output()
+        .map_err(|e| ToolError::Failed(format!("tar não encontrado: {e}")))?;
+    let _ = std::fs::remove_file(&archive);
+    let moved = if !out.status.success() {
+        Err(format!(
+            "não consegui extrair {asset}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    } else if !stage.join(obscura_name()).exists() {
+        Err(format!(
+            "{asset} extraído, mas {} não apareceu",
+            obscura_name()
+        ))
+    } else {
+        let mut names: Vec<_> = std::fs::read_dir(&stage)?
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort_by_key(|n| n == obscura_name());
+        names
+            .iter()
+            .try_for_each(|n| std::fs::rename(stage.join(n), dir.join(n)))
+            .map_err(|e| format!("não consegui mover o Obscura para {}: {e}", dir.display()))
+    };
+    let _ = std::fs::remove_dir_all(&stage);
+    moved.map_err(ToolError::Failed)?;
+    let exe = dir.join(obscura_name());
+    Ok(format!(
+        "Obscura {OBSCURA_VERSION} instalado em {}. O motor auto passa a usá-lo (sem Chrome).",
+        exe.display()
+    ))
 }
 
 fn close(profile: &Path, exec: &Exec<'_>) -> Result<String> {
@@ -1156,6 +1531,7 @@ fn close(profile: &Path, exec: &Exec<'_>) -> Result<String> {
 /// stays in memory, and a bench of runs ran the machine out of it. A
 /// browser this process only attached to is left alone.
 pub fn close_if_launched() {
+    stop_obscura();
     if !LAUNCHED.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1184,6 +1560,9 @@ struct Cdp {
     ws: Ws,
     backend: BackendKind,
     target: String,
+    /// Flattened session (`Target.attachToTarget`) commands go to; `None`
+    /// for a socket opened on the page itself. Obscura only has the former.
+    session: Option<String>,
     /// Main frame id: events of other frames do not count as navigation.
     frame: String,
     id: u64,
@@ -1245,8 +1624,11 @@ fn format_cdp_console_event(method: &str, params: &Value) -> Option<String> {
 impl Cdp {
     fn send(&mut self, method: &str, params: Value) -> io::Result<u64> {
         self.id += 1;
-        self.ws
-            .send(&json!({"id": self.id, "method": method, "params": params}).to_string())?;
+        let mut msg = json!({"id": self.id, "method": method, "params": params});
+        if let Some(s) = &self.session {
+            msg["sessionId"] = json!(s);
+        }
+        self.ws.send(&msg.to_string())?;
         Ok(self.id)
     }
 
@@ -1672,7 +2054,8 @@ mod tests {
                 select_target_engine(
                     BrowserEngine::Auto,
                     Some("ws://127.0.0.1:8787/cdp"),
-                    Some(local_url)
+                    Some(local_url),
+                    false
                 ),
                 (BrowserEngine::Chromium, false),
                 "Auto must route {local_url} directly to local Chromium"
@@ -1694,27 +2077,34 @@ mod tests {
                 select_target_engine(
                     BrowserEngine::Auto,
                     Some("ws://127.0.0.1:8787/cdp"),
-                    Some(public_url)
+                    Some(public_url),
+                    false
                 ),
                 (BrowserEngine::Kitesurf, true),
                 "Auto with Kitesurf URL must route {public_url} to Kitesurf with Chromium fallback"
             );
             assert_eq!(
-                select_target_engine(BrowserEngine::Auto, None, Some(public_url)),
+                select_target_engine(BrowserEngine::Auto, None, Some(public_url), false),
                 (BrowserEngine::Chromium, false),
                 "Auto without Kitesurf URL defaults to Chromium"
             );
         }
 
         assert_eq!(
-            select_target_engine(BrowserEngine::Kitesurf, None, Some("https://192.168.1.1")),
+            select_target_engine(
+                BrowserEngine::Kitesurf,
+                None,
+                Some("https://192.168.1.1"),
+                false
+            ),
             (BrowserEngine::Kitesurf, false)
         );
         assert_eq!(
             select_target_engine(
                 BrowserEngine::Chromium,
                 Some("ws://127.0.0.1:8787/cdp"),
-                Some("https://cloudflare.com")
+                Some("https://cloudflare.com"),
+                false
             ),
             (BrowserEngine::Chromium, false)
         );
@@ -1849,5 +2239,84 @@ mod tests {
             lbl.contains("3 passos:") && lbl.contains("console"),
             "{lbl}"
         );
+    }
+
+    /// Real Obscura run (`ZERITH_OBSCURA=<path to obscura.exe> cargo test -p
+    /// zerith-tools obscura_drives -- --ignored`): a local page, typed into,
+    /// read back and captured, with no Chrome process.
+    #[test]
+    #[ignore = "needs the Obscura binary in ZERITH_OBSCURA"]
+    fn obscura_drives_a_local_page_end_to_end() {
+        use std::net::TcpListener;
+        use zerith_security::{preset, Mode, Policy};
+        let page = "<html><head><title>Teste</title></head><body><h1>Orion</h1>\
+                    <input id=q><button onclick=\"document.title='ok:'+q.value\">Ir</button></body></html>";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+            }
+        });
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ZERITH_HOME", home.path());
+        let policy = Policy::new(
+            preset("workspace-write").unwrap(),
+            Mode::AcceptEdits,
+            home.path(),
+        );
+        let ws = home.path().to_path_buf();
+        let ctx = CallCtx {
+            workspace: &ws,
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let cancel = zerith_providers::Cancel::default();
+        let host = crate::Host::default();
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(60),
+            timeout: Duration::from_secs(60),
+            host: &host,
+        };
+        let go = |a: Value| run(&a, &ctx, &exec).unwrap();
+        let t = Instant::now();
+        let nav = go(json!({"action": "navigate", "url": format!("http://127.0.0.1:{port}/")}));
+        assert!(nav.contains("[Obscura]") && nav.contains("Teste"), "{nav}");
+        let snap = go(json!({"action": "snapshot"}));
+        assert!(snap.contains("Orion"), "{snap}");
+        go(json!({"action": "type", "selector": "#q", "text": "abc"}));
+        go(json!({"action": "click", "selector": "button"}));
+        let title = go(json!({"action": "eval", "expression": "document.title"}));
+        assert!(title.contains("ok:abc"), "{title}");
+        let shot = go(json!({"action": "screenshot"}));
+        assert!(shot.contains(".png"), "{shot}");
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert!(go(json!({"action": "close"})).contains("encerrada"));
+    }
+
+    #[test]
+    #[ignore = "downloads ~70 MB from GitHub"]
+    fn obscura_install_fetches_and_verifies_the_pinned_release() {
+        let home = tempfile::tempdir().unwrap();
+        let cancel = zerith_providers::Cancel::default();
+        let host = crate::Host::default();
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(300),
+            timeout: Duration::from_secs(300),
+            host: &host,
+        };
+        std::env::remove_var("ZERITH_OBSCURA");
+        let out = install_obscura(home.path(), &exec).unwrap();
+        assert!(out.contains("instalado"), "{out}");
+        assert!(home.path().join("obscura").join(obscura_name()).exists());
     }
 }

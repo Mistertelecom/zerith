@@ -1118,6 +1118,33 @@ fn gui_thread_hint(output: &str) -> Option<&'static str> {
 /// A foreground command that held the turn for over a minute (builds, SSH
 /// jobs, toolchain downloads ran 2-10 min): the turn could not answer or
 /// steer meanwhile, and most stopped turns stopped on one of these.
+/// A shell driving a browser by hand: `chrome.exe --headless`, a
+/// `--remote-debugging-port`, a Python/Node CDP or Playwright script. In THE
+/// SAMPLE-APP children did this 86 times (15 min of their time, two timed out)
+/// while the `browser` tool does the same in one call.
+fn hand_browser_hint(cmd: &str) -> Option<&'static str> {
+    let low = cmd.to_ascii_lowercase();
+    let hit = [
+        "chrome.exe",
+        "msedge.exe",
+        "--remote-debugging-port",
+        "--headless",
+        "/json/list",
+        "/json/version",
+        "devtools/page",
+        "playwright",
+        "puppeteer",
+        "websockets.sync",
+        "cdp_",
+        "cdp.py",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    hit.then_some(
+        "[note: use the `browser` tool for pages and web apps (localhost included): navigate, snapshot, click, type, eval, screenshot in one call each, on the Obscura engine with no Chrome. Do not drive Chrome or CDP from the shell.]",
+    )
+}
+
 fn slow_foreground_hint(elapsed: Duration) -> Option<&'static str> {
     (elapsed >= Duration::from_secs(60)).then_some(
         "[note: this command held the turn for over a minute. Next time run long builds, test suites, downloads or remote jobs with run_in_background: true; the job reports by itself when it ends and the turn stays free to do other work.]",
@@ -1456,6 +1483,7 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
     for hint in [
         wait_loop_hint(cmd),
         recursive_search_hint(cmd),
+        hand_browser_hint(cmd),
         gui_thread_hint(&text),
         // The GUI note is the more specific one for the same slowness.
         slow_gui_test_hint(cmd, started.elapsed())
@@ -1889,9 +1917,9 @@ fn session_search(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
 #[cfg(test)]
 mod root_hint_tests {
     use super::{
-        error_lines, gui_thread_hint, inventory_ssh_hint_at, memory_hint, missing_tool_hint,
-        recursive_search_hint, repeated_ssh_hint, root_hint, slow_gui_test_hint, ssh_target,
-        wait_loop_hint, waiting_for_answer, Capture, CAPTURE_HALF,
+        error_lines, gui_thread_hint, hand_browser_hint, inventory_ssh_hint_at, memory_hint,
+        missing_tool_hint, recursive_search_hint, repeated_ssh_hint, root_hint, slow_gui_test_hint,
+        ssh_target, wait_loop_hint, waiting_for_answer, Capture, CAPTURE_HALF,
     };
 
     #[test]
@@ -1961,6 +1989,12 @@ jump_host = "198.18.251.1"
         assert!(slow_gui_test_hint(suite, Duration::from_secs(150)).is_some());
         assert!(slow_gui_test_hint(suite, Duration::from_secs(8)).is_none());
         assert!(slow_gui_test_hint("cargo build --release", Duration::from_secs(300)).is_none());
+        assert!(hand_browser_hint(
+            r#""C:/Program Files/Google/Chrome/Application/chrome.exe" --headless=new --screenshot"#
+        )
+        .is_some());
+        assert!(hand_browser_hint("timeout 120 python .local-run/cdp_shot.py 9445").is_some());
+        assert!(hand_browser_hint("npm run build && npx vitest run").is_none());
     }
 
     #[test]

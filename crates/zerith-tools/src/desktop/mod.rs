@@ -62,7 +62,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             description: "Look at and drive desktop app windows (Windows) without a vision model and without disturbing the user, who is working on this same desktop. \
 `read` returns what a window shows as text in reading order: control names, field values, checkbox/radio state, list and table rows, dialogs, status text. It merges the accessibility tree with OCR of a capture taken behind other windows, and never brings the window forward: prefer it over screenshots. \
 `windows` lists visible windows (dialogs, hung and minimized marked). \
-`launch` starts an app as a background job and waits for its window (reports the one already open instead of starting a second copy). \
+`launch` starts a GUI app in an interactive job (WebView2/Chromium renderers can open; shell commands keep the sandbox) and waits for its window, reporting the one already open instead of starting a second copy. \
 `wait` waits for a window or text to show up or go away. \
 `screenshot` returns a PNG of one window for a model with vision; an occluded WebView2 window can capture as one color, and the result says so — prefer `read` (or CDP for WebView2) over pixels when that happens. \
 `focus` and `close` only when the user asks. \
@@ -623,10 +623,13 @@ mod imp {
             }
         }
         let before: HashSet<isize> = win::windows().iter().map(|w| w.hwnd).collect();
+        // GUI apps need a job without the sandbox UI limits, or WebView2's
+        // renderer never starts and the window opens blank. Shell commands
+        // keep the full jail; this path is the one the person asked to open.
         let started =
             exec.host
                 .jobs()
-                .start(command, ctx.workspace, ctx.policy, exec.host.session())?;
+                .start_gui(command, ctx.workspace, ctx.policy, exec.host.session())?;
         let job = started
             .split_whitespace()
             .next()

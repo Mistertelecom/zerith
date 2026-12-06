@@ -36,7 +36,7 @@ então retomado (nunca roda fora do job):
 | Árvore morre ao soltar o job (`KILL_ON_JOB_CLOSE`) | `cmd` → `ping` neto; ao soltar o `Jailed` o neto desaparece |
 | Limite de processos (padrão 128) | com limite 3, 6 filhos pedidos: no máximo 2 sobrevivem; controle sem limite: 6 |
 | Limite de memória da árvore (padrão 4 GiB) | configurado; **sem teste de estouro** |
-| Limites de UI (desktop, clipboard, átomos globais, parâmetros do sistema, logoff) | configurado; sem teste |
+| Limites de UI (desktop, clipboard, átomos globais, parâmetros do sistema, logoff) | `JOB_OBJECT_UILIMIT_HANDLES` impede o renderer do WebView2/Chromium: Edge headless no job do shell sobe 5 processos, sem `--type=renderer`; no job interativo sobe 15, com 8 renderers |
 
 **Não isolado no Windows:** escrita em arquivos (sem token restrito /
 baixa integridade: um shell escreve em qualquer lugar que o usuário
@@ -45,6 +45,11 @@ Token restrito e AppContainer **não** foram implementados: não pude verificar
 que `cargo`/`git` continuam funcionando sob eles.
 
 `danger-full-access` mantém só `KILL_ON_JOB_CLOSE`.
+
+O `desktop_inspect launch` usa `Jail::interactive`, que também mantém só
+`KILL_ON_JOB_CLOSE`: as UILIMIT são o que impede uma janela GUI
+(WebView2/Chromium) de renderizar quando iniciada pelo `shell`. Comandos de
+shell continuam no job completo.
 
 ## macOS — NÃO verificado
 

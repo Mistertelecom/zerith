@@ -297,7 +297,22 @@ impl Jobs {
         policy: &Policy,
         session: Option<String>,
     ) -> Result<String> {
-        self.spawn(command, cwd, policy, session, None)
+        self.spawn_with(command, cwd, policy, session, None, false)
+    }
+
+    /// Starts a GUI app for `desktop_inspect launch` in a kill-on-close job
+    /// without the sandbox UI/resource limits: WebView2/Chromium renderers
+    /// cannot start under `JOB_OBJECT_UILIMIT_*`, so the window would be blank.
+    /// The command still passed the policy before this point; the job only
+    /// tracks/kills the tree. Shell commands keep [`Jobs::start`].
+    pub fn start_gui(
+        &self,
+        command: &str,
+        cwd: &Path,
+        policy: &Policy,
+        session: Option<String>,
+    ) -> Result<String> {
+        self.spawn_with(command, cwd, policy, session, None, true)
     }
 
     /// Starts a `monitor` job: a background job whose new output lines the
@@ -319,16 +334,17 @@ impl Jobs {
             strikes: 0,
             closed: false,
         };
-        self.spawn(command, cwd, policy, session, Some(watch))
+        self.spawn_with(command, cwd, policy, session, Some(watch), false)
     }
 
-    fn spawn(
+    fn spawn_with(
         &self,
         command: &str,
         cwd: &Path,
         policy: &Policy,
         session: Option<String>,
         watch: Option<Watch>,
+        interactive: bool,
     ) -> Result<String> {
         let mut to_join = Vec::new();
         let id = {
@@ -351,7 +367,11 @@ impl Jobs {
                         None => !j.notified || j.out.lock().is_ok_and(|o| o.seen < o.text.len()),
                     }
             });
-            let jail = Jail::for_policy(policy);
+            let jail = if interactive {
+                Jail::interactive(&policy.workspace)
+            } else {
+                Jail::for_policy(policy)
+            };
             let mut cmd = shell_command(command);
             cmd.current_dir(cwd);
             let mut cmd = jail.wrap(cmd);

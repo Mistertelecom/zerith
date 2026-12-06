@@ -270,6 +270,23 @@ impl Jail {
         Self::new(policy.preset.sandbox, &policy.workspace)
     }
 
+    /// A kill-on-close job **without** the UI/resource limits: for a GUI app
+    /// the person asked to open. The policy still checked the command before
+    /// this point; the job only decides what may run. `JOB_OBJECT_UILIMIT_HANDLES`
+    /// (and the desktop/atoms limits) keep WebView2/Chromium renderers from
+    /// starting, so a Tauri/Electron window would show its background only.
+    /// Shell commands keep [`Self::for_policy`].
+    pub fn interactive(workspace: impl AsRef<Path>) -> Self {
+        Self {
+            level: Sandbox::DangerFullAccess,
+            workspace: workspace.as_ref().to_path_buf(),
+            limits: Limits {
+                max_processes: u32::MAX,
+                memory_bytes: usize::MAX,
+            },
+        }
+    }
+
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -809,6 +826,14 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interactive_jail_keeps_only_kill_on_close() {
+        let j = Jail::interactive(".");
+        assert_eq!(j.level, Sandbox::DangerFullAccess);
+        assert_eq!(j.limits.max_processes, u32::MAX);
+        assert_eq!(j.limits.memory_bytes, usize::MAX);
+    }
 
     #[test]
     fn report_never_claims_full_enforcement() {

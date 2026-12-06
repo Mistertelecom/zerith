@@ -61,8 +61,13 @@ pub fn system_prompt_base() -> String {
      strategy or ask instead of varying the same attempt. When a change writes \
      to an external system, read the state back and confirm it before claiming \
      success. Bundle independent reads, searches and edits in one step; \
-     serialize only calls that depend on an earlier result. When you built or \
-     changed code, the final answer also covers what you made, the decisions a \
+     serialize only calls that depend on an earlier result. When the user \
+     says to continue and also names a concrete problem, that problem is the \
+     task: do not resume unrelated pending items from earlier turns on your \
+     own; pending items stay listed until the user asks for them. A bare \
+     \"continue\" resumes only the last interrupted task, and you say which \
+     one. When you built or changed code, the final answer also covers what \
+     you made, the decisions a \
      reader would not guess (and why), and what you left out or could not do; \
      the test run alone is not the report."
         .to_string()
@@ -90,5 +95,9 @@ mod tests {
         assert!(p.contains("Zerith"));
         assert!(p.contains("status do build"));
         assert!(p.contains("run the project's own tests"));
+        // A concrete symptom named with "continue" scopes the task; the task
+        // list is not an invitation to resume unrelated pending work.
+        assert!(p.contains("do not resume unrelated pending items"));
+        assert!(p.contains("A bare \"continue\" resumes only the last interrupted task"));
     }
 }

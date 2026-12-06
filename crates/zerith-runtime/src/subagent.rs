@@ -1747,6 +1747,30 @@ fn human_duration(d: Duration) -> String {
     }
 }
 
+/// Appended to `agent_manage` when it returns the same answer twice: the child
+/// reports when it finishes, so polling again only spends steps.
+const AGENT_POLL_NOTE: &str = "\n\n[O estado não mudou desde a última consulta. Não repita `agent_manage` em loop: os subagentes entregam o resultado quando terminam (o turno espera por eles ao encerrar). Faça outro trabalho ou encerre o turno com o estado atual.]";
+
+/// Whether a `agent_manage` answer is unchanged for the second time. Keyed by
+/// session plus target, reset whenever the answer changes; this is the same
+/// idea as Hermes' process wait policy, without refusing the call or killing
+/// the turn: polling stays possible, it just stops being silent.
+fn agent_poll_note(key: &str, answer: &str) -> Option<&'static str> {
+    static POLLS: OnceLock<Mutex<HashMap<String, (String, u32)>>> = OnceLock::new();
+    let mut polls = POLLS.get_or_init(Default::default).lock().ok()?;
+    let count = match polls.get(key) {
+        Some((previous, count)) if previous.as_str() == answer => count.saturating_add(1),
+        _ => 1,
+    };
+    if polls.len() >= 128 && !polls.contains_key(key) {
+        if let Some(oldest) = polls.keys().next().cloned() {
+            polls.remove(&oldest);
+        }
+    }
+    polls.insert(key.to_string(), (answer.to_string(), count));
+    (count >= 2).then_some(AGENT_POLL_NOTE)
+}
+
 /// Sends one child event to whoever shows it: the parent's gate when the turn
 /// relays (prompt in the root chat), else the tool call's sink. Used by the
 /// stall watchdog, which runs on its own thread.
@@ -2051,7 +2075,13 @@ impl Services for Runtime {
             .filter(|s| s.parent == session)
             .ok_or_else(|| format!("subagente desconhecido: {id}"))?;
         let Some(r) = slot.result() else {
-            return Ok(format!("{id}: running"));
+            let running = format!("{id}: running");
+            return Ok(
+                match agent_poll_note(&format!("{session}:result:{id}"), &running) {
+                    Some(note) => format!("{running}{note}"),
+                    None => running,
+                },
+            );
         };
         // Collected: the turn's end has nothing left to hand over for it.
         if let Ok(mut m) = background().lock() {
@@ -2089,10 +2119,14 @@ impl Services for Runtime {
                 done.sort();
                 lines.extend(done);
             }
-            return Ok(if lines.is_empty() {
-                "nenhum subagente ativo".into()
+            let answer = if lines.is_empty() {
+                "nenhum subagente ativo".to_string()
             } else {
                 lines.join("\n")
+            };
+            return Ok(match agent_poll_note(&format!("{session}:list"), &answer) {
+                Some(note) => format!("{answer}{note}"),
+                None => answer,
             });
         }
         let id = args["id"].as_str().unwrap_or("").trim();
@@ -2760,5 +2794,21 @@ mod activity_tests {
 
         // No useful argument and an unknown tool still say *something*.
         assert_eq!(tool_activity("mystery_tool", "{}"), "usando mystery_tool");
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::agent_poll_note;
+
+    #[test]
+    fn an_unchanged_agent_poll_earns_the_stop_note_and_progress_resets_it() {
+        let key = "test-session:list";
+        assert!(agent_poll_note(key, "sub-1 · passo 2").is_none());
+        let note = agent_poll_note(key, "sub-1 · passo 2").expect("second unchanged poll");
+        assert!(note.contains("estado não mudou"), "{note}");
+        // A step moving is progress: the next wait starts a fresh count.
+        assert!(agent_poll_note(key, "sub-1 · passo 3").is_none());
+        assert!(agent_poll_note(key, "sub-1 · passo 3").is_some());
     }
 }

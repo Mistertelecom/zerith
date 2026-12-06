@@ -134,6 +134,13 @@ pub fn run() {
     // WebView2 profile: %LOCALAPPDATA%\Zerith\webview, or whatever
     // `ZERITH_WEBVIEW_DIR` pins. `ZERITH_HOME` may point at a roaming folder,
     // and WebView2 refuses to boot a profile from there (0x8000FFFF).
+    //
+    // The value below is for this app's own webview. It is restored after the
+    // window is built (see the setup closure): child processes started by the
+    // agent must not inherit it, or a second WebView2 app would try to open
+    // Zerith's profile and fail with 0x800700AA while Zerith holds it.
+    #[cfg(target_os = "windows")]
+    let original_webview_env = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER");
     #[cfg(target_os = "windows")]
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
         let dir = std::env::var_os("ZERITH_WEBVIEW_DIR")
@@ -217,6 +224,15 @@ pub fn run() {
                         last = e;
                     }
                 }
+            }
+            // The webview that needed the profile is built. Give the process
+            // environment back to what it was, so shell/desktop_inspect jobs
+            // and any WebView2 app the agent launches do not inherit Zerith's
+            // profile (a second app sharing it fails with 0x800700AA).
+            #[cfg(target_os = "windows")]
+            match &original_webview_env {
+                Some(v) => std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", v),
+                None => std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER"),
             }
             if !opened {
                 eprintln!("zerith-desktop: sem janela. Último erro: {last}");

@@ -275,6 +275,25 @@ mod approval_grant_tests {
     }
 
     #[test]
+    fn the_orchestrator_contract_requires_review_and_verification() {
+        let b = orchestrator_block("claude-sonnet-5-5", "claude-haiku");
+        for needle in [
+            "Fluxo obrigatório",
+            "task_plan",
+            "auto-relato",
+            "critério de aceite",
+            "comando de verificação",
+            "agent_manage",
+            "áreas **disjuntas**",
+            "duas vezes",
+            "Verificação",
+            "arquivos tocados",
+        ] {
+            assert!(b.contains(needle), "missing {needle:?} in {b}");
+        }
+    }
+
+    #[test]
     fn orchestrator_root_keeps_brain_tools_and_delegates_execution_tools() {
         for allowed in [
             "agent",

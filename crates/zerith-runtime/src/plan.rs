@@ -507,6 +507,9 @@ fn run_one(
         gate: Some(gate.clone()),
         cancel: ctx.cancel.clone(),
         deadline,
+        // A plan task is a child like any other: the same silence watchdog.
+        stall_notice: None,
+        stall_stop: None,
         sink: None,
         settings: Some(settings),
         approvals: None,

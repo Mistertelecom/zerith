@@ -205,13 +205,21 @@ impl EventSink {
     }
 
     pub fn push(&self, e: HostEvent) {
-        if matches!(&e, HostEvent::ToolProgress { .. }) {
+        // While a tool runs, its progress and its subagents' progress go out
+        // at once: the loop is blocked in the call and would only drain the
+        // queue when it returns, which is exactly what looks frozen.
+        if matches!(
+            &e,
+            HostEvent::ToolProgress { .. }
+                | HostEvent::Subagent { .. }
+                | HostEvent::SubagentChange { .. }
+        ) {
             // Clone outside any queue lock so callbacks never run with locks held.
             let cb = self.0.live.lock().ok().and_then(|g| g.clone());
             if let Some(cb) = cb {
                 cb(e);
+                return;
             }
-            return;
         }
         if let Ok(mut q) = self.0.queue.lock() {
             q.push(e);

@@ -22,7 +22,7 @@ pub struct Event {
 /// How a turn ended, from its `turn/end` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEnd {
-    /// `done`, `cancelled`, `error` or `max_steps`.
+    /// `done`, `cancelled`, `error`, `max_steps`, `stuck` or `refused`.
     pub reason: String,
     /// `user`, `parent` or `hook`; only for `cancelled`.
     pub cause: Option<String>,

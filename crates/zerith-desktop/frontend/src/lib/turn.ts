@@ -387,10 +387,30 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       if (at >= 0) {
         const prevBlk = state.blocks[at] as Extract<Block, { kind: "subagent" }>;
         const summary = ev.summary?.trim() ?? "";
-        const steps =
-          summary && prevBlk.steps[prevBlk.steps.length - 1] !== summary
-            ? [...prevBlk.steps.slice(-11), summary]
-            : prevBlk.steps;
+        // "passo 3 de 40" only says the child is alive: the live line shows
+        // it, but the expanded card keeps the actions, not the pacing.
+        const pacing = /^passo \d+ de \d+$/.test(summary);
+        const lastStep = prevBlk.steps[prevBlk.steps.length - 1] ?? "";
+        let steps = prevBlk.steps;
+        if (summary && !pacing) {
+          // The result of an action already on screen ("… · ok"): replace its
+          // line instead of repeating it as a twin. Parallel calls finish out
+          // of order, so match the line, not just the last one.
+          const at = prevBlk.steps.reduce(
+            (found, step, i) =>
+              summary.startsWith(`${step} · `) ? i : found,
+            -1,
+          );
+          if (at >= 0) {
+            steps = [
+              ...prevBlk.steps.slice(0, at),
+              summary,
+              ...prevBlk.steps.slice(at + 1),
+            ];
+          } else if (lastStep !== summary) {
+            steps = [...prevBlk.steps.slice(-11), summary];
+          }
+        }
         state.blocks[at] = {
           ...prevBlk,
           name: ev.name,

@@ -595,7 +595,12 @@ impl Pipeline<'_> {
                 always: always.clone(),
             });
         }
-        match gate.wait(id, self.cancel) {
+        let answer = {
+            // The stall watchdog must see "waiting on the person", not silence.
+            let _waiting = gate.begin_wait();
+            gate.wait(id, self.cancel)
+        };
+        match answer {
             Approval::AllowOnce => Ok(()),
             Approval::AllowSession => {
                 gate.grant(grant_key);
@@ -764,13 +769,33 @@ impl Pipeline<'_> {
         mut resolve_id: impl FnMut(&str) -> Option<String>,
     ) {
         while let Ok(ev) = live_rx.try_recv() {
-            if let HostEvent::ToolProgress { tool, chunk } = ev {
-                let tool_call_id = resolve_id(&tool);
-                on_event(RunEvent::ToolProgress {
-                    tool_call_id,
-                    tool,
-                    chunk,
-                });
+            match ev {
+                HostEvent::ToolProgress { tool, chunk } => {
+                    let tool_call_id = resolve_id(&tool);
+                    on_event(RunEvent::ToolProgress {
+                        tool_call_id,
+                        tool,
+                        chunk,
+                    });
+                }
+                HostEvent::Subagent {
+                    id,
+                    name,
+                    state,
+                    summary,
+                    model,
+                } => on_event(RunEvent::Subagent {
+                    id,
+                    name,
+                    state,
+                    summary,
+                    model,
+                }),
+                HostEvent::SubagentChange { id, change } => {
+                    on_event(RunEvent::SubagentChange { id, change });
+                }
+                // The loop reads the list between steps; nothing to show now.
+                HostEvent::Tasks => {}
             }
         }
     }
@@ -819,14 +844,31 @@ impl Pipeline<'_> {
                     self.pump(on_event);
                 }
                 Self::drain_live(live_rx, on_event, |_| tool_call_id.map(str::to_string));
-                if let Ok(HostEvent::ToolProgress { tool, chunk }) =
-                    live_rx.recv_timeout(Duration::from_millis(15))
-                {
-                    on_event(RunEvent::ToolProgress {
-                        tool_call_id: tool_call_id.map(str::to_string),
-                        tool,
-                        chunk,
-                    });
+                match live_rx.recv_timeout(Duration::from_millis(15)) {
+                    Ok(HostEvent::ToolProgress { tool, chunk }) => {
+                        on_event(RunEvent::ToolProgress {
+                            tool_call_id: tool_call_id.map(str::to_string),
+                            tool,
+                            chunk,
+                        });
+                    }
+                    Ok(HostEvent::Subagent {
+                        id,
+                        name,
+                        state,
+                        summary,
+                        model,
+                    }) => on_event(RunEvent::Subagent {
+                        id,
+                        name,
+                        state,
+                        summary,
+                        model,
+                    }),
+                    Ok(HostEvent::SubagentChange { id, change }) => {
+                        on_event(RunEvent::SubagentChange { id, change });
+                    }
+                    Ok(HostEvent::Tasks) | Err(_) => {}
                 }
             }
             if self.relays() {

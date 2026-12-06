@@ -117,6 +117,15 @@ for (const blocks of [delegated.blocks, reopened]) {
   assert.equal(child?.state, "limited");
   assert.deepEqual(child?.changes, [change]);
 }
+
+// pacing stays out of the card; a tool result replaces its action line
+const actionState = run(emptyTurn, [
+  { type: "subagent", ...agent, state: "running", summary: "passo 1 de 40" },
+  { type: "subagent", ...agent, state: "running", summary: "passo 1 de 40 · lendo nota.txt" },
+  { type: "subagent", ...agent, state: "running", summary: "passo 1 de 40 · lendo nota.txt · ok" },
+]);
+const actionChild = actionState.blocks.find((b) => b.kind === "subagent");
+assert.deepEqual(actionChild?.steps, ["passo 1 de 40 · lendo nota.txt · ok"]);
 // order of thought and tools: reasoning chunks and calls stay in event order
 const timelineState = run(emptyTurn, [
   { type: "reasoning", text: "passo 1" },

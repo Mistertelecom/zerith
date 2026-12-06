@@ -358,7 +358,8 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
     block.state === "done" ||
     block.state === "failed" ||
     block.state === "limited" ||
-    block.state === "cancelled"
+    block.state === "cancelled" ||
+    block.state === "stalled"
       ? block.state
       : "done";
   const changes = block.changes ?? [];
@@ -393,6 +394,10 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
           ) : null}
           {st === "failed" ? (
             <span className="subagent-item-err">{tr(lang, "falhou", "failed")}</span>
+          ) : st === "stalled" ? (
+            <span className="subagent-item-err">
+              {tr(lang, "travou", "stalled")}
+            </span>
           ) : st === "limited" ? (
             <span className="subagent-item-muted">{tr(lang, "limite atingido", "step limit")}</span>
           ) : st === "cancelled" ? (
@@ -487,6 +492,7 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
   );
   const limitedCount = blocks.filter((b) => b.state === "limited").length;
   const cancelledCount = blocks.filter((b) => b.state === "cancelled").length;
+  const stalledCount = blocks.filter((b) => b.state === "stalled").length;
   const hasRunning = runningCount > 0;
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const prevRunningRef = useRef(hasRunning);
@@ -498,7 +504,7 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
     }
   }, [hasRunning]);
 
-  const open = userOpen ?? (hasRunning || limitedCount > 0 || failedCount > 0);
+  const open = userOpen ?? (hasRunning || limitedCount > 0 || failedCount > 0 || stalledCount > 0);
   const count = blocks.length;
   const heading = hasRunning
     ? count === 1
@@ -537,6 +543,16 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
               {failedCount === 1
                 ? tr(lang, "1 erro", "1 error")
                 : tr(lang, `${failedCount} erros`, `${failedCount} errors`)}
+            </span>
+          </span>
+        ) : null}
+        {stalledCount > 0 ? (
+          <span className="activity-fail-pill">
+            <AlertTriangle size={12} strokeWidth={2} aria-hidden />
+            <span>
+              {stalledCount === 1
+                ? tr(lang, "1 travado", "1 stalled")
+                : tr(lang, `${stalledCount} travados`, `${stalledCount} stalled`)}
             </span>
           </span>
         ) : null}

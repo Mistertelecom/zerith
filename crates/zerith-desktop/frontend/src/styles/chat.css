@@ -3314,7 +3314,8 @@
   color: var(--label-primary);
   animation: breathe 1.4s var(--ease) infinite;
 }
-.subagent-item-icon.failed {
+.subagent-item-icon.failed,
+.subagent-item-icon.stalled {
   color: var(--danger-text);
 }
 
@@ -3341,7 +3342,8 @@
   color: var(--label-primary);
   font-weight: 550;
 }
-.subagent-item.failed .subagent-item-name {
+.subagent-item.failed .subagent-item-name,
+.subagent-item.stalled .subagent-item-name {
   color: var(--danger-text);
 }
 

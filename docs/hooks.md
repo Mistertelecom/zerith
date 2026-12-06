@@ -82,7 +82,7 @@ usuário → projeto → local.
 | Evento | Campos extras |
 | --- | --- |
 | `SubagentStart` | `agent_id` (`sub-N`), `agent_type`, `agent_session_id`, `description`, `model` |
-| `SubagentStop` | os de cima + `stop_reason` (`done`, `max_steps`, `stopped`, `cancelled`, `timed_out`, `failed`, `panic`), `steps`, `tokens {prompt, completion, cache_read, cache_write}`, `last_assistant_message` (só em `done`), `stop_hook_active` (já foi devolvido por um hook) |
+| `SubagentStop` | os de cima + `stop_reason` (`done`, `max_steps`, `stopped`, `cancelled`, `timed_out`, `stalled`, `failed`, `panic`), `steps`, `tokens {prompt, completion, cache_read, cache_write}`, `last_assistant_message` (só em `done`), `stop_hook_active` (já foi devolvido por um hook) |
 | `PreCompact` | `trigger` |
 | `PostCompact` | `trigger`, `tokens_before`, `tokens_after`, `deduped`, `demoted`, `dropped`, `summarized`, `summary {messages, start_id, end_id, summary_id}` |
 | `Notification` | `notification_type`, `message`, `title` |

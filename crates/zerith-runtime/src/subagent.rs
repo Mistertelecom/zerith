@@ -85,6 +85,14 @@ pub const DEFAULT_CHILD_STEPS: usize = 120;
 const DEFAULT_READ_ONLY_CHILD_STEPS: usize = 40;
 /// How long a background child may run.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// A child that emits no event for this long is reported as stalled while it
+/// keeps running: the person sees the silence instead of a frozen spinner.
+const STALL_NOTICE: Duration = Duration::from_secs(2 * 60);
+/// A child that emits no event for this long is stopped and reported as
+/// stalled. Kept above the providers' 5-minute read timeout so a slow request
+/// still fails with its own error first; a stream that keeps the socket alive
+/// but never sends content has no other bound.
+const STALL_STOP: Duration = Duration::from_secs(10 * 60);
 /// Read-only tools: what `explore` and `plan` get.
 pub const READ_ONLY_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
 
@@ -170,6 +178,12 @@ pub struct SubagentOptions {
     pub gate: Option<Arc<Gate>>,
     /// `None`: the execution profile's `max_subagents`.
     pub max_concurrent: Option<usize>,
+    /// No event from a child for this long: it is shown as stalled (still
+    /// running). `None`: [`STALL_NOTICE`].
+    pub stall_notice: Option<Duration>,
+    /// No event from a child for this long: it is stopped and the parent gets
+    /// an error it can act on. `None`: [`STALL_STOP`].
+    pub stall_stop: Option<Duration>,
 }
 
 // --- the watchdog ------------------------------------------------------------
@@ -363,6 +377,10 @@ pub struct ChildSpec {
     /// Pulled by whoever owns the child (parent turn, plan).
     pub cancel: Cancel,
     pub deadline: Option<Instant>,
+    /// Silence thresholds used by the child's stall watchdog (see
+    /// [`SubagentOptions::stall_notice`]).
+    pub stall_notice: Option<Duration>,
+    pub stall_stop: Option<Duration>,
     /// Receives events of the child's own subagents.
     pub sink: Option<EventSink>,
     pub settings: Option<zerith_core::Settings>,
@@ -391,6 +409,9 @@ pub enum ChildError {
     /// Stopped by `agent_stop` (or the person): what it said so far, and
     /// what it spent, which also counts for the parent.
     Stopped(String, Saved),
+    /// No event for too long (provider stream dead, tool wedged, approval
+    /// lost): what it said so far, and what it spent.
+    Stalled(String, Saved),
 }
 
 impl std::fmt::Display for ChildError {
@@ -398,9 +419,10 @@ impl std::fmt::Display for ChildError {
         match self {
             ChildError::Cancelled => f.write_str("cancelado"),
             ChildError::TimedOut => f.write_str("tempo esgotado"),
-            ChildError::Failed(m) | ChildError::StepLimit(m, _) | ChildError::Stopped(m, _) => {
-                f.write_str(m)
-            }
+            ChildError::Failed(m)
+            | ChildError::StepLimit(m, _)
+            | ChildError::Stopped(m, _)
+            | ChildError::Stalled(m, _) => f.write_str(m),
         }
     }
 }
@@ -591,6 +613,84 @@ pub(crate) fn run_child_with(
         .unwrap_or_else(|| Instant::now() + BACKGROUND_LIMIT);
     let watchdog = watch(spec.cancel.clone(), cancel.clone(), Some(deadline));
     let sink = spec.sink.clone();
+    // Silence watchdog: a provider stream that stops or a tool that wedges
+    // must not leave the parent waiting with nothing to show. Every event
+    // moves the clock; the monitor reports the first silence and stops the
+    // child when it lasts too long, with a reason the parent can act on.
+    let stall_notice = spec.stall_notice.unwrap_or(STALL_NOTICE);
+    let stall_stop = spec.stall_stop.unwrap_or(STALL_STOP);
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let last_step = Arc::new(AtomicUsize::new(0));
+    let last_tool = Arc::new(Mutex::new(String::new()));
+    // What each in-flight call is doing, so its result line says which one.
+    let actions: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let (stall_tx, stall_rx) = mpsc::channel::<()>();
+    {
+        let last_activity = last_activity.clone();
+        let stalled = stalled.clone();
+        let cancel = cancel.clone();
+        let approvals = spec.approvals.clone();
+        let sink = sink.clone();
+        let (id, name) = match &spec.announce {
+            Some((id, name)) => (Some(id.clone()), Some(name.clone())),
+            None => (None, None),
+        };
+        let model = spec.model.clone();
+        std::thread::spawn(move || {
+            // Fine enough to catch a short test threshold, cheap enough to
+            // sleep a whole second in production.
+            let tick = (stall_notice / 4).clamp(Duration::from_millis(20), Duration::from_secs(1));
+            let mut noticed: Option<Instant> = None;
+            loop {
+                match stall_rx.recv_timeout(tick) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let Ok(activity) = last_activity.lock().map(|t| *t) else {
+                    return;
+                };
+                let idle = activity.elapsed();
+                // Blocked on the person, not on the provider: a prompt nobody
+                // answered yet is not a stall, and the clock restarts when it
+                // is answered.
+                if approvals.as_ref().is_some_and(|g| g.waiting_on_person()) {
+                    if let Ok(mut t) = last_activity.lock() {
+                        *t = Instant::now();
+                    }
+                    noticed = None;
+                    continue;
+                }
+                if idle >= stall_stop {
+                    stalled.store(true, Ordering::SeqCst);
+                    cancel.cancel();
+                    return;
+                }
+                // Once per silence: new activity earns a new warning.
+                if idle >= stall_notice && noticed != Some(activity) {
+                    noticed = Some(activity);
+                    if let (Some(id), Some(name)) = (&id, &name) {
+                        relay_child(
+                            approvals.as_ref(),
+                            sink.as_ref(),
+                            RunEvent::Subagent {
+                                id: id.clone(),
+                                name: name.clone(),
+                                state: "running".into(),
+                                summary: format!(
+                                    "sem sinal há {}; ainda em execução",
+                                    human_duration(idle)
+                                ),
+                                model: model.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        });
+    }
+    // Held until this return: dropping it stops the monitor.
+    let _stall = stall_tx;
     let isolated = wt_guard.is_some();
     // `..default()` stays so a field added to `TurnContext` later is not a
     // compile error here.
@@ -678,6 +778,9 @@ pub(crate) fn run_child_with(
                 depth: spec.depth,
                 gate: spec.gate.clone(),
                 max_concurrent: None,
+                // The child's own children inherit the same thresholds.
+                stall_notice: spec.stall_notice,
+                stall_stop: spec.stall_stop,
             },
             parent_checkpoint: if isolated {
                 None
@@ -697,6 +800,24 @@ pub(crate) fn run_child_with(
                 prompt,
                 &cancel,
                 |e| {
+                    // Any event is progress: it moves the stall clock.
+                    if let Ok(mut t) = last_activity.lock() {
+                        *t = Instant::now();
+                    }
+                    match &e {
+                        RunEvent::Step { n } => {
+                            last_step.store(*n, Ordering::Relaxed);
+                        }
+                        RunEvent::ToolCall { id, name, args } => {
+                            if let Ok(mut t) = last_tool.lock() {
+                                t.clone_from(name);
+                            }
+                            if let Ok(mut m) = actions.lock() {
+                                m.insert(id.clone(), tool_activity(name, args));
+                            }
+                        }
+                        _ => {}
+                    }
                     if let RunEvent::Step { n } = &e {
                         steps_total.set(steps_total.get() + 1);
                         if let Some(c) = &control {
@@ -714,10 +835,49 @@ pub(crate) fn run_child_with(
                             // productive turns: never show "61 de 60".
                             Some(format!("passo {n} de {}", spec.max_steps.max(*n)))
                         }
-                        (RunEvent::ToolCall { name, .. }, Some(_)) => Some(format!(
-                            "passo {step} de {} · {name}",
-                            spec.max_steps.max(step)
+                        (RunEvent::ToolCall { name, args, .. }, Some(_)) => Some(format!(
+                            "passo {step} de {} · {}",
+                            spec.max_steps.max(step),
+                            tool_activity(name, args)
                         )),
+                        (
+                            RunEvent::ToolResult {
+                                id,
+                                ok,
+                                output_preview,
+                                ..
+                            },
+                            Some(_),
+                        ) => {
+                            let action = actions
+                                .lock()
+                                .ok()
+                                .and_then(|mut m| m.remove(id))
+                                .unwrap_or_else(|| "ferramenta".to_string());
+                            let suffix = if *ok {
+                                "ok".to_string()
+                            } else {
+                                let line = output_preview
+                                    .lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .map(one_line)
+                                    .unwrap_or_default();
+                                if line.is_empty() {
+                                    "falhou".to_string()
+                                } else if line.chars().count() > 80 {
+                                    format!(
+                                        "falhou: {}…",
+                                        line.chars().take(79).collect::<String>()
+                                    )
+                                } else {
+                                    format!("falhou: {line}")
+                                }
+                            };
+                            Some(format!(
+                                "passo {step} de {} · {action} · {suffix}",
+                                spec.max_steps.max(step)
+                            ))
+                        }
                         _ => None,
                     };
                     if let (Some(summary), Some((id, name))) = (progress, &spec.announce) {
@@ -792,6 +952,8 @@ pub(crate) fn run_child_with(
                     .is_some_and(|c| c.stopped.load(Ordering::SeqCst))
                 {
                     "stopped"
+                } else if stalled.load(Ordering::SeqCst) {
+                    "stalled"
                 } else if watchdog.timed_out.load(Ordering::SeqCst) {
                     "timed_out"
                 } else {
@@ -861,6 +1023,37 @@ pub(crate) fn run_child_with(
                 spent(&store, &session.id),
             ))
         }
+        Ok(Err(RunError::Provider(ProviderError::Cancelled))) if stalled.load(Ordering::SeqCst) => {
+            // Nothing came for too long: hand the parent what the child did
+            // say, why it stopped and what it cost, instead of a silent wait.
+            let partial = cap_summary(last_real_text(&store, &session.id).unwrap_or_default());
+            let step = last_step.load(Ordering::Relaxed);
+            let tool = last_tool.lock().map(|t| t.clone()).unwrap_or_default();
+            let note = wt_guard.take().and_then(WorktreeGuard::finish);
+            Err(ChildError::Stalled(
+                format!(
+                    "[travado: sem progresso há {}{}{}]{}{}",
+                    human_duration(stall_stop),
+                    if step == 0 {
+                        String::new()
+                    } else {
+                        format!("; parado no passo {step}")
+                    },
+                    if tool.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", última ferramenta {tool}")
+                    },
+                    if partial.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nÚltimo texto: {partial}")
+                    },
+                    note.as_deref().unwrap_or("")
+                ),
+                spent(&store, &session.id),
+            ))
+        }
         Ok(Err(RunError::Provider(ProviderError::Cancelled))) => Err(if timed_out {
             ChildError::TimedOut
         } else {
@@ -905,6 +1098,18 @@ pub(crate) fn run_child_with(
                 return Err(ChildError::StepLimit(msg, saved));
             }
             let mut text = cap_summary(report.text);
+            // A child that ends without writing anything must not hand the
+            // parent an empty string: say where it stopped and what it last
+            // did, so the parent can decide instead of guessing.
+            if text.trim().is_empty() {
+                let tool = last_tool.lock().map(|t| t.clone()).unwrap_or_default();
+                text = no_summary_note(
+                    &store,
+                    &session.id,
+                    last_step.load(Ordering::Relaxed),
+                    &tool,
+                );
+            }
             if let Some(wt_note) = wt_guard.and_then(WorktreeGuard::finish) {
                 text.push_str(&wt_note);
             }
@@ -959,6 +1164,47 @@ fn spent(store: &Store, session: &str) -> Saved {
             },
         )
         .unwrap_or_default()
+}
+
+/// What to hand the parent when a child finishes without a final message:
+/// where it stopped and what its last tool returned (one line, never the
+/// whole output). The parent reads this as the tool result.
+fn no_summary_note(store: &Store, session: &str, step: usize, tool: &str) -> String {
+    let mut note = String::from("[o subagente terminou sem escrever um resumo final");
+    if step > 0 {
+        note.push_str(&format!("; parou no passo {step}"));
+    }
+    if !tool.is_empty() {
+        note.push_str(&format!(", última ferramenta {tool}"));
+    }
+    note.push(']');
+    let last = store
+        .messages(session, 500, 0)
+        .ok()
+        .and_then(|rows| rows.into_iter().rev().find(|m| m.role == Role::Tool));
+    if let Some(m) = last {
+        let mut line = m
+            .content
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(one_line)
+            .unwrap_or_default();
+        if line.chars().count() > 200 {
+            line = format!("{}…", line.chars().take(199).collect::<String>());
+        }
+        if !line.is_empty() {
+            let name = m.tool_name.unwrap_or_default();
+            note.push_str(&format!(
+                "\núltimo resultado{}: {line}",
+                if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" de {name}")
+                }
+            ));
+        }
+    }
+    note
 }
 
 fn last_real_text(store: &Store, session: &str) -> Option<String> {
@@ -1081,6 +1327,10 @@ pub(crate) fn abandon(session: &str) -> Vec<(String, String)> {
 pub struct Control {
     parent: String,
     name: String,
+    /// Agent definition name and the prompt it was given: a second identical
+    /// delegation joins this one instead of paying for the same task twice.
+    agent: String,
+    prompt: String,
     background: bool,
     max_steps: usize,
     steps: AtomicUsize,
@@ -1092,11 +1342,21 @@ pub struct Control {
 }
 
 impl Control {
-    fn new(parent: &str, name: String, background: bool, max_steps: usize) -> Arc<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        parent: &str,
+        name: String,
+        agent: String,
+        prompt: String,
+        background: bool,
+        max_steps: usize,
+    ) -> Arc<Self> {
         let (tx, rx) = crate::inbox_channel();
         Arc::new(Self {
             parent: parent.to_string(),
             name,
+            agent,
+            prompt,
             background,
             max_steps,
             steps: AtomicUsize::new(0),
@@ -1195,6 +1455,8 @@ struct Runtime {
     depth: usize,
     gate: Arc<Gate>,
     limit: Option<usize>,
+    stall_notice: Option<Duration>,
+    stall_stop: Option<Duration>,
     settings: Option<zerith_core::Settings>,
     approvals: Option<ApprovalGate>,
     middleware: Vec<SharedMiddleware>,
@@ -1239,6 +1501,8 @@ pub(crate) fn bind(
         depth: opts.depth,
         gate: opts.gate.clone().unwrap_or_else(Gate::global),
         limit: opts.max_concurrent,
+        stall_notice: opts.stall_notice,
+        stall_stop: opts.stall_stop,
         settings: ctx.settings.cloned(),
         approvals: approvals.cloned(),
         middleware: middleware.to_vec(),
@@ -1339,6 +1603,156 @@ fn one_line(s: &str) -> String {
     flat.chars().take(200).collect()
 }
 
+/// One line the person can read: the child is doing *what*, to *what*. Never
+/// the whole arguments and never the output; just enough to follow the card.
+fn tool_activity(name: &str, raw_args: &str) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+    let flat = |s: &str| -> String {
+        let line = one_line(s);
+        if line.chars().count() > 90 {
+            format!("{}…", line.chars().take(89).collect::<String>())
+        } else {
+            line
+        }
+    };
+    let field = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let path = || {
+        field("path")
+            .or_else(|| field("file_path"))
+            .or_else(|| field("filePath"))
+    };
+    match name {
+        "shell" | "bash" | "powershell" | "remote_shell" | "monitor" => field("command")
+            .map_or_else(
+                || "executando um comando".to_string(),
+                |c| format!("executando: {}", flat(c)),
+            ),
+        "read_file" | "view_image" => path().map_or_else(
+            || "lendo um arquivo".to_string(),
+            |p| format!("lendo {}", flat(p)),
+        ),
+        "write_file" => path().map_or_else(
+            || "criando um arquivo".to_string(),
+            |p| format!("criando {}", flat(p)),
+        ),
+        "edit_file" | "multi_edit" | "apply_patch" | "replace_files" | "patch" => path()
+            .map_or_else(
+                || "editando um arquivo".to_string(),
+                |p| format!("editando {}", flat(p)),
+            ),
+        "list_dir" => path().map_or_else(
+            || "listando uma pasta".to_string(),
+            |p| format!("listando {}", flat(p)),
+        ),
+        "grep" => match (field("pattern"), path()) {
+            (Some(q), Some(dir)) => format!("buscando \"{}\" em {}", flat(q), flat(dir)),
+            (Some(q), None) => format!("buscando \"{}\"", flat(q)),
+            _ => "buscando no código".to_string(),
+        },
+        "glob" => match (field("pattern"), path()) {
+            (Some(p), Some(dir)) => format!("procurando {} em {}", flat(p), flat(dir)),
+            (Some(p), None) => format!("procurando {}", flat(p)),
+            _ => "procurando arquivos".to_string(),
+        },
+        "repo_map" => "mapeando o repositório".to_string(),
+        "diagnostics" | "lsp" | "lsp_definition" | "lsp_references" | "lsp_hover"
+        | "lsp_symbols" | "lsp_implementation" | "lsp_rename" => path().map_or_else(
+            || "analisando o código".to_string(),
+            |p| format!("analisando {}", flat(p)),
+        ),
+        "execute_code" | "code_exec" => "executando código".to_string(),
+        "web_fetch" => field("url").map_or_else(
+            || "buscando uma URL".to_string(),
+            |u| format!("buscando {}", flat(u)),
+        ),
+        "web_search" => field("query").map_or_else(
+            || "pesquisando na web".to_string(),
+            |q| format!("pesquisando: {}", flat(q)),
+        ),
+        "skill" => field("name").map_or_else(
+            || "carregando uma skill".to_string(),
+            |n| format!("carregando a skill {n}"),
+        ),
+        "agent" => field("description").map_or_else(
+            || "delegando a um subagente".to_string(),
+            |d| format!("delegando: {}", flat(d)),
+        ),
+        "task_create" | "task_update" | "task_list" | "task_get" => {
+            field("subject").or_else(|| field("id")).map_or_else(
+                || "atualizando as tarefas".to_string(),
+                |s| format!("tarefa: {}", flat(s)),
+            )
+        }
+        "ask_user" => "perguntando ao usuário".to_string(),
+        "memory" | "recall" | "learn" => field("action").or_else(|| field("query")).map_or_else(
+            || "consultando a memória".to_string(),
+            |a| format!("memória: {}", flat(a)),
+        ),
+        "session_search" => field("query").map_or_else(
+            || "buscando na conversa".to_string(),
+            |q| format!("buscando na conversa: {}", flat(q)),
+        ),
+        "process" => {
+            let action = field("action").unwrap_or("gerenciando");
+            match field("id") {
+                Some(id) => format!("processo {action}: {id}"),
+                None => format!("processo: {action}"),
+            }
+        }
+        _ if name.starts_with("net_") => field("host").or_else(|| field("ip")).map_or_else(
+            || format!("rede: {name}"),
+            |h| format!("{name}: {}", flat(h)),
+        ),
+        _ => field("description").or_else(|| field("url")).map_or_else(
+            || format!("usando {name}"),
+            |d| format!("{name}: {}", flat(d)),
+        ),
+    }
+}
+
+/// "45s" / "2min05s": how long the child has been silent.
+fn human_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}min{:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Sends one child event to whoever shows it: the parent's gate when the turn
+/// relays (prompt in the root chat), else the tool call's sink. Used by the
+/// stall watchdog, which runs on its own thread.
+fn relay_child(approvals: Option<&ApprovalGate>, sink: Option<&EventSink>, ev: RunEvent) {
+    match (approvals, sink) {
+        (Some(g), _) => g.relay(ev),
+        (None, Some(s)) => {
+            if let RunEvent::Subagent {
+                id,
+                name,
+                state,
+                summary,
+                model,
+            } = ev
+            {
+                s.push(HostEvent::Subagent {
+                    id,
+                    name,
+                    state,
+                    summary,
+                    model,
+                });
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 impl Runtime {
     fn db(&self) -> Result<&PathBuf, String> {
         self.db
@@ -1422,6 +1836,21 @@ impl Services for Runtime {
             })
             .clamp(1, 400);
         let name = resolved.name.clone();
+        // The very same agent and prompt already running in this conversation:
+        // follow that child instead of paying for the same task twice.
+        if let Some((id, running)) = children_of(session)
+            .into_iter()
+            .find(|(_, c)| c.agent == name && c.prompt == req.prompt)
+        {
+            return Ok(format!(
+                "{id} já está executando esta mesma tarefa ({}); use agent_manage action=list ou result — outra sessão não foi aberta",
+                if running.background {
+                    "segundo plano"
+                } else {
+                    "primeiro plano"
+                }
+            ));
+        }
         let description = req.description.clone();
         let bg_cancel = Cancel::default();
         let spec = ChildSpec {
@@ -1452,6 +1881,8 @@ impl Services for Runtime {
             } else {
                 deadline
             }),
+            stall_notice: self.stall_notice,
+            stall_stop: self.stall_stop,
             sink: Some(sink.clone()),
             settings: Some(settings),
             approvals: self.approvals.clone(),
@@ -1461,6 +1892,8 @@ impl Services for Runtime {
             control: Some(Control::new(
                 session,
                 format!("{name}: {description}"),
+                name.clone(),
+                req.prompt.clone(),
                 req.background,
                 steps,
             )),
@@ -1497,6 +1930,17 @@ impl Services for Runtime {
         }
         let work = move || -> Result<String, String> {
             let _listed = listed;
+            // Waiting for a permit must be visible: without it the card says
+            // "iniciando..." for as long as the running children take.
+            if let Some((gate, _)) = &permit_gate {
+                let used = gate.in_use();
+                if used >= limit {
+                    announce(
+                        "running",
+                        &format!("aguardando vaga ({used}/{limit} subagentes rodando)"),
+                    );
+                }
+            }
             // The permit is held for the whole child, and never for a plain
             // wait: acquiring honours cancel and the call's deadline.
             let _permit = match permit_gate {
@@ -1525,6 +1969,15 @@ impl Services for Runtime {
                     }
                     announce("limited", &text);
                     Ok(format!("[resultado parcial: limite de passos]\n{text}"))
+                }
+                Err(ChildError::Stalled(text, s)) => {
+                    if let Ok(mut t) = totals.lock() {
+                        t.add(s);
+                    }
+                    // Its own state, so the card and the desktop notification
+                    // say "travou", not a generic "falhou".
+                    announce("stalled", &text);
+                    Err(format!("subagente travado: {text}"))
                 }
                 Err(e) => {
                     let state = if e == ChildError::Cancelled {
@@ -2188,6 +2641,8 @@ mod worktree_tests {
             depth: 0,
             gate: Gate::new(),
             limit: Some(2),
+            stall_notice: None,
+            stall_stop: None,
             settings: Some(settings),
             approvals: None,
             middleware: Vec::new(),
@@ -2240,5 +2695,45 @@ mod worktree_tests {
             children[0].model.as_deref(),
             Some("anthropic/claude-sonnet-4")
         );
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::tool_activity;
+    use serde_json::json;
+
+    #[test]
+    fn the_progress_line_names_what_the_tool_is_doing_to_what() {
+        let line = tool_activity(
+            "shell",
+            &json!({"command": "cargo test -p zerith-runtime"}).to_string(),
+        );
+        assert!(line.contains("cargo test -p zerith-runtime"), "{line}");
+        assert!(line.starts_with("executando"), "{line}");
+
+        let line = tool_activity(
+            "read_file",
+            &json!({"path": "crates/x/src/lib.rs"}).to_string(),
+        );
+        assert_eq!(line, "lendo crates/x/src/lib.rs");
+
+        let line = tool_activity(
+            "grep",
+            &json!({"pattern": "unwrap", "path": "crates/x"}).to_string(),
+        );
+        assert!(
+            line.contains("unwrap") && line.contains("crates/x"),
+            "{line}"
+        );
+
+        // A whole script is not a card line: it is clipped, never printed.
+        let big = "x".repeat(400);
+        let line = tool_activity("shell", &json!({"command": big}).to_string());
+        assert!(line.chars().count() < 120, "{line}");
+        assert!(line.ends_with('…'), "{line}");
+
+        // No useful argument and an unknown tool still say *something*.
+        assert_eq!(tool_activity("mystery_tool", "{}"), "usando mystery_tool");
     }
 }

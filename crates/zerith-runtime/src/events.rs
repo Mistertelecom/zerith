@@ -87,6 +87,17 @@ pub(crate) fn notification_for(e: &crate::RunEvent) -> Option<(&'static str, Str
                 questions.first().map_or("", |q| q.question.as_str())
             )),
         )),
+        crate::RunEvent::Subagent {
+            name,
+            state,
+            summary,
+            ..
+        } if state == "stalled" => Some((
+            "subagent_stalled",
+            clip(&format!(
+                "Zerith parou um subagente travado ({name}): {summary}"
+            )),
+        )),
         _ => None,
     }
 }

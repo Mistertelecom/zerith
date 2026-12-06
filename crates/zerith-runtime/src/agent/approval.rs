@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The user's answer to an `ApprovalNeeded` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,11 +41,23 @@ pub struct ApprovalGate {
     relayed: Arc<Mutex<Vec<RunEvent>>>,
     /// Serializes interactive approval prompts across concurrent subagents/waiters.
     prompt_busy: Arc<(Mutex<bool>, Condvar)>,
+    /// Someone is blocked on a person, not on the provider: the subagent
+    /// stall watchdog must not kill a child that is waiting for an answer.
+    waiting: Arc<AtomicUsize>,
 }
 
 /// RAII guard for an interactive approval prompt slot acquired via [`ApprovalGate::acquire_prompt_slot`].
 pub struct PromptGuard<'a> {
     busy: &'a (Mutex<bool>, Condvar),
+}
+
+/// RAII guard for a waiter blocked on the person (see [`ApprovalGate::begin_wait`]).
+pub struct WaitGuard<'a>(&'a ApprovalGate);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for PromptGuard<'_> {
@@ -71,6 +84,7 @@ pub fn approval_channel_with_grants(grants: SharedGrants) -> (ApprovalSender, Ap
             early: Arc::default(),
             relayed: Arc::default(),
             prompt_busy: Arc::new((Mutex::new(false), Condvar::new())),
+            waiting: Arc::default(),
         },
     )
 }
@@ -238,6 +252,19 @@ impl ApprovalGate {
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
+    }
+
+    /// Registers a waiter blocked on the person until the guard drops. The
+    /// subagent stall watchdog reads this to tell "nobody answered yet" from
+    /// "the provider went silent".
+    pub(crate) fn begin_wait(&self) -> WaitGuard<'_> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        WaitGuard(self)
+    }
+
+    /// Whether any turn or subagent sharing this gate is waiting on a person.
+    pub(crate) fn waiting_on_person(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > 0
     }
 
     // ponytail: grants are per tool name ("allow shell for the session"), not

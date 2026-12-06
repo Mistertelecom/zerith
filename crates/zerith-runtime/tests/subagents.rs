@@ -27,6 +27,9 @@ enum Reply {
     /// Head and first chunk, a pause, then the rest: a stream that is alive
     /// but slow, so a cancel has something to interrupt.
     Slow(String, Duration, String),
+    /// Headers, then nothing: a provider (or network path) that keeps the
+    /// socket open and never sends a token.
+    Hang,
 }
 
 const HEAD: &str =
@@ -129,6 +132,13 @@ fn serve(handler: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> String {
                         let _ = sock.flush();
                         std::thread::sleep(pause);
                         let _ = sock.write_all(b.as_bytes());
+                    }
+                    Reply::Hang => {
+                        let _ = sock.write_all(HEAD.as_bytes());
+                        let _ = sock.flush();
+                        // The test cancels long before this; keep the socket
+                        // open so the stall watchdog is what stops the child.
+                        std::thread::sleep(Duration::from_secs(30));
                     }
                 }
             });
@@ -448,9 +458,11 @@ fn the_process_wide_gate_caps_children_at_the_limit() {
             // A gate of its own: other tests in this binary use the global one.
             gate: Some(zerith_runtime::Gate::new()),
             depth: 0,
+            ..SubagentOptions::default()
         },
         ..AgentOptions::default()
     };
+    let mut events = Vec::new();
     turn(
         &e,
         &url,
@@ -459,11 +471,180 @@ fn the_process_wide_gate_caps_children_at_the_limit() {
         TurnContext::default(),
         "PAI",
         &Cancel::default(),
-        |_| {},
+        |ev| events.push(ev),
     )
     .unwrap();
     assert_eq!(peak.load(Ordering::SeqCst), 1);
     assert_eq!(e.store.subagent_sessions(&e.sid).unwrap().len(), 3);
+    // A child queued for a slot says so, instead of "iniciando..." forever.
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            RunEvent::Subagent { summary, .. } if summary.contains("aguardando vaga")
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_child_that_finishes_without_text_reports_where_it_stopped() {
+    let url = serve(|b| {
+        if prompt_of(b) == "PAI" {
+            return if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "mudo", "prompt": "MUDO", "agent": "explore"}),
+                )])
+            } else {
+                text(tool_msgs(b)[0]["content"].as_str().unwrap())
+            };
+        }
+        if tool_msgs(b).is_empty() {
+            calls(&[("r1", "read_file", json!({"path": "nota.txt"}))])
+        } else {
+            // Headers and the sentinel, no token: the child ends "done"
+            // with nothing to hand back.
+            Reply::Whole(format!("{HEAD}{}", done()))
+        }
+    });
+    let e = env(Mode::Default);
+    std::fs::write(e.dir.path().join("nota.txt"), "conteudo\n").unwrap();
+    let reg = Registry::new();
+    let report = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    // Not an empty tool result: the parent reads where the child stopped.
+    assert!(
+        report.text.contains("sem escrever um resumo"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("último resultado de read_file"),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains("conteudo"), "{}", report.text);
+}
+
+#[test]
+fn the_card_shows_what_each_tool_did_and_how_it_ended() {
+    let url = serve(|b| {
+        if prompt_of(b) == "PAI" {
+            return if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "lê", "prompt": "LE", "agent": "explore"}),
+                )])
+            } else {
+                text(tool_msgs(b)[0]["content"].as_str().unwrap())
+            };
+        }
+        if tool_msgs(b).is_empty() {
+            calls(&[("r1", "read_file", json!({"path": "nota.txt"}))])
+        } else {
+            text("li")
+        }
+    });
+    let e = env(Mode::Default);
+    std::fs::write(e.dir.path().join("nota.txt"), "conteudo\n").unwrap();
+    let reg = Registry::new();
+    let mut events = Vec::new();
+    turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |ev| events.push(ev),
+    )
+    .unwrap();
+    let running: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            RunEvent::Subagent { state, summary, .. } if state == "running" => {
+                Some(summary.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        running.iter().any(|s| s.contains("lendo nota.txt")),
+        "{running:?}"
+    );
+    assert!(
+        running.iter().any(|s| s.contains("lendo nota.txt · ok")),
+        "{running:?}"
+    );
+}
+
+#[test]
+fn a_duplicate_delegation_joins_the_one_already_running() {
+    let url = serve(|b| {
+        if prompt_of(b) == "PAI" {
+            return match tool_msgs(b).len() {
+                0 => calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "a", "prompt": "TAREFA", "agent": "explore", "run_in_background": true}),
+                )]),
+                1 => calls(&[(
+                    "c2",
+                    "agent",
+                    json!({"description": "a", "prompt": "TAREFA", "agent": "explore", "run_in_background": true}),
+                )]),
+                _ => text("ok"),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        text("feito")
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let report = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(2),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.text, "ok");
+    assert_eq!(
+        e.store.subagent_sessions(&e.sid).unwrap().len(),
+        1,
+        "the same task must not open a second session"
+    );
+    let rows = e.store.messages(&e.sid, 100, 0).unwrap();
+    assert!(
+        rows.iter()
+            .any(|m| m.role == Role::Tool && m.content.contains("já está executando")),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -964,6 +1145,77 @@ fn a_turn_that_stops_takes_its_background_children_with_it_and_says_so() {
             .iter()
             .any(|ev| matches!(ev, RunEvent::Subagent { state, .. } if state == "cancelled")),
         "the person is told the child was stopped"
+    );
+}
+
+#[test]
+fn a_child_that_goes_silent_is_stopped_and_reported_as_stalled() {
+    // The child's provider sends the response headers and then nothing: the
+    // socket stays open, so only the stall watchdog can end it.
+    let url = serve(|b| {
+        if prompt_of(b) == "PAI" {
+            return if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "ficar preso", "prompt": "PRESO", "agent": "explore"}),
+                )])
+            } else {
+                text("subagente travou, segui sem ele")
+            };
+        }
+        Reply::Hang
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let mut events = Vec::new();
+    let started = Instant::now();
+    let report = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: SubagentOptions {
+                stall_notice: Some(Duration::from_millis(150)),
+                stall_stop: Some(Duration::from_millis(600)),
+                ..subs(1)
+            },
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |ev| events.push(ev),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the turn must not wait for a dead stream"
+    );
+    assert_eq!(report.text, "subagente travou, segui sem ele");
+
+    // The parent model got an error it can act on, not a silent wait.
+    let rows = e.store.messages(&e.sid, 100, 0).unwrap();
+    let tool = rows
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .expect("the agent call result");
+    assert!(tool.content.contains("travado"), "{}", tool.content);
+    assert!(tool.content.contains("sem progresso"), "{}", tool.content);
+
+    // The person saw the silence first, then the verdict.
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, RunEvent::Subagent { state, summary, .. }
+            if state == "running" && summary.contains("sem sinal"))),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, RunEvent::Subagent { state, .. } if state == "stalled")),
+        "{events:?}"
     );
 }
 
@@ -1705,6 +1957,77 @@ fn a_child_in_ask_mode_asks_the_person_through_the_parents_gate() {
     assert_eq!(approvals_asked(&events), ["write_file", "shell"]);
     assert!(e.dir.path().join("x.txt").exists(), "{text}");
     assert!(e.dir.path().join("y.txt").exists(), "{text}");
+}
+
+#[test]
+fn a_child_waiting_for_approval_is_not_killed_by_the_stall_watchdog() {
+    if jail_unavailable() {
+        return;
+    }
+    // The person takes longer than `stall_stop` to answer: the child is
+    // blocked on them, not on the provider, so the watchdog must wait too.
+    let url = serve(move |b| match prompt_of(b).as_str() {
+        "PAI" => {
+            if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "espera", "prompt": "FILHO", "agent": "general"}),
+                )])
+            } else {
+                text("ok")
+            }
+        }
+        _ => {
+            if tool_msgs(b).is_empty() {
+                calls(&[("w1", "write_file", json!({"path": "z.txt", "content": "c"}))])
+            } else {
+                text("escrito")
+            }
+        }
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let (tx, gate) = approval_channel();
+    let mut events = Vec::new();
+    let report = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            approvals: Some(&gate),
+            subagents: SubagentOptions {
+                stall_notice: Some(Duration::from_millis(100)),
+                stall_stop: Some(Duration::from_millis(400)),
+                ..subs(1)
+            },
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |ev| {
+            if let RunEvent::ApprovalNeeded { id, .. } = &ev {
+                // Longer than the hard stop: only the approval wait keeps
+                // the child alive.
+                std::thread::sleep(Duration::from_millis(900));
+                assert!(tx.answer(*id, Approval::AllowOnce));
+            }
+            events.push(ev);
+        },
+    )
+    .unwrap();
+    assert_eq!(report.text, "ok");
+    assert!(
+        e.dir.path().join("z.txt").exists(),
+        "the child finished after the answer"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, RunEvent::Subagent { state, .. } if state == "stalled")),
+        "a person answering is not a stall: {events:?}"
+    );
 }
 
 #[test]

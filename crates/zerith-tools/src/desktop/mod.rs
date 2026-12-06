@@ -64,7 +64,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
 `windows` lists visible windows (dialogs, hung and minimized marked). \
 `launch` starts an app as a background job and waits for its window (reports the one already open instead of starting a second copy). \
 `wait` waits for a window or text to show up or go away. \
-`screenshot` returns a PNG of one window for a model with vision. \
+`screenshot` returns a PNG of one window for a model with vision; an occluded WebView2 window can capture as one color, and the result says so — prefer `read` (or CDP for WebView2) over pixels when that happens. \
 `focus` and `close` only when the user asks. \
 Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app the user may be using.".into(),
             parameters: json!({
@@ -814,7 +814,18 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
             (win::capture(&w), format!("\"{}\"", w.title))
         };
         let img = img.ok_or_else(|| ToolError::Failed(format!("could not capture {what}")))?;
-        save(&img, &what)
+        let uniform = win::client_is_uniform(&img);
+        let out = save(&img, &what)?;
+        if uniform {
+            // A black screenshot of an occluded WebView2 window reads as "the
+            // app is blank" and sends the model down the wrong path. Keep the
+            // image (the person may still see something), but say what it is.
+            Ok(format!(
+                "[captura uniforme: a área útil da janela saiu de uma cor só (provável janela ocluída ou WebView2 sem composição). Não conclua que o app está vazio: use action=read (UIA+OCR); para WebView2, confirme por CDP; action=focus só quando o usuário permitir.]\n\n{out}"
+            ))
+        } else {
+            Ok(out)
+        }
     }
 
     fn virtual_screen() -> windows::Win32::Foundation::RECT {

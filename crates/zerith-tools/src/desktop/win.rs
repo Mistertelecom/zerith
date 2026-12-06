@@ -426,6 +426,61 @@ fn is_blank(img: &RgbaImage) -> bool {
     img.pixels().step_by(step).all(|p| p == first)
 }
 
+/// True when the window's **client area** is essentially one color. The title
+/// bar is skipped: `PrintWindow` of an occluded WebView2/Chromium window often
+/// returns only the app background there, while the title bar still paints, so
+/// [`is_blank`] (which compares the whole image) misses it. The caller uses
+/// this to warn instead of returning a misleading black screenshot.
+pub(crate) fn client_is_uniform(img: &RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    // Skip the non-client frame; 4% of the height, capped at 48 px.
+    let top = (h / 25).min(48);
+    if w < 16 || h <= top + 16 {
+        return false;
+    }
+    let base = *img.get_pixel(1, top + 1);
+    let (cw, ch) = (w - 2, h - top - 2);
+    let step = ((u64::from(cw) * u64::from(ch) / 4096).max(1)) as u32;
+    let (mut sampled, mut different) = (0u32, 0u32);
+    let mut y = top + 1;
+    while y + 1 < h {
+        let mut x = 1;
+        while x + 1 < w {
+            sampled += 1;
+            let p = img.get_pixel(x, y);
+            let delta = p[0].abs_diff(base[0]) as u32
+                + p[1].abs_diff(base[1]) as u32
+                + p[2].abs_diff(base[2]) as u32;
+            if delta > 24 {
+                different += 1;
+            }
+            x = x.saturating_add(step);
+        }
+        y = y.saturating_add(step);
+    }
+    // < 0.1% of the sampled client area differing from its first pixel.
+    sampled > 0 && u64::from(different) * 1000 < u64::from(sampled)
+}
+
+#[cfg(test)]
+mod blank_tests {
+    use super::client_is_uniform;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn a_solid_client_area_reads_as_uniform_but_a_panel_does_not() {
+        let solid = RgbaImage::from_pixel(200, 200, Rgba([13, 17, 23, 255]));
+        assert!(client_is_uniform(&solid));
+        let mut ui = solid;
+        for y in 80..130 {
+            for x in 60..140 {
+                ui.put_pixel(x, y, Rgba([220, 220, 220, 255]));
+            }
+        }
+        assert!(!client_is_uniform(&ui));
+    }
+}
+
 // --------------------------------------------------------- UI Automation
 
 /// Elements read per window: past this the app is a huge grid, and the

@@ -25,7 +25,7 @@ pub(super) fn orchestrator_block(model: &str, exec_label: &str) -> String {
      - Vários `agent` na mesma mensagem **já rodam em paralelo** e você recebe todos os resultados de uma vez: este é o padrão. Use `run_in_background` só se você tem outro trabalho para fazer enquanto o filho roda; nesse caso recolha com **uma** chamada `agent_manage action=result` (ela espera o filho terminar). Nunca faça `list`/`sleep` em loop esperando filho.\n\
      - Delegue em fatias de poucos minutos (um arquivo/módulo/equipamento por filho), não \"o projeto inteiro\": filho grande estoura passos e volta sem concluir.\n\
      - `explore` e `plan` não executam comandos nem editam: tarefa que precisa de shell, git, build, rede ou edição vai para `executor`.\n\
-     - Trabalho de interface (tela, mapa, cores, tipografia): passe em `skills` a skill de design que você carregou (ex.: `network-map-ui`, `ui-ux-pro-max`); o filho não vê o que você leu. Peça screenshot real e a medida de contraste no resumo.\n\
+     - Trabalho de interface (tela, mapa, cores, tipografia): passe em `skills` a skill de design que você carregou (ex.: `network-map-ui`, `ui-ux-pro-max`); o filho não vê o que você leu. Peça screenshot real (o filho tem `browser`, motor Obscura sem Chrome, e `desktop_inspect` para janela) e a medida de contraste no resumo; não mande o filho escrever scripts de Chrome/CDP.\n\
      - Dois resultados conflitantes: releia o código-fonte e decida você; não concatene as duas versões.\n\
      - Um filho que falha duas vezes no mesmo ponto: use `agent_manage action=send` para corrigir o rumo ou `stop`; não fique reenviando a mesma instrução.\n\
      - `[resultado parcial: limite de passos]`: a tarefa era grande demais para um filho. Divida em partes menores (ou aumente `routing.subagent_max_steps`); não reenvie a mesma instrução esperando outro resultado. O limite já é prorrogado sozinho enquanto o filho produz trabalho, então chegar nele significa tarefa grande, não filho preguiçoso.\n\
@@ -81,6 +81,14 @@ pub(crate) fn is_orchestrator_root_tool(name: &str) -> bool {
             | "generate_image"
             | "generate_video"
     )
+}
+
+/// Gated tools a child always gets: the task prompt its parent wrote rarely
+/// says "browser", and without the tool a child checking a screen wrote its
+/// own CDP scripts against Chrome (SAMPLE-APP: 86 such shell calls, two
+/// children out of time at 15 min). They are how a child verifies.
+pub(crate) fn child_always_tool(name: &str) -> bool {
+    matches!(name, "browser" | "desktop_inspect")
 }
 
 /// The filtered group a tool belongs to (see [`should_include_tool_schema`]);

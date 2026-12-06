@@ -250,7 +250,8 @@ pub fn run_plan_opts(
     let runner = move |task: &Task, ctx: &TaskCtx| {
         ctx.step()?;
         run_one(&db_buf, &model, scope.as_ref(), task, ctx).map_err(|e| {
-            if ctx.timed_out() {
+            // Keep a timeout that says where the child stopped.
+            if ctx.timed_out() && !e.contains("tempo esgotado no passo") {
                 "tempo esgotado".to_string()
             } else {
                 e
@@ -485,7 +486,9 @@ fn run_one(
         .unwrap_or(subagent::DEFAULT_CHILD_STEPS);
     let gate = subagent::Gate::global();
     let limit = crate::active_profile().limits().max_subagents;
-    let deadline = ctx.budget.max_time.map(|t| Instant::now() + t);
+    // The plan watchdog counts from `started`: the same instant here, or it
+    // cancels first and a timeout reads as a plain cancel.
+    let deadline = ctx.budget.max_time.map(|t| ctx.started + t);
     let _permit = gate.acquire(limit, &ctx.cancel, deadline)?;
     let out = subagent::run_child(subagent::ChildSpec {
         db: db.to_path_buf(),

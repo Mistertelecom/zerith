@@ -44,7 +44,9 @@ mod tests;
 pub use approval::*;
 #[cfg(test)]
 use gating::inventory_mentioned;
-pub(crate) use gating::{is_orchestrator_root_tool, should_include_tool_schema, tool_group};
+pub(crate) use gating::{
+    child_always_tool, is_orchestrator_root_tool, should_include_tool_schema, tool_group,
+};
 use gating::{
     orchestrator_block, recent_turn_summary, remember_groups, skill_tool_defs, sticky_groups,
 };
@@ -649,6 +651,7 @@ fn turn_body(
                     } else if large_registry {
                         tool_group(&s.name).is_some_and(|g| sticky.contains(g))
                             || should_include_tool_schema(&s.name, &context_probe)
+                            || (agent.subagents.depth > 0 && child_always_tool(&s.name))
                     } else {
                         true
                     }
@@ -1038,7 +1041,7 @@ fn turn_body(
         let (mut out, mut gw_outcome, mut ttft_ms, mut step_savings) = match out {
             Ok(o) => o,
             Err(e) => {
-                keep_partial(store, session_id, &painted, &e, log)?;
+                keep_partial(store, session_id, &painted, &e, log, agent.subagents.depth)?;
                 return Err(e);
             }
         };
@@ -2529,11 +2532,15 @@ fn keep_partial(
     painted: &str,
     err: &RunError,
     log: &TurnLog<'_>,
+    depth: usize,
 ) -> Result<()> {
     if painted.trim().is_empty() {
         return Ok(());
     }
     let why = match err {
+        // A subagent is stopped by its parent or its deadline, never by
+        // the person typing: "pelo usuário" there was false.
+        RunError::Provider(ProviderError::Cancelled) if depth > 0 => "interrompida".to_string(),
         RunError::Provider(ProviderError::Cancelled) => "parada pelo usuário".to_string(),
         RunError::Provider(e) => zerith_providers::explain::headline(e),
         e => e.to_string(),

@@ -211,12 +211,14 @@ pub(crate) fn watch(parent: Cancel, child: Cancel, deadline: Option<Instant>) ->
         });
         match rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if parent.is_cancelled() {
+                // Deadline first: a parent on the same deadline (a plan task)
+                // cancels at that instant too, and that is still a timeout.
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    flag.store(true, Ordering::SeqCst);
                     child.cancel();
                     return;
                 }
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    flag.store(true, Ordering::SeqCst);
+                if parent.is_cancelled() {
                     child.cancel();
                     return;
                 }
@@ -261,7 +263,7 @@ fn builtin(name: &str) -> Option<(&'static str, Allow)> {
             Allow::ReadOnly,
         ),
         "executor" => (
-            "Você é o subagente Executor Técnico do Zerith. Execute diretamente todas as tarefas operacionais pedidas pelo Orquestrador usando as ferramentas disponíveis (`net_connect`, `terminal_batch`, `net_broadcast`, `net_vpn`, `net_probe`, `net_path`, `net_backup`, `net_transfer`, `net_diff`, `shell`, `read_file`, `repo_map`, `lsp`, `diagnostics`, `edit_file`, `write_file`, `multi_edit`, `replace_files`, `apply_patch`, `grep`, `glob`).\nREGRAS CRÍTICAS DE SEGURANÇA:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. NUNCA sobrescreva código existente do usuário sem preservar ou fazer backup (use `edit_file` para ajustes incrementais ou copie para `<arquivo>.bak` se precisar reescrever).\n2. Para abrir programas com interface gráfica (Tkinter, PyQt, browser, janela desktop) ou servidores contínuos, chame `shell` com `run_in_background: true` **UMA ÚNICA VEZ** e conclua imediatamente — NUNCA execute janela GUI em primeiro plano nem repita chamadas de abertura em loop.\n3. Se qualquer comando falhar 2 vezes seguidas, pare de repetir o mesmo comando, mude a estratégia ou reporte exatamente o erro.\n4. Ao terminar, o resumo final deve trazer: o que foi feito, arquivos criados/alterados, o comando de verificação que você rodou e a saída dele (com exit code), e o que ficou pendente. Nunca diga que passou sem ter rodado a verificação.",
+            "Você é o subagente Executor Técnico do Zerith. Execute diretamente todas as tarefas operacionais pedidas pelo Orquestrador usando as ferramentas disponíveis (`net_connect`, `terminal_batch`, `net_broadcast`, `net_vpn`, `net_probe`, `net_path`, `net_backup`, `net_transfer`, `net_diff`, `shell`, `read_file`, `repo_map`, `lsp`, `diagnostics`, `edit_file`, `write_file`, `multi_edit`, `replace_files`, `apply_patch`, `grep`, `glob`).\nREGRAS CRÍTICAS DE SEGURANÇA:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. NUNCA sobrescreva código existente do usuário sem preservar ou fazer backup (use `edit_file` para ajustes incrementais ou copie para `<arquivo>.bak` se precisar reescrever).\n2. Para abrir programas com interface gráfica (Tkinter, PyQt, janela desktop) ou servidores contínuos, chame `shell` com `run_in_background: true` **UMA ÚNICA VEZ** e conclua imediatamente — NUNCA execute janela GUI em primeiro plano nem repita chamadas de abertura em loop. Para ver ou testar página/app web (inclusive localhost), use a ferramenta `browser` (navigate, snapshot, click, screenshot); para janela desktop, `desktop_inspect`. Nunca escreva scripts CDP/Playwright/Puppeteer nem abra chrome.exe/msedge.exe pelo shell.\n3. Se qualquer comando falhar 2 vezes seguidas, pare de repetir o mesmo comando, mude a estratégia ou reporte exatamente o erro.\n4. Ao terminar, o resumo final deve trazer: o que foi feito, arquivos criados/alterados, o comando de verificação que você rodou e a saída dele (com exit code), e o que ficou pendente. Nunca diga que passou sem ter rodado a verificação.",
             Allow::All,
         ),
         "general" | "default" => (
@@ -1092,11 +1094,39 @@ pub(crate) fn run_child_with(
                 spent(&store, &session.id),
             ))
         }
-        Ok(Err(RunError::Provider(ProviderError::Cancelled))) => Err(if timed_out {
-            ChildError::TimedOut
-        } else {
-            ChildError::Cancelled
-        }),
+        // Out of time with work done: hand back what it said and where it
+        // stopped, like a stall. A bare "tempo esgotado" threw away 15
+        // minutes of a child's findings and the parent redid them.
+        Ok(Err(RunError::Provider(ProviderError::Cancelled))) if timed_out => {
+            let partial = cap_summary(last_real_text(&store, &session.id).unwrap_or_default());
+            let step = last_step.load(Ordering::Relaxed);
+            if partial.is_empty() && step == 0 {
+                return Err(ChildError::TimedOut);
+            }
+            let tool = last_tool.lock().map(|t| t.clone()).unwrap_or_default();
+            let note = wt_guard.take().and_then(WorktreeGuard::finish);
+            Err(ChildError::Stalled(
+                format!(
+                    "[tempo esgotado no passo {step}{}: não concluiu]{}{}",
+                    if tool.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", última ferramenta {tool}")
+                    },
+                    if partial.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "
+Último texto: {partial}"
+                        )
+                    },
+                    note.as_deref().unwrap_or("")
+                ),
+                spent(&store, &session.id),
+            ))
+        }
+        Ok(Err(RunError::Provider(ProviderError::Cancelled))) => Err(ChildError::Cancelled),
         Ok(Err(e)) => Err(fail(e.to_string())),
         Ok(Ok(report)) => {
             // Sent back by a SubagentStop hook or asked for its summary: the

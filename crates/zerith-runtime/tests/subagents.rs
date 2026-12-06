@@ -1846,7 +1846,10 @@ fn plan_time_budget_fails_the_task_with_tempo_esgotado() {
     let r = run_plan_opts(&db, "p2", "m", None, opts, |_, _| {}).unwrap();
     assert!(t.elapsed() < Duration::from_secs(8));
     assert_eq!(r.failed, 1);
-    assert_eq!(r.tasks[0].error.as_deref(), Some("tempo esgotado"));
+    // What it said before the deadline comes back with the timeout.
+    let err = r.tasks[0].error.clone().unwrap();
+    assert!(err.starts_with("[tempo esgotado no passo 1"), "{err}");
+    assert!(err.contains("devagar") && !err.contains("usuário"), "{err}");
 }
 
 #[test]
@@ -3196,4 +3199,90 @@ fn a_message_from_the_person_reaches_the_running_child() {
         *parent_saw.lock().unwrap(),
         "the parent reads it too, marked as relayed"
     );
+}
+
+/// A child checking its work gets `browser` and `desktop_inspect` even when
+/// the task never names them (SAMPLE-APP: children without `browser` wrote
+/// their own Chrome CDP scripts and two ran out of time). The root turn still
+/// gets them only on keywords.
+#[test]
+fn a_child_always_gets_the_browser_and_desktop_tools() {
+    let seen: Arc<Mutex<(Vec<String>, Vec<String>)>> = Default::default();
+    let s = seen.clone();
+    let url = serve(move |b| {
+        let names: Vec<String> = b["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+            .collect();
+        if prompt_of(b) == "PAI" {
+            if tool_msgs(b).is_empty() {
+                s.lock().unwrap().0 = names;
+                return calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "contagens", "prompt": "Conte os itens do mapa via API.", "agent": "executor"}),
+                )]);
+            }
+            return text("ok");
+        }
+        s.lock().unwrap().1 = names;
+        text("feito")
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let (root, child) = seen.lock().unwrap().clone();
+    assert!(!root.contains(&"browser".to_string()), "{root:?}");
+    for t in ["browser", "desktop_inspect", "shell"] {
+        assert!(child.contains(&t.to_string()), "{t} missing: {child:?}");
+    }
+}
+
+/// Out of time after real steps: the error carries where it stopped and what
+/// it said, not a bare "tempo esgotado" the parent can only redo from zero.
+#[test]
+fn a_child_out_of_time_after_work_hands_back_where_it_stopped() {
+    let url = serve(|b| {
+        if tool_msgs(b).len() < 2 {
+            calls(&[("c", "list_dir", json!({"path": "."}))])
+        } else {
+            slow("achei 3 mapas", Duration::from_millis(6000))
+        }
+    });
+    let _g = plan_env(&url);
+    let (_d, db) = plan_db();
+    Store::open(&db)
+        .unwrap()
+        .create_plan("p4", &parse_plan("p4", "a | LENTO"))
+        .unwrap();
+    let opts = PlanOptions {
+        concurrency: 1,
+        budget: TaskBudget {
+            max_steps: None,
+            max_time: Some(Duration::from_millis(3000)),
+        },
+        ..PlanOptions::default()
+    };
+    let r = run_plan_opts(&db, "p4", "m", None, opts, |_, _| {}).unwrap();
+    assert_eq!(r.failed, 1);
+    let err = r.tasks[0].error.clone().unwrap();
+    // Two tool steps done, cut during the slow third (on a loaded test
+    // machine the cut may land a step earlier; the point is the detail).
+    assert!(err.starts_with("[tempo esgotado no passo "), "{err}");
+    assert!(err.contains("última ferramenta list_dir"), "{err}");
 }

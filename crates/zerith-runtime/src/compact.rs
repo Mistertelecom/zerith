@@ -1377,6 +1377,48 @@ fn is_synthetic_raw(raw: Option<&serde_json::Value>) -> bool {
         || obj.contains_key("monitor")
         || obj.contains_key("summary")
         || obj.contains_key("dynamic_reminder")
+        || obj.contains_key("acp_reanchor")
+}
+
+/// A line the billion-context proxy writes into the answer stream about a
+/// wire-level compaction (`📦 [ACP] Compressed ...`). It is telemetry for the
+/// person, not the model's words: replaying it hands the model internal
+/// message ranges and turn-integrity warnings, which it then tries to reason
+/// about. Keep it in the stored transcript; keep it out of the model context.
+fn is_acp_notice_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let Some(pos) = t.find("[ACP]") else {
+        return false;
+    };
+    // Allow an emoji/decoration before the marker, but not prose: only
+    // non-alphanumeric characters may precede it.
+    if !t[..pos]
+        .chars()
+        .all(|c| c.is_whitespace() || !c.is_alphanumeric())
+    {
+        return false;
+    }
+    let rest = &t[pos + "[ACP]".len()..];
+    rest.contains("Compressed") || rest.contains("Compacted")
+}
+
+/// True when the proxy wrote at least one compaction notice in `text`.
+pub(crate) fn has_acp_notice(text: &str) -> bool {
+    text.contains("[ACP]") && text.lines().any(is_acp_notice_line)
+}
+
+/// The same text without the proxy's compaction notices. A message that was
+/// only a notice becomes empty; [`row_to_chat`] drops it from the replay.
+pub(crate) fn strip_acp_notices(text: &str) -> String {
+    if !text.contains("[ACP]") {
+        return text.to_string();
+    }
+    text.lines()
+        .filter(|line| !is_acp_notice_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 fn row_to_chat(m: &Message) -> Option<ChatMessage> {
@@ -1405,10 +1447,14 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
                 .map(zerith_security::redact_json)
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            if m.content.trim().is_empty() && calls.is_empty() {
+            // A notice-only assistant row is proxy telemetry. Dropping it is
+            // also what keeps the next request valid: an empty assistant
+            // message with no calls would be rejected or read as an answer.
+            let content = strip_acp_notices(&m.content);
+            if content.trim().is_empty() && calls.is_empty() {
                 return None;
             }
-            Some(ChatMessage::assistant(m.content.clone(), calls))
+            Some(ChatMessage::assistant(content, calls))
         }
         // A tool row without its call id (imported, or pre-tool-loop) cannot
         // be paired, and unpaired it reads as a claim nobody made.
@@ -1514,6 +1560,41 @@ mod tests {
         assert!(!wire.contains("Zx9fake4471"), "{wire}");
         assert!(wire.contains("10.0.0.1"), "{wire}");
     }
+    /// The proxy's compaction line is for the transcript, not for the model:
+    /// replaying it injects internal ranges and a turn-integrity warning.
+    #[test]
+    fn acp_compaction_notices_are_not_replayed_to_the_model() {
+        let row = |id, role, content: &str| Message {
+            id,
+            session_id: "s".into(),
+            role,
+            content: content.into(),
+            tool_name: None,
+            tool_calls: None,
+            reasoning: None,
+            token_count: None,
+            created_at: 0,
+            raw: None,
+        };
+        let notice = "📦 [ACP] Compressed m02126–m02249 → 1 block(s), ~18617 tokens saved. \
+                      Inherited a pre-existing turn-integrity conflict.";
+        let rows = vec![
+            row(1, Role::Assistant, notice),
+            row(2, Role::Assistant, &format!("Trabalho real\n{notice}")),
+            row(3, Role::User, "pedido"),
+        ];
+        let wire = replay(&rows);
+        assert_eq!(wire.len(), 2, "{wire:?}");
+        assert_eq!(wire[0].content, "Trabalho real");
+        assert!(!serde_json::to_string(&wire).unwrap().contains("[ACP]"));
+        assert!(has_acp_notice(notice));
+        assert!(!has_acp_notice("o modelo falou de [ACP] sem ser aviso"));
+        assert_eq!(
+            strip_acp_notices("antes\n[ACP] Compressed x → 1 block(s)\ndepois"),
+            "antes\ndepois"
+        );
+    }
+
     use zerith_sessions::{NewMessage, SessionSource};
 
     struct Canned;

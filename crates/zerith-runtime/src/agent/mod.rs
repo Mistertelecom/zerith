@@ -99,6 +99,32 @@ pub struct AgentOptions<'a> {
 pub const DEFAULT_MAX_STEPS: usize = 80;
 pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 
+/// Extra grants a turn gets when it reaches its step budget while still doing
+/// work: the limit is a soft budget, not a guillotine. Two grants keep a
+/// runaway loop bounded (at most 1.5x the configured steps).
+const MAX_STEP_EXTENSIONS: u8 = 2;
+/// A productive tool this recently keeps the turn eligible for an extension.
+const STEP_EXTENSION_WINDOW: usize = 12;
+
+/// Tools whose success means work happened, not just inspection: file edits,
+/// command execution and device operation. A turn that only reads is asking
+/// for more of the same, so it stops at the budget.
+fn step_progress_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file"
+            | "write_file"
+            | "multi_edit"
+            | "replace_files"
+            | "apply_patch"
+            | "shell"
+            | "execute_code"
+            | "agent"
+            | "agent_manage"
+    ) || name.starts_with("terminal_")
+        || name.starts_with("net_")
+}
+
 impl Default for AgentOptions<'_> {
     fn default() -> Self {
         Self {
@@ -730,7 +756,10 @@ fn turn_body(
     let mut last_account_id: Option<String> = None;
     let mut last_model_used: Option<String> = None;
     let mut last = (0i64, String::new(), None::<String>);
-    let max_steps = agent.max_steps.max(1);
+    let base_steps = agent.max_steps.max(1);
+    let mut max_steps = base_steps;
+    // The budget grew because the turn kept producing work; two grants at most.
+    let mut extensions = 0u8;
     let mut reason = "done";
     // Repetições, falhas idênticas, ciclos e texto repetido: avisa o modelo.
     let mut stuck = crate::stuck::Stuck::default();
@@ -783,12 +812,17 @@ fn turn_body(
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
     let mut verify_nudged = false;
+    // The last step that actually changed something or ran a command: what
+    // makes a turn eligible for extra steps past its budget.
+    let mut last_progress_step = 0usize;
 
     // The person spoke while the turn ran: the next request answers them in
     // text (tool_choice none) instead of carrying on. One step only; a hint
     // alone still left the model running 8-18 more tools in live runs.
     let mut reply_now = false;
-    for step in 1..=max_steps {
+    let mut step = 0usize;
+    while step < max_steps {
+        step += 1;
         on_event(RunEvent::Step { n: step });
         crate::renew_gateway_oauth(&mut gateway);
         reply_now |= steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0;
@@ -1431,6 +1465,11 @@ fn turn_body(
                         .then(|| (false, "[cancelado]".to_string()))
                 });
                 let (mut outcome, spilled) = pipe.finish(p, ran);
+                // Work happened (not just another read): this turn may earn
+                // extra steps if it reaches the current budget.
+                if outcome.ok && step_progress_tool(&call.name) {
+                    last_progress_step = step;
+                }
                 if ctx.settings.is_some_and(|s| s.token_saver.rtk_enabled) {
                     let before_bytes = outcome.output.len();
                     let compressed =
@@ -1604,10 +1643,12 @@ fn turn_body(
         // on every request, so they count as used.
         context.extend(turn_budget.note(step, max_steps, hist.tokens() + schema_tokens, window));
         // The last request may complete the task normally. A tool call made
-        // on it still spends the budget and is reported as a partial result.
+        // on it still spends the budget and is reported as a partial result,
+        // but a turn that keeps producing work gets its budget extended below
+        // instead of being cut mid-task.
         if step + 1 == max_steps && max_steps > 1 {
             context.push(format!(
-                "[Limite] Resta 1 passo de {max_steps}. Entregue a resposta se o trabalho estiver pronto; caso contrário, priorize a etapa mais importante."
+                "[Orçamento] Resta 1 passo de {max_steps}. Se o trabalho estiver pronto, entregue a resposta agora; se ainda houver progresso real, continue — o orçamento é estendido enquanto o trabalho avança. Não recomece o que já fez."
             ));
         }
         // Extra context comes after every result of the step: a user message
@@ -1686,6 +1727,37 @@ fn turn_body(
             return Err(ProviderError::Cancelled.into());
         }
         if step == max_steps {
+            let grant = (base_steps / 4).max(8);
+            let recent = last_progress_step > 0
+                && step.saturating_sub(last_progress_step) <= STEP_EXTENSION_WINDOW;
+            if extensions < MAX_STEP_EXTENSIONS && recent {
+                // The model is still changing things: rather than cut it
+                // mid-task, grant a measured extension and say so. Bounded by
+                // `MAX_STEP_EXTENSIONS`, so a runaway loop still ends.
+                extensions += 1;
+                max_steps += grant;
+                let note = format!(
+                    "[Orçamento] +{grant} passos concedidos porque o trabalho segue avançando (limite agora {max_steps}). Conclua e verifique o que já fez; não recomece."
+                );
+                let id = store.append(
+                    session_id,
+                    &NewMessage {
+                        raw: Some(
+                            json!({"tool_context": true, "budget_extended": true, "grant": grant}),
+                        ),
+                        ..NewMessage::new(Role::User, note.clone())
+                    },
+                )?;
+                log.emit(
+                    "turn/extended",
+                    json!({"grant": grant, "total": max_steps, "n": extensions}),
+                );
+                on_event(RunEvent::Notice {
+                    text: format!("orçamento estendido: +{grant} passos"),
+                });
+                hist.push(ChatMessage::synthetic_user(note), id);
+                continue;
+            }
             // Said out loud and stored: a turn that silently stops mid-task
             // reads as a finished one.
             let note = format!("[parado: limite de {max_steps} passos atingido]");

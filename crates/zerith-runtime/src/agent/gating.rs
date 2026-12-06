@@ -25,6 +25,7 @@ pub(super) fn orchestrator_block(model: &str, exec_label: &str) -> String {
      - Para trabalho independente em segundo plano, use `run_in_background` e recolha com `agent_manage action=result` antes de concluir.\n\
      - Dois resultados conflitantes: releia o código-fonte e decida você; não concatene as duas versões.\n\
      - Um filho que falha duas vezes no mesmo ponto: use `agent_manage action=send` para corrigir o rumo ou `stop`; não fique reenviando a mesma instrução.\n\
+     - `[resultado parcial: limite de passos]`: a tarefa era grande demais para um filho. Divida em partes menores (ou aumente `routing.subagent_max_steps`); não reenvie a mesma instrução esperando outro resultado. O limite já é prorrogado sozinho enquanto o filho produz trabalho, então chegar nele significa tarefa grande, não filho preguiçoso.\n\
      - Inspecione antes de delegar: se já existem arquivos do usuário no destino, mande preservar/editar incrementalmente, nunca sobrescrever às cegas.\n\
      - Abrir app GUI ou servidor contínuo: instrua `shell` com `run_in_background: true` **uma vez** e encerrar sem esperar.\n\
      \n\

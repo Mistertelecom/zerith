@@ -263,7 +263,7 @@ fn builtin(name: &str) -> Option<(&'static str, Allow)> {
             Allow::ReadOnly,
         ),
         "executor" => (
-            "Você é o subagente Executor Técnico do Zerith. Execute diretamente todas as tarefas operacionais pedidas pelo Orquestrador usando as ferramentas disponíveis (`net_connect`, `terminal_batch`, `net_broadcast`, `net_vpn`, `net_probe`, `net_path`, `net_backup`, `net_transfer`, `net_diff`, `shell`, `read_file`, `repo_map`, `lsp`, `diagnostics`, `edit_file`, `write_file`, `multi_edit`, `replace_files`, `apply_patch`, `grep`, `glob`).\nREGRAS CRÍTICAS DE SEGURANÇA:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. NUNCA sobrescreva código existente do usuário sem preservar ou fazer backup (use `edit_file` para ajustes incrementais ou copie para `<arquivo>.bak` se precisar reescrever).\n2. Para abrir programas com interface gráfica (Tkinter, PyQt, janela desktop) ou servidores contínuos, chame `shell` com `run_in_background: true` **UMA ÚNICA VEZ** e conclua imediatamente — NUNCA execute janela GUI em primeiro plano nem repita chamadas de abertura em loop. Para ver ou testar página/app web (inclusive localhost), use a ferramenta `browser` (navigate, snapshot, click, screenshot); para janela desktop, `desktop_inspect`. Nunca escreva scripts CDP/Playwright/Puppeteer nem abra chrome.exe/msedge.exe pelo shell.\n3. Se qualquer comando falhar 2 vezes seguidas, pare de repetir o mesmo comando, mude a estratégia ou reporte exatamente o erro.\n4. Ao terminar, o resumo final deve trazer: o que foi feito, arquivos criados/alterados, o comando de verificação que você rodou e a saída dele (com exit code), e o que ficou pendente. Nunca diga que passou sem ter rodado a verificação.",
+            "Você é o subagente Executor Técnico do Zerith. Execute diretamente todas as tarefas operacionais pedidas pelo Orquestrador usando as ferramentas disponíveis (`net_connect`, `terminal_batch`, `net_broadcast`, `net_vpn`, `net_probe`, `net_path`, `net_backup`, `net_transfer`, `net_diff`, `shell`, `read_file`, `repo_map`, `lsp`, `diagnostics`, `edit_file`, `write_file`, `multi_edit`, `replace_files`, `apply_patch`, `grep`, `glob`).\nREGRAS CRÍTICAS DE SEGURANÇA:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. NUNCA sobrescreva código existente do usuário sem preservar ou fazer backup (use `edit_file` para ajustes incrementais ou copie para `<arquivo>.bak` se precisar reescrever).\n2. Para abrir app com janela (exe gerado, `tauri dev`, Tkinter, PyQt) use `desktop_inspect action=launch` **UMA ÚNICA VEZ** (print e feche); servidor contínuo: `shell` com `run_in_background: true` **UMA ÚNICA VEZ** e conclua imediatamente — NUNCA execute janela GUI em primeiro plano nem repita chamadas de abertura em loop. Para ver ou testar página/app web (inclusive localhost), use a ferramenta `browser` (navigate, snapshot, click, screenshot); para janela desktop, `desktop_inspect`. Nunca escreva scripts CDP/Playwright/Puppeteer nem abra chrome.exe/msedge.exe pelo shell.\n3. Se qualquer comando falhar 2 vezes seguidas, pare de repetir o mesmo comando, mude a estratégia ou reporte exatamente o erro.\n4. Ao terminar, o resumo final deve trazer: o que foi feito, arquivos criados/alterados, o comando de verificação que você rodou e a saída dele (com exit code), e o que ficou pendente. Nunca diga que passou sem ter rodado a verificação.",
             Allow::All,
         ),
         "general" | "default" => (
@@ -419,6 +419,9 @@ pub enum ChildError {
     /// No event for too long (provider stream dead, tool wedged, approval
     /// lost): what it said so far, and what it spent.
     Stalled(String, Saved),
+    /// Out of time while still working: a partial result the parent
+    /// continues from, not a failure to redo from scratch.
+    TimedOutPartial(String, Saved),
 }
 
 impl std::fmt::Display for ChildError {
@@ -429,7 +432,8 @@ impl std::fmt::Display for ChildError {
             ChildError::Failed(m)
             | ChildError::StepLimit(m, _)
             | ChildError::Stopped(m, _)
-            | ChildError::Stalled(m, _) => f.write_str(m),
+            | ChildError::Stalled(m, _)
+            | ChildError::TimedOutPartial(m, _) => f.write_str(m),
         }
     }
 }
@@ -585,14 +589,26 @@ pub(crate) fn run_child_with(
     let session = store
         .create_subagent_session(&spec.parent, &spec.title, Some(&spec.model))
         .map_err(|e| fail(&e))?;
+    // No git (or no repository): the child runs in the shared folder and
+    // says so. Failing the delegation instead ended 18 children of one
+    // session before they started, in a folder that was never a repository.
+    let mut isolation_note: Option<String> = None;
     let mut wt_guard = if spec.isolation.as_deref() == Some("worktree") {
-        let g = WorktreeGuard::enter(&spec.policy.workspace, &session.id)
-            .map_err(ChildError::Failed)?;
-        spec.policy.workspace = g.worktree_dir.clone();
-        if spec.scope.is_some() {
-            spec.scope = Some(Scope::workspace(&g.worktree_dir));
+        match WorktreeGuard::enter(&spec.policy.workspace, &session.id) {
+            Ok(g) => {
+                spec.policy.workspace = g.worktree_dir.clone();
+                if spec.scope.is_some() {
+                    spec.scope = Some(Scope::workspace(&g.worktree_dir));
+                }
+                Some(g)
+            }
+            Err(e) => {
+                isolation_note = Some(format!(
+                    "\n[isolamento worktree indisponível ({e}); rodou no diretório compartilhado]"
+                ));
+                None
+            }
         }
-        Some(g)
     } else {
         None
     };
@@ -631,6 +647,9 @@ pub(crate) fn run_child_with(
     let last_tool = Arc::new(Mutex::new(String::new()));
     // What each in-flight call is doing, so its result line says which one.
     let actions: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    // The tools running right now (call id -> tool name), for the silence
+    // watchdog: a build or a grandchild in flight is quiet, not stuck.
+    let inflight: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let stalled = Arc::new(AtomicBool::new(false));
     let (stall_tx, stall_rx) = mpsc::channel::<()>();
     {
@@ -638,6 +657,7 @@ pub(crate) fn run_child_with(
         let stalled = stalled.clone();
         let cancel = cancel.clone();
         let approvals = spec.approvals.clone();
+        let inflight = inflight.clone();
         let sink = sink.clone();
         let (id, name) = match &spec.announce {
             Some((id, name)) => (Some(id.clone()), Some(name.clone())),
@@ -661,14 +681,30 @@ pub(crate) fn run_child_with(
                 // Blocked on the person, not on the provider: a prompt nobody
                 // answered yet is not a stall, and the clock restarts when it
                 // is answered.
-                if approvals.as_ref().is_some_and(|g| g.waiting_on_person()) {
+                // Waiting on its own subagent is the same: the grandchild has
+                // its own watchdog and deadline.
+                let (on_child, on_tool) = inflight
+                    .lock()
+                    .map(|m| {
+                        (
+                            m.values().any(|n| n == "agent" || n == "agent_manage"),
+                            !m.is_empty(),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if on_child || approvals.as_ref().is_some_and(|g| g.waiting_on_person()) {
                     if let Ok(mut t) = last_activity.lock() {
                         *t = Instant::now();
                     }
                     noticed = None;
                     continue;
                 }
-                if idle >= stall_stop {
+                // A tool in flight (a release build, a long test run) is
+                // quiet for as long as it runs: three times the silence
+                // limit before it counts as wedged. Ten minutes stopped
+                // children in the middle of `cargo build --release`.
+                let limit = if on_tool { stall_stop * 3 } else { stall_stop };
+                if idle >= limit {
                     stalled.store(true, Ordering::SeqCst);
                     cancel.cancel();
                     return;
@@ -832,6 +868,14 @@ pub(crate) fn run_child_with(
                             }
                             if let Ok(mut m) = actions.lock() {
                                 m.insert(id.clone(), tool_activity(name, args));
+                            }
+                            if let Ok(mut m) = inflight.lock() {
+                                m.insert(id.clone(), name.clone());
+                            }
+                        }
+                        RunEvent::ToolResult { id, .. } => {
+                            if let Ok(mut m) = inflight.lock() {
+                                m.remove(id);
                             }
                         }
                         _ => {}
@@ -1105,7 +1149,7 @@ pub(crate) fn run_child_with(
             }
             let tool = last_tool.lock().map(|t| t.clone()).unwrap_or_default();
             let note = wt_guard.take().and_then(WorktreeGuard::finish);
-            Err(ChildError::Stalled(
+            Err(ChildError::TimedOutPartial(
                 format!(
                     "[tempo esgotado no passo {step}{}: não concluiu]{}{}",
                     if tool.is_empty() {
@@ -1180,6 +1224,9 @@ pub(crate) fn run_child_with(
             }
             if let Some(wt_note) = wt_guard.and_then(WorktreeGuard::finish) {
                 text.push_str(&wt_note);
+            }
+            if let Some(n) = &isolation_note {
+                text.push_str(n);
             }
             Ok(ChildOutput {
                 text,
@@ -2063,7 +2110,7 @@ impl Services for Runtime {
                     summary: if state == "running" {
                         one_line(summary)
                     } else {
-                        zerith_security::redact(summary)
+                        zerith_security::redact_exact(summary)
                             .chars()
                             .take(2400)
                             .collect()
@@ -2117,6 +2164,17 @@ impl Services for Runtime {
                     }
                     announce("limited", &text);
                     Ok(format!("[resultado parcial: limite de passos]\n{text}"))
+                }
+                Err(ChildError::TimedOutPartial(text, s)) => {
+                    if let Ok(mut t) = totals.lock() {
+                        t.add(s);
+                    }
+                    announce("limited", &text);
+                    // What it did is in the files and in its last text: redoing
+                    // it from scratch threw away a child's 15 minutes of work.
+                    Ok(format!(
+                        "[resultado parcial: tempo esgotado]\n{text}\nContinue a partir daqui (delegue só o que falta); não recomece do zero."
+                    ))
                 }
                 Err(ChildError::Stalled(text, s)) => {
                     if let Ok(mut t) = totals.lock() {

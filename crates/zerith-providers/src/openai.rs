@@ -640,7 +640,9 @@ fn parse_completion(text: &str) -> Result<Completion> {
         .unwrap_or_default();
     Ok(Completion {
         text: str_at(&msg["content"]).unwrap_or_default(),
-        reasoning: str_at(&msg["reasoning_content"]),
+        // DeepSeek and most proxies say `reasoning_content`; OpenRouter and
+        // opencode say `reasoning` (the stream reads both already).
+        reasoning: str_at(&msg["reasoning_content"]).or_else(|| str_at(&msg["reasoning"])),
         usage: v.get("usage").and_then(parse_openai_usage),
         finish_reason: str_at(&choice["finish_reason"]),
         tool_calls,

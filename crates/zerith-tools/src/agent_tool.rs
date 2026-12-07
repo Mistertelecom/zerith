@@ -28,7 +28,9 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
             }, "required": ["description", "prompt"]}),
             "o texto final do subagente",
             Permission::Read,
-            900,
+            // A child gets about an hour; its own watchdog stops it sooner
+            // when it goes silent. 900 s cut working children mid-build.
+            3700,
             parallel,
             |a, _, exec| {
                 let req = AgentRequest {
@@ -70,7 +72,7 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
             "result: o texto final (ou running se passou do tempo); list: uma linha por subagente; send: confirmação; stop: o que ele já tinha produzido",
             Permission::Read,
             // result waits for the child: same budget as a foreground `agent`.
-            900,
+            3700,
             true,
             manage,
         ),

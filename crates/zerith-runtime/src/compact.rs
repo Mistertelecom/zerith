@@ -94,22 +94,37 @@ pub struct ClientSummarizer<'a> {
 
 impl Summarizer for ClientSummarizer<'_> {
     fn summarize(&self, transcript: &str, cancel: &Cancel) -> std::result::Result<String, String> {
-        let req = ChatRequest::new(
-            self.model,
+        summarize_once(self.client, self.model, transcript, cancel).map_err(|e| e.to_string())
+    }
+}
+
+/// One summary from one account. Low effort first: a summary needs no deep
+/// reasoning, and a thinking model at its default spent the cap before
+/// writing a word. A model that still answers empty (it reasoned to the cap,
+/// or ignores the hint: 7 of 33 summaries in one session) gets one more try
+/// with room and no effort hint.
+fn summarize_once(
+    client: &Client,
+    model: &str,
+    transcript: &str,
+    cancel: &Cancel,
+) -> std::result::Result<String, ProviderError> {
+    let req = |effort: bool, max: u32| {
+        let r = ChatRequest::new(
+            model,
             vec![
                 ChatMessage::system(SUMMARY_PROMPT),
                 ChatMessage::synthetic_user(transcript),
             ],
-        )
-        // Low effort: a summary needs no deep reasoning, and a thinking
-        // model at its default spent the 1500 tokens before writing a word.
-        .reasoning_effort("low")
-        .max_tokens(4000);
-        self.client
-            .complete(&req, cancel)
-            .map(|c| c.text)
-            .map_err(|e| e.to_string())
+        );
+        let r = if effort { r.reasoning_effort("low") } else { r };
+        r.max_tokens(max)
+    };
+    let first = client.complete(&req(true, 4000), cancel)?;
+    if !first.text.trim().is_empty() || cancel.is_cancelled() {
+        return Ok(first.text);
     }
+    client.complete(&req(false, 8000), cancel).map(|c| c.text)
 }
 
 /// One message of the model's view, with the rows it stands for.
@@ -994,60 +1009,107 @@ pub(crate) fn compact_model_spec<'a>(
         .unwrap_or(fallback)
 }
 
-/// A summarizer that tries every account of `spec` in turn, then the turn's
-/// own client: one refused account (a 429) does not leave the history to grow.
+/// A summarizer that tries account after account: the compact/subagent
+/// model's, then the session model's own (the gateway resolves them with
+/// their OAuth login), and the turn's bare client only when no account
+/// resolved at all. An account in cooldown is skipped and a refused one is
+/// put in cooldown, so one 429 does not leave the history to grow. Before,
+/// the last resort was the turn's client, which in the desktop app has no
+/// login: "no api key configured" ended 5 of 33 summaries.
 pub(crate) struct FailoverSummarizer<'a> {
-    pub chain: Vec<(Client, String)>,
-    pub last: (&'a Client, &'a str),
+    pub chain: Vec<zerith_providers::RouteCandidate>,
+    pub last: Option<(&'a Client, &'a str)>,
+    pub store: Option<&'a Store>,
 }
 
 impl Summarizer for FailoverSummarizer<'_> {
     fn summarize(&self, transcript: &str, cancel: &Cancel) -> std::result::Result<String, String> {
         let mut errs = Vec::new();
-        for (client, model) in &self.chain {
-            match (ClientSummarizer { client, model }).summarize(transcript, cancel) {
+        for c in &self.chain {
+            if cancel.is_cancelled() {
+                return Err("cancelado".into());
+            }
+            let free = self.store.is_none_or(|s| {
+                s.is_account_available(
+                    &c.account_id,
+                    c.window_hours,
+                    c.quota_tokens,
+                    c.quota_requests,
+                )
+                .unwrap_or(true)
+            });
+            if !free {
+                errs.push(format!("{}: em cooldown", c.account_id));
+                continue;
+            }
+            let mut cfg = c.config.clone();
+            cfg.account_id = Some(c.account_id.clone());
+            let client = match Client::new(cfg) {
+                Ok(cl) => cl,
+                Err(e) => {
+                    errs.push(format!("{}: {e}", c.account_id));
+                    continue;
+                }
+            };
+            match summarize_once(&client, &c.model, transcript, cancel) {
                 Ok(t) if !t.trim().is_empty() => return Ok(t),
-                // A thinking model can spend the whole cap reasoning and
-                // answer nothing: the next summarizer is tried, not "done".
+                Ok(_) => errs.push(format!("{}/{}: resumo vazio", c.account_id, c.model)),
+                Err(ProviderError::Cancelled) => return Err("cancelado".into()),
+                Err(e) => {
+                    let cooldown = zerith_providers::suggested_cooldown_ms(&e);
+                    if let (Some(s), true) = (self.store, cooldown > 0) {
+                        let until = zerith_sessions::migrations::now_ms()
+                            .saturating_add(i64::try_from(cooldown).unwrap_or(i64::MAX));
+                        let _ = s.set_account_cooldown(&c.account_id, until, Some(&e.to_string()));
+                    }
+                    errs.push(format!("{}/{}: {e}", c.account_id, c.model));
+                }
+            }
+        }
+        if let Some((client, model)) = self.last {
+            match summarize_once(client, model, transcript, cancel) {
+                Ok(t) if !t.trim().is_empty() => return Ok(t),
                 Ok(_) => errs.push(format!("{model}: resumo vazio")),
                 Err(e) => errs.push(format!("{model}: {e}")),
             }
-            if cancel.is_cancelled() {
-                break;
-            }
         }
-        let (client, model) = self.last;
-        (ClientSummarizer { client, model })
-            .summarize(transcript, cancel)
-            .map_err(|e| {
-                errs.push(format!("{model}: {e}"));
-                errs.join("; ")
-            })
+        Err(if errs.is_empty() {
+            "nenhuma conta disponível para o resumo".into()
+        } else {
+            errs.join("; ")
+        })
     }
 }
 
 /// The summarizer for a session on `model`: the compact/subagent model's
-/// accounts first, the turn's client last.
+/// accounts first, then the session model's accounts, each once; the turn's
+/// own client only when neither resolves to an account.
 pub(crate) fn summarizer_for<'a>(
     settings: &zerith_core::Settings,
     model: &str,
     turn_client: &'a Client,
     turn_model: &'a str,
+    store: Option<&'a Store>,
 ) -> FailoverSummarizer<'a> {
     let spec = compact_model_spec(settings, model);
-    let chain = crate::resolve_gateway(settings, spec, turn_client.config())
-        .0
-        .candidates
-        .into_iter()
-        .filter_map(|c| {
-            let mut cfg = c.config;
-            cfg.account_id = Some(c.account_id);
-            Client::new(cfg).ok().map(|cl| (cl, c.model))
-        })
-        .collect();
+    let mut chain: Vec<zerith_providers::RouteCandidate> = Vec::new();
+    for s in [spec, model] {
+        for c in crate::resolve_gateway(settings, s, turn_client.config())
+            .0
+            .candidates
+        {
+            if !chain
+                .iter()
+                .any(|k| k.account_id == c.account_id && k.model == c.model)
+            {
+                chain.push(c);
+            }
+        }
+    }
     FailoverSummarizer {
+        last: chain.is_empty().then_some((turn_client, turn_model)),
         chain,
-        last: (turn_client, turn_model),
+        store,
     }
 }
 
@@ -1119,6 +1181,10 @@ pub fn auto_compact_routed_at(
         .or_else(|| {
             zerith_providers::models::context_window(first.as_ref().map_or(model, |c| &c.model))
         });
+    // The turn replays more rows on a big window (`agent::run_turn`): this
+    // check must look at the same rows, or it passes a history the turn's
+    // first step then has to shrink under pressure.
+    let history = history.max(1) * (window_of(limit) / DEFAULT_CONTEXT).clamp(1, 8);
     // The comfort cap applies to every conversation; an imported one keeps
     // its own (lower) cap, and its first-turn summary.
     let comfort = settings.context.comfort_tokens;
@@ -1149,11 +1215,10 @@ pub fn auto_compact_routed_at(
         return Ok(None);
     };
 
-    // ponytail: `first` (the main account) is the last resort, after every
-    // account of the compact/subagent model; a summary never waits on a 429.
-    let _ = first;
+    // The main model's accounts (with their login) are the last resort,
+    // after every account of the compact/subagent model.
     let log = TurnLog::outside_turn(store, session_id);
-    let summarizer = summarizer_for(settings, model, client, model);
+    let summarizer = summarizer_for(settings, model, client, model, Some(store));
     let r = summarize_into(
         store,
         session_id,
@@ -1271,6 +1336,15 @@ fn compaction_needed(
         cap if first_here => (cap / 4).min(window_line),
         cap => cap.min(window_line),
     };
+    // The estimate runs 2-4x under what the provider bills (code, JSON and
+    // tool schemas tokenize denser); the session's last measured ratio puts
+    // the line in estimate units.
+    let scale = store
+        .last_token_scale(session_id)
+        .ok()
+        .flatten()
+        .unwrap_or(1.0);
+    let line = (line as f64 / scale) as usize;
     if hist.tokens() <= line {
         return Ok(None);
     }
@@ -1337,6 +1411,24 @@ pub fn replay_items(rows: &[Message]) -> Vec<Item> {
         .filter_map(|m| summary(m).map(|(lo, hi, _)| (lo, hi)))
         .collect();
 
+    // Calls that logged into equipment or another machine: their output is
+    // replayed with the strict masking, also when it was stored before the
+    // pipeline masked it.
+    let strict: HashSet<String> = rows
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .filter_map(|m| m.tool_calls.as_ref()?.as_array().cloned())
+        .flatten()
+        .filter(|c| {
+            let args = match &c["arguments"] {
+                serde_json::Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                other => other.clone(),
+            };
+            zerith_security::is_strict_call(c["name"].as_str().unwrap_or(""), &args)
+        })
+        .filter_map(|c| c["id"].as_str().map(String::from))
+        .collect();
+
     // Sort key: a summary sits just before the first row it replaced.
     let mut out: Vec<(i64, Item)> = Vec::new();
     for m in rows {
@@ -1358,7 +1450,7 @@ pub fn replay_items(rows: &[Message]) -> Vec<Item> {
         if superseded.contains(&m.id) || ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&m.id)) {
             continue;
         }
-        if let Some(msg) = row_to_chat(m) {
+        if let Some(msg) = row_to_chat(m, &strict) {
             out.push((m.id * 2, Item::row(msg, m.id)));
         }
     }
@@ -1378,6 +1470,9 @@ fn is_synthetic_raw(raw: Option<&serde_json::Value>) -> bool {
         || obj.contains_key("summary")
         || obj.contains_key("dynamic_reminder")
         || obj.contains_key("acp_reanchor")
+        || obj.contains_key("cut_resume")
+        || obj.contains_key("malformed_resume")
+        || obj.contains_key("nudge")
 }
 
 /// A line the billion-context proxy writes into the answer stream about a
@@ -1421,7 +1516,7 @@ pub(crate) fn strip_acp_notices(text: &str) -> String {
         .to_string()
 }
 
-fn row_to_chat(m: &Message) -> Option<ChatMessage> {
+fn row_to_chat(m: &Message, strict: &HashSet<String>) -> Option<ChatMessage> {
     match m.role {
         Role::User | Role::System => {
             if m.content.trim().is_empty() {
@@ -1432,9 +1527,10 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
             } else {
                 PRole::System
             };
-            // Replayed masked: a password typed in an older message (before
-            // masking reached the store) must not ride every request again.
-            let mut msg = ChatMessage::new(role, zerith_security::redact(&m.content));
+            // Replayed without the secrets that are certain (vault values,
+            // keys): what the user typed for a dev project ("o login de
+            // teste é admin/admin123") is meant for the model to use.
+            let mut msg = ChatMessage::new(role, zerith_security::redact_exact(&m.content));
             if m.role == Role::User && is_synthetic_raw(m.raw.as_ref()) {
                 msg.synthetic = true;
             }
@@ -1444,7 +1540,7 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
             let calls: Vec<ToolCall> = m
                 .tool_calls
                 .as_ref()
-                .map(zerith_security::redact_json)
+                .map(zerith_security::redact_calls)
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
             // A notice-only assistant row is proxy telemetry. Dropping it is
@@ -1462,7 +1558,19 @@ fn row_to_chat(m: &Message) -> Option<ChatMessage> {
             .tool_calls
             .as_ref()
             .and_then(|v| v["tool_call_id"].as_str())
-            .map(|id| ChatMessage::tool(id, zerith_security::redact(&m.content))),
+            // Device output, a remote login's output or a config keep the
+            // strict masking (rows stored before the pipeline masked them);
+            // the rest loses only the secrets that are certain.
+            .map(|id| {
+                let text = if strict.contains(id)
+                    || zerith_security::looks_like_device_config(&m.content)
+                {
+                    zerith_security::redact(&m.content)
+                } else {
+                    zerith_security::redact_exact(&m.content)
+                };
+                ChatMessage::tool(id, text)
+            }),
     }
 }
 
@@ -1522,8 +1630,10 @@ mod routing_tests {
 mod tests {
     use super::*;
 
-    /// A password stored before masking reached the store (an old user
-    /// message, a script's argument) is masked again on replay.
+    /// A remote login's password stored before masking reached the store (a
+    /// script's argument, its output) is masked again on replay. What the
+    /// person typed comes back as typed: a dev login they hand over is meant
+    /// to be used.
     #[test]
     fn an_old_stored_password_is_replayed_masked() {
         let row = |id, role, content: &str, tool_calls| Message {
@@ -1556,9 +1666,20 @@ mod tests {
                 Some(serde_json::json!({"tool_call_id": "c1"})),
             ),
         ];
-        let wire = serde_json::to_string(&replay(&rows)).unwrap();
-        assert!(!wire.contains("Zx9fake4471"), "{wire}");
-        assert!(wire.contains("10.0.0.1"), "{wire}");
+        let msgs = replay(&rows);
+        let wire = |i: usize| serde_json::to_string(&msgs[i]).unwrap();
+        assert!(wire(0).contains("Zx9fake4471"), "{}", wire(0));
+        assert!(!wire(1).contains("Zx9fake4471"), "{}", wire(1));
+        assert!(wire(1).contains("10.0.0.1"), "{}", wire(1));
+        assert!(!wire(2).contains("Zx9fake4471"), "{}", wire(2));
+
+        // A local dev database's password, in code the model wrote, stays.
+        let code = r#"psycopg2.connect(host="localhost", password="dev123")"#;
+        let call = serde_json::json!([{"id": "c2", "name": "execute_code",
+            "arguments": serde_json::json!({"code": code}).to_string()}]);
+        let rows = vec![row(4, Role::Assistant, "", Some(call))];
+        let w = serde_json::to_string(&replay(&rows)).unwrap();
+        assert!(w.contains("dev123"), "{w}");
     }
     /// The proxy's compaction line is for the transcript, not for the model:
     /// replaying it injects internal ranges and a turn-integrity warning.

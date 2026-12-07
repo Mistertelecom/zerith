@@ -2243,6 +2243,75 @@ fn a_child_waiting_for_approval_is_not_killed_by_the_stall_watchdog() {
 }
 
 #[test]
+fn a_child_running_a_quiet_slow_command_is_not_stopped_as_stalled() {
+    if jail_unavailable() {
+        return;
+    }
+    // A release build prints nothing for minutes: the child is waiting on
+    // its own tool, not wedged. Here the command is silent for longer than
+    // `stall_stop`, and the child must still finish.
+    let quiet = if cfg!(windows) {
+        "ping -n 3 127.0.0.1 >nul"
+    } else {
+        "sleep 2"
+    };
+    let url = serve(move |b| match prompt_of(b).as_str() {
+        "PAI" => {
+            if tool_msgs(b).is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "build", "prompt": "FILHO", "agent": "general"}),
+                )])
+            } else {
+                text("ok")
+            }
+        }
+        _ => {
+            if tool_msgs(b).is_empty() {
+                calls(&[("s1", "shell", json!({"command": quiet}))])
+            } else {
+                text("build pronto")
+            }
+        }
+    });
+    let e = env(Mode::Bypass);
+    let reg = Registry::new();
+    let mut events = Vec::new();
+    let report = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: SubagentOptions {
+                stall_notice: Some(Duration::from_millis(300)),
+                stall_stop: Some(Duration::from_millis(1000)),
+                ..subs(1)
+            },
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |ev| events.push(ev),
+    )
+    .unwrap();
+    assert_eq!(report.text, "ok");
+    let rows = e.store.messages(&e.sid, 100, 0).unwrap();
+    let tool = rows
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .expect("the agent call result");
+    assert!(tool.content.contains("build pronto"), "{}", tool.content);
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, RunEvent::Subagent { state, .. } if state == "stalled")),
+        "a tool in flight is not a stall: {events:?}"
+    );
+}
+
+#[test]
 fn a_child_in_ask_mode_is_refused_when_the_person_denies() {
     let (e, events, text) = delegated_write_and_shell(Approval::Deny);
     assert_eq!(approvals_asked(&events), ["write_file", "shell"]);

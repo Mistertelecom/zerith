@@ -199,6 +199,8 @@ pub const HISTORY_LIMIT: usize = 40;
 /// How much of the prompt may be spent on recalled facts. A rough 4 chars per
 /// token, so the number stays predictable without a tokenizer dependency.
 pub const MEMORY_BUDGET_CHARS: usize = 2000;
+/// The per-turn `<system-reminder>`, at most (whole parts are dropped).
+pub const REMINDER_MAX_CHARS: usize = 6000;
 
 /// Confirmed preferences (how the person wants to be served) always ride,
 /// even when the request does not mention them: they are the "user profile"
@@ -630,10 +632,16 @@ fn env_summary() -> &'static str {
             } else {
                 "Linux"
             };
-            let shell_name = if cfg!(windows) {
+            // The shell the `shell` tool really runs. Saying "Git Bash" on a
+            // machine without it had the model write `ls`, `&&` chains and
+            // `/tmp` paths that cmd rejected, one failed call at a time.
+            let shell_name = if !cfg!(windows) {
+                "bash/sh"
+            } else if zerith_core::shellparse::windows_bash().is_some() {
                 "Git Bash (use caminhos Windows ou /c/...; evite /tmp em scripts Python)"
             } else {
-                "bash/sh"
+                "cmd.exe (sem bash: use `dir`, `type`, `copy`, `set VAR=x`, `if exist`; `&&` encadeia; \
+                 para algo mais rico, `powershell -NoProfile -Command \"...\"`; caminhos com `\\`)"
             };
             let candidates = ["python", "python3", "node", "cargo", "go", "git", "ruff", "biome"];
             let path_var = std::env::var_os("PATH");
@@ -754,7 +762,10 @@ pub fn build_prompt_context_with_skill_query(
         if let Some(f) = zerith_memory::extract_allowed(mem, session_id, prompt) {
             let _ = mem.remember(scope, f.kind, &f.text, f.confidence, Some(session_id));
         }
-        let known = recall_block(mem, scope, prompt);
+        let budget = ctx
+            .settings
+            .map_or(MEMORY_BUDGET_CHARS, |s| s.memory.budget_chars);
+        let known = recall_block_within(mem, scope, prompt, budget);
         if !known.is_empty() {
             dyn_parts.push(known);
         }
@@ -826,13 +837,27 @@ pub fn build_prompt_context_with_skill_query(
             // Which thinking skill to load, named only when it is installed:
             // a domain-heavy library otherwise buries the procedure under a
             // hundred device skills and BM25 never surfaces it on "corrija isso".
+            // It depends only on the library, so it rides in the cached
+            // system prompt instead of every turn's reminder.
             let routes = skill_routes(&names_sorted);
             if !routes.is_empty() {
-                dyn_parts.push(routes);
+                static_system.push_str("\n\n");
+                static_system.push_str(&routes);
             }
         }
     }
 
+    // The reminder is stored and replayed with every later request of the
+    // turn: past the cap, the lowest parts (inlined skills, rankings) go
+    // first, whole, so what stays reads complete.
+    let mut used = 0usize;
+    dyn_parts.retain(|p| {
+        let fits = used + p.len() <= REMINDER_MAX_CHARS || used == 0;
+        if fits {
+            used += p.len() + 2;
+        }
+        fits
+    });
     let dynamic_reminder = (!dyn_parts.is_empty()).then(|| {
         format!(
             "<system-reminder>\n{}\n</system-reminder>",
@@ -895,7 +920,18 @@ pub(crate) fn system_prompt(
 ///
 /// A failed recall is not a failed turn: memory is an aid, and losing it must
 /// degrade the answer, not block it.
+#[cfg(test)]
 pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &str) -> String {
+    recall_block_within(memory, scope, query, MEMORY_BUDGET_CHARS)
+}
+
+/// [`recall_block`] within `budget` characters (`[memory] budget_chars`).
+pub(crate) fn recall_block_within(
+    memory: &dyn MemoryBackend,
+    scope: &Scope,
+    query: &str,
+    budget: usize,
+) -> String {
     // Instructions and decisions apply to every turn, whatever was asked.
     // Preferences (a hobby, a printer, a side project), entities (people,
     // clients, hosts, IPs), general facts and project notes join only when
@@ -958,7 +994,7 @@ pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &st
             }
             profile_used += line.len();
         }
-        if used + line.len() > MEMORY_BUDGET_CHARS {
+        if used + line.len() > budget {
             break;
         }
         used += line.len();

@@ -100,10 +100,12 @@ digraph process {
 
 ## Setup
 
-Ensure the work happens in an isolated workspace: use the `agent` tool
-with `isolation: worktree` to create one, or verify the existing one.
-Never start implementation on a main/master branch without your human
-partner's explicit consent.
+In a git repository, keep the work isolated: use the `agent` tool with
+`isolation: worktree` to create one, or verify the existing one. Never start
+implementation on a main/master branch without your human partner's
+explicit consent. In a folder that is not a git repository (or a machine
+without git), use the default `isolation: shared` and give parallel
+subagents disjoint files; a worktree request there runs shared anyway.
 
 Conversation memory does not survive compaction. In real sessions,
 controllers that lost their place have re-dispatched entire completed task

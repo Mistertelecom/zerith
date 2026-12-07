@@ -23,7 +23,9 @@ use zerith_providers::{
     ProviderError, RouteCandidate, StreamEvent, ToolCall, ToolDef, Usage,
 };
 use zerith_security::Policy;
-use zerith_sessions::{checkpoints, migrations::now_ms, NewMessage, NewUsageRecord, Role, Store};
+use zerith_sessions::{
+    checkpoints, migrations::now_ms, Message, NewMessage, NewUsageRecord, Role, Store,
+};
 use zerith_tools::Registry;
 
 use crate::compact::{replay_items, ClientSummarizer, History, Summarizer};
@@ -445,20 +447,20 @@ fn turn_body(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(model);
-    let orch_block = is_root_orchestrator.then(|| orchestrator_block(model, exec_label));
-    let merged_dyn = match (
-        agent
-            .dynamic_context
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        orch_block.as_deref(),
-    ) {
-        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-        (Some(a), None) => Some(a.to_string()),
-        (None, Some(b)) => Some(b.to_string()),
-        (None, None) => None,
-    };
+    // The orchestrator's rules are the same every turn of the session: in
+    // the cached system prompt, not re-sent in each turn's reminder.
+    if is_root_orchestrator {
+        prompt_ctx.static_system.push_str("\n\n");
+        prompt_ctx
+            .static_system
+            .push_str(&orchestrator_block(model, exec_label));
+    }
+    let merged_dyn = agent
+        .dynamic_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let dynamic_reminder = match (prompt_ctx.dynamic_reminder, merged_dyn.as_deref()) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, None) => a,
@@ -496,7 +498,12 @@ fn turn_body(
         agent.history.max(1) * (window / crate::compact::DEFAULT_CONTEXT).clamp(1, 8)
     };
     // The newest rows, which include the prompt just appended.
-    let rows = store.history_rows(session_id, replay)?;
+    let rows = replay_floor(
+        store,
+        session_id,
+        prompt_row_id,
+        store.history_rows(session_id, replay)?,
+    );
     let mut hist = History::new(system, replay_items(&rows));
     for text in prompt_context {
         if text.trim().is_empty() {
@@ -536,11 +543,22 @@ fn turn_body(
     }
     // Persist non-empty dynamic_reminder as a synthetic context message right
     // after User_N so Turn N+1 replays the exact same prefix without busting
-    // the KV/prompt cache at User_N.
+    // the KV/prompt cache at User_N. The same reminder as the last one still
+    // in view says nothing new and is not stored again.
+    let last_reminder = rows
+        .iter()
+        .rev()
+        .find(|m| {
+            m.raw
+                .as_ref()
+                .is_some_and(|r| r.get("dynamic_reminder").is_some())
+        })
+        .map(|m| m.content.trim().to_string());
     if let Some(rem) = dynamic_reminder
         .as_deref()
         .map(str::trim)
         .filter(|r| !r.is_empty())
+        .filter(|r| last_reminder.as_deref() != Some(*r))
     {
         let id = store.append(
             session_id,
@@ -691,13 +709,13 @@ fn turn_body(
     // turn's own account is the last resort (it is the one rate-limited).
     let failover_summarizer = ctx
         .settings
-        .map(|st| crate::compact::summarizer_for(st, model, client, model));
+        .map(|st| crate::compact::summarizer_for(st, model, client, model, Some(store)));
     let summarizer: &dyn Summarizer = match (agent.summarizer, failover_summarizer.as_ref()) {
         (Some(s), _) => s,
         (None, Some(f)) => f,
         (None, None) => &default_summarizer,
     };
-    let mut summary_failed = false;
+    let mut summary_backoff = SummaryBackoff::default();
     let offered: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     if !is_root_orchestrator {
         remember_groups(session_id, &offered);
@@ -750,6 +768,11 @@ fn turn_body(
     // The estimate (history + tool schemas) of the request whose answer set
     // `last_prompt_tokens`.
     let mut last_estimate = 0usize;
+    let initial_scale = store
+        .last_token_scale(session_id)
+        .ok()
+        .flatten()
+        .unwrap_or(1.0);
     let (mut cache_read_tokens, mut cache_write_tokens) = (0u64, 0u64);
     let mut pending_rtk_tokens: u64 = 0;
     let mut total_saved_rtk_tokens: u64 = 0;
@@ -849,10 +872,13 @@ fn turn_body(
             // never fired, and each step re-sent 300k with 25-81 s to the
             // first token. Once the provider has reported a prompt, scale the
             // estimate by real/estimated from that request.
-            let real_scale = (last_prompt_tokens > 0 && last_estimate > 0)
-                .then(|| last_prompt_tokens as f64 / last_estimate as f64)
-                .filter(|r| *r > 1.0)
-                .unwrap_or(1.0);
+            // Before this turn's first answer, the session's last measured
+            // ratio: the first step was the one sent uncalibrated.
+            let real_scale = if last_prompt_tokens > 0 && last_estimate > 0 {
+                (last_prompt_tokens as f64 / last_estimate as f64).max(1.0)
+            } else {
+                initial_scale
+            };
             let calibrated = (hist.tokens() as f64 * real_scale) as usize;
             if calibrated > shrink_at(window, schema_tokens, b, folded()) {
                 let before = hist.tokens();
@@ -870,7 +896,8 @@ fn turn_body(
                     &mut hist,
                     b,
                     summarizer,
-                    &mut summary_failed,
+                    &mut summary_backoff,
+                    step,
                     cancel,
                     log,
                     on_event,
@@ -1158,16 +1185,25 @@ fn turn_body(
                 // Stored and replayed masked: a password typed into
                 // net_connect must not sit in the session DB or ride every
                 // later request; the call already ran with the real value.
+                // Other calls keep the model's own text (code, vault names).
                 tool_calls: (!out.calls.is_empty())
-                    .then(|| zerith_security::redact_json(&json!(out.calls))),
+                    .then(|| zerith_security::redact_calls(&json!(out.calls))),
                 ..NewMessage::new(Role::Assistant, out.text.clone())
             },
         )?;
+        // Billed prompt over the estimate of the same request: the next
+        // turn starts calibrated instead of at 1.0 (`Store::last_token_scale`).
+        let token_scale = out
+            .usage
+            .as_ref()
+            .filter(|u| u.prompt_tokens > 0 && last_estimate > 0)
+            .map(|u| (u.prompt_tokens as f64 / last_estimate as f64 * 100.0).round() / 100.0);
         log.emit(
             "step/end",
             json!({"n": step, "message_id": id, "tool_calls": out.calls.len(),
                    "prompt_tokens": out.usage.as_ref().map(|u| u.prompt_tokens),
-                   "completion_tokens": out.usage.as_ref().map(|u| u.completion_tokens)}),
+                   "completion_tokens": out.usage.as_ref().map(|u| u.completion_tokens),
+                   "token_scale": token_scale}),
         );
         let acp_compacted = crate::compact::has_acp_notice(&out.text);
         // The notice is for the transcript, not for the model: replaying it
@@ -1326,7 +1362,7 @@ fn turn_body(
                 let id = store.append(
                     session_id,
                     &NewMessage {
-                        raw: Some(json!({"tool_context": true})),
+                        raw: Some(json!({"tool_context": true, "nudge": true})),
                         ..NewMessage::new(Role::User, msg.clone())
                     },
                 )?;
@@ -1425,7 +1461,7 @@ fn turn_body(
                 });
                 log.emit(
                     "tool/call",
-                    zerith_security::redact_json(
+                    zerith_security::redact_calls(
                         &json!({"id": call.id, "name": call.name, "arguments": call.arguments}),
                     ),
                 );
@@ -1683,17 +1719,32 @@ fn turn_body(
                     }
                 }
                 if !skill_hinted && outcome.ok && call.name == "read_file" && skill_tool {
-                    if let Some(hint) = ctx.skills.and_then(|lib| {
-                        crate::skill_hint(lib, &outcome.output, prompt, &loaded_skills)
-                    }) {
+                    // A skill already suggested in this session is not
+                    // suggested again: one session carried 67 of these.
+                    let mut seen = loaded_skills.clone();
+                    seen.extend(session_hinted_skills(session_id));
+                    if let Some(hint) = ctx
+                        .skills
+                        .and_then(|lib| crate::skill_hint(lib, &outcome.output, prompt, &seen))
+                    {
                         skill_hinted = true;
+                        remember_hinted_skills(session_id, &hint);
                         context.push(hint);
                     }
                 }
                 // Edit, then rerun the same test: that is the fix loop, not a
                 // stuck one (the detector resets on a successful edit).
-                context.extend(stuck.observe(&call.name, &call.arguments, outcome.ok));
-                context.extend(stuck.observe_login(&call.name, &outcome.output));
+                // A window app the shell already opened interactively needs
+                // no "relaunch it with desktop_inspect" note.
+                let gui_routed =
+                    call.name == "shell" && outcome.output.contains(zerith_tools::GUI_ROUTED_MARK);
+                context.extend(
+                    stuck
+                        .observe(&call.name, &call.arguments, outcome.ok)
+                        .into_iter()
+                        .filter(|m| !(gui_routed && m.contains("foi iniciado pelo `shell`"))),
+                );
+                context.extend(stuck.observe_login(&call.name, &call.arguments, &outcome.output));
                 let preview: String = outcome.output.chars().take(PREVIEW_CHARS).collect();
                 log.emit(
                     "tool/result",
@@ -1740,12 +1791,14 @@ fn turn_body(
             ));
         }
         // Extra context comes after every result of the step: a user message
-        // between two tool results would break their pairing.
+        // between two tool results would break their pairing. Marked as a
+        // nudge: it speaks to this step and leaves later replays
+        // (`replay_floor`).
         for text in context {
             let id = store.append(
                 session_id,
                 &NewMessage {
-                    raw: Some(json!({"tool_context": true})),
+                    raw: Some(json!({"tool_context": true, "nudge": true})),
                     ..NewMessage::new(Role::User, text.clone())
                 },
             )?;
@@ -1931,6 +1984,101 @@ fn shrink_at(window: usize, schema_tokens: usize, budget: usize, folded: bool) -
     }
 }
 
+type HintedSkills = std::sync::Mutex<HashMap<String, HashSet<String>>>;
+
+fn hinted_skills() -> &'static HintedSkills {
+    static HINTED: std::sync::OnceLock<HintedSkills> = std::sync::OnceLock::new();
+    HINTED.get_or_init(Default::default)
+}
+
+/// The skills a `[Skills]` hint already named in this session (this process).
+fn session_hinted_skills(session_id: &str) -> HashSet<String> {
+    hinted_skills()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(session_id).cloned())
+        .unwrap_or_default()
+}
+
+/// Records the backtick-quoted names of a `[Skills]` hint.
+fn remember_hinted_skills(session_id: &str, hint: &str) {
+    if let Ok(mut m) = hinted_skills().lock() {
+        m.entry(session_id.to_string())
+            .or_default()
+            .extend(hint.split('`').skip(1).step_by(2).map(str::to_string));
+    }
+}
+
+/// Nudges and per-turn reminders of older turns leave the replay once the
+/// provider cache that held them went cold (5 min without a turn) or a
+/// summary rewrote the prefix anyway. While the cache is warm they stay:
+/// replaying them is then nearly free, and dropping them would re-bill the
+/// whole prefix. The floor is stored, so a later warm turn replays the same
+/// rows as the turn that dropped them. One session carried 87 budget notes
+/// and a 2.8k-char reminder per turn on every request until the end.
+fn replay_floor(
+    store: &Store,
+    session_id: &str,
+    prompt_row_id: i64,
+    rows: Vec<Message>,
+) -> Vec<Message> {
+    const COLD_MS: i64 = 5 * 60_000;
+    let key = format!("synthetic_floor:{session_id}");
+    let mut floor: i64 = store
+        .setting(&key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let raw_has = |m: &Message, k: &str| m.raw.as_ref().is_some_and(|r| r.get(k).is_some());
+    let cold = store
+        .last_event_at(session_id, "turn/end")
+        .ok()
+        .flatten()
+        .is_some_and(|t| now_ms() - t > COLD_MS);
+    let summarized = rows.iter().any(|m| m.id > floor && raw_has(m, "summary"));
+    if (cold || summarized) && prompt_row_id > floor {
+        floor = prompt_row_id;
+        let _ = store.set_setting(&key, &floor.to_string());
+    }
+    if floor == 0 {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|m| {
+            !(m.id < floor
+                && m.role == Role::User
+                && (raw_has(m, "nudge") || raw_has(m, "dynamic_reminder")))
+        })
+        .collect()
+}
+
+/// When the in-turn summary may be tried again after failing: 3, 6, then 12
+/// steps later, at most 4 failures a turn. Giving up for the whole turn
+/// after one 429 left a 300-step turn re-sending 250k tokens a step.
+#[derive(Debug, Default)]
+struct SummaryBackoff {
+    fails: u32,
+    next_step: usize,
+}
+
+impl SummaryBackoff {
+    const MAX_FAILS: u32 = 4;
+
+    fn ready(&self, step: usize) -> bool {
+        self.fails < Self::MAX_FAILS && step >= self.next_step
+    }
+
+    fn failed(&mut self, step: usize) {
+        self.fails += 1;
+        self.next_step = step + (3usize << (self.fails - 1).min(2));
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shrink(
     store: &Store,
@@ -1938,7 +2086,8 @@ fn shrink(
     hist: &mut History,
     budget: usize,
     summarizer: &dyn Summarizer,
-    summary_failed: &mut bool,
+    backoff: &mut SummaryBackoff,
+    step: usize,
     cancel: &Cancel,
     log: &TurnLog<'_>,
     on_event: &mut dyn FnMut(RunEvent),
@@ -1956,7 +2105,7 @@ fn shrink(
     }
     hist.prune_tools(budget);
     let mut summary = None;
-    if hist.tokens() > budget && !*summary_failed {
+    if hist.tokens() > budget && backoff.ready(step) {
         let blocked = if let Some(st) = settings {
             let out = run_hooks(
                 HookEvent::PreCompact,
@@ -1998,12 +2147,13 @@ fn shrink(
                         before: r.tokens_before,
                         after: r.tokens_after,
                     });
+                    backoff.succeeded();
                     summary = Some(r);
                 }
                 Ok(None) => {}
-                // A failed summary must not fail the turn: drop instead, and do
-                // not retry it on every step.
-                Err(_) => *summary_failed = true,
+                // A failed summary must not fail the turn: drop instead, and
+                // try again a few steps later (the 429 may have cleared).
+                Err(_) => backoff.failed(step),
             }
         }
     }

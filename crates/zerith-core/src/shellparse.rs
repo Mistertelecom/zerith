@@ -77,6 +77,17 @@ pub fn windows_bash() -> Option<&'static std::path::Path> {
                 ]
             })
             .find(|p| p.is_file())
+            .or_else(|| {
+                // A Git (or MSYS2) installed elsewhere, on PATH. System32 and
+                // WindowsApps hold the WSL launcher, which is a Linux VM.
+                std::env::split_paths(&std::env::var_os("PATH")?)
+                    .filter(|d| {
+                        let low = d.to_string_lossy().to_ascii_lowercase();
+                        !low.contains("system32") && !low.contains("windowsapps")
+                    })
+                    .map(|d| d.join("bash.exe"))
+                    .find(|p| p.is_file())
+            })
     })
     .as_deref()
 }

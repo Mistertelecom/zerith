@@ -72,9 +72,66 @@ fn changes_workspace(name: &str, args: &str) -> bool {
         "shell" => serde_json::from_str::<serde_json::Value>(args)
             .ok()
             .and_then(|v| v["command"].as_str().map(str::to_string))
-            .is_some_and(|c| !zerith_core::shellparse::all_read_only(&c)),
+            .is_some_and(|c| !zerith_core::shellparse::all_read_only(&c) && !is_build_check(&c)),
         _ => false,
     }
+}
+
+/// A build, test, lint or type check (`cargo test`, `npm run build`,
+/// `npx tsc`, `go vet`, `python -m pytest`), alone or after `cd`. It writes
+/// only build output: counting it as an edit called the checklist stale
+/// after three test runs and hid a test failing the same way twice.
+pub(crate) fn is_build_check(cmd: &str) -> bool {
+    let a = zerith_core::shellparse::analyze(cmd);
+    let mut any = false;
+    for c in &a.inner {
+        let w: Vec<String> = c
+            .split_whitespace()
+            .map(|s| s.trim_matches(['"', '\'']).to_ascii_lowercase())
+            .collect();
+        let Some(first) = w.first() else { continue };
+        let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let prog = [".exe", ".cmd", ".bat"]
+            .iter()
+            .find_map(|e| base.strip_suffix(e))
+            .unwrap_or(base);
+        let arg = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
+        let (sub, third) = (arg(1), arg(2));
+        let check = match prog {
+            "cd" | "pushd" | "popd" | "set" | "echo" => continue,
+            "cargo" => matches!(
+                sub,
+                "build" | "test" | "check" | "clippy" | "fmt" | "nextest" | "tauri"
+            ),
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                matches!(sub, "test" | "t" | "build" | "lint" | "typecheck")
+                    || (sub == "run"
+                        && matches!(
+                            third,
+                            "build" | "test" | "lint" | "typecheck" | "check" | "tauri"
+                        ))
+            }
+            "npx" => matches!(
+                sub,
+                "tsc" | "vite" | "vitest" | "jest" | "tauri" | "eslint" | "playwright"
+            ),
+            "tsc" | "vitest" | "jest" | "pytest" | "eslint" => true,
+            "vite" => sub == "build",
+            "go" => matches!(sub, "build" | "test" | "vet"),
+            "dotnet" => matches!(sub, "build" | "test"),
+            "python" | "python3" | "py" => {
+                sub == "-m" && matches!(third, "pytest" | "unittest" | "mypy" | "compileall")
+            }
+            "make" => matches!(sub, "" | "test" | "check" | "build"),
+            "mvn" | "gradle" | "gradlew" => matches!(sub, "test" | "build" | "package" | "verify"),
+            _ => false,
+        };
+        if !check {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Esperar e consultar em volta é legítimo: um ciclo só dessas não avisa.
@@ -211,6 +268,29 @@ const RUNNERS: &[&str] = &[
     "npx",
     "timeout",
     "cd",
+    // Toolchains and system tools: running them is not opening the app.
+    "go",
+    "git",
+    "rustc",
+    "rustup",
+    "dotnet",
+    "msbuild",
+    "make",
+    "tsc",
+    "vite",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "curl",
+    "taskkill",
+    "robocopy",
+    "xcopy",
+    "where",
+    "tauri",
+    "cargo-tauri",
+    "wails",
+    "electron",
 ];
 
 fn exe_file(tok: &str) -> Option<String> {
@@ -396,19 +476,31 @@ fn is_test_run(name: &str, args: &str) -> bool {
     .any(|t| cmd.contains(t))
 }
 
-/// Tools that log into devices, whose output can carry a login refusal.
-/// Readers (`read_file`, `grep`, `session_search`) only echo old text.
-fn logs_in(name: &str) -> bool {
-    matches!(
-        name,
-        "shell"
-            | "execute_code"
-            | "net_connect"
-            | "terminal_open"
-            | "terminal_send"
-            | "terminal_batch"
-            | "net_broadcast"
-    )
+/// Calls that log into devices, whose output can carry a login refusal.
+/// Readers (`read_file`, `grep`, `session_search`) only echo old text, and a
+/// shell running the project's own tests ("login failed" for a wrong
+/// password in a login screen test) is not a device refusing anyone.
+fn logs_in(name: &str, args: &str) -> bool {
+    match name {
+        "shell" | "execute_code" => {
+            zerith_security::is_remote_command(args)
+                || [
+                    "paramiko",
+                    "netmiko",
+                    "telnetlib",
+                    "pexpect",
+                    "asyncssh",
+                    "librouteros",
+                    "routeros_api",
+                ]
+                .iter()
+                .any(|lib| args.contains(lib))
+        }
+        "net_connect" | "terminal_open" | "terminal_send" | "terminal_batch" | "net_broadcast" => {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// What ssh, plink, paramiko, telnet and the device CLIs print when the
@@ -724,8 +816,8 @@ impl Stuck {
     /// asks the person instead of guessing other credentials (a production
     /// device can lock the account or raise an intrusion alarm). A warning,
     /// never a block.
-    pub fn observe_login(&mut self, name: &str, output: &str) -> Option<String> {
-        if !logs_in(name) || !login_refused(output) {
+    pub fn observe_login(&mut self, name: &str, args: &str, output: &str) -> Option<String> {
+        if !logs_in(name, args) || !login_refused(output) {
             return None;
         }
         self.auth_fails = self.auth_fails.saturating_add(1);
@@ -807,6 +899,31 @@ fn similar(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_and_tests_are_not_edits_and_toolchains_are_not_apps() {
+        for c in [
+            "cargo test",
+            "cd src-tauri && cargo test --release",
+            "npm run build",
+            "npx tsc --noEmit",
+            "python -m pytest -q",
+            "go vet ./...",
+        ] {
+            assert!(is_build_check(c), "{c}");
+            let args = serde_json::json!({ "command": c }).to_string();
+            assert!(!changes_workspace("shell", &args), "{c}");
+        }
+        for c in ["npm install", "cargo add serde", "echo x > a.txt"] {
+            assert!(!is_build_check(c), "{c}");
+        }
+        assert!(exe_file("C:/Go/bin/go.exe").is_none());
+        assert!(exe_file("git.exe").is_none());
+        assert_eq!(
+            exe_file("dist/VigiaNOC.exe").as_deref(),
+            Some("VigiaNOC.exe")
+        );
+    }
 
     #[test]
     fn the_same_app_started_three_times_by_any_tool_warns() {
@@ -1102,17 +1219,33 @@ mod tests {
         let mut s = Stuck::default();
         let denied = "joao@10.77.76.2's password:
 Permission denied, please try again.";
-        let w = s.observe_login("terminal_send", denied).unwrap();
+        let w = s.observe_login("terminal_send", "{}", denied).unwrap();
         assert!(w.contains("ask") && w.contains("Do not try"), "{w}");
         let w = s
-            .observe_login("execute_code", "plink: Access denied")
+            .observe_login(
+                "execute_code",
+                r#"{"code":"import paramiko"}"#,
+                "plink: Access denied",
+            )
             .unwrap();
         assert!(w.contains("2x"), "{w}");
         // Reading an old log that says it is not a new refusal.
-        assert!(s.observe_login("read_file", denied).is_none());
+        assert!(s.observe_login("read_file", "{}", denied).is_none());
         // A file permission error is not a login.
         assert!(s
-            .observe_login("shell", "ls: /root: Permission denied")
+            .observe_login(
+                "shell",
+                r#"{"command":"plink x"}"#,
+                "ls: /root: Permission denied"
+            )
+            .is_none());
+        // The project's own login test failing is not a device refusing.
+        assert!(s
+            .observe_login(
+                "shell",
+                r#"{"command":"npm test"}"#,
+                "login failed: senha incorreta"
+            )
             .is_none());
     }
 

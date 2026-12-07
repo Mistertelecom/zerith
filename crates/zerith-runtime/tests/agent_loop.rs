@@ -1212,9 +1212,14 @@ fn the_profile_sets_the_step_limit() {
 #[test]
 fn the_step_budget_is_told_to_the_model_as_synthetic_context() {
     let dir = workspace();
-    std::fs::write(dir.path().join("a.txt"), "A").unwrap();
+    for f in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.path().join(f), f).unwrap();
+    }
+    // The line comes at 75% of the steps: step 3 of 4.
     let fake = serve(vec![
-        calls(&[("c", "read_file", json!({"path": "a.txt"}))]),
+        calls(&[("c1", "read_file", json!({"path": "a.txt"}))]),
+        calls(&[("c2", "read_file", json!({"path": "b.txt"}))]),
+        calls(&[("c3", "read_file", json!({"path": "c.txt"}))]),
         text("pronto"),
     ]);
     let store = Store::open_in_memory().unwrap();
@@ -1232,7 +1237,7 @@ fn the_step_budget_is_told_to_the_model_as_synthetic_context() {
         AgentOptions {
             tools: Some(&reg),
             policy: Some(&policy),
-            max_steps: 2,
+            max_steps: 4,
             ..Default::default()
         },
         &sid,
@@ -1246,12 +1251,15 @@ fn the_step_budget_is_told_to_the_model_as_synthetic_context() {
         .messages(&sid, 100, 0)
         .unwrap()
         .into_iter()
-        .find(|m| m.content.starts_with("[orçamento: passo 1 de 2"))
+        .find(|m| m.content.starts_with("[orçamento: passo 3 de 4"))
         .expect("budget line stored");
     assert_eq!(row.role, Role::User);
-    assert_eq!(row.raw.unwrap()["tool_context"], true);
-    let second = fake.seen.lock().unwrap()[1].1.to_string();
-    assert!(second.contains("[orçamento: passo 1 de 2"), "{second}");
+    let raw = row.raw.unwrap();
+    assert_eq!(raw["tool_context"], true);
+    // A one-turn note: replayed while the cache is warm, dropped when cold.
+    assert_eq!(raw["nudge"], true);
+    let fourth = fake.seen.lock().unwrap()[3].1.to_string();
+    assert!(fourth.contains("[orçamento: passo 3 de 4"), "{fourth}");
 }
 
 #[test]

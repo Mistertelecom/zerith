@@ -107,6 +107,37 @@ impl Store {
         Ok(turns)
     }
 
+    /// When the newest event of `kind` was written (ms), if any.
+    pub fn last_event_at(&self, session_id: &str, kind: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT created_at FROM events WHERE session_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
+                params![session_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The newest measured ratio of billed prompt tokens to Zerith's own
+    /// estimate (`token_scale` of a `step/end`), clamped to 1..=4. `None`
+    /// before the session's first measured step.
+    pub fn last_token_scale(&self, session_id: &str) -> Result<Option<f64>> {
+        let payload: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM events WHERE session_id = ?1 AND kind = 'step/end' AND payload LIKE '%token_scale%' ORDER BY seq DESC LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .and_then(|v| v["token_scale"].as_f64())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(1.0, 4.0)))
+    }
+
     /// True when the newest compaction bracket is a `compaction/start` with no
     /// `compaction/end` after it: a compaction that never finished.
     pub fn has_open_compaction(&self, session_id: &str) -> Result<bool> {

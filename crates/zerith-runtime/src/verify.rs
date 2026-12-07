@@ -352,7 +352,15 @@ struct Segment {
 }
 
 /// Splits `line` on `;`, `&&`, `||`, `|`, `&` and newlines outside quotes.
+#[cfg(test)]
 fn segments(line: &str) -> Vec<Segment> {
+    segments_in(line, false)
+}
+
+/// [`segments`]; with `cmd` a single `&` is cmd.exe's sequence operator
+/// (`cd app & npm test`), not a background job: read as `&`, every
+/// successful test run on Windows without bash counted as unverified.
+fn segments_in(line: &str, cmd: bool) -> Vec<Segment> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -392,6 +400,7 @@ fn segments(line: &str) -> Vec<Segment> {
                 }
                 '|' => push(&mut cur, Some("|"), &mut out),
                 '&' if cur.ends_with('>') || chars.get(i + 1) == Some(&'>') => cur.push(c),
+                '&' if cmd => push(&mut cur, Some(";"), &mut out),
                 '&' => push(&mut cur, Some("&"), &mut out),
                 _ => cur.push(c),
             },
@@ -549,7 +558,10 @@ pub(crate) fn is_verification(
         return false;
     }
     let allow_edited = project.is_empty();
-    let segs = segments(line);
+    let native_cmd =
+        zerith_core::shellparse::Dialect::NATIVE() == zerith_core::shellparse::Dialect::Cmd;
+    let (line, cmd) = unwrap_shell(line, native_cmd);
+    let segs = segments_in(&line, cmd);
     segs.iter().enumerate().any(|(i, s)| {
         if !attributable(&segs, i, exit) {
             return false;
@@ -583,6 +595,41 @@ pub(crate) fn is_verification(
     })
 }
 
+/// The command inside `cmd /c "..."`, `powershell -Command "..."` or
+/// `bash -c '...'`, and whether it is read in cmd's grammar (a single `&`
+/// sequences). Anything else is returned as is, in the `cmd_default` grammar.
+fn unwrap_shell(line: &str, cmd_default: bool) -> (String, bool) {
+    const CMD: &[&str] = &[
+        "cmd /c ",
+        "cmd.exe /c ",
+        "cmd /s /c ",
+        "cmd.exe /s /c ",
+        "cmd /k ",
+        "powershell -command ",
+        "powershell.exe -command ",
+        "powershell -noprofile -command ",
+        "powershell.exe -noprofile -command ",
+        "powershell -c ",
+        "pwsh -command ",
+        "pwsh -noprofile -command ",
+        "pwsh -c ",
+    ];
+    const SH: &[&str] = &["bash -c ", "bash -lc ", "sh -c ", "bash.exe -c "];
+    let t = line.trim();
+    let lower = t.to_ascii_lowercase();
+    for (prefixes, cmd) in [(CMD, true), (SH, false)] {
+        if let Some(p) = prefixes.iter().find(|p| lower.starts_with(**p)) {
+            let rest = t[p.len()..].trim();
+            let rest = ['"', '\'']
+                .iter()
+                .find_map(|q| rest.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+                .unwrap_or(rest);
+            return unwrap_shell(rest, cmd);
+        }
+    }
+    (t.to_string(), cmd_default)
+}
+
 /// The exit status a `shell` result reports on its first line (`exit N`).
 pub(crate) fn exit_of(output: &str) -> Option<i64> {
     output
@@ -609,6 +656,32 @@ pub(crate) fn multi_edit_verification_exit(cmd: &str, output: &str) -> Option<i6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_ampersand_sequences_and_wrappers_are_unwrapped() {
+        // In cmd, `&` runs the next command after the first; the test result
+        // is the line's own.
+        let s = segments_in("cd app & npm test", true);
+        assert_eq!(s[0].next, Some(";"));
+        assert!(attributable(&s, 1, 0));
+        // In sh it is a background job: nothing is attributable.
+        assert!(!attributable(&segments("cd app & npm test"), 1, 0));
+        assert_eq!(
+            unwrap_shell("cmd /c \"cd app & npm test\"", false),
+            ("cd app & npm test".to_string(), true)
+        );
+        assert_eq!(
+            unwrap_shell("bash -c 'cd app && cargo test'", true),
+            ("cd app && cargo test".to_string(), false)
+        );
+        let project = cmds(&["npm test"]);
+        assert!(is_verification(
+            "cmd /c \"cd app & npm test\"",
+            0,
+            &project,
+            &[]
+        ));
+    }
 
     fn cmds(list: &[&str]) -> Vec<Vec<String>> {
         list.iter().map(|c| tokens(c)).collect()

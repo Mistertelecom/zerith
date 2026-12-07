@@ -252,8 +252,15 @@ pub struct Resolved {
     pub allow: Allow,
 }
 
+/// The built-in that reviews code: read-only, at `high` effort, as Claude
+/// Code's reviewers set it in their definition. A review's input is the
+/// whole change, and measured on DeepSeek a 32k-token review cost the same
+/// tokens at `high` as with no effort sent.
+const REVIEW: &str = "Você é um subagente de revisão de código, somente leitura e independente: você não escreveu este código. Leia os arquivos e o diff indicados e procure defeitos reais: bug de lógica, erro não tratado, segurança (segredo em claro, injeção, validação ausente), concorrência e vazamento de recurso, além de requisito do pedido que não foi atendido. Cada achado traz arquivo:linha, o cenário concreto que quebra e a correção em uma frase; ordene do mais grave ao menos grave. Confirme cada achado lendo o código antes de reportar; não liste estilo nem preferência. Se não achar nada sério, diga isso. Faça leituras e buscas independentes na mesma resposta, em paralelo. Você não executa comandos nem edita: quem roda testes e corrige é o executor.";
+
 fn builtin(name: &str) -> Option<(&'static str, Allow)> {
     Some(match name {
+        "review" => (REVIEW, Allow::ReadOnly),
         "explore" => (
             "Você é um subagente de exploração, somente leitura. Procure no código, leia o que for preciso e responda com achados concretos (caminhos e linhas). Não altere nada. Faça leituras e buscas independentes na mesma resposta, em paralelo. Se a tarefa exige executar comandos, editar arquivos ou acessar rede/equipamentos, você não tem essas ferramentas: responda já na primeira resposta que ela precisa do agente executor, sem tentar contornar.",
             Allow::ReadOnly,
@@ -299,13 +306,17 @@ pub fn resolve_agent(workspace: &Path, name: Option<&str>) -> Result<Resolved, S
         });
     }
     if let Some((text, allow)) = builtin(name) {
+        let mut def = synthesize(name, text);
+        if name == "review" {
+            def.effort = Some("high".into());
+        }
         return Ok(Resolved {
             name: name.into(),
-            def: synthesize(name, text),
+            def,
             allow,
         });
     }
-    let mut known: Vec<String> = ["executor", "explore", "plan", "general"]
+    let mut known: Vec<String> = ["executor", "explore", "plan", "review", "general"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -378,6 +389,9 @@ pub struct ChildSpec {
     pub skills: Vec<String>,
     pub scope: Option<Scope>,
     pub max_steps: usize,
+    /// Reasoning effort the child sends (see
+    /// `RoutingSettings::resolve_subagent_effort`); `None` sends none.
+    pub effort: Option<String>,
     /// The child's own depth (1 for a direct child).
     pub depth: usize,
     pub gate: Option<Arc<Gate>>,
@@ -827,6 +841,7 @@ pub(crate) fn run_child_with(
             approvals: spec.approvals.as_ref(),
             middleware: boxed(middleware),
             max_steps: spec.max_steps.max(1),
+            reasoning_effort: spec.effort.clone(),
             inbox: inbox.as_ref(),
             subagents: SubagentOptions {
                 depth: spec.depth,
@@ -1617,6 +1632,9 @@ struct Runtime {
     skills_root: Option<zerith_skills::Library>,
     model: String,
     executor_model: Option<String>,
+    /// The turn's own effort as asked (`auto` included): what a child with
+    /// no other source inherits.
+    effort: Option<String>,
     depth: usize,
     gate: Arc<Gate>,
     limit: Option<usize>,
@@ -1641,6 +1659,7 @@ pub(crate) fn bind(
     ctx: &TurnContext<'_>,
     model: &str,
     executor_model: Option<&str>,
+    effort: Option<&str>,
     session_id: &str,
     opts: &SubagentOptions,
     approvals: Option<&ApprovalGate>,
@@ -1660,6 +1679,10 @@ pub(crate) fn bind(
         skills_root: ctx.skills.cloned(),
         model: model.to_string(),
         executor_model: executor_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        effort: effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
@@ -2014,6 +2037,16 @@ impl Services for Runtime {
                 )
             });
         let (cfg, model) = resolve_child_route(&db, &settings, &raw_model, &self.cfg);
+        // A level the model wrote that no provider knows is dropped, not sent.
+        let asked = req
+            .effort
+            .as_deref()
+            .filter(|e| agents::EFFORTS.contains(&e.trim().to_ascii_lowercase().as_str()));
+        let effort = settings.routing.resolve_subagent_effort(
+            asked,
+            resolved.def.effort.as_deref(),
+            self.effort.as_deref(),
+        );
         let steps = resolved
             .def
             .max_turns
@@ -2061,6 +2094,7 @@ impl Services for Runtime {
             },
             scope: None,
             max_steps: steps,
+            effort,
             depth,
             gate: Some(self.gate.clone()),
             // A background child outlives the call: its own token, pulled by
@@ -2890,6 +2924,7 @@ mod worktree_tests {
             skills_root: None,
             model: "gpt-4o".into(),
             executor_model: Some("openrouter/anthropic/claude-sonnet-4".into()),
+            effort: Some("low".into()),
             depth: 0,
             gate: Gate::new(),
             limit: Some(2),
@@ -2911,6 +2946,7 @@ mod worktree_tests {
                     prompt: "diga oi".into(),
                     agent: Some("explore".into()),
                     model: None,
+                    effort: None,
                     background: false,
                     isolation: None,
                     skills: Vec::new(),
@@ -2926,9 +2962,13 @@ mod worktree_tests {
             ant_seen.lock().unwrap().is_empty(),
             "child must NOT re-parse anthropic/claude-sonnet-4 onto anthropic provider"
         );
-        let or_reqs = or_seen.lock().unwrap();
-        assert_eq!(or_reqs.len(), 1);
-        assert_eq!(or_reqs[0]["model"], "anthropic/claude-sonnet-4");
+        {
+            let or_reqs = or_seen.lock().unwrap();
+            assert_eq!(or_reqs.len(), 1);
+            assert_eq!(or_reqs[0]["model"], "anthropic/claude-sonnet-4");
+            // No effort of its own: the child runs at its parent's.
+            assert_eq!(or_reqs[0]["reasoning_effort"], "low");
+        }
 
         let events = rt.base.host().take_events();
         assert!(events.iter().any(|ev| matches!(
@@ -2948,6 +2988,25 @@ mod worktree_tests {
             children[0].model.as_deref(),
             Some("anthropic/claude-sonnet-4")
         );
+
+        // The built-in reviewer runs at `high` whatever its parent's effort.
+        let review = AgentRequest {
+            description: "rev".into(),
+            prompt: "revise".into(),
+            agent: Some("review".into()),
+            model: None,
+            effort: None,
+            background: false,
+            isolation: None,
+            skills: Vec::new(),
+        };
+        let sink = rt.base.host().sink();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        rt.agent(&parent.id, review, &Cancel::default(), deadline, sink)
+            .unwrap();
+        let or_reqs = or_seen.lock().unwrap();
+        assert_eq!(or_reqs.len(), 2);
+        assert_eq!(or_reqs[1]["reasoning_effort"], "high");
     }
 }
 

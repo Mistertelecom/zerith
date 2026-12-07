@@ -9,7 +9,7 @@ para a maior precedência:
 | Usuário | `<raiz de dados>/settings.toml` | `user` |
 | Projeto | `<projeto>/.zerith/settings.toml` | `project` |
 | Projeto-local (não versionar) | `<projeto>/.zerith/settings.local.toml` | `local` |
-| Ambiente | `ZERITH_PROVIDER`, `ZERITH_BASE_URL`, `ZERITH_MODEL`, `ZERITH_USER`, `ZERITH_SANDBOX`, `ZERITH_MODE`, `ZERITH_PROFILE`, `ZERITH_SUBAGENT_MODEL`, `ZERITH_PONYTAIL`, `ZERITH_CAVEMAN` | `env` |
+| Ambiente | `ZERITH_PROVIDER`, `ZERITH_BASE_URL`, `ZERITH_MODEL`, `ZERITH_USER`, `ZERITH_SANDBOX`, `ZERITH_MODE`, `ZERITH_PROFILE`, `ZERITH_SUBAGENT_MODEL`, `ZERITH_SUBAGENT_EFFORT`, `ZERITH_PONYTAIL`, `ZERITH_CAVEMAN` | `env` |
 
 Regras de mescla: tabelas mesclam por chave; **listas concatenam** entre
 camadas (regras de permissão, hooks, providers); escalares são substituídos.
@@ -110,7 +110,7 @@ O perfil é relido a cada turno, então trocar na janela vale já no próximo.
 | --- | --- |
 | `model` / `routing.main_model` | `zerith chat`, `zerith -p`, `zerith-desktop` (quando `--model`/`ZERITH_MODEL` não estão definidos) |
 | `accounts[]` | Gateway local nativo (`zerith-runtime::resolve_gateway`, CLI e `zerith-desktop`), failover, cotas e cofre |
-| `routing.*` | Delegação de subagentes (`subagent_model`, `explore_model`, `plan_model`, `role_models`) e `combos` |
+| `routing.*` | Delegação de subagentes (`subagent_model`, `explore_model`, `plan_model`, `role_models`), `subagent_effort` (esforço dos filhos: o `effort` da chamada, senão o do agente — `review` usa `high` —, senão este, senão o do pai) e `combos` |
 | `token_saver.*` | Prompt e compressão RTK por turno (`ponytail`, `caveman`, `rtk_enabled`) |
 | `providers[].api_key_ref` | `zerith chat`, `zerith -p`, `zerith providers` e `zerith-desktop` (busca no cofre) |
 | `memory.paused` | `zerith -p`, `zerith chat`, `zerith-desktop` |

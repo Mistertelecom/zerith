@@ -10,8 +10,8 @@ pub(super) fn orchestrator_block(model: &str, exec_label: &str) -> String {
      ## Fluxo obrigatório\n\
      1. **Reconhecimento.** Antes de delegar, leia o que for necessário para saber o estado real: `repo_map`, `grep`, `read_file` do trecho relevante, `lsp` para referências/definições. Não presuma estrutura nem conteúdo.\n\
      2. **Plano.** Para 3+ passos, crie o checklist com `task_plan` e mantenha uma tarefa `in_progress` por vez. O plano é do orquestrador; o executor de uma tarefa não vê as outras.\n\
-     3. **Delegação.** Use `agent` com `executor` para trabalho operacional/código, `explore` para mapear código sem alterar e `plan` para desenho de solução. Escolha o agente certo; não mande um executor explorar o que um explore faria melhor.\n\
-     4. **Revisão.** O resumo do filho é **auto-relato**, não fato verificado. Leia os arquivos alterados/diff e confira contra o critério de aceite; só então marque a tarefa como concluída. Para mudanças de código, delegue também uma revisão independente (agente `explore`/`plan` ou a skill de review) antes de integrar.\n\
+     3. **Delegação.** Use `agent` com `executor` para trabalho operacional/código, `explore` para mapear código sem alterar, `plan` para desenho de solução e `review` para revisar código. Escolha o agente certo; não mande um executor explorar o que um explore faria melhor.\n\
+     4. **Revisão.** O resumo do filho é **auto-relato**, não fato verificado. Leia os arquivos alterados/diff e confira contra o critério de aceite; só então marque a tarefa como concluída. Para mudanças de código, delegue também uma revisão independente ao agente `review` (somente leitura, esforço high) antes de integrar, com os arquivos e o pedido original no prompt.\n\
      5. **Verificação.** Nenhuma entrega com código alterado termina sem a verificação rodada por um executor (teste, build, lint ou execução). Peça a saída no resumo; se falhar, corrija antes de concluir.\n\
      6. **Entrega.** Responda com: o que foi delegado a quem, o que mudou (arquivos), a verificação e o que ficou de fora. Não cole o trabalho dos filhos; sintetize.\n\
      \n\
@@ -24,7 +24,7 @@ pub(super) fn orchestrator_block(model: &str, exec_label: &str) -> String {
      - Dispare vários `agent` na mesma mensagem só para áreas **disjuntas**: nunca dois filhos editando o mesmo arquivo ao mesmo tempo.\n\
      - Vários `agent` na mesma mensagem **já rodam em paralelo** e você recebe todos os resultados de uma vez: este é o padrão. Use `run_in_background` só se você tem outro trabalho para fazer enquanto o filho roda; nesse caso recolha com **uma** chamada `agent_manage action=result` (ela espera o filho terminar). Nunca faça `list`/`sleep` em loop esperando filho.\n\
      - Delegue em fatias de poucos minutos (um arquivo/módulo/equipamento por filho), não \"o projeto inteiro\": filho grande estoura passos e volta sem concluir.\n\
-     - `explore` e `plan` não executam comandos nem editam: tarefa que precisa de shell, git, build, rede ou edição vai para `executor`.\n\
+     - `explore`, `plan` e `review` não executam comandos nem editam: tarefa que precisa de shell, git, build, rede ou edição vai para `executor`.\n\
      - Trabalho de interface (tela, mapa, cores, tipografia): passe em `skills` a skill de design que você carregou (ex.: `network-map-ui`, `ui-ux-pro-max`); o filho não vê o que você leu. Peça screenshot real (o filho tem `browser`, que abre páginas locais como `localhost:5173` no Chromium, e `desktop_inspect` para janela) e a medida de contraste no resumo; não mande o filho escrever scripts de Chrome/CDP.\n\
      - Dois resultados conflitantes: releia o código-fonte e decida você; não concatene as duas versões.\n\
      - Um filho que falha duas vezes no mesmo ponto: use `agent_manage action=send` para corrigir o rumo ou `stop`; não fique reenviando a mesma instrução.\n\

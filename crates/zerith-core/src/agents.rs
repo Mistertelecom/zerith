@@ -22,6 +22,7 @@
 //! | `tools` | allowlist; absent = every tool of the parent |
 //! | `disallowedTools` | removed from whatever `tools` leaves |
 //! | `model` | preferred model; the host may override |
+//! | `effort` | reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `off`); absent or `inherit` = the parent's |
 //! | `permissionMode` | `default`, `acceptEdits`, `plan`, `dontAsk`, `bypassPermissions` |
 //! | `maxTurns` | base step budget (the loop extends it while the agent keeps producing work; the cap is 1.5x) |
 //! | `skills` | skills preloaded for this agent |
@@ -42,12 +43,17 @@ pub const DEFAULT: &str = "default";
 /// Largest instruction body that reaches the prompt, in bytes.
 pub const MAX_INSTRUCTIONS: usize = 16 * 1024;
 
+/// The `effort:` values a definition may set (the CLI's `--effort` set).
+pub const EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDef {
     pub name: String,
     pub description: String,
     /// Model this agent prefers; the host may still override it.
     pub model: Option<String>,
+    /// `effort:` lowercased, one of [`EFFORTS`]; `None` runs at the parent's.
+    pub effort: Option<String>,
     pub instructions: String,
     pub path: PathBuf,
     /// `plugin`, `user` or `project`: which layer the definition came from.
@@ -328,6 +334,7 @@ pub fn parse(name: String, text: &str, path: PathBuf, layer: &'static str) -> Ag
     let mut name = name;
     let mut description = String::new();
     let mut model = None;
+    let mut effort = None;
     let mut def_tools = None;
     let mut disallowed = Vec::new();
     let mut permission_mode = None;
@@ -371,6 +378,12 @@ pub fn parse(name: String, text: &str, path: PathBuf, layer: &'static str) -> Ag
             "name" if is_valid_name(&v) => name = v,
             "description" => description = v,
             "model" if !v.is_empty() && v != "inherit" => model = Some(v),
+            // A level this build does not know runs at the parent's, as an
+            // unknown key would.
+            "effort" | "reasoning_effort" | "reasoningEffort" => {
+                let level = v.to_ascii_lowercase();
+                effort = EFFORTS.contains(&level.as_str()).then_some(level);
+            }
             "tools" => def_tools = Some(list()).filter(|l| !l.is_empty()),
             "disallowedTools" | "disallowed_tools" => disallowed = list(),
             "permissionMode" | "permission_mode" if !v.is_empty() => permission_mode = Some(v),
@@ -415,6 +428,7 @@ pub fn parse(name: String, text: &str, path: PathBuf, layer: &'static str) -> Ag
         name,
         description,
         model,
+        effort,
         instructions,
         path,
         layer,
@@ -541,6 +555,21 @@ mod tests {
         assert_eq!(plain.isolation, Isolation::None);
         // A bad `name` falls back to the file name.
         assert_eq!(def("---\nname: a b/c\n---\nx").name, "x");
+    }
+
+    #[test]
+    fn effort_is_read_lowercased_and_an_unknown_level_inherits() {
+        assert_eq!(
+            def("---\neffort: High\n---\nx").effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            def("---\nreasoning_effort: max\n---\nx").effort.as_deref(),
+            Some("max")
+        );
+        assert_eq!(def("---\neffort: inherit\n---\nx").effort, None);
+        assert_eq!(def("---\neffort: turbo\n---\nx").effort, None);
+        assert_eq!(def("x").effort, None);
     }
 
     #[test]

@@ -457,6 +457,10 @@ pub struct RoutingSettings {
     /// An agent definition's maxTurns takes precedence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_max_steps: Option<usize>,
+    /// Reasoning effort of every subagent (`low` … `max`, `off`). Absent: a
+    /// child runs at its definition's `effort`, else at its parent's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explore_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,6 +519,26 @@ impl RoutingSettings {
             .or_else(|| non_empty(self.subagent_model.as_deref()))
             .unwrap_or(parent_model)
             .to_string()
+    }
+
+    /// The reasoning effort a subagent runs at, as Hermes and Claude Code
+    /// pick it: the call's `explicit` value -> the agent definition's
+    /// (`review` is `high`) -> `subagent_effort` -> the parent's own. `None`
+    /// sends no effort (the provider's default).
+    pub fn resolve_subagent_effort(
+        &self,
+        explicit: Option<&str>,
+        def_effort: Option<&str>,
+        parent_effort: Option<&str>,
+    ) -> Option<String> {
+        fn set(v: Option<&str>) -> Option<&str> {
+            non_empty(v).filter(|s| !s.eq_ignore_ascii_case("inherit"))
+        }
+        set(explicit)
+            .or_else(|| set(def_effort))
+            .or_else(|| set(self.subagent_effort.as_deref()))
+            .or_else(|| set(parent_effort))
+            .map(str::to_ascii_lowercase)
     }
 
     /// The last combo with this name: a project can redefine a combo the user
@@ -922,6 +946,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("ZERITH_MODE", "permissions.default_mode"),
     ("ZERITH_PROFILE", "profile"),
     ("ZERITH_SUBAGENT_MODEL", "routing.subagent_model"),
+    ("ZERITH_SUBAGENT_EFFORT", "routing.subagent_effort"),
     ("ZERITH_DECISION_MODEL", "routing.decision_model"),
     ("ZERITH_VISION_MODEL", "routing.vision_model"),
     ("ZERITH_REVIEW_MODEL", "routing.review_model"),
@@ -2085,6 +2110,33 @@ output_dir = \"C:/Windows/Temp/evil\"
         assert_eq!(
             r.resolve_subagent_model("other", None, None, "parent"),
             "parent"
+        );
+    }
+
+    #[test]
+    fn subagent_effort_goes_call_then_definition_then_setting_then_parent() {
+        let mut r = RoutingSettings::default();
+        let pick = |r: &RoutingSettings, c, d, p| r.resolve_subagent_effort(c, d, p);
+        assert_eq!(pick(&r, None, None, None), None);
+        assert_eq!(
+            pick(&r, None, None, Some("medium")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            pick(&r, None, Some("high"), Some("low")).as_deref(),
+            Some("high")
+        );
+        r.subagent_effort = Some("low".into());
+        assert_eq!(pick(&r, None, None, Some("max")).as_deref(), Some("low"));
+        assert_eq!(pick(&r, None, Some("HIGH"), None).as_deref(), Some("high"));
+        assert_eq!(
+            pick(&r, Some("max"), Some("high"), None).as_deref(),
+            Some("max")
+        );
+        // `inherit` and blanks fall through to the next source.
+        assert_eq!(
+            pick(&r, Some(" "), Some("inherit"), None).as_deref(),
+            Some("low")
         );
     }
 

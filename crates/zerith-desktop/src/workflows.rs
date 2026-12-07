@@ -1605,6 +1605,7 @@ mod webhook_tests {
             name: "noc".into(),
             description: String::new(),
             model: None,
+            effort: None,
             instructions: "NOC specialist".into(),
             path: PathBuf::from("noc.md"),
             layer: "user",

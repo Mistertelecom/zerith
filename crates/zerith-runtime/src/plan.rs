@@ -478,6 +478,10 @@ fn run_one(
         model,
     );
     let (cfg, model) = subagent::resolve_child_route(db, &settings, &raw_model, &fallback_cfg);
+    let effort =
+        settings
+            .routing
+            .resolve_subagent_effort(None, resolved.def.effort.as_deref(), None);
     let steps = ctx
         .budget
         .max_steps
@@ -508,6 +512,7 @@ fn run_one(
         skills: Vec::new(),
         scope: scope.cloned(),
         max_steps: steps,
+        effort,
         depth: 1,
         gate: Some(gate.clone()),
         cancel: ctx.cancel.clone(),

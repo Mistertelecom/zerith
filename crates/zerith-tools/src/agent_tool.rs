@@ -16,12 +16,13 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
     vec![
         make(
             "agent",
-            "Delega uma tarefa a um subagente com contexto próprio; só o texto final dele volta para você. Use para executar tarefas operacionais completas (SSH/Telnet/Serial, Proxmox, VPN, shell, edições de código), explorar o código ou pesquisar sem encher seu contexto, e chame vários de uma vez para trabalho independente. Agentes built-in: executor (execução operacional completa com todas as ferramentas), explore (somente leitura), plan (somente leitura, devolve um plano), general (todas as ferramentas) ou agentes especialistas dos plugins (engenheiro-infra, workflow-architect). O prompt precisa bastar sozinho: o subagente não vê esta conversa. O resumo que volta é auto-relato, não fato verificado: para efeitos externos (upload, escrita remota, publicação), exija um identificador verificável (URL, id, caminho absoluto) e confirme você mesmo antes de dizer que deu certo.",
+            "Delega uma tarefa a um subagente com contexto próprio; só o texto final dele volta para você. Use para executar tarefas operacionais completas (SSH/Telnet/Serial, Proxmox, VPN, shell, edições de código), explorar o código ou pesquisar sem encher seu contexto, e chame vários de uma vez para trabalho independente. Agentes built-in: executor (execução operacional completa com todas as ferramentas), explore (somente leitura), plan (somente leitura, devolve um plano), review (somente leitura, revisão de código independente com esforço high: bugs, segurança, concorrência, cada achado com arquivo e linha), general (todas as ferramentas) ou agentes especialistas dos plugins (engenheiro-infra, workflow-architect). O prompt precisa bastar sozinho: o subagente não vê esta conversa. O resumo que volta é auto-relato, não fato verificado: para efeitos externos (upload, escrita remota, publicação), exija um identificador verificável (URL, id, caminho absoluto) e confirme você mesmo antes de dizer que deu certo.",
             json!({"type": "object", "properties": {
                 "description": {"type": "string", "description": "3 a 5 palavras"},
                 "prompt": {"type": "string", "description": "a tarefa completa e o formato esperado da resposta"},
-                "agent": {"type": "string", "description": "executor, explore, plan, general, engenheiro-infra, workflow-architect ou outro agente definido (padrão: general)"},
+                "agent": {"type": "string", "description": "executor, explore, plan, review, general, engenheiro-infra, workflow-architect ou outro agente definido (padrão: general)"},
                 "model": {"type": "string"},
+                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "só quando o usuário pedir um nível para este subagente; sem ele vale o do agente (review: high) ou o desta conversa"},
                 "skills": {"type": "array", "items": {"type": "string"}, "description": "nomes de skills para já virem carregadas no contexto do subagente (quando a tarefa depende de um procedimento específico). Elas entram junto com as skills fixadas no agente, dentro do mesmo orçamento de prompt; não é preciso repetir o procedimento no prompt."},
                 "isolation": {"type": "string", "enum": ["shared", "worktree"], "description": "Use shared para herdar a pasta de trabalho da conversa (padrão, sem Git). Use worktree somente para criar um checkout Git temporário em um repositório válido."},
                 "run_in_background": {"type": "boolean", "description": "só se você tem outro trabalho enquanto ele roda (vários agent na mesma mensagem já rodam em paralelo sem isso). Devolve um id na hora; recolha com uma chamada agent_manage action=result, que espera ele terminar"}
@@ -38,6 +39,7 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
                     prompt: str_arg(a, "prompt")?.to_string(),
                     agent: opt_str(a, "agent").map(str::to_string),
                     model: opt_str(a, "model").map(str::to_string),
+                    effort: opt_str(a, "effort").map(str::to_string),
                     background: a["run_in_background"].as_bool().unwrap_or(false),
                     isolation: opt_str(a, "isolation").map(str::to_string),
                     skills: a["skills"]

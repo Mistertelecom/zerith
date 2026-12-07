@@ -228,6 +228,7 @@ zerith import detect | hermes | hermes-skills | mcp import-hermes
 | `ZERITH_MODEL` | Overrides the default main model |
 | `ZERITH_ACCOUNT_ID` | Forces a specific gateway account ID |
 | `ZERITH_SUBAGENT_MODEL` | Overrides `[routing] subagent_model` |
+| `ZERITH_SUBAGENT_EFFORT` | Overrides `[routing] subagent_effort` (reasoning effort of every subagent; unset = the agent's `effort:`, else the parent's) |
 | `ZERITH_MODE` | Overrides default permission mode |
 | `ZERITH_PONYTAIL` / `ZERITH_CAVEMAN` | Overrides Token Saver protocol compression levels |
 | `ZERITH_USER` | Overrides the default `user:<id>` memory scope owner |

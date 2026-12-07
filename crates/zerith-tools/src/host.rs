@@ -26,6 +26,8 @@ pub struct AgentRequest {
     /// `.zerith/agents/<name>.md` or a built-in (`explore`, `general`, `plan`).
     pub agent: Option<String>,
     pub model: Option<String>,
+    /// Reasoning effort for this child only; beats the definition's `effort`.
+    pub effort: Option<String>,
     pub background: bool,
     /// Optional workspace isolation mode (`"worktree"`).
     pub isolation: Option<String>,

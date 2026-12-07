@@ -3642,6 +3642,7 @@ mod gateway_tests {
             name: "rev".into(),
             description: String::new(),
             model: None,
+            effort: None,
             instructions: "INSTRUCAO-AGENTE".into(),
             path: std::path::PathBuf::new(),
             layer: "user",

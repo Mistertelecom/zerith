@@ -386,6 +386,7 @@ fn turn_body(
             &ctx,
             model,
             agent.executor_model.as_deref(),
+            agent.reasoning_effort.as_deref(),
             session_id,
             &agent.subagents,
             agent.approvals,

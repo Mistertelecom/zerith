@@ -42,6 +42,7 @@ npx @tauri-apps/cli@2 dev              # janela em desenvolvimento com hot reloa
 | `ZERITH_MODEL` | Modelo padrão do chat |
 | `ZERITH_ACCOUNT_ID` | ID explícito da conta para atribuir uso/roteamento |
 | `ZERITH_SUBAGENT_MODEL` | Sobrescreve `[routing] subagent_model` |
+| `ZERITH_SUBAGENT_EFFORT` | Sobrescreve `[routing] subagent_effort` (esforço de todo subagente; sem ele vale o `effort:` do agente, senão o do pai) |
 | `ZERITH_PONYTAIL` | Nível Ponytail (`off`, `lite`, `full`, `ultra`) |
 | `ZERITH_CAVEMAN` | Nível Caveman (`off`, `lite`, `full`, `ultra`, `wenyan`) |
 | `ZERITH_USER` | Identidade do escopo de memória (`user:<id>`) |

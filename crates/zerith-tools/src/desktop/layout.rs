@@ -612,9 +612,147 @@ pub(crate) fn fix_ocr(words: &mut [Word]) -> Fixes {
     fixes
 }
 
+// ------------------------------------------------------- click and type
+
+/// The control type a model names in `control` ("button", "edit"…).
+pub(crate) fn control_type(word: &str) -> Option<i32> {
+    let w: String = word
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    Some(match w.as_str() {
+        "button" | "botao" | "botão" => ct::BUTTON,
+        "edit" | "textbox" | "input" | "field" | "campo" => ct::EDIT,
+        "checkbox" => ct::CHECK_BOX,
+        "radio" | "radiobutton" => ct::RADIO_BUTTON,
+        "combobox" | "select" | "dropdown" => ct::COMBO_BOX,
+        "link" | "hyperlink" => ct::HYPERLINK,
+        "listitem" | "item" => ct::LIST_ITEM,
+        "menuitem" => ct::MENU_ITEM,
+        "tab" | "tabitem" => ct::TAB_ITEM,
+        "treeitem" => ct::TREE_ITEM,
+        "dataitem" | "row" => ct::DATA_ITEM,
+        "text" => ct::TEXT,
+        _ => return None,
+    })
+}
+
+/// A short word for a control type, for the result line.
+pub(crate) fn kind_name(t: i32) -> &'static str {
+    match t {
+        ct::BUTTON | ct::SPLIT_BUTTON => "button",
+        ct::EDIT => "edit",
+        ct::CHECK_BOX => "checkbox",
+        ct::RADIO_BUTTON => "radio",
+        ct::COMBO_BOX => "combobox",
+        ct::HYPERLINK => "link",
+        ct::LIST_ITEM => "listitem",
+        ct::MENU_ITEM => "menuitem",
+        ct::TAB_ITEM => "tab",
+        ct::TREE_ITEM => "treeitem",
+        ct::DATA_ITEM => "row",
+        ct::TEXT => "text",
+        ct::DOCUMENT => "document",
+        _ => "control",
+    }
+}
+
+/// What a control can be aimed at by: `click` wants something to press,
+/// `type` a box that holds text.
+pub(crate) fn fits(t: i32, typing: bool) -> bool {
+    if typing {
+        matches!(t, ct::EDIT | ct::COMBO_BOX | ct::DOCUMENT | ct::SPINNER)
+    } else {
+        matches!(
+            t,
+            ct::BUTTON
+                | ct::SPLIT_BUTTON
+                | ct::HYPERLINK
+                | ct::MENU_ITEM
+                | ct::LIST_ITEM
+                | ct::TAB_ITEM
+                | ct::CHECK_BOX
+                | ct::RADIO_BUTTON
+                | ct::TREE_ITEM
+                | ct::DATA_ITEM
+                | ct::COMBO_BOX
+        )
+    }
+}
+
+/// A control whose name matched, as `click`/`type` sees it.
+#[derive(Clone, Debug)]
+pub(crate) struct Candidate {
+    pub ctype: i32,
+    pub name: String,
+    pub enabled: bool,
+    pub offscreen: bool,
+}
+
+/// The order `click` and `type` try the controls whose name contains
+/// `want`: the exact name first, then enabled and on screen, then the kind
+/// of control the action is for; document order breaks ties.
+pub(crate) fn rank(cands: &[Candidate], want: &str, typing: bool) -> Vec<usize> {
+    let w = want.trim().to_lowercase();
+    let mut idx: Vec<usize> = (0..cands.len())
+        .filter(|&i| cands[i].name.to_lowercase().contains(&w))
+        .collect();
+    idx.sort_by_key(|&i| {
+        let c = &cands[i];
+        (
+            c.name.trim().to_lowercase() != w,
+            !c.enabled,
+            c.offscreen,
+            !fits(c.ctype, typing),
+        )
+    });
+    idx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cand(ctype: i32, name: &str) -> Candidate {
+        Candidate {
+            ctype,
+            name: name.into(),
+            enabled: true,
+            offscreen: false,
+        }
+    }
+
+    #[test]
+    fn click_prefers_the_exact_enabled_button_and_type_the_edit_box() {
+        let c = vec![
+            cand(ct::TEXT, "Senha de acesso"),
+            cand(ct::EDIT, "Senha"),
+            Candidate {
+                enabled: false,
+                ..cand(ct::BUTTON, "Salvar")
+            },
+            cand(ct::BUTTON, "Salvar dispositivo"),
+            cand(ct::BUTTON, "Salvar"),
+        ];
+        // An exact name beats a longer one, and an enabled control a
+        // disabled one with the same name.
+        assert_eq!(rank(&c, "salvar", false), vec![4, 2, 3]);
+        // Typing lands in the edit box, not the label beside it.
+        assert_eq!(rank(&c, "senha", true)[0], 1);
+        assert_eq!(rank(&c, "Senha de", true), vec![0]);
+        assert!(rank(&c, "excluir", false).is_empty());
+    }
+
+    #[test]
+    fn control_words_map_to_uia_types() {
+        assert_eq!(control_type("Button"), Some(ct::BUTTON));
+        assert_eq!(control_type("text_box"), Some(ct::EDIT));
+        assert_eq!(control_type("list-item"), Some(ct::LIST_ITEM));
+        assert_eq!(control_type("botão"), Some(ct::BUTTON));
+        assert_eq!(control_type("widget"), None);
+        assert_eq!(kind_name(ct::EDIT), "edit");
+    }
 
     fn word(text: &str, x: f32, y: f32, line: usize) -> Word {
         Word {

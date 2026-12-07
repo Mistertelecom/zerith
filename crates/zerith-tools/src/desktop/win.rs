@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, GA_ROOT, GW_OWNER, SW_RESTORE, WM_CLOSE,
 };
 
-use super::layout::{Node, Rect, Word};
+use super::layout::{self, Candidate, Node, Rect, Word};
 
 /// `PW_RENDERFULLCONTENT`: DirectComposition content too (Chromium, WPF,
 /// WinUI); without it those windows come out black.
@@ -691,6 +691,179 @@ pub(crate) fn tree(hwnd: isize, origin: (i32, i32)) -> windows::core::Result<(Ve
     })
 }
 
+// ------------------------------------------------------- click and type
+
+/// What `click` and `type` do to one control.
+pub(crate) enum Act<'a> {
+    Click,
+    Type(&'a str),
+}
+
+/// How a `click` or `type` went.
+pub(crate) enum Acted {
+    /// Done: what was clicked or typed into.
+    Done(String),
+    /// No control with that name (or of that kind) in the window.
+    NoMatch,
+    /// Found, but the control refuses the action.
+    Refused(String),
+}
+
+/// Clicks or types into the control of window `hwnd` whose name contains
+/// `want`, through its UI Automation patterns (Invoke, Toggle, Select,
+/// Value, LegacyIAccessible). Nothing goes through the keyboard or the
+/// mouse: the window needs no focus, and keys never land in whatever
+/// window the user has in front.
+pub(crate) fn act(
+    hwnd: isize,
+    want: &str,
+    control: Option<i32>,
+    index: Option<usize>,
+    what: &Act<'_>,
+) -> windows::core::Result<Acted> {
+    let typing = matches!(what, Act::Type(_));
+    with_uia(|u| {
+        // SAFETY: COM calls on interfaces owned by this thread; the
+        // elements are live (no cache request), so each read asks the app.
+        unsafe {
+            let root = u.auto.ElementFromHandle(h(hwnd))?;
+            let by_name = u.auto.CreatePropertyConditionEx(
+                UIA_NamePropertyId,
+                &VARIANT::from(want.trim()),
+                PropertyConditionFlags(
+                    PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0,
+                ),
+            )?;
+            let cond = match control {
+                Some(t) => u.auto.CreateAndCondition(
+                    &by_name,
+                    &u.auto
+                        .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t))?,
+                )?,
+                None => by_name,
+            };
+            // Chromium (WebView2) builds its tree on the first UIA query:
+            // an empty answer right after launch is retried briefly.
+            let mut elems = Vec::new();
+            for attempt in 0..4 {
+                let found = root.FindAll(TreeScope_Descendants, &cond)?;
+                for i in 0..found.Length()?.max(0) {
+                    if let Ok(e) = found.GetElement(i) {
+                        elems.push(e);
+                    }
+                }
+                if !elems.is_empty() || attempt == 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let cands: Vec<Candidate> = elems
+                .iter()
+                .map(|e| Candidate {
+                    ctype: e.CurrentControlType().map(|t| t.0).unwrap_or(0),
+                    name: e.CurrentName().map(|s| s.to_string()).unwrap_or_default(),
+                    enabled: e.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true),
+                    offscreen: e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
+                })
+                .collect();
+            let order = layout::rank(&cands, want, typing);
+            let pick = index.unwrap_or(1).max(1) - 1;
+            let Some(&i) = order.get(pick) else {
+                return Ok(Acted::NoMatch);
+            };
+            let (e, c) = (&elems[i], &cands[i]);
+            let label = format!("[{}] \"{}\"", layout::kind_name(c.ctype), c.name);
+            let more = if order.len() > 1 {
+                format!(
+                    " ({} de {} controles com esse nome; `index` escolhe outro)",
+                    pick + 1,
+                    order.len()
+                )
+            } else {
+                String::new()
+            };
+            if !c.enabled {
+                return Ok(Acted::Refused(format!("{label} está desabilitado")));
+            }
+            let done = match what {
+                Act::Click => click(e),
+                Act::Type(text) => set_text(e, text),
+            };
+            Ok(match done {
+                Some(how) => Acted::Done(format!("{how} {label}{more}")),
+                None if typing => Acted::Refused(format!(
+                    "{label} não aceita texto por UI Automation (sem ValuePattern editável)"
+                )),
+                None => Acted::Refused(format!(
+                    "{label} não aceita clique por UI Automation (sem Invoke, Toggle, Select ou ação padrão)"
+                )),
+            })
+        }
+    })
+}
+
+/// Presses a control through the first pattern it offers.
+fn click(e: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: COM calls on a live element owned by this thread.
+    unsafe {
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if p.Invoke().is_ok() {
+                return Some("clicou em".into());
+            }
+        }
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            if p.Toggle().is_ok() {
+                return Some("alternou".into());
+            }
+        }
+        if let Ok(p) =
+            e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if p.Select().is_ok() {
+                return Some("selecionou".into());
+            }
+        }
+        if let Ok(p) =
+            e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
+            if p.Expand().is_ok() {
+                return Some("abriu".into());
+            }
+        }
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        ) {
+            if p.DoDefaultAction().is_ok() {
+                return Some("acionou".into());
+            }
+        }
+    }
+    None
+}
+
+/// Puts `text` in an edit box (a password box too: Windows lets UIA set a
+/// value it will not read back). The text is not echoed in the result.
+fn set_text(e: &IUIAutomationElement, text: &str) -> Option<String> {
+    let done = Some(format!("escreveu {} caractere(s) em", text.chars().count()));
+    // SAFETY: COM calls on a live element owned by this thread.
+    unsafe {
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            let read_only = p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(false);
+            if !read_only && p.SetValue(&windows::core::BSTR::from(text)).is_ok() {
+                return done;
+            }
+        }
+        if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        ) {
+            if p.SetValue(&HSTRING::from(text)).is_ok() {
+                return done;
+            }
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------------- OCR
 
 thread_local! {
@@ -778,6 +951,67 @@ pub(crate) fn wait_for<T>(limit: Duration, mut cond: impl FnMut() -> Option<T>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `type` and `click` reach a real window's controls without the
+    /// keyboard: the form opens without taking focus, so if anything went
+    /// through global input it would land elsewhere and the title would not
+    /// change.
+    #[test]
+    #[ignore = "opens a real window"]
+    fn type_and_click_reach_a_real_window_without_focus() {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'public class NoActivateForm : System.Windows.Forms.Form { protected override bool ShowWithoutActivation { get { return true; } } }'
+$f = New-Object NoActivateForm
+$f.Text = 'zerith-act-test'
+$f.ShowInTaskbar = $false
+$t = New-Object Windows.Forms.TextBox
+$t.AccessibleName = 'Campo de teste'
+$t.Top = 10; $t.Left = 10; $t.Width = 200
+$b = New-Object Windows.Forms.Button
+$b.Text = 'Confirmar'
+$b.Top = 40; $b.Left = 10
+$b.Add_Click({ $f.Text = 'zerith-act-test ok:' + $t.Text })
+$f.Controls.Add($t); $f.Controls.Add($b)
+[Windows.Forms.Application]::Run($f)
+"#;
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .spawn()
+            .unwrap();
+        let hwnd = wait_for(Duration::from_secs(30), || {
+            windows()
+                .into_iter()
+                .find(|w| w.title == "zerith-act-test")
+                .map(|w| w.hwnd)
+        });
+        let result = std::panic::catch_unwind(|| {
+            let hwnd = hwnd.expect("the test form opened");
+            let typed = act(hwnd, "campo de teste", None, None, &Act::Type("olá 123")).unwrap();
+            assert!(matches!(typed, Acted::Done(ref s) if s.contains("7 caractere")));
+            let missing = act(hwnd, "nada assim", None, None, &Act::Click).unwrap();
+            assert!(matches!(missing, Acted::NoMatch));
+            let clicked = act(
+                hwnd,
+                "confirmar",
+                Some(layout::ct::BUTTON),
+                None,
+                &Act::Click,
+            )
+            .unwrap();
+            assert!(matches!(clicked, Acted::Done(ref s) if s.starts_with("clicou em [button]")));
+            wait_for(Duration::from_secs(5), || {
+                windows()
+                    .into_iter()
+                    .find(|w| w.title.starts_with("zerith-act-test ok:"))
+                    .map(|w| w.title)
+            })
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let title = result.unwrap();
+        assert_eq!(title.as_deref(), Some("zerith-act-test ok:olá 123"));
+    }
 
     /// The second `desktop_inspect launch` of a run crashed the process
     /// (0xC0000005 in the OCR factory): the tool thread that first made an

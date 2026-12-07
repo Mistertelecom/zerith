@@ -422,27 +422,13 @@ fn launched_programs(name: &str, args: &str) -> Vec<String> {
     out
 }
 
-/// A call that acts on the whole desktop the user is working on.
+/// A call that acts on the whole desktop the user is working on. Simulated
+/// keys never get here: the pipeline refuses them before they run.
 fn desktop_hostile(name: &str, args: &str) -> Option<(&'static str, &'static str)> {
     if !matches!(name, "shell" | "execute_code") {
         return None;
     }
     let low = args.to_ascii_lowercase();
-    if [
-        "keybd_event",
-        "sendinput",
-        "sendkeys",
-        "pyautogui",
-        "sendwait",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
-    {
-        return Some((
-            "keys",
-            "[Desktop] This call sends global keystrokes. The user is working on this same desktop: Win+D, Alt+Tab and typed keys land in whatever window they have in front (it minimized every window in an earlier session). Read windows with desktop_inspect read, which works behind other windows.",
-        ));
-    }
     if low.contains("taskkill") && low.contains("/im") {
         return Some((
             "taskkill",
@@ -979,19 +965,8 @@ mod tests {
     }
 
     #[test]
-    fn global_keys_and_taskkill_by_name_warn_once() {
+    fn taskkill_by_name_warns_and_by_pid_does_not() {
         let mut s = Stuck::default();
-        let keys = serde_json::json!({
-            "code": "import ctypes\nu = ctypes.windll.user32\nu.keybd_event(0x5B, 0, 0, 0)"
-        })
-        .to_string();
-        let keys = keys.as_str();
-        let w = s.observe("execute_code", keys, true);
-        assert!(w.iter().any(|m| m.contains("global keystrokes")), "{w:?}");
-        assert!(s
-            .observe("execute_code", keys, true)
-            .iter()
-            .all(|m| !m.contains("global keystrokes")));
         let kill = r#"{"command":"MSYS_NO_PATHCONV=1 taskkill /F /IM Parks-ONT.exe"}"#;
         assert!(s
             .observe("shell", kill, true)

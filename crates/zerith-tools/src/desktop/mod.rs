@@ -65,14 +65,27 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
 `launch` starts a GUI app in an interactive job (WebView2/Chromium renderers can open; shell commands keep the sandbox) and waits for its window, reporting the one already open instead of starting a second copy. \
 `wait` waits for a window or text to show up or go away. \
 `screenshot` returns a PNG of one window for a model with vision; an occluded WebView2 window can capture as one color, and the result says so — prefer `read` (or CDP for WebView2) over pixels when that happens. \
+`click` presses a control (button, link, checkbox, list item, tab) and `type` puts text in an edit box (password boxes too), found by `name` in the window given by `title`/`pid`; both go through UI Automation, so the window needs no focus and nothing reaches the window the user has in front. This is how to fill a form or press a button in an app you are testing (Tauri/WebView2 included); check the result with `read`. \
 `focus` and `close` only when the user asks. \
-Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app the user may be using.".into(),
+Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt+Tab): the keys land in the user's window. Never kill all instances of an app the user may be using.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["windows", "read", "launch", "wait", "screenshot", "focus", "close"]
+                        "enum": ["windows", "read", "launch", "wait", "screenshot", "click", "type", "focus", "close"]
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "click/type: the control's name (its label, placeholder or button text, as `read` shows it); case-insensitive substring, an exact match wins"
+                    },
+                    "control": {
+                        "type": "string",
+                        "description": "click/type: only controls of this kind: button, edit, checkbox, radio, combobox, link, listitem, menuitem, tab, treeitem, row"
+                    },
+                    "index": {
+                        "type": "integer",
+                        "description": "click/type: which of several matching controls, from 1 (default 1)"
                     },
                     "title": {
                         "type": "string",
@@ -92,7 +105,7 @@ Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app th
                     },
                     "text": {
                         "type": "string",
-                        "description": "wait: text that must appear in the window (case-insensitive)"
+                        "description": "wait: text that must appear in the window (case-insensitive); type: the text to put in the control (replaces what it holds)"
                     },
                     "gone": {
                         "type": "boolean",
@@ -118,7 +131,7 @@ Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app th
                 },
                 "required": ["action"]
             }),
-            returns: "windows: one line per window; read: the window's text with its controls; launch/wait: the window found and its text; screenshot: PNG path and image marker",
+            returns: "windows: one line per window; read: the window's text with its controls; launch/wait: the window found and its text; screenshot: PNG path and image marker; click/type: the control acted on",
             permission: Permission::Read,
             timeout: Duration::from_secs(150),
             cancellable: true,
@@ -128,8 +141,9 @@ Never send global keystrokes (Win+D, Alt+Tab) or kill all instances of an app th
     })]
 }
 
-/// `launch` runs a program and `close` ends someone's window: both go
-/// through the policy as shell commands; looking is free.
+/// `launch` runs a program, `close` ends someone's window, and `click` or
+/// `type` change what an app holds: they go through the policy as shell
+/// commands; looking is free.
 fn action(args: &Value, _ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Action>> {
     Ok(match args["action"].as_str() {
         Some("launch") => Some(zerith_security::Action::Shell(
@@ -137,6 +151,11 @@ fn action(args: &Value, _ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Ac
         )),
         Some("close") => Some(zerith_security::Action::Shell(format!(
             "close window {}",
+            target_label(args)
+        ))),
+        Some(a @ ("click" | "type")) => Some(zerith_security::Action::Shell(format!(
+            "desktop {a} \"{}\" in window {}",
+            opt_str(args, "name").unwrap_or(""),
             target_label(args)
         ))),
         _ => None,
@@ -191,12 +210,88 @@ mod imp {
             "launch" => launch(args, ctx, exec),
             "wait" => wait(args, exec),
             "screenshot" => screenshot(args),
+            "click" | "type" => act(args, action == "type"),
             "focus" => focus(args),
             "close" => close(args),
             other => Err(ToolError::BadArguments(format!(
-                "unknown action `{other}`: use windows, read, launch, wait, screenshot, focus or close"
+                "unknown action `{other}`: use windows, read, launch, wait, screenshot, click, type, focus or close"
             ))),
         }
+    }
+
+    // ------------------------------------------------------ click / type
+
+    fn act(args: &Value, typing: bool) -> Result<String> {
+        let w = one(args)?;
+        let want = str_arg(args, "name")?;
+        if want.trim().is_empty() {
+            return Err(ToolError::BadArguments(
+                "pass `name`: the control's label as `read` shows it".into(),
+            ));
+        }
+        let control = match opt_str(args, "control") {
+            Some(c) => Some(layout::control_type(c).ok_or_else(|| {
+                ToolError::BadArguments(format!(
+                    "unknown control `{c}`: use button, edit, checkbox, radio, combobox, link, listitem, menuitem, tab, treeitem or row"
+                ))
+            })?),
+            None => None,
+        };
+        let index = args["index"].as_u64().and_then(|i| usize::try_from(i).ok());
+        let what = if typing {
+            win::Act::Type(str_arg(args, "text")?)
+        } else {
+            win::Act::Click
+        };
+        let title = line(&w);
+        let title = title.trim_start_matches("- ");
+        match win::act(w.hwnd, want, control, index, &what) {
+            Ok(win::Acted::Done(how)) => Ok(format!(
+                "{how}, na janela {title}. Confira o efeito com action=read."
+            )),
+            Ok(win::Acted::Refused(why)) => Err(ToolError::Failed(format!("{why} ({title})"))),
+            Ok(win::Acted::NoMatch) => Err(ToolError::Failed(no_match(&w, want, typing, index))),
+            Err(e) => Err(ToolError::Failed(format!(
+                "UI Automation falhou na janela {title}: {e}"
+            ))),
+        }
+    }
+
+    /// Nothing matched: the names that would, so the next call can hit.
+    fn no_match(w: &Win, want: &str, typing: bool, index: Option<usize>) -> String {
+        let (what, whats) = if typing {
+            ("de texto", "de texto")
+        } else {
+            ("clicável", "clicáveis")
+        };
+        let mut msg = match index {
+            Some(i) if i > 1 => format!("Não há {i}º controle com nome contendo \"{want}\"."),
+            _ => format!("Nenhum controle com nome contendo \"{want}\"."),
+        };
+        if let Ok((nodes, _)) = win::tree(w.hwnd, (0, 0)) {
+            let mut names: Vec<String> = Vec::new();
+            for n in nodes
+                .iter()
+                .filter(|n| layout::fits(n.ctype, typing) && !n.offscreen)
+            {
+                let name = n.name.trim();
+                let shown = format!("[{}] \"{name}\"", layout::kind_name(n.ctype));
+                if !name.is_empty() && !names.contains(&shown) {
+                    names.push(shown);
+                }
+                if names.len() == 25 {
+                    break;
+                }
+            }
+            if names.is_empty() {
+                msg.push_str(&format!(
+                    " A janela não expõe nenhum controle {what} com nome; leia com action=read."
+                ));
+            } else {
+                msg.push_str(&format!(" Controles {whats}: {}.", names.join(", ")));
+            }
+        }
+        msg
     }
 
     struct Target {

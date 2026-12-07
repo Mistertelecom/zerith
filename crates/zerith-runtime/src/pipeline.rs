@@ -313,6 +313,9 @@ impl Pipeline<'_> {
         if let Some(why) = masked_marker_misuse(&inv.name, &inv.args, &inv.cwd) {
             return settle(inv, false, why);
         }
+        if let Some(why) = global_input(&inv.name, &inv.args) {
+            return settle(inv, false, why);
+        }
 
         let mut ask: Option<String> = None;
         let original = inv.args.clone();
@@ -1128,6 +1131,46 @@ fn masked_marker_misuse(tool: &str, args: &Value, cwd: &Path) -> Option<String> 
         .and_then(|p| std::fs::read_to_string(p).ok())
         .is_some_and(|t| t.contains(MASK));
     (!old_has && !file_has).then(|| WHY.into())
+}
+
+/// A shell or code call that simulates the keyboard or the mouse. The keys
+/// go to whatever window the user has in front, not to the app under test:
+/// in a benchmark run a subagent's SendKeys typed a test password into the
+/// user's terminal. Refused before it runs; `desktop_inspect` `click` and
+/// `type` reach the control through UI Automation instead.
+fn global_input(tool: &str, args: &Value) -> Option<String> {
+    const MARKERS: &[&str] = &[
+        "sendkeys",
+        "sendwait",
+        "keybd_event",
+        "sendinput",
+        "mouse_event",
+        "pyautogui",
+        "pynput",
+        "xdotool",
+        "autohotkey",
+        "nircmd sendkey",
+    ];
+    if !matches!(tool, "shell" | "execute_code") {
+        return None;
+    }
+    let text = [&args["command"], &args["code"]]
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    // Looking for the words (in code, in a log) types nothing.
+    let first = text.split_whitespace().next().unwrap_or("");
+    if matches!(
+        first,
+        "rg" | "grep" | "findstr" | "git" | "select-string" | "type" | "cat"
+    ) {
+        return None;
+    }
+    MARKERS.iter().any(|m| text.contains(m)).then(|| {
+        "negado: simular teclado ou mouse (SendKeys, SendInput, keybd_event, pyautogui, xdotool) manda as teclas para a janela que o usuário tem na frente, não para o seu app: ele trabalha nesta mesma área de trabalho. Para preencher um campo ou apertar um botão use `desktop_inspect` com action `type` ou `click` (UI Automation direto no controle, sem foco) e confira com action `read`.".into()
+    })
 }
 
 /// The masking a tool's output gets. Strict ([`zerith_security::redact`])
@@ -2133,6 +2176,39 @@ mod denial_hint_tests {
         assert!(denial_hint("shell", "shell: rm _scratch.py; ls").contains("Não apague"));
         assert!(denial_hint("shell", "shell: curl http://x").contains("Não tente outra forma"));
         assert_eq!(denial_hint("write_file", "escrever /x"), "");
+    }
+}
+
+#[cfg(test)]
+mod global_input_tests {
+    use super::global_input;
+    use serde_json::json;
+
+    #[test]
+    fn simulated_keys_are_refused_and_searching_for_them_is_not() {
+        let sh = |c: &str| global_input("shell", &json!({ "command": c }));
+        let why = sh("powershell -NoProfile -Command \"$ws = New-Object -ComObject WScript.Shell; $ws.AppActivate(18752); $ws.SendKeys('VigiaNOC2024')\"")
+            .expect("SendKeys is refused");
+        assert!(
+            why.contains("desktop_inspect") && why.contains("`type`"),
+            "{why}"
+        );
+        assert!(
+            sh("powershell -c \"[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')\"").is_some()
+        );
+        assert!(global_input(
+            "execute_code",
+            &json!({ "code": "import pyautogui\npyautogui.write('teste123')" })
+        )
+        .is_some());
+        assert!(global_input(
+            "execute_code",
+            &json!({ "code": "import ctypes\nctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)" })
+        )
+        .is_some());
+        assert!(sh("rg -n SendKeys src").is_none());
+        assert!(sh("cargo test -q").is_none());
+        assert!(global_input("write_file", &json!({ "content": "SendKeys" })).is_none());
     }
 }
 

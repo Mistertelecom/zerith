@@ -600,7 +600,13 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
     }
 
     let mut digest = zerith_runtime::learn::TurnDigest::new(&prompt);
-    let result = run_once(&prompt, &mut |e| digest.observe(e));
+    let mut metrics = RunMetrics::default();
+    let started = std::time::Instant::now();
+    let result = run_once(&prompt, &mut |e| {
+        metrics.observe(e);
+        digest.observe(e);
+    });
+    let duration_ms = started.elapsed().as_millis() as u64;
 
     let outcome = (|| -> Result<(), Boxed> {
         let report = match result {
@@ -668,14 +674,19 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), Boxed> {
             "result": report.text,
             "usage": usage,
         });
+        metrics.write_into(&mut obj, &report, duration_ms);
+        // Subagents' spend at the root's rates, as the budget cap counts it.
+        let sub_cost = prices
+            .map(|p| p.cost(&metrics.subagent_tokens()))
+            .unwrap_or(0.0);
         if let Some(c) = cost {
             obj["cost_usd"] = c.into();
+            obj["total_cost_usd"] = (c + sub_cost).into();
         }
+        obj["stop_reason"] = report.stop_reason.into();
+        obj["is_error"] = (stopped_at_limit || refused || report.stop_reason == "stuck").into();
         if stopped_at_limit {
             obj["stop_reason"] = "max_turns".into();
-        }
-        if refused {
-            obj["stop_reason"] = "refused".into();
         }
         match &structured {
             Some(Ok(v)) => obj["structured_output"] = v.clone(),
@@ -995,6 +1006,77 @@ fn stream_event_json(e: RunEvent) -> Option<serde_json::Value> {
         }),
         _ => return None,
     })
+}
+
+/// What a headless turn did, for the final JSON line: the numbers a
+/// benchmark compares between runs (and with other agents' `result` lines).
+#[derive(Default)]
+struct RunMetrics {
+    steps: usize,
+    tool_calls: usize,
+    tool_errors: usize,
+    compactions: usize,
+    /// The largest single request: `input` already counts cached tokens.
+    max_prompt_tokens: u64,
+    sub_input: u64,
+    sub_output: u64,
+    sub_cache_read: u64,
+    sub_cache_write: u64,
+}
+
+impl RunMetrics {
+    fn observe(&mut self, e: &RunEvent) {
+        match e {
+            RunEvent::Step { n } => self.steps = self.steps.max(*n),
+            RunEvent::ToolCall { .. } => self.tool_calls += 1,
+            RunEvent::ToolResult { ok: false, .. } => self.tool_errors += 1,
+            RunEvent::Compacted { .. } => self.compactions += 1,
+            RunEvent::Usage { input, .. } => {
+                self.max_prompt_tokens = self.max_prompt_tokens.max(*input);
+            }
+            RunEvent::SubagentUsage {
+                input,
+                output,
+                cache_read,
+                cache_write,
+            } => {
+                self.sub_input += input;
+                self.sub_output += output;
+                self.sub_cache_read += cache_read;
+                self.sub_cache_write += cache_write;
+            }
+            _ => {}
+        }
+    }
+
+    fn subagent_tokens(&self) -> Tokens {
+        Tokens {
+            prompt: self.sub_input,
+            completion: self.sub_output,
+            cache_read: self.sub_cache_read,
+            cache_write: self.sub_cache_write,
+        }
+    }
+
+    fn write_into(&self, obj: &mut serde_json::Value, report: &TurnReport, duration_ms: u64) {
+        obj["duration_ms"] = duration_ms.into();
+        obj["num_steps"] = self.steps.into();
+        obj["num_turns"] = self.steps.into();
+        obj["tool_calls"] = self.tool_calls.into();
+        obj["tool_errors"] = self.tool_errors.into();
+        obj["compactions"] = self.compactions.into();
+        obj["max_prompt_tokens"] = self.max_prompt_tokens.into();
+        obj["usage"]["cache_read_tokens"] = report.cache_read_tokens.into();
+        obj["usage"]["cache_write_tokens"] = report.cache_write_tokens.into();
+        if self.sub_input + self.sub_output > 0 {
+            obj["subagent_usage"] = serde_json::json!({
+                "prompt_tokens": self.sub_input,
+                "completion_tokens": self.sub_output,
+                "cache_read_tokens": self.sub_cache_read,
+                "cache_write_tokens": self.sub_cache_write,
+            });
+        }
+    }
 }
 
 fn build_usage_json(report: &TurnReport) -> serde_json::Value {

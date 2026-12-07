@@ -57,7 +57,7 @@ pub use ask_user::{parse_questions, Question, QuestionOption};
 pub use authoring::{tools as authoring_tools, Authoring};
 pub use browser::close_if_launched as close_browser_if_launched;
 pub use browser::{prefetch_obscura, stop_obscura};
-pub use builtin::{inventory_ssh_hint, shell_command, IMAGE_MARKER};
+pub use builtin::{inventory_ssh_hint, shell_command, GUI_ROUTED_MARK, IMAGE_MARKER};
 pub use host::{
     AgentFileChange, AgentRequest, EventSink, Host, HostEvent, LiveHook, Services, SkillLoad,
 };

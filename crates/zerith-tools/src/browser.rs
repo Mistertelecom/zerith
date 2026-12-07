@@ -9,12 +9,15 @@
 //! into `<data>/obscura`; once there, `auto` uses it for every URL.
 //!
 //! Routing rules (`BrowserEngine::Auto`, default):
-//! - Obscura installed: every URL goes to it, falling back to local Chromium
-//!   when it fails (WebGL pages, a crash).
 //! - Local, LAN (RFC1918), ISP CGNAT (`100.64.0.0/10`) and `.local`/`.lan`
-//!   addresses always route to the local Chromium browser so device WebGUIs
-//!   (MikroTik WebFig, FortiGate, Huawei, Unifi, Zabbix, Proxmox) and local
-//!   dev servers have full SPA/WebGL support and persistent login cookies.
+//!   addresses always route to the local Chromium browser, Obscura or not,
+//!   so device WebGUIs (MikroTik WebFig, FortiGate, Huawei, Unifi, Zabbix,
+//!   Proxmox) and local dev servers have full SPA/WebGL support and
+//!   persistent login cookies. Obscura drew 0 of 39 React Flow nodes on a
+//!   local Vite page that Chromium drew whole.
+//! - Obscura installed: every other URL goes to it, falling back to local
+//!   Chromium when it fails (WebGL pages, a crash) or the page it rendered is
+//!   an empty JavaScript shell.
 //! - Public web URLs route to Kitesurf when a Kitesurf CDP endpoint is
 //!   configured (`[browser] kitesurf_url` in `settings.toml`,
 //!   `ZERITH_KITESURF_URL`, or `ZERITH_BROWSER_CDP_URL`), falling back
@@ -373,10 +376,12 @@ pub fn select_target_engine(
         BrowserEngine::Kitesurf => (BrowserEngine::Kitesurf, false),
         BrowserEngine::Obscura => (BrowserEngine::Obscura, false),
         BrowserEngine::Auto => {
-            if obscura_ready {
-                (BrowserEngine::Obscura, true)
-            } else if target_url.is_some_and(is_private_or_local_url) {
+            // Local first: a dev server or a device WebGUI needs the full
+            // browser even when Obscura is installed.
+            if target_url.is_some_and(is_private_or_local_url) {
                 (BrowserEngine::Chromium, false)
+            } else if obscura_ready {
+                (BrowserEngine::Obscura, true)
             } else if kitesurf_url.is_some_and(|u| !u.trim().is_empty()) {
                 (BrowserEngine::Kitesurf, true)
             } else {
@@ -495,8 +500,18 @@ fn run(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         };
 
     if primary == BrowserEngine::Obscura {
-        match attach_obscura(&mut slot, &root, exec).and_then(|c| act(c, action, args, &root, exec))
-        {
+        match attach_obscura(&mut slot, &root, exec).and_then(|c| {
+            let out = act(c, action, args, &root, exec)?;
+            // Loaded but empty: a JavaScript app Obscura did not render.
+            // Auto mode retries it on Chromium instead of handing the model
+            // a blank page to screenshot.
+            if action == "navigate" && allow_fallback && is_js_shell(c, exec) {
+                return Err(ToolError::Failed(
+                    "Obscura carregou a página vazia (app JavaScript não renderizou)".into(),
+                ));
+            }
+            Ok(out)
+        }) {
             Ok(out) => return Ok(out),
             Err(err) => {
                 *slot = None;
@@ -844,9 +859,28 @@ fn nav_url(u: &str) -> Result<String> {
         Err(ToolError::BadArguments(
             "só URLs http:// e https:// são aceitas".into(),
         ))
+    } else if is_private_or_local_url(&format!("http://{u}")) {
+        // `localhost:5173`, `192.168.0.1`: dev servers and device pages
+        // speak plain HTTP; https:// on them is a TLS error page.
+        Ok(format!("http://{u}"))
     } else {
         Ok(format!("https://{u}"))
     }
+}
+
+/// A page that is only a JavaScript shell after loading: almost no text and
+/// elements, or an empty `#root`/`#app`. Obscura leaves React/Vite apps like
+/// that; Chromium renders them.
+const JS_SHELL_CHECK: &str = "(()=>{const b=document.body;if(!b)return true;\
+const t=(b.innerText||'').trim().length;const n=b.getElementsByTagName('*').length;\
+const r=document.querySelector('#root,#app,#__next');\
+return (t<40&&n<30)||!!(r&&r.children.length===0);})()";
+
+fn is_js_shell(c: &mut Cdp, exec: &Exec<'_>) -> bool {
+    c.eval(JS_SHELL_CHECK, exec)
+        .ok()
+        .and_then(|v| v["value"].as_bool())
+        .unwrap_or(false)
 }
 
 /// `![screenshot](path)`, same rule as `media::markdown_image`: `/` separators,
@@ -2108,6 +2142,28 @@ mod tests {
             ),
             (BrowserEngine::Chromium, false)
         );
+    }
+
+    #[test]
+    fn local_pages_go_to_chromium_even_with_obscura_and_get_http() {
+        for local in [
+            "http://localhost:5173",
+            "http://127.0.0.1:1420/",
+            "http://192.168.0.1",
+        ] {
+            assert_eq!(
+                select_target_engine(BrowserEngine::Auto, None, Some(local), true),
+                (BrowserEngine::Chromium, false),
+                "{local}"
+            );
+        }
+        assert_eq!(
+            select_target_engine(BrowserEngine::Auto, None, Some("https://example.com"), true),
+            (BrowserEngine::Obscura, true)
+        );
+        assert_eq!(nav_url("localhost:5173").unwrap(), "http://localhost:5173");
+        assert_eq!(nav_url("127.0.0.1:1420").unwrap(), "http://127.0.0.1:1420");
+        assert_eq!(nav_url("example.com").unwrap(), "https://example.com");
     }
 
     #[test]

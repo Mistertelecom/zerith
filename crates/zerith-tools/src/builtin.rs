@@ -279,7 +279,7 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "shell",
-            "Executa um comando no shell dentro do workspace: bash (Git Bash no Windows, quando instalado; senão cmd), sh nos demais. Programa que não termina sozinho (janela gráfica, servidor, `python -m http.server`) precisa de run_in_background: em primeiro plano ele é encerrado no timeout e a janela fecha junto. Em testes de GUI (Tkinter/PyQt/etc.), use timeout_secs curto (20-30s), mocke diálogos modais (ex.: messagebox) e evite esconder stdout atrás de `| tail`.",
+            "Executa um comando no shell dentro do workspace: bash (Git Bash no Windows, quando instalado; senão cmd), sh nos demais. Programa que não termina sozinho (servidor, `python -m http.server`) precisa de run_in_background: em primeiro plano ele é encerrado no timeout. App com janela (`tauri dev`, o exe que o projeto gerou) é aberto pelo Zerith em modo com janela e devolve um id de job; também pode usar `desktop_inspect action=launch`. Em testes de GUI (Tkinter/PyQt/etc.), use timeout_secs curto (20-30s), mocke diálogos modais (ex.: messagebox) e evite esconder stdout atrás de `| tail`.",
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_secs": {"type": "integer", "description": "padrão 120, máximo 600"},
@@ -1185,6 +1185,51 @@ fn looks_like_detached_launch(cmd: &str) -> bool {
         })
 }
 
+/// Marks a `shell` result whose command was started as a window app.
+pub const GUI_ROUTED_MARK: &str = "[app com janela]";
+
+/// A command that opens an app window: `tauri dev` (via npm/npx/cargo),
+/// `wails dev`, `electron .`, `start <x>.exe`, or the exe a GUI project
+/// built (`src-tauri\target\release\app.exe`). Under the shell's sandbox job
+/// its UI limits keep WebView2 from starting: a black or missing window.
+pub(crate) fn is_gui_launch(cmd: &str, dir: &std::path::Path) -> bool {
+    let low = cmd.to_ascii_lowercase().replace('\\', "/");
+    if [
+        "tauri dev",
+        "tauri:dev",
+        "wails dev",
+        "electron .",
+        "electron-forge start",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+    {
+        return true;
+    }
+    let gui_project = [Some(dir), dir.parent()].into_iter().flatten().any(|d| {
+        d.join("src-tauri").is_dir()
+            || d.join("tauri.conf.json").is_file()
+            || d.join("wails.json").is_file()
+    });
+    low.split(['&', '|', ';', '\n']).any(|seg| {
+        let s = seg.trim();
+        let s = s.strip_prefix("call ").unwrap_or(s).trim_start();
+        if let Some(rest) = s.strip_prefix("start ") {
+            return rest.contains(".exe");
+        }
+        let first = s
+            .strip_prefix('"')
+            .and_then(|r| r.split('"').next())
+            .or_else(|| s.split_whitespace().next())
+            .unwrap_or("");
+        gui_project
+            && first.ends_with(".exe")
+            && ["target/debug/", "target/release/", "dist/", "build/"]
+                .iter()
+                .any(|d| first.contains(d))
+    })
+}
+
 fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) -> Result<String> {
     let cmd = str_arg(args, "command")?;
     if snapshot {
@@ -1192,6 +1237,19 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
         exec.host.before_shell(cmd, ctx.workspace);
     }
     let dir = shell_dir(args, ctx)?;
+    // A window app goes where `desktop_inspect launch` puts it: a tracked,
+    // kill-on-close job without the UI limits. The command already passed
+    // the same policy and approval as any shell command.
+    if cfg!(windows) && is_gui_launch(cmd, &dir) {
+        let id = exec
+            .host
+            .jobs()
+            .start_gui(cmd, &dir, ctx.policy, exec.host.session())?;
+        let id = id.split_whitespace().next().unwrap_or("job").to_string();
+        return Ok(format!(
+            "{GUI_ROUTED_MARK} {id} iniciado com janela (fora do limite de interface do sandbox, para o WebView2 abrir). Veja com desktop_inspect action=windows/screenshot; saída: process action=output id={id}; fechar: process action=kill id={id} ou desktop_inspect action=close."
+        ));
+    }
     if args["run_in_background"].as_bool().unwrap_or(false) {
         return crate::jobs::start(args, &dir, ctx.policy, exec.host);
     }
@@ -2957,6 +3015,37 @@ mod ondav4_tests {
         assert!(!looks_like_detached_launch("python --version"));
         assert!(!looks_like_detached_launch("cargo test"));
         assert!(!looks_like_detached_launch("echo start"));
+    }
+
+    #[test]
+    fn window_apps_are_told_apart_from_builds_and_servers() {
+        use super::is_gui_launch;
+        let plain = tempfile::tempdir().unwrap();
+        let tauri = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tauri.path().join("src-tauri")).unwrap();
+        for cmd in [
+            "npm run tauri dev",
+            "npx tauri dev",
+            "cargo tauri dev",
+            "npm run tauri:dev",
+            "start vigia.exe",
+        ] {
+            assert!(is_gui_launch(cmd, plain.path()), "{cmd}");
+        }
+        // The exe a GUI project built, by path, only in a GUI project.
+        let exe = r"src-tauri\target\release\vigia-noc.exe";
+        assert!(is_gui_launch(exe, tauri.path()));
+        assert!(is_gui_launch(&format!("\"{exe}\""), tauri.path()));
+        assert!(!is_gui_launch(exe, plain.path()));
+        for cmd in [
+            "npx tauri build --no-bundle",
+            "cargo test",
+            "npm run dev",
+            "npm test",
+            "dir src-tauri\\target\\release\\vigia-noc.exe",
+        ] {
+            assert!(!is_gui_launch(cmd, tauri.path()), "{cmd}");
+        }
     }
 
     #[cfg(windows)]

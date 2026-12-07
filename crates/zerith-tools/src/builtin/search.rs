@@ -15,14 +15,25 @@ use super::str_arg;
 use crate::{CallCtx, Exec, Result, ToolError};
 
 pub(super) fn list_dir(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
+    let dir: PathBuf = ctx
+        .resolve(str_arg(args, "path")?)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(ctx.resolve(str_arg(args, "path")?))? {
+    for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
         let mut n = entry.file_name().to_string_lossy().to_string();
         if entry.file_type()?.is_dir() {
             n.push('/');
         }
         names.push(n);
+    }
+    if names.is_empty() {
+        // An empty answer read as "nothing came back": a model then took the
+        // one absolute path it had seen (the Zerith config folder) for the
+        // workspace and built the whole project there.
+        return Ok(format!("(pasta vazia: {})", dir.display()));
     }
     names.sort();
     Ok(names.join("\n"))

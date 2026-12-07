@@ -1820,26 +1820,40 @@ fn turn_body(
                 log.emit("tool/image", json!({"message_id": id}));
                 hist.push(ChatMessage::user(text), id);
             } else {
-                let note = match vision.as_ref() {
+                // A model that cannot see kept taking screenshots (9 in one
+                // benchmark run) because the warning said what was missing,
+                // not what to do instead.
+                const BLIND: &str = "[aviso: captura gerada, mas este modelo não vê imagens e nenhum Modelo de visão (fallback) está configurado em Ajustes › Delegação. Não tire mais capturas: confira a tela por texto, com `desktop_inspect` action `read` para janelas (Tauri/WebView2 inclusive) ou o texto da página no `browser`.]";
+                let (note, warning) = match vision.as_ref() {
                     Some(v) => match v.describe_images(prompt, &text, cancel) {
                         Some(desc) => {
                             log.emit(
                                 "tool/vision",
                                 json!({"vision_model": v.model(), "chars": desc.chars().count()}),
                             );
-                            format!("[Análise visual via {}]\n{desc}", v.model())
+                            (format!("[Análise visual via {}]\n{desc}", v.model()), false)
                         }
-                        None => format!(
-                            "[aviso: o modelo de visão ({}) não conseguiu analisar a captura anexada]",
-                            v.model()
+                        None => (
+                            format!(
+                                "[aviso: o modelo de visão ({}) não conseguiu analisar a captura anexada; confira a tela por texto com `desktop_inspect` action `read`]",
+                                v.model()
+                            ),
+                            true,
                         ),
                     },
-                    None => "[aviso: captura gerada, mas o modelo atual não tem visão nativa e nenhum Modelo de visão (fallback) está configurado em Ajustes › Delegação]".to_string(),
+                    None => (BLIND.to_string(), true),
+                };
+                // A description is content and stays; a warning speaks to
+                // this step only and leaves later replays like other nudges.
+                let raw = if warning {
+                    json!({"tool_context": true, "vision_fallback": true, "nudge": true})
+                } else {
+                    json!({"tool_context": true, "vision_fallback": true})
                 };
                 let id = store.append(
                     session_id,
                     &NewMessage {
-                        raw: Some(json!({"tool_context": true, "vision_fallback": true})),
+                        raw: Some(raw),
                         ..NewMessage::new(Role::User, note.clone())
                     },
                 )?;

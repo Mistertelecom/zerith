@@ -204,6 +204,25 @@ fn list_dir_sorts_and_marks_directories() {
 }
 
 #[test]
+fn list_dir_of_an_empty_folder_names_the_folder() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Default);
+    let out = Registry::new()
+        .call("list_dir", &json!({"path": "."}), &ctx(&p))
+        .unwrap();
+    let leaf = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        out.starts_with("(pasta vazia: ") && out.ends_with(&format!("{leaf})")),
+        "uma pasta vazia diz qual pasta é, não volta vazio: {out}"
+    );
+}
+
+#[test]
 fn shell_runs_captures_output_and_reports_failure() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);

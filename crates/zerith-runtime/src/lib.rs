@@ -671,6 +671,24 @@ fn env_summary() -> &'static str {
         .as_str()
 }
 
+/// The folder the work happens in, by its absolute path. Without it, an
+/// orchestrator whose `list_dir .` came back empty took the only absolute
+/// path it had seen, a skill under the Zerith config folder, for the
+/// workspace, and its subagents built the whole app there.
+fn workspace_line(dir: &std::path::Path, home: &std::path::Path) -> String {
+    let mut line = format!(
+        "[Pasta de trabalho] {}: caminhos relativos partem daqui e é aqui que os arquivos do usuário ficam; ao delegar, passe este caminho.",
+        dir.display()
+    );
+    if !dir.starts_with(home) {
+        line.push_str(&format!(
+            " A pasta do Zerith ({}) guarda skills, memória e sessões: nunca crie arquivos do projeto nela.",
+            home.display()
+        ));
+    }
+    line
+}
+
 /// What the code workspace says about verifying itself, as a stable prompt
 /// section: the commands come from the project's own files, so "run the tests"
 /// means the same for the model and the stop nudge. Empty outside a code
@@ -711,6 +729,8 @@ pub fn build_prompt_context_with_skill_query(
     static_system.push_str("\n\n");
     static_system.push_str(env_summary());
     if let Some(d) = &dir {
+        static_system.push('\n');
+        static_system.push_str(&workspace_line(d, &paths.root));
         if let Some(block) = coding_workspace_block(d) {
             static_system.push_str("\n\n");
             static_system.push_str(&block);
@@ -3966,6 +3986,19 @@ mod gateway_tests {
         assert!(note.contains("beta"), "{note}");
         // Next turn with same set emits nothing again.
         assert!(skill_delta_note(key, &["alpha".into(), "gamma".into()]).is_none());
+    }
+
+    #[test]
+    fn workspace_line_names_the_folder_and_keeps_work_out_of_the_zerith_home() {
+        let ws = std::path::Path::new(r"D:\PROJETOS TESTE\bench");
+        let home = std::path::Path::new(r"D:\PROJETOS TESTE\homes\run");
+        let line = workspace_line(ws, home);
+        assert!(line.contains(r"D:\PROJETOS TESTE\bench:"), "{line}");
+        assert!(line.contains(r"(D:\PROJETOS TESTE\homes\run)"), "{line}");
+        // Working inside the Zerith folder itself (editing its own skills)
+        // is fine and gets no warning against it.
+        let inside = workspace_line(&home.join("skills"), home);
+        assert!(!inside.contains("nunca crie"), "{inside}");
     }
 
     #[test]

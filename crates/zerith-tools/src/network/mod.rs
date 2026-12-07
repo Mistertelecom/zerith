@@ -5180,7 +5180,10 @@ struct ConnectPasswords {
 struct ConnectEnv<'a> {
     root: &'a Path,
     vpn_profiles: &'a [WireGuardProfile],
-    active_tunnels: &'a [SystemTunnel],
+    /// Asked of the system only for a device that names a VPN: listing the
+    /// tunnels starts PowerShell on Windows, 2 s that every `net_connect`
+    /// paid, VPN or not.
+    active_tunnels: &'a std::cell::OnceCell<Vec<SystemTunnel>>,
     client_profiles: &'a [ClientProfile],
 }
 
@@ -5279,8 +5282,11 @@ fn connect_single_candidate(
     let mut vpn_status_note = String::new();
     if auto_vpn {
         if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
-            let (needs_vpn, skip_note) =
-                endpoint_needs_vpn(&dev, env.vpn_profiles, env.active_tunnels);
+            let (needs_vpn, skip_note) = endpoint_needs_vpn(
+                &dev,
+                env.vpn_profiles,
+                env.active_tunnels.get_or_init(system_wireguard_tunnels),
+            );
             if needs_vpn {
                 let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, env.root)
                     .map_err(ToolError::Failed)?;
@@ -5657,7 +5663,7 @@ fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
 
     let client_profiles = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
     let vpn_profiles = list_wireguard_profiles(ctx.workspace, Some(&root));
-    let active_tunnels = system_wireguard_tunnels();
+    let active_tunnels = std::cell::OnceCell::new();
     let connect_env = ConnectEnv {
         root: &root,
         vpn_profiles: &vpn_profiles,

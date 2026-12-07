@@ -36,10 +36,12 @@ use serde_json::{json, Value};
 use zerith_core::{BrowserEngine, Paths, Settings};
 use zerith_providers::media::{b64_decode, b64_encode};
 use zerith_providers::sha256_hex;
-use zerith_security::Action;
+use zerith_security::{Action, Mode, Sandbox};
 
 use crate::fntool::{make_with, opt_str, str_arg};
 use crate::{CallCtx, Exec, Permission, Result, Tool, ToolError};
+
+mod net;
 
 const LOAD_WAIT: Duration = Duration::from_secs(30);
 const TEXT_CAP: usize = 15_000;
@@ -59,10 +61,19 @@ Login em painel (OLT, roteador, firewall): type o usuário e use fill_secret {re
 screenshot salva o PNG (passe full_page=true para capturar páginas longas com scroll), anexa a imagem automaticamente para você inspecionar visualmente e devolve uma linha Markdown ![screenshot](caminho) para mostrar ao usuário. \
 viewport altera a resolução da página (ex.: width=390, height=844 para mobile ou width=1440, height=900 para desktop; reset=true restaura) para testar responsividade. \
 console lista erros/avisos de console JavaScript e exceções não tratadas capturadas desde o último navigate. \
-batch executa várias ações seguidas (`steps`: lista de objetos com o mesmo formato de `browser`, de 1 a 16 passos, ex.: navigate + console + viewport + screenshot + eval) numa única chamada.",
+batch executa várias ações seguidas (`steps`: lista de objetos com o mesmo formato de `browser`, de 1 a 16 passos, ex.: navigate + console + viewport + screenshot + eval) numa única chamada. \
+network lista as requisições que a página fez (método, status, campos do corpo, tipo da resposta) desde que o navegador abriu; request=N mostra uma inteira, com cabeçalhos, corpo e o formato da resposta. \
+replay reenvia a requisição N de dentro da página (mesmos cookies e cabeçalhos, como o CSRF), uma vez por item de `items`, trocando os campos que o item nomeia: para repetir uma ação de painel em lote (ex.: cadastrar 50 ONUs), faça a primeira pela tela, ache o POST em network e mande os outros 49 num replay. Reenviar POST/PUT/DELETE muda o equipamento: em produção, mostre o pedido e espere o OK do usuário.",
         json!({"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["navigate", "snapshot", "click", "type", "fill_secret", "press", "eval", "screenshot", "viewport", "console", "back", "close", "install", "batch"]},
-            "steps": {"type": "array", "description": "batch: sequência de 1 a 16 ações do browser (exceto batch e fill_secret) executadas em ordem numa única chamada", "items": {"type": "object"}},
+            "action": {"type": "string", "enum": ["navigate", "snapshot", "click", "type", "fill_secret", "press", "eval", "screenshot", "viewport", "console", "network", "replay", "back", "close", "install", "batch"]},
+            "steps": {"type": "array", "description": "batch: sequência de 1 a 16 ações do browser (exceto batch, fill_secret e replay) executadas em ordem numa única chamada", "items": {"type": "object"}},
+            "request": {"type": "integer", "description": "network: número #N de uma requisição para vê-la inteira; replay: a requisição a reenviar"},
+            "filter": {"type": "string", "description": "network: só as requisições cuja URL contém este texto, ou deste método (POST) ou tipo (XHR, Fetch, Document)"},
+            "all": {"type": "boolean", "description": "network: inclui imagens, scripts, estilos e fontes (ocultos por padrão)"},
+            "clear": {"type": "boolean", "description": "network: esvazia a captura, para ver só o que a próxima ação enviar"},
+            "items": {"type": "array", "items": {"type": "object"}, "description": "replay: 1 a 200 objetos {campo: valor}; cada um gera uma requisição com esses campos trocados (campo do formulário, caminho JSON como vlan.id, ou parâmetro da URL). Sem items reenvia uma vez igual"},
+            "delay_ms": {"type": "integer", "description": "replay: pausa entre requisições (padrão 250, máximo 10000)"},
+            "stop_on_error": {"type": "boolean", "description": "replay: para no primeiro status fora de 2xx (padrão true)"},
             "secret": {"type": "string", "description": "fill_secret: nome do segredo no cofre do sistema (zerith secret set <nome>) ou nome de um equipamento do inventário com secret_ref; o valor é digitado no campo de senha sem passar por você"},
             "engine": {"type": "string", "enum": ["auto", "obscura", "kitesurf", "chromium"], "description": "motor CDP: auto (Obscura se instalado, senão Kitesurf/Chromium; volta ao Chromium em falha), obscura, kitesurf ou chromium"},
             "url": {"type": "string", "description": "navigate: endereço http(s)"},
@@ -79,11 +90,24 @@ batch executa várias ações seguidas (`steps`: lista de objetos com o mesmo fo
             "device_scale_factor": {"type": "number", "description": "viewport: densidade de pixel / DPR (padrão: 2 em mobile, 1 em desktop)"},
             "reset": {"type": "boolean", "description": "viewport: limpa a emulação de viewport e volta ao tamanho padrão"}
         }, "required": ["action"]}),
-        "navigate/click/type/press/back: título, motor ativo e URL da página; snapshot: texto visível e elementos numerados; eval: o valor; screenshot: caminho do PNG e linha Markdown; viewport: dimensões aplicadas",
+        "navigate/click/type/press/back: título, motor ativo e URL da página; snapshot: texto visível e elementos numerados; eval: o valor; screenshot: caminho do PNG e linha Markdown; viewport: dimensões aplicadas; network: lista de requisições ou uma inteira; replay: status e início da resposta de cada item",
         Permission::Network,
-        60,
+        // A replay of 50 items on a slow panel needs minutes; every other
+        // action has its own shorter waits (navigation: 30 s).
+        180,
         false,
-        |a, _| Ok(Some(Action::Network(label(a)?))),
+        |a, ctx| {
+            if a["action"] == "replay"
+                && net::replay_writes(a)
+                && (ctx.policy.preset.sandbox == Sandbox::ReadOnly
+                    || ctx.policy.mode() == Mode::Plan)
+            {
+                return Err(ToolError::Denied(
+                    "replay que muda dados (POST/PUT/DELETE) bloqueado no modo plan/read-only".into(),
+                ));
+            }
+            Ok(Some(Action::Network(label(a)?)))
+        },
         run,
     )]
 }
@@ -164,6 +188,7 @@ fn label(args: &Value) -> Result<String> {
                 String::new()
             }
         }
+        "network" | "replay" => net::label(action, args)?,
         "snapshot" | "console" | "back" | "close" => String::new(),
         "batch" => {
             let steps = validate_batch_steps(args)?;
@@ -198,7 +223,8 @@ fn validate_batch_steps(args: &Value) -> Result<&Vec<Value>> {
         let act = step["action"].as_str().ok_or_else(|| {
             ToolError::BadArguments(format!("steps[{idx}] precisa do campo string `action`"))
         })?;
-        if matches!(act, "batch" | "fill_secret" | "install") {
+        // A replay is already a batch, and its approval names what it sends.
+        if matches!(act, "batch" | "fill_secret" | "install" | "replay") {
             return Err(ToolError::BadArguments(format!(
                 "steps[{idx}]: `{act}` não é permitido dentro de `batch`"
             )));
@@ -209,7 +235,7 @@ fn validate_batch_steps(args: &Value) -> Result<&Vec<Value>> {
 
 fn bad_action(a: &str) -> ToolError {
     ToolError::BadArguments(format!(
-        "ação desconhecida: {a}; use navigate, snapshot, click, type, fill_secret, press, eval, screenshot, viewport, console, back, close, install ou batch"
+        "ação desconhecida: {a}; use navigate, snapshot, click, type, fill_secret, press, eval, screenshot, viewport, console, network, replay, back, close, install ou batch"
     ))
 }
 
@@ -787,6 +813,8 @@ fn act(c: &mut Cdp, action: &str, args: &Value, root: &Path, exec: &Exec<'_>) ->
                 ))
             }
         }
+        "network" => net::network(c, args, exec),
+        "replay" => net::replay(c, args, exec),
         "back" => {
             c.eval("history.back()", exec)?;
             c.settle(exec)?;
@@ -1140,11 +1168,13 @@ fn attach_kitesurf<'a>(
             id: 0,
             seen: Vec::new(),
             console_errors: Vec::new(),
+            net: net::NetLog::default(),
         };
         // Kitesurf implements a streamlined CDP subset; tolerate missing
         // frame-tree metadata or Runtime domain on stateless isolates.
         let _ = c.call("Page.enable", json!({}), exec);
         let _ = c.call("Runtime.enable", json!({}), exec);
+        net::enable(&mut c, exec);
         if let Ok(tree) = c.call("Page.getFrameTree", json!({}), exec) {
             c.frame = tree["frameTree"]["frame"]["id"]
                 .as_str()
@@ -1197,9 +1227,11 @@ fn attach_chromium<'a>(
             id: 0,
             seen: Vec::new(),
             console_errors: Vec::new(),
+            net: net::NetLog::default(),
         };
         c.call("Page.enable", json!({}), exec)?;
         let _ = c.call("Runtime.enable", json!({}), exec);
+        net::enable(&mut c, exec);
         let tree = c.call("Page.getFrameTree", json!({}), exec)?;
         c.frame = tree["frameTree"]["frame"]["id"]
             .as_str()
@@ -1412,6 +1444,7 @@ fn attach_obscura<'a>(
             id: 0,
             seen: Vec::new(),
             console_errors: Vec::new(),
+            net: net::NetLog::default(),
         };
         let t = c.call("Target.createTarget", json!({"url": "about:blank"}), exec)?;
         c.target = t["targetId"].as_str().unwrap_or_default().to_string();
@@ -1423,6 +1456,7 @@ fn attach_obscura<'a>(
         c.session = a["sessionId"].as_str().map(String::from);
         c.call("Page.enable", json!({}), exec)?;
         let _ = c.call("Runtime.enable", json!({}), exec);
+        net::enable(&mut c, exec);
         let tree = c.call("Page.getFrameTree", json!({}), exec)?;
         c.frame = tree["frameTree"]["frame"]["id"]
             .as_str()
@@ -1604,6 +1638,8 @@ struct Cdp {
     seen: Vec<String>,
     /// Console errors/warnings and uncaught exceptions captured since `navigate`.
     console_errors: Vec<String>,
+    /// Requests the page made since this session opened (`network`).
+    net: net::NetLog,
 }
 
 fn format_cdp_console_event(method: &str, params: &Value) -> Option<String> {
@@ -1681,6 +1717,12 @@ impl Cdp {
         let v: Value = serde_json::from_str(&text)?;
         if let Some(m) = v["method"].as_str() {
             let p = &v["params"];
+            // Kept out of `seen`: a page loading 80 files would push the
+            // `Page.*` event an action waits for out of its 64 slots.
+            if m.starts_with("Network.") {
+                self.net.on_event(m, p);
+                return Ok(v);
+            }
             if let Some(entry) = format_cdp_console_event(m, p) {
                 let capped: String = entry.chars().take(400).collect();
                 self.console_errors.push(capped);

@@ -66,7 +66,18 @@ As duas usam CLI no estilo Cisco (`enable`, `configure terminal`, `interface gpo
 
 Na VSOL, a potência óptica costuma aparecer em `dBm` e a distância em metros na mesma saída de informação da ONU. Na Parks, os status das ONUs seguem os estados GPON padrão (O1 a O7, em que O5 é operacional).
 
-## 5. Datacom (`DmOS`) e faixas ópticas
+## 5. Provisionar em lote pelo painel web
+
+Quando a OLT (ou o sistema de gestão) só deixa cadastrar ONU pela interface web, uma por formulário:
+1. Faça a primeira pelo `browser`: login (`fill_secret` na senha), formulário, salvar.
+2. `browser action=network filter=POST`: ache o pedido que o salvar enviou. `request=N` mostra os campos (serial, perfil, VLAN, descrição) e a resposta.
+3. Monte a lista de itens com os campos que mudam, por exemplo `[{"sn": "HWTC0002", "desc": "cliente 2"}, ...]`, e mostre ao usuário: o pedido, quantos itens e a lista. Isso muda o equipamento: só siga com o OK dele.
+4. `browser action=replay request=N items=[...]`: uma chamada envia todos com a sessão do painel. Leia a resposta de cada um, porque painel de OLT costuma devolver erro com status 200 ("SN já existe"). Com `stop_on_error=true` (padrão), ele para no primeiro status de erro e diz quais itens faltam.
+5. Confira na lista de ONUs do painel ou pela CLI que todas apareceram.
+
+Não funciona quando o formulário leva um token de uso único (cada envio pede um novo): aí repita pela tela, com `batch`.
+
+## 6. Datacom (`DmOS`) e faixas ópticas
 
 - **Datacom DmOS:**
   - `show interface gpon <chassis>/<slot>/<port> onu`

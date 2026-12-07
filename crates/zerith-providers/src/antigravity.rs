@@ -326,6 +326,7 @@ impl GeminiStream {
                 total_tokens: total,
                 cache_read_tokens: cached,
                 cache_write_tokens: 0,
+                estimated: false,
             });
         }
         Ok(false)

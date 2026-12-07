@@ -425,11 +425,21 @@ fn chunk_key(entry: &str, gen: u64, i: usize) -> String {
     }
 }
 
+/// A Muse credential is a cookie jar plus session tokens: each value is a
+/// secret on its own, so each one joins the exact-match mask. Empty for the
+/// other tools, whose tokens the keyword heuristics already catch.
+fn remember_oauth(cred: &zerith_providers::OAuthCredential) {
+    for v in zerith_providers::muse::secret_values(cred) {
+        remember_known(&v);
+    }
+}
+
 pub fn save_oauth(
     store: &dyn SecretStore,
     account_id: &str,
     cred: &zerith_providers::OAuthCredential,
 ) -> Result<(), SecretError> {
+    remember_oauth(cred);
     let json = serde_json::to_string(cred)
         .map_err(|e| SecretError::Unavailable(format!("credencial não serializável: {e}")))?;
     let chars: Vec<char> = json.chars().collect();
@@ -496,9 +506,10 @@ pub fn load_oauth(
             }
             buf
         };
-    serde_json::from_str(&json)
-        .map(Some)
-        .map_err(|e| SecretError::Unavailable(format!("credencial oauth corrompida: {e}")))
+    let cred: zerith_providers::OAuthCredential = serde_json::from_str(&json)
+        .map_err(|e| SecretError::Unavailable(format!("credencial oauth corrompida: {e}")))?;
+    remember_oauth(&cred);
+    Ok(Some(cred))
 }
 
 pub fn clear_oauth(store: &dyn SecretStore, account_id: &str) -> Result<(), SecretError> {
@@ -711,6 +722,42 @@ mod tests {
         assert!(load_oauth(&store, "codex-work").unwrap().is_none());
         // clearing twice is not an error: logout must be idempotent
         clear_oauth(&store, "codex-work").unwrap();
+    }
+
+    #[test]
+    fn a_muse_login_in_the_vault_masks_each_cookie_and_token() {
+        let store = Mem(RefCell::default(), false);
+        let jar = serde_json::json!({
+            "cookies": {
+                "hatch_sess": "SESS-muse-core-7f3a9c",
+                "hatch_native_auth_device": "DEV-muse-core-41b2d8",
+                "short": "abc"
+            },
+            "auth_token": "eyJhbGciOiJFZERTQSJ9.muse-core-token.sig"
+        });
+        let cred = zerith_providers::OAuthCredential {
+            access_token: jar.to_string(),
+            refresh_token: None,
+            expires_at: 0,
+            account_id: Some("vm-1".into()),
+            tool: zerith_providers::OAuthTool::Muse,
+            imported: Some(false),
+        };
+        save_oauth(&store, "muse-test", &cred).unwrap();
+        let known = known_secrets();
+        for v in [
+            "SESS-muse-core-7f3a9c",
+            "DEV-muse-core-41b2d8",
+            "eyJhbGciOiJFZERTQSJ9.muse-core-token.sig",
+        ] {
+            assert!(known.iter().any(|k| k == v), "{v} not masked");
+        }
+        // values too short to mask safely stay out (they would hit words)
+        assert!(!known.iter().any(|k| k == "abc"));
+        assert_eq!(
+            load_oauth(&store, "muse-test").unwrap().unwrap().tool,
+            zerith_providers::OAuthTool::Muse
+        );
     }
 
     #[test]

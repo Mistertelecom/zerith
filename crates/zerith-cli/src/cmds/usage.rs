@@ -207,12 +207,16 @@ pub fn format_usage_report(
             acc.quota_tokens,
             acc.quota_requests,
         );
+        let mut tokens = format_limit_col(used_tokens, acc.quota_tokens);
+        if usage_is_estimated(&provider) {
+            tokens.insert(0, '~');
+        }
         rows.push(Row {
             id: id.to_string(),
             provider,
             priority: acc.priority.to_string(),
             status,
-            tokens: format_limit_col(used_tokens, acc.quota_tokens),
+            tokens,
             reqs: format_limit_col(used_reqs, acc.quota_requests),
             remaining,
         });
@@ -236,16 +240,26 @@ pub fn format_usage_report(
             None,
             None,
         );
+        let tokens = if usage_is_estimated(&provider) {
+            format!("~{}", s.total_tokens)
+        } else {
+            s.total_tokens.to_string()
+        };
         rows.push(Row {
             id: s.account_id.clone(),
             provider,
             priority: "-".to_string(),
             status,
-            tokens: s.total_tokens.to_string(),
+            tokens,
             reqs: s.requests.to_string(),
             remaining,
         });
     }
+    let any_estimated = rows.iter().any(|r| r.tokens.starts_with('~'))
+        || summary
+            .models
+            .iter()
+            .any(|m| usage_is_estimated(&m.provider));
 
     out.push_str("Contas & Cotas:\n");
     if rows.is_empty() {
@@ -273,21 +287,106 @@ pub fn format_usage_report(
             "model", "provider", "role_kind", "reqs", "prompt", "completion", "total"
         ));
         for m in &summary.models {
+            let est = if usage_is_estimated(&m.provider) {
+                "~"
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "  {:<26} {:<12} {:<10} {:>6} {:>10} {:>10} {:>10}\n",
                 m.model,
                 m.provider,
                 m.role_kind,
                 m.requests,
-                m.prompt_tokens,
-                m.completion_tokens,
-                m.total_tokens
+                format!("{est}{}", m.prompt_tokens),
+                format!("{est}{}", m.completion_tokens),
+                format!("{est}{}", m.total_tokens)
             ));
         }
         out.push('\n');
     }
+    if any_estimated {
+        out.push_str(
+            "  ~ = estimado pelo Zerith (o Muse não informa os tokens; ~4 caracteres por token)\n\n",
+        );
+    }
 
     out.push_str(&format_token_saver_savings(&settings.token_saver, summary));
+    out
+}
+
+/// Providers whose token counts come from Zerith's estimate, not the API.
+pub(super) fn usage_is_estimated(provider: &str) -> bool {
+    zerith_providers::ProviderKind::parse(provider).usage_is_estimated()
+}
+
+/// The plan quota of the subscriptions the CLI reads itself (Muse: cached
+/// for 15 min, past that a headless browser reads muse.ai's Settings).
+pub fn format_plan_quotas(
+    rows: &[(String, Result<zerith_providers::oauth::Quota, String>)],
+) -> String {
+    let mut out = String::from("Cotas do plano (Muse):\n");
+    for (id, r) in rows {
+        match r {
+            Ok(q) => {
+                out.push_str(&format!(
+                    "  {id:<18} plano {}\n",
+                    q.plan.as_deref().unwrap_or("?")
+                ));
+                if q.buckets.is_empty() {
+                    out.push_str("    (a tela de uso não mostrou números)\n");
+                }
+                for b in &q.buckets {
+                    let reset = b
+                        .window
+                        .resets_at
+                        .as_deref()
+                        .map(|r| format!("  renova {r}"))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "    {:<44} {:>5.1}% usado{reset}\n",
+                        b.label, b.window.utilization
+                    ));
+                }
+            }
+            Err(e) => out.push_str(&format!("  {id:<18} cota indisponível: {e}\n")),
+        }
+    }
+    out
+}
+
+/// Reads the plan of every Muse account and puts an exhausted one on
+/// cooldown until its weekly reset.
+fn muse_plan_quotas(
+    settings: &Settings,
+    store: &Store,
+) -> Vec<(String, Result<zerith_providers::oauth::Quota, String>)> {
+    let mut out = Vec::new();
+    for acc in effective_accounts(settings) {
+        if acc.auth != zerith_core::settings::AuthMode::Oauth
+            || zerith_providers::ProviderKind::parse(&acc.provider)
+                != zerith_providers::ProviderKind::Muse
+        {
+            continue;
+        }
+        let id = acc.id.trim().to_string();
+        let cred = match zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, &id) {
+            Ok(Some(c)) if c.tool == zerith_providers::OAuthTool::Muse => c,
+            Ok(_) => {
+                out.push((
+                    id,
+                    Err("sem login no cofre; rode `zerith login muse`".into()),
+                ));
+                continue;
+            }
+            Err(e) => {
+                out.push((id, Err(e.to_string())));
+                continue;
+            }
+        };
+        let q = zerith_runtime::muse_plan_quota(&id, &cred, Some(store));
+        out.push((id, q));
+    }
     out
 }
 
@@ -392,7 +491,12 @@ pub fn usage_cmd(paths: &Paths, args: &[String]) -> Res {
     paths.ensure()?;
     let store = Store::open(paths.db())?;
     let settings = load_settings(paths);
+    // before the summary: an exhausted plan shows up as a cooldown below
+    let plans = muse_plan_quotas(&settings, &store);
     let summary = store.usage_summary(hours)?;
+    if !plans.is_empty() {
+        println!("{}", format_plan_quotas(&plans));
+    }
     println!(
         "{}",
         format_usage_report(&settings, &summary, hours, now_ms())
@@ -401,6 +505,116 @@ pub fn usage_cmd(paths: &Paths, args: &[String]) -> Res {
     let rows = store.usage_cost_rows(hours, None)?;
     println!("\n{}", format_cost_report(&settings, &table, &rows));
     Ok(())
+}
+
+#[cfg(test)]
+mod muse_tests {
+    use super::*;
+    use zerith_providers::oauth::{Quota, QuotaBucket, QuotaWindow};
+    use zerith_sessions::NewUsageRecord;
+
+    fn muse_quota() -> Quota {
+        let weekly = QuotaWindow {
+            utilization: 42.0,
+            resets_at: Some("2026-12-10T00:00:00Z".into()),
+            resets_at_epoch: Some(1_797_120_000),
+        };
+        Quota {
+            plan: Some("Muse Plus".into()),
+            seven_day: Some(weekly.clone()),
+            buckets: vec![
+                QuotaBucket {
+                    group: "Janelas".into(),
+                    label: "Semanal".into(),
+                    window: weekly,
+                },
+                QuotaBucket {
+                    group: "Extras".into(),
+                    label: "Tokens extras · 2B tokens left · não expiram".into(),
+                    window: QuotaWindow {
+                        utilization: 10.0,
+                        resets_at: None,
+                        resets_at_epoch: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn muse_tokens_are_marked_as_estimated_in_the_report() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .record_usage(&NewUsageRecord {
+                account_id: "muse".into(),
+                provider: "muse".into(),
+                model: "muse-spark".into(),
+                role_kind: "main".into(),
+                prompt_tokens: 900,
+                completion_tokens: 100,
+                status: "ok".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let settings = Settings {
+            accounts: vec![AccountEntry {
+                id: "muse".into(),
+                provider: "muse".into(),
+                auth: zerith_core::settings::AuthMode::Oauth,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let summary = store.usage_summary(24).unwrap();
+        let report = format_usage_report(&settings, &summary, 24, now_ms());
+        assert!(report.contains("~1000"), "{report}");
+        assert!(report.contains("~900"), "{report}");
+        assert!(report.contains("~ = estimado"), "{report}");
+        // other providers keep exact numbers and no footnote
+        let plain = format_usage_report(
+            &Settings::default(),
+            &Store::open_in_memory().unwrap().usage_summary(24).unwrap(),
+            24,
+            now_ms(),
+        );
+        assert!(!plain.contains("estimado"), "{plain}");
+    }
+
+    #[test]
+    fn the_plan_section_shows_plan_week_and_extra_tokens() {
+        let out = format_plan_quotas(&[
+            ("muse".into(), Ok(muse_quota())),
+            ("muse-2".into(), Err("sem login no cofre".into())),
+        ]);
+        assert!(out.contains("plano Muse Plus"), "{out}");
+        assert!(out.contains("Semanal"), "{out}");
+        assert!(
+            out.contains("42.0% usado  renova 2026-12-10T00:00:00Z"),
+            "{out}"
+        );
+        assert!(out.contains("2B tokens left"), "{out}");
+        assert!(out.contains("10.0% usado"), "{out}");
+        assert!(out.contains("muse-2"), "{out}");
+        assert!(out.contains("cota indisponível: sem login"), "{out}");
+    }
+
+    #[test]
+    fn the_accounts_list_note_uses_the_cached_read_only() {
+        let note = super::super::accounts::format_muse_plan_note(
+            Some((muse_quota(), 1_000)),
+            1_000 + 5 * 60,
+        );
+        assert!(
+            note.contains("plano Muse Plus semanal 42%, extras 10%"),
+            "{note}"
+        );
+        assert!(note.contains("lido há 5 min"), "{note}");
+        assert!(note.contains("tokens estimados"), "{note}");
+        let unread = super::super::accounts::format_muse_plan_note(None, 0);
+        assert!(unread.contains("ainda não lido"), "{unread}");
+    }
 }
 
 #[cfg(test)]

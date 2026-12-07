@@ -65,6 +65,7 @@ export const BRAND: Record<string, string> = {
   "cloudflare-ai": "cloudflare",
   "vertex": "vertexai",
   "meta": "meta",
+  "muse": "meta",
   "black-forest-labs": "bfl",
   "flux": "flux",
   "recraft": "recraft",

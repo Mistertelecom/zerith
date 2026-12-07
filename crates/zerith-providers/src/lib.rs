@@ -18,6 +18,7 @@ pub mod gateway;
 pub mod images;
 pub mod media;
 pub mod models;
+pub mod muse;
 pub mod oauth;
 mod openai;
 pub mod pricing;
@@ -270,6 +271,34 @@ pub enum StreamEvent {
         usage: Option<Usage>,
         stop_reason: Option<String>,
     },
+}
+
+/// Tokens a provider bills for one attached image, about (Claude ~1.6k for a
+/// screenshot); the `![..](path)` text itself is a few chars.
+pub const IMAGE_TOKENS: usize = 1600;
+
+/// Zerith's token estimate for one message: a rough 4 chars per token, plus
+/// a little per message for the framing. Lives here (not in the runtime's
+/// compactor, which re-exports it) so a provider without a tokenizer (Muse)
+/// reports the same estimate.
+pub fn estimate_message_tokens(m: &ChatMessage) -> usize {
+    let calls: usize = m
+        .tool_calls
+        .iter()
+        .map(|c| c.name.len() + c.arguments.len())
+        .sum();
+    // ponytail: counts every `![` in a user message, file or not; local_images
+    // reads the file, too slow to run per estimate.
+    let images = match m.role {
+        Role::User => m.content.matches("![").count(),
+        _ => 0,
+    };
+    (m.content.len() + calls) / 4 + 4 + images * IMAGE_TOKENS
+}
+
+/// [`estimate_message_tokens`] summed over a request.
+pub fn estimate_tokens(msgs: &[ChatMessage]) -> usize {
+    msgs.iter().map(estimate_message_tokens).sum()
 }
 
 /// Whether a stop/finish reason means the output hit the token cap: the

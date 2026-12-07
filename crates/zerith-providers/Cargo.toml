@@ -14,4 +14,12 @@ ureq.workspace = true
 ring = "0.17"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Muse (muse.ai) transport. X25519 for its Noise handshake: `ring` only has
+# single-use ephemeral keys, and Noise XX uses each key twice. MIT, no deps
+# with these features.
+ed25519-compact = { version = "2.1", default-features = false, features = ["x25519"] }
+# The Noise WebSocket's TLS: the same rustls + webpki roots ureq already
+# ships (same features), driven directly because ureq 2 cannot upgrade.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+webpki-roots = "0.26"
 

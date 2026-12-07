@@ -61,6 +61,7 @@ fn canonical_provider_name(lhs: &str) -> Option<&'static str> {
         "lmstudio" | "lm-studio" => Some("lmstudio"),
         "codex" => Some("codex"),
         "antigravity" => Some("antigravity"),
+        "muse" => Some("muse"),
         "custom" => Some("custom"),
         _ => None,
     }
@@ -76,6 +77,8 @@ pub fn infer_provider(model: &str) -> Option<ProviderKind> {
         Some(ProviderKind::DeepSeek)
     } else if m.starts_with("gemini-") {
         Some(ProviderKind::Gemini)
+    } else if m.starts_with("muse-") {
+        Some(ProviderKind::Muse)
     } else if m.starts_with("gpt-")
         || m == "o1"
         || m.starts_with("o1-")
@@ -701,6 +704,23 @@ mod tests {
                 account_id: None,
                 provider: Some("antigravity".into()),
                 model: "gemini-4-hydrogen-medium".into(),
+            }
+        );
+        assert_eq!(
+            ModelSpec::parse("muse/muse-spark"),
+            ModelSpec {
+                account_id: None,
+                provider: Some("muse".into()),
+                model: "muse-spark".into(),
+            }
+        );
+        // the account `zerith login muse` creates, as the model lists write it
+        assert_eq!(
+            ModelSpec::parse_with_accounts("muse:muse-spark", &["muse"]),
+            ModelSpec {
+                account_id: Some("muse".into()),
+                provider: None,
+                model: "muse-spark".into(),
             }
         );
         assert_eq!(

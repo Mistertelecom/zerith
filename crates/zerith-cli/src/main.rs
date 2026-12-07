@@ -123,7 +123,7 @@ usage:
   zerith media show|models|set|key|generate   (imagem e vídeo; veja `zerith media`)
   zerith config show | get <chave> | set <chave> <valor> | unset <chave>
   zerith secret set <name> [value] [--multiline] | get <name> | delete <name> | list | backend
-  zerith login <claude-code|codex|antigravity> [--account <id>] [--import] [--no-browser]
+  zerith login <claude-code|codex|antigravity|muse> [--account <id>] [--import] [--no-browser] [--paste]
   zerith import hermes [--profile <name>] [--jsonl <file>]
   zerith import hermes --all [--dry-run] [--yes] [--overwrite] [--migrate-secrets]
                        [--profile <nome>] [--only-pinned-visible] [--customized-skills]

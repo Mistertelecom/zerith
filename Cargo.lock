@@ -962,6 +962,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
+
+[[package]]
 name = "embed-resource"
 version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5638,13 +5644,16 @@ name = "zerith-providers"
 version = "0.4.65"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-compact",
  "image",
  "ring",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "ureq",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

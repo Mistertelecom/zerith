@@ -34,7 +34,7 @@ impl Cost {
 }
 
 /// A conta (ou o provedor, quando a rota não usa conta) entra por OAuth: é
-/// assinatura. Codex e Antigravity só existem assim.
+/// assinatura. Codex, Antigravity e Muse só existem assim.
 pub fn is_subscription(settings: &Settings, account_id: &str, provider: &str) -> bool {
     if let Some(acc) = settings.account(account_id) {
         return acc.auth == AuthMode::Oauth;
@@ -45,7 +45,7 @@ pub fn is_subscription(settings: &Settings, account_id: &str, provider: &str) ->
     entry.is_some_and(|e| e.auth == AuthMode::Oauth)
         || matches!(
             provider.to_ascii_lowercase().as_str(),
-            "codex" | "antigravity"
+            "codex" | "antigravity" | "muse"
         )
 }
 

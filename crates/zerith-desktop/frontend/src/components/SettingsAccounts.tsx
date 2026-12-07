@@ -62,7 +62,11 @@ const OAUTH_TOOLS: Record<string, string> = {
   "claude-code": "Assinatura Claude Pro ou Max",
   codex: "Assinatura ChatGPT Plus ou Pro",
   antigravity: "Conta Google · Gemini",
+  muse: "Conta muse.ai · Muse Spark (protocolo não oficial)",
 };
+
+/** Logins captured from Zerith's own browser window (cookies), not OAuth. */
+const BROWSER_CAPTURE = new Set(["muse"]);
 
 type OAuthState = { tool: string; minutes: number } | null;
 
@@ -81,6 +85,15 @@ function OAuthPill({ state }: { state: OAuthState | undefined }) {
       <span className="badge warn">
         <span className="dot warn" />
         sem credencial
+      </span>
+    );
+  // Muse's short session tokens are re-minted from the stored cookies on
+  // each connection: their expiry says nothing about the login
+  if (BROWSER_CAPTURE.has(state.tool))
+    return (
+      <span className="badge ok">
+        <span className="dot ok" />
+        conectada
       </span>
     );
   if (state.minutes <= 0)
@@ -1058,11 +1071,23 @@ function ConnectSheet(p: {
 
           {oauthNew ? (
             <>
-              <p className="sheet-lead">
-                O botão abre o navegador para você entrar com a sua conta (
-                {blurb(e)}). Nada de chave: a credencial vai direto para o cofre
-                do sistema.
-              </p>
+              {tool && BROWSER_CAPTURE.has(tool) ? (
+                <p className="sheet-lead">
+                  O botão abre uma janela do navegador no muse.ai: entre com a
+                  sua conta Meta ali, e o Zerith lê os cookies da sessão quando
+                  o login termina (sem senha passando pelo Zerith). Eles vão
+                  direto para o cofre do sistema. Usa a sua própria conta e
+                  cota semanal por um protocolo não oficial: os termos da Meta
+                  valem e a conta pode ser limitada. Não é a API de modelos da
+                  Meta (dev.meta.ai).
+                </p>
+              ) : (
+                <p className="sheet-lead">
+                  O botão abre o navegador para você entrar com a sua conta (
+                  {blurb(e)}). Nada de chave: a credencial vai direto para o
+                  cofre do sistema.
+                </p>
+              )}
               <Field
                 label="ID da conta"
                 value={form.id}
@@ -1087,35 +1112,48 @@ function ConnectSheet(p: {
                   ? "Conectar outra conta"
                   : "Conectar com o navegador"}
               </button>
-              {/* 9router's way for Claude: take the CLI's saved token, no browser */}
-              <button
-                type="button"
-                className="btn"
-                disabled={!form.id.trim()}
-                onClick={() => tool && p.onImport(tool, form.id.trim())}
-              >
-                <LogIn size={16} strokeWidth={1.75} /> Importar do CLI
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!form.id.trim()}
-                onClick={() =>
-                  tool && form.id.trim() && p.onImport9(tool, form.id.trim())
-                }
-              >
-                <Download size={16} strokeWidth={1.75} /> Copiar do 9router
-              </button>
-              {/* a second subscription: paste the other machine's .credentials.json */}
+              {tool && BROWSER_CAPTURE.has(tool) ? null : (
+                <>
+                  {/* 9router's way for Claude: take the CLI's saved token, no browser */}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!form.id.trim()}
+                    onClick={() => tool && p.onImport(tool, form.id.trim())}
+                  >
+                    <LogIn size={16} strokeWidth={1.75} /> Importar do CLI
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!form.id.trim()}
+                    onClick={() =>
+                      tool &&
+                      form.id.trim() &&
+                      p.onImport9(tool, form.id.trim())
+                    }
+                  >
+                    <Download size={16} strokeWidth={1.75} /> Copiar do 9router
+                  </button>
+                </>
+              )}
+              {/* a second subscription: paste the other machine's .credentials.json;
+                  Muse: the Cookie header of a signed-in muse.ai tab */}
               <details className="paste-cred">
-                <summary>Tenho outra conta (colar credencial)</summary>
+                <summary>
+                  {tool && BROWSER_CAPTURE.has(tool)
+                    ? "Colar o cabeçalho Cookie (sem janela)"
+                    : "Tenho outra conta (colar credencial)"}
+                </summary>
                 <textarea
                   className="input"
                   rows={4}
                   placeholder={
                     tool === "claude-code"
                       ? '{\n  "claudeAiOauth": { "accessToken": "…", "refreshToken": "…", "expiresAt": 0 }\n}'
-                      : '{\n  "tokens": { "access_token": "…", "refresh_token": "…", "account_id": "…" }\n}'
+                      : tool === "muse"
+                        ? "Cookie: hatch_sess=…; hatch_native_auth_device=…; hatch_gw=…\nUser-Agent: … (opcional; o do navegador do login)"
+                        : '{\n  "tokens": { "access_token": "…", "refresh_token": "…", "account_id": "…" }\n}'
                   }
                   value={pasted}
                   onChange={(ev) => setPasted(ev.target.value)}
@@ -1703,7 +1741,7 @@ export function QuotaTab(p: {
         <EmptyState
           icon={Gauge}
           title="Nenhuma assinatura conectada"
-          text="Conecte Claude Code ou Codex em Contas."
+          text="Conecte Claude Code, Codex ou Muse em Contas."
         />
       ) : null}
       {subs.map((a) => {

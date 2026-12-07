@@ -173,6 +173,7 @@ fn usage(v: &Value) -> Option<Usage> {
             .as_u64()
             .unwrap_or(0),
         cache_write_tokens: 0,
+        estimated: false,
     })
 }
 

@@ -36,6 +36,7 @@ fn model_hint(kind: ProviderKind) -> &'static str {
         ProviderKind::LmStudio => "ex.: local-model",
         ProviderKind::Codex => "ex.: gpt-5-codex",
         ProviderKind::Antigravity => "ex.: gemini-4-hydrogen-medium",
+        ProviderKind::Muse => "ex.: muse-spark",
         ProviderKind::Custom => "ex.: modelo-padrão",
     }
 }
@@ -56,6 +57,7 @@ pub async fn presets() -> Cmd<Vec<Preset>> {
                 ProviderKind::LmStudio => "LM Studio",
                 ProviderKind::Codex => "Codex",
                 ProviderKind::Antigravity => "Antigravity",
+                ProviderKind::Muse => "Muse (muse.ai)",
                 ProviderKind::Custom => "Outro",
             }
             .to_string(),
@@ -113,6 +115,7 @@ impl ProviderForm {
             "anthropic" => Protocol::Anthropic,
             "responses" => Protocol::Responses,
             "gemini" => Protocol::Gemini,
+            "muse" => Protocol::Muse,
             _ => Protocol::OpenAi,
         };
         cfg.base_url = url.to_string();
@@ -382,8 +385,12 @@ pub async fn oauth_import_9router(
 
 /// Plan quota (5 h / weekly windows) for an OAuth account.
 #[tauri::command]
-pub async fn account_quota(account: String) -> Cmd<zerith_providers::oauth::Quota> {
-    tauri::async_runtime::spawn_blocking(move || wire::account_quota(&account))
+pub async fn account_quota(
+    state: tauri::State<'_, AppState>,
+    account: String,
+) -> Cmd<zerith_providers::oauth::Quota> {
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || wire::account_quota(&root, &account))
         .await
         .map_err(|e| e.to_string())?
 }

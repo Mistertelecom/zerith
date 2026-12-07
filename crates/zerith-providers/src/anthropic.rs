@@ -437,6 +437,7 @@ fn usage(u: &Value) -> Option<Usage> {
         total_tokens: input + output,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        estimated: false,
     })
 }
 
@@ -499,6 +500,7 @@ impl AnthropicStream {
             total_tokens: prompt + self.output_tokens,
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
+            estimated: false,
         });
     }
 

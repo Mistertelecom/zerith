@@ -242,7 +242,7 @@ pub fn save_provider(root: &Path, cfg: &ProviderConfig) -> Result<(), String> {
             // Responses (codex) and Gemini (antigravity) are implied by the
             // provider kind; the settings field only knows the two historical
             // protocols.
-            Protocol::Responses | Protocol::Gemini => None,
+            Protocol::Responses | Protocol::Gemini | Protocol::Muse => None,
         },
         auth: match cfg.auth {
             AuthMode::ApiKey => AuthModeSettings::ApiKey,
@@ -310,6 +310,7 @@ pub fn oauth_provider(tool: OAuthTool) -> &'static str {
         OAuthTool::ClaudeCode => "anthropic",
         OAuthTool::Codex => "codex",
         OAuthTool::Antigravity => "antigravity",
+        OAuthTool::Muse => "muse",
     }
 }
 
@@ -342,6 +343,15 @@ pub fn oauth_login(
     let account = account.trim();
     if account.is_empty() {
         return Err("Informe o ID da conta antes de entrar".into());
+    }
+    if oauth::uses_browser_capture(tool) {
+        // Muse: Zerith opens its own browser window on muse.ai; the person
+        // signs in with Meta there and Zerith reads the cookies afterwards
+        on_url(zerith_providers::muse::bootstrap::SITE);
+        let cred = zerith_providers::muse::login_with_browser(&|status| {
+            eprintln!("zerith-desktop: muse: {status}");
+        })?;
+        return connect_account(root, tool, account, &cred);
     }
     oauth::ready(tool)?;
     let pkce = oauth::Pkce::generate();
@@ -439,6 +449,12 @@ fn connect_account(
         ..previous
     };
     save_account(root, &acc, None)?;
+    if tool == OAuthTool::Muse {
+        return Ok(format!(
+            "conta {account} conectada via muse ({}; protocolo não oficial, termos da Meta valem)",
+            zerith_providers::muse::MODEL_ID
+        ));
+    }
     let minutes = (cred.expires_at - zerith_providers::oauth::now_secs()).max(0) / 60;
     Ok(format!(
         "conta {account} conectada via {} (expira em {minutes} min)",
@@ -467,6 +483,8 @@ pub fn oauth_import_pasted(
             zerith_providers::oauth::parse_9router_credentials(OAuthTool::Antigravity, raw)
                 .ok_or("não achei accessToken nesse JSON (formato do 9router)")?
         }
+        // the Cookie header (or a cookie export) of a signed-in muse.ai tab
+        OAuthTool::Muse => zerith_providers::muse::import_pasted(raw)?,
     };
     connect_account(root, tool, account, &cred)
 }
@@ -485,17 +503,19 @@ pub fn oauth_import_9router(root: &Path, tool: OAuthTool, account: &str) -> Resu
     connect_account(root, tool, account, &cred)
 }
 
-fn is_antigravity_account(account: &str) -> bool {
-    matches!(
-        zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account),
-        Ok(Some(c)) if c.tool == OAuthTool::Antigravity
-    )
-}
-
 /// Plan quota for an OAuth account, refreshing the token when it went stale.
-pub fn account_quota(account: &str) -> Result<zerith_providers::oauth::Quota, String> {
-    if is_antigravity_account(account) {
-        return Ok(zerith_providers::oauth::Quota::default());
+pub fn account_quota(root: &Path, account: &str) -> Result<zerith_providers::oauth::Quota, String> {
+    match zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account) {
+        Ok(Some(c)) if c.tool == OAuthTool::Antigravity => {
+            return Ok(zerith_providers::oauth::Quota::default());
+        }
+        // Muse reads its Settings dialog with the stored cookies (cached for
+        // 15 min); the Noise tokens play no part
+        Ok(Some(c)) if c.tool == OAuthTool::Muse => {
+            let store = zerith_sessions::Store::open(Paths::with_root(root).db()).ok();
+            return zerith_runtime::muse_plan_quota(account, &c, store.as_ref());
+        }
+        _ => {}
     }
     let cred = zerith_runtime::fresh_oauth(account)?;
     zerith_providers::oauth::fetch_quota_for(&cred).map_err(|e| e.to_string())

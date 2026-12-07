@@ -156,8 +156,54 @@ pub fn format_accounts_list(settings: &Settings) -> String {
         if let Some(ref label) = acc.label {
             out.push_str(&format!("  label={label:?}"));
         }
+        if zerith_providers::ProviderKind::parse(&acc.provider)
+            == zerith_providers::ProviderKind::Muse
+        {
+            out.push_str(&format!("  {}", muse_plan_note(&acc.id)));
+        }
     }
     out
+}
+
+/// One line about a Muse account's plan, from the last read only (no
+/// browser here: `zerith quota` reads it live).
+fn muse_plan_note(account: &str) -> String {
+    let cred = zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account)
+        .ok()
+        .flatten()
+        .filter(|c| c.tool == zerith_providers::OAuthTool::Muse);
+    let Some(cred) = cred else {
+        return "muse: sem login (zerith login muse)".into();
+    };
+    format_muse_plan_note(
+        zerith_providers::muse::cached_quota(&cred),
+        zerith_providers::oauth::now_secs(),
+    )
+}
+
+pub(super) fn format_muse_plan_note(
+    cached: Option<(zerith_providers::oauth::Quota, i64)>,
+    now: i64,
+) -> String {
+    let Some((q, at)) = cached else {
+        return "muse: plano ainda não lido (zerith quota)  tokens estimados".into();
+    };
+    let weekly = q
+        .seven_day
+        .as_ref()
+        .map(|w| format!("semanal {:.0}%", w.utilization))
+        .unwrap_or_else(|| "semanal ?".into());
+    let extra = q
+        .buckets
+        .iter()
+        .find(|b| b.group == "Extras")
+        .map(|b| format!(", extras {:.0}%", b.window.utilization))
+        .unwrap_or_default();
+    format!(
+        "muse: plano {} {weekly}{extra} (lido há {} min)  tokens estimados",
+        q.plan.as_deref().unwrap_or("?"),
+        (now - at).max(0) / 60
+    )
 }
 
 pub fn accounts_cmd(paths: &Paths, args: &[String]) -> Res {

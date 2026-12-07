@@ -13,9 +13,54 @@ O Zerith fala diretamente com APIs **OpenAI-compatible** (`POST {base}/chat/comp
 | `openrouter` | OpenAI | `https://openrouter.ai/api/v1` | sim |
 | `ollama` | OpenAI | `http://localhost:11434/v1` | não |
 | `lmstudio` (alias `lm-studio`) | OpenAI | `http://localhost:1234/v1` | não |
+| `codex` | Responses | `https://chatgpt.com/backend-api/codex` | OAuth (assinatura) |
+| `antigravity` | Gemini `v1internal` | `https://daily-cloudcode-pa.googleapis.com` | OAuth (assinatura) |
+| `muse` | muse.ai (Noise sobre WebSocket, **não oficial**) | `https://muse.ai` | login do navegador (sua conta) |
 | `custom` | configurável | defina `ZERITH_BASE_URL` ou `base_url` | sim |
 
 **opencode Go:** use `custom` com `base_url = "https://opencode.ai/inference/go/openai/v1"` (protocolo OpenAI) ou `https://opencode.ai/inference/go/anthropic/v1` (protocolo Anthropic). Para qualquer host `opencode.ai` o Zerith envia `x-opencode-session` (o id da sessão do Zerith) e `User-Agent: zerith/<versão>`, como a [doc do Go](https://opencode.ai/v2/docs/console/go/#where-can-i-use-it) exige; sem o cabeçalho o Go responde HTTP 400.
+
+## Muse (muse.ai)
+
+`muse` é o agente pessoal da Meta em [muse.ai](https://muse.ai) (modelo **Muse Spark**), usado
+pela **sua própria conta do muse.ai** e pela cota semanal dela, como as assinaturas do Claude e do
+Codex. Leia antes de ligar:
+
+- **Protocolo não oficial.** O Zerith fala o mesmo protocolo do app web (cookies → `/api/session`
+  → tokens → WebSocket `wss://hatch.metaaivm.com/v1/noise` com Noise XX e requisições HTTP em
+  protobuf dentro). A Meta pode mudar tudo isso a qualquer momento sem aviso.
+- **Os termos da Meta valem** e a conta **pode ser limitada** pela Meta por uso automatizado.
+- **Não é a API de modelos da Meta** (dev.meta.ai, `api.meta.ai/v1`, chaves `LLM|…`) nem a Graph
+  API. Nada aqui usa chave de API.
+- O Zerith **nunca vê a senha da Meta**: o login acontece numa janela do navegador aberta pelo
+  Zerith, e só os cookies da sessão (inclusive os HttpOnly) vão para o cofre do sistema (serviço
+  `zerith`, entrada `<conta>.oauth`). Cookies e tokens são mascarados em transcrições, logs e erros.
+
+```bash
+zerith login muse                     # janela do navegador; entre com a conta Meta ali
+zerith login muse --paste             # sem janela: cole o cabeçalho Cookie (e opcionalmente User-Agent)
+zerith quota                          # plano, % semanal, renovação e tokens extras (cache de 15 min)
+zerith accounts list                  # mostra a última leitura do plano, sem abrir navegador
+```
+
+Modelo: `muse:muse-spark` (ou `muse-spark`). Comportamento:
+
+- **Uma conversa lateral por sessão do Zerith** (`session_id` guardado em `muse-threads.json` na
+  pasta de dados); só as mensagens novas vão a cada turno. Resposta em streaming
+  (`delta.text_append`), fim em `delta.message_done`, e `/chat/history` como plano B quando o
+  stream fica quieto. Cancelar fecha a conexão (o muse.ai pode terminar a resposta do lado dele).
+- **Sem ferramentas nativas.** As ferramentas do Zerith vão descritas no prompt e as chamadas voltam
+  num bloco `<tool_call>{json}</tool_call>`; um bloco malformado vira texto comum.
+- **Sem visão** neste transporte: imagens passam pelo descritor de imagens do Zerith.
+- **Uso estimado.** O muse.ai não informa tokens; o Zerith estima (~4 caracteres por token) e marca
+  com `~` em `zerith usage`.
+- **Cota.** Não há endpoint de cota conhecido: a leitura abre o painel *Settings › Usage* do
+  muse.ai num navegador headless (Chrome ou Edge) e lê plano, % da janela semanal, data de
+  renovação e tokens extras. Fica em cache por 15 min. Plano esgotado (ou um 429 / aviso de limite
+  no chat) põe a conta em cooldown até a renovação, e o gateway passa para a próxima conta.
+- **TLS.** As chamadas HTTP vão direto (rustls) com o User-Agent e os client hints do navegador do
+  login, porque a sessão é presa a eles. Se o muse.ai recusar (403 por impressão digital TLS), as
+  mesmas chamadas rodam como `fetch` dentro de um Chrome/Edge headless, e a conta lembra disso.
 
 ## Gateway Multi-Conta, Cotas e Failover Automático
 

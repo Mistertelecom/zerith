@@ -12,6 +12,7 @@ zerith login codex --account codex-trabalho   # porta fixa 1455, /auth/callback
 zerith login codex --import                   # reusa ~/.codex/auth.json, sem navegador
 zerith login claude-code --import             # reusa ~/.claude/.credentials.json
 zerith login antigravity                      # exige ZERITH_GOOGLE_CLIENT_ID (veja abaixo)
+zerith login muse                             # janela do navegador no muse.ai (veja Muse abaixo)
 zerith accounts list                          # mostra a conta e a origem
 ```
 
@@ -64,3 +65,16 @@ como antes.
   renovação relê a conexão salva pelo 9router.
 - **Codex** só responde na API Responses; o corpo e o SSE não são os do `chat/completions`
   (`crates/zerith-providers/src/codex.rs`).
+
+## Muse (login do navegador, não OAuth)
+
+`zerith login muse` usa o mesmo lugar no cofre (`<id>.oauth`, `oauth_tool = "muse"`,
+`provider = "muse"`), mas não é OAuth: o Zerith abre uma janela própria do Chrome/Edge em
+`muse.ai`, você entra com a conta Meta ali, e o Zerith lê os cookies da sessão pelo DevTools quando
+`hatch_sess` e `hatch_native_auth_device` aparecem. A senha nunca passa pelo Zerith. Sem janela:
+`zerith login muse --paste` e cole o cabeçalho `Cookie:` de uma aba logada (os dois cookies acima são
+HttpOnly; copie de DevTools › Rede). Detalhes, avisos e limites em [providers.md](providers.md#muse-museai).
+
+Os tokens curtos da sessão (WebSocket) são gerados de novo a partir dos cookies a cada conexão, por
+isso a conta Muse não aparece como "expirada": ela só precisa de login novo quando o muse.ai recusa
+os cookies (HTTP 401).

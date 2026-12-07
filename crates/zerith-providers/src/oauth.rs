@@ -120,6 +120,20 @@ const ANTIGRAVITY: Provider = Provider {
     manual_redirect: None,
 };
 
+// Muse has no OAuth: the login is a browser window whose cookies Zerith
+// keeps (`crate::muse::login_with_browser`). The entry only exists so
+// `provider()` stays total; nothing reads these endpoints for Muse.
+const MUSE: Provider = Provider {
+    client_id: "",
+    authorize_url: "https://muse.ai/",
+    token_url: "https://muse.ai/api/session",
+    scopes: &[],
+    fixed_port: None,
+    refresh_encoding: Encoding::Json,
+    extra_authorize: &[],
+    manual_redirect: None,
+};
+
 /// The client id actually used. Antigravity has no public one, so it comes from
 /// `ZERITH_GOOGLE_CLIENT_ID` — the flow refuses to start without it instead of
 /// sending an empty client to Google.
@@ -135,6 +149,10 @@ pub fn client_id(tool: OAuthTool) -> String {
 /// Whether the tool has everything a browser login needs. Says what is missing
 /// so the CLI can print it verbatim.
 pub fn ready(tool: OAuthTool) -> std::result::Result<(), String> {
+    if tool == OAuthTool::Muse {
+        // a browser login, no client to register
+        return Ok(());
+    }
     if client_id(tool).is_empty() {
         return Err(format!(
             "{} não tem client OAuth público: defina ZERITH_GOOGLE_CLIENT_ID com o client id do seu projeto Google antes de entrar",
@@ -149,7 +167,14 @@ pub fn provider(tool: OAuthTool) -> &'static Provider {
         OAuthTool::ClaudeCode => &CLAUDE,
         OAuthTool::Codex => &CODEX,
         OAuthTool::Antigravity => &ANTIGRAVITY,
+        OAuthTool::Muse => &MUSE,
     }
+}
+
+/// Whether the tool logs in through Zerith's own browser window and cookie
+/// capture instead of an OAuth redirect (Muse).
+pub fn uses_browser_capture(tool: OAuthTool) -> bool {
+    tool == OAuthTool::Muse
 }
 
 pub fn now_secs() -> i64 {
@@ -484,6 +509,11 @@ pub fn ninerouter_db() -> Option<std::path::PathBuf> {
 }
 
 pub fn refresh(tool: OAuthTool, cred: &OAuthCredential) -> Result<OAuthCredential> {
+    // Muse: re-run the session bootstrap from the stored cookies (new Noise
+    // tokens, rotated cookies)
+    if tool == OAuthTool::Muse {
+        return crate::muse::renew(cred);
+    }
     // Antigravity's client secret is not public, so we cannot renew it
     // ourselves; 9router keeps its copy fresh, so re-read that one.
     if tool == OAuthTool::Antigravity {
@@ -750,6 +780,11 @@ pub fn fetch_models(tool: OAuthTool, access_token: &str) -> Result<Vec<ModelInfo
             access_token,
             "fetchAvailableModels",
         )?)),
+        // one model per account; no list to fetch
+        OAuthTool::Muse => Ok(vec![ModelInfo {
+            id: crate::muse::MODEL_ID.into(),
+            name: "Muse Spark".into(),
+        }]),
         _ => Ok(Vec::new()),
     }
 }
@@ -833,6 +868,8 @@ pub fn import_from_9router(tool: OAuthTool, db: &std::path::Path) -> Option<OAut
         OAuthTool::ClaudeCode => "claude",
         OAuthTool::Codex => "codex",
         OAuthTool::Antigravity => "antigravity",
+        // 9router stores no muse.ai login
+        OAuthTool::Muse => return None,
     };
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -926,6 +963,10 @@ fn bucket(group: &str, label: impl Into<String>, window: &QuotaWindow) -> QuotaB
 /// Reads the plan quota for a stored OAuth credential (using `account_id`
 /// for Codex headers when present). Antigravity quota polling is disabled.
 pub fn fetch_quota_for(cred: &OAuthCredential) -> Result<Quota> {
+    if cred.tool == OAuthTool::Muse {
+        // read from muse.ai's Settings dialog in a headless browser, cached
+        return crate::muse::fetch_quota(cred, false);
+    }
     fetch_quota_with(cred.tool, &cred.access_token, cred.account_id.as_deref())
 }
 
@@ -980,6 +1021,17 @@ fn fetch_quota_with(
             Ok(parse_codex_quota(&body))
         }
         OAuthTool::Antigravity => Ok(Quota::default()),
+        OAuthTool::Muse => crate::muse::fetch_quota(
+            &OAuthCredential {
+                access_token: access_token.to_string(),
+                refresh_token: None,
+                expires_at: 0,
+                account_id: account_id.map(str::to_string),
+                tool,
+                imported: Some(false),
+            },
+            false,
+        ),
     }
 }
 
@@ -1067,6 +1119,7 @@ pub fn import_local(tool: OAuthTool, home: &std::path::Path) -> Option<OAuthCred
         OAuthTool::Codex => import_codex(home),
         OAuthTool::ClaudeCode => import_claude(home),
         OAuthTool::Antigravity => None, // DPAPI; only the own flow can read it
+        OAuthTool::Muse => None,        // a browser login, no CLI file
     }
 }
 

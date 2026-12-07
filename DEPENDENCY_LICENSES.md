@@ -4,14 +4,14 @@ Gerado por `python scripts/dependency-licenses.py` a partir de
 `cargo metadata --format-version 1` (grafo resolvido, todos os alvos).
 Não edite à mão: rode o script de novo depois de mudar `Cargo.lock`.
 
-Total: 542 pacotes de terceiros.
+Total: 543 pacotes de terceiros.
 
 ## Resumo por licença
 
 | Licença | Pacotes |
 | --- | --- |
 | `MIT OR Apache-2.0` | 252 |
-| `MIT` | 128 |
+| `MIT` | 129 |
 | `Apache-2.0 OR MIT` | 37 |
 | `MIT/Apache-2.0` | 19 |
 | `Unicode-3.0` | 18 |
@@ -151,6 +151,7 @@ Total: 542 pacotes de terceiros.
 | dunce | 1.0.5 | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
 | dyn-clone | 1.0.20 | `MIT OR Apache-2.0` |
 | ecb | 0.1.2 | `MIT` |
+| ed25519-compact | 2.6.1 | `MIT` |
 | embed-resource | 3.0.12 | `MIT` |
 | embed_plist | 1.2.2 | `MIT OR Apache-2.0` |
 | encoding_rs | 0.8.44 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` |

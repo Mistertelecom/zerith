@@ -161,26 +161,18 @@ impl Item {
 
 /// Tokens a provider bills for one attached image, about (Claude ~1.6k for a
 /// screenshot); the `![..](path)` text itself is a few chars.
-const IMAGE_TOKENS: usize = 1600;
+#[cfg(test)]
+use zerith_providers::IMAGE_TOKENS;
 
+/// One message's estimate. The formula lives in `zerith_providers`, so a
+/// provider without usage numbers (Muse) reports the same estimate.
 fn cost(m: &ChatMessage) -> usize {
-    let calls: usize = m
-        .tool_calls
-        .iter()
-        .map(|c| c.name.len() + c.arguments.len())
-        .sum();
-    // ponytail: counts every `![` in a user message, file or not; local_images
-    // reads the file, too slow to run per estimate.
-    let images = match m.role {
-        PRole::User => m.content.matches("![").count(),
-        _ => 0,
-    };
-    (m.content.len() + calls) / 4 + 4 + images * IMAGE_TOKENS
+    zerith_providers::estimate_message_tokens(m)
 }
 
 /// A rough 4 chars per token, plus a little per message for the framing.
 pub fn estimate_tokens(msgs: &[ChatMessage]) -> usize {
-    msgs.iter().map(cost).sum()
+    zerith_providers::estimate_tokens(msgs)
 }
 
 /// What the next request will carry: the system prompt, then `items`.

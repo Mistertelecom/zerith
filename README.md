@@ -92,7 +92,8 @@ It combines a **pure-SVG Visual Workflows Studio** (`zerith-workflows`), **Stric
 - **Clean Activity & Conversation UX:** Antigravity-style tool activity lines displaying language badges and `#Lstart-end` ranges (`Analyzed [R] learn.rs #L1-165`), plus a right-click sidebar conversation menu (`Rename`, `Pin/Unpin`, `Archive`, `Delete`) with a dedicated **Pinned** section.
 
 ### 4. Speed, Prompt Caching & Native Gateway
-- **Native Multi-Account LLM Gateway (`zerith-providers`):** Direct support for OpenAI, Anthropic, Codex (OAuth), Antigravity (OAuth), DeepSeek, Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI/Anthropic endpoints—with per-account quotas, cooldowns, combos, and automatic failover.
+- **Native Multi-Account LLM Gateway (`zerith-providers`):** Direct support for OpenAI, Anthropic, Codex (OAuth), Antigravity (OAuth), Muse (your own muse.ai account), DeepSeek, Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI/Anthropic endpoints—with per-account quotas, cooldowns, combos, and automatic failover.
+- **Muse (muse.ai) provider:** Meta's Muse Spark through **your own muse.ai account and weekly quota**, like the Claude and Codex subscriptions. It speaks the web app's **unofficial** protocol (Noise over WebSocket). Meta's terms apply, Meta can change the protocol without notice, and the account can be limited. This is not Meta's Model API (dev.meta.ai / `api.meta.ai`). Log in with `zerith login muse` (a browser window; Zerith only keeps the session cookies, in the OS vault). It has no native tools (tool calls go through the prompt), and its usage is estimated. See [docs/providers.md](docs/providers.md#muse-museai).
 - **Prompt Caching & Token Saver (`zerith-runtime`):** Provider prompt-cache optimization, deterministic `Ponytail` / `Caveman` / `RTK` output filters, and dynamic `compact_model` routing with automatic 70% background pre-compaction.
 - **Zero Cold-Start Warm Caches:** Pre-warmed, generation-invalidated `McpCache` registries and SQLite schema caching.
 
@@ -129,7 +130,7 @@ It combines a **pure-SVG Visual Workflows Studio** (`zerith-workflows`), **Stric
 | `zerith-core` | Identity, OS `Paths`, layered TOML/env config (`accounts`, `routing`, `gateway`, `remote`, `token_saver`) with `tighten_only` project security, and OS keyring credential storage |
 | `zerith-sessions` | SQLite ownership, versioned `V1–V10` migrations, sessions, messages, checkpoints/`rewind`, usage/quota/savings telemetry, and cron `schedules` CRUD |
 | `zerith-memory` | `MemoryBackend` + `SqliteMemory` FTS5 store with PT/EN stopword filtering, scope/recency scoring, and explicit tombstone forgetting |
-| `zerith-providers` | Direct multi-account gateway (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `ollama`, `lmstudio`, `codex`, `antigravity`), prompt cache & `reasoning_effort` mapping, media client |
+| `zerith-providers` | Direct multi-account gateway (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `ollama`, `lmstudio`, `codex`, `antigravity`, `muse`), prompt cache & `reasoning_effort` mapping, media client |
 | `zerith-runtime` | Agent loop, policy & approval middleware, network risk gating, Token Saver (`Ponytail`/`Caveman`/`RTK`), smart compaction, subagent delegation & `git worktree` isolation |
 | `zerith-importers` | Read-only importer for Hermes (`~/.hermes/state.db` & JSONL) plus skills/MCP detection |
 | `zerith-skills` | `SKILL.md` parser/validator, static risk scanner, remote GitHub skill installer with rollback |

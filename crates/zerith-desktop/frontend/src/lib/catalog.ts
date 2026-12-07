@@ -19,8 +19,8 @@ export type CatalogEntry = {
   auth: CatalogAuth;
   /** The core's provider for this entry (for OAuth, the account's provider). */
   provider: string;
-  oauthTool?: "claude-code" | "codex" | "antigravity";
-  protocol: "openai" | "anthropic" | "responses";
+  oauthTool?: "claude-code" | "codex" | "antigravity" | "muse";
+  protocol: "openai" | "anthropic" | "responses" | "muse";
   baseUrl: string;
   color?: string;
   website?: string;
@@ -338,6 +338,26 @@ export const CATALOG: CatalogEntry[] = [
       {
         id: "claude-opus-4-6-thinking",
         name: "Claude Opus 4.6 (Thinking)",
+      },
+    ],
+  },
+  // Not from 9router: the person's own muse.ai account (Meta's Muse Spark),
+  // over the web app's unofficial protocol. Not Meta's Model API.
+  {
+    id: "muse",
+    name: "Muse (muse.ai)",
+    auth: "oauth",
+    oauthTool: "muse",
+    provider: "muse",
+    protocol: "muse",
+    baseUrl: "https://muse.ai",
+    color: "#0866FF",
+    website: "https://muse.ai",
+    featured: true,
+    models: [
+      {
+        id: "muse-spark",
+        name: "Muse Spark",
       },
     ],
   },

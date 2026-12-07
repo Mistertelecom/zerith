@@ -1423,18 +1423,21 @@ struct LoginArgs {
     import: bool,
     from_9router: bool,
     no_browser: bool,
+    /// Muse: paste the Cookie header instead of the browser window.
+    paste: bool,
 }
 
 fn login_args(args: &[String]) -> Result<LoginArgs, String> {
     let tool = zerith_providers::OAuthTool::parse(args.get(1).map(String::as_str).unwrap_or(""))
         .ok_or_else(|| {
-            "uso: zerith login <claude-code|codex|antigravity> [--account <id>] [--import | --from-9router] [--no-browser]"
+            "uso: zerith login <claude-code|codex|antigravity|muse> [--account <id>] [--import | --from-9router] [--no-browser] [--paste]"
                 .to_string()
         })?;
     let mut account = tool.as_str().to_string();
     let mut import = false;
     let mut no_browser = false;
     let mut from_9router = false;
+    let mut paste = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -1450,6 +1453,7 @@ fn login_args(args: &[String]) -> Result<LoginArgs, String> {
             "--import" => import = true,
             "--no-browser" => no_browser = true,
             "--from-9router" => from_9router = true,
+            "--paste" => paste = true,
             other => return Err(format!("flag desconhecida: {other}")),
         }
         i += 1;
@@ -1460,17 +1464,46 @@ fn login_args(args: &[String]) -> Result<LoginArgs, String> {
         import,
         no_browser,
         from_9router,
+        paste,
     })
 }
 
-/// The provider an OAuth tool speaks. Codex and Antigravity have their own
-/// preset (own base URL and protocol); Claude Code reuses the Anthropic one.
+/// The provider an OAuth tool speaks. Codex, Antigravity and Muse have their
+/// own preset (own base URL and protocol); Claude Code reuses the Anthropic one.
 fn oauth_provider(tool: zerith_providers::OAuthTool) -> &'static str {
     match tool {
         zerith_providers::OAuthTool::ClaudeCode => "anthropic",
         zerith_providers::OAuthTool::Codex => "codex",
         zerith_providers::OAuthTool::Antigravity => "antigravity",
+        zerith_providers::OAuthTool::Muse => "muse",
     }
+}
+
+/// Muse: a browser window on muse.ai (the person signs in with Meta there;
+/// Zerith only reads the cookies afterwards), or the pasted Cookie header.
+fn muse_login(paste: bool) -> Result<zerith_providers::OAuthCredential, String> {
+    use zerith_providers::muse;
+    println!(
+        "Muse usa a sua própria conta do muse.ai por um protocolo não oficial: os termos da Meta valem e a conta pode ser limitada. Não é a API de modelos da Meta (dev.meta.ai)."
+    );
+    if paste {
+        println!(
+            "Cole o cabeçalho Cookie de uma requisição a https://muse.ai (DevTools › Rede), com os cookies HttpOnly hatch_sess e hatch_native_auth_device. Uma linha `User-Agent: …` opcional ajuda. Termine com uma linha vazia:"
+        );
+        let mut raw = String::new();
+        loop {
+            let mut line = String::new();
+            let n = std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            if n == 0 || line.trim().is_empty() {
+                break;
+            }
+            raw.push_str(&line);
+        }
+        return muse::import_pasted(&raw);
+    }
+    muse::login_with_browser(&|status| println!("{status}"))
 }
 
 pub fn login_cmd(paths: &Paths, args: &[String], home: &Path) -> Res {
@@ -1488,7 +1521,9 @@ pub fn login_cmd_with(
 
     let a = login_args(args)?;
 
-    let cred = if a.from_9router {
+    let cred = if oauth::uses_browser_capture(a.tool) {
+        muse_login(a.paste || a.no_browser)?
+    } else if a.from_9router {
         let db = std::env::var_os("APPDATA")
             .map(std::path::PathBuf::from)
             .ok_or("não sei a pasta do usuário")?
@@ -1567,6 +1602,14 @@ pub fn login_cmd_with(
         }
     })?;
 
+    if oauth::uses_browser_capture(a.tool) {
+        println!(
+            "conta {} conectada via muse (modelo {}; sessão renovada sozinha a partir dos cookies no cofre)",
+            a.account,
+            zerith_providers::muse::MODEL_ID
+        );
+        return Ok(());
+    }
     let minutes = (cred.expires_at - oauth::now_secs()).max(0) / 60;
     println!(
         "conta {} conectada via {} (expira em {} min)",

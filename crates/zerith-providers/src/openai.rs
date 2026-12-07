@@ -28,6 +28,10 @@ pub struct Usage {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// The provider reported no usage and these are Zerith's own estimate
+    /// (`estimate_tokens`), not billed counts (Muse).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 /// What `test connection` reports. Latency is measured locally, not taken from
@@ -177,6 +181,9 @@ impl Client {
             opencode_headers(&mut h);
         }
         match (self.cfg.auth, &self.cfg.oauth) {
+            // the Muse "token" is the cookie jar: it never goes into a header
+            // of an HTTP call made through this client
+            (AuthMode::Oauth, Some(cred)) if cred.tool == OAuthTool::Muse => {}
             (AuthMode::Oauth, Some(cred)) => {
                 h.insert(
                     "authorization".into(),
@@ -195,6 +202,7 @@ impl Client {
                     OAuthTool::Antigravity => {
                         h.insert("user-agent".into(), crate::antigravity::USER_AGENT.into());
                     }
+                    OAuthTool::Muse => {}
                 }
             }
             _ => {
@@ -207,6 +215,8 @@ impl Client {
                         Protocol::OpenAi | Protocol::Responses | Protocol::Gemini => {
                             h.insert("authorization".into(), format!("Bearer {key}"));
                         }
+                        // no API keys: a Muse account is a browser login
+                        Protocol::Muse => {}
                     }
                 }
             }
@@ -313,6 +323,21 @@ impl Client {
     /// Endpoint + auth in one round trip. A 401 is a real answer and is reported
     /// as such; only a transport failure becomes an error.
     pub fn probe(&self) -> Probe {
+        if self.cfg.protocol == Protocol::Muse {
+            // muse.ai has no /models: the login in the vault is the check
+            let ok = self.cfg.oauth.is_some();
+            return Probe {
+                ok,
+                status: if ok { 200 } else { 401 },
+                latency_ms: 0,
+                models: vec![crate::muse::MODEL_ID.to_string()],
+                detail: if ok {
+                    "conta Muse no cofre (protocolo não oficial do muse.ai; sem ferramentas nativas: chamadas pelo prompt; uso estimado)".into()
+                } else {
+                    "sem login do Muse; entre em Contas".into()
+                },
+            };
+        }
         let started = std::time::Instant::now();
         let url = self.endpoint("models");
         let resp = self.request(&url).call();
@@ -355,6 +380,9 @@ impl Client {
     }
 
     pub fn models(&self) -> Result<Vec<String>> {
+        if self.cfg.protocol == Protocol::Muse {
+            return Ok(vec![crate::muse::MODEL_ID.to_string()]);
+        }
         let url = self.endpoint("models");
         let body = self
             .request(&url)
@@ -379,6 +407,9 @@ impl Client {
         }
         if self.cfg.protocol == Protocol::Gemini {
             return crate::antigravity::complete(self, req, cancel);
+        }
+        if self.cfg.protocol == Protocol::Muse {
+            return crate::muse::complete(self, req, cancel);
         }
         let resp = self.post("chat/completions", &body_for(self, req, false), cancel)?;
         let text = resp
@@ -407,6 +438,9 @@ impl Client {
         }
         if self.cfg.protocol == Protocol::Gemini {
             return crate::antigravity::stream(self, req, cancel, &mut on_event);
+        }
+        if self.cfg.protocol == Protocol::Muse {
+            return crate::muse::stream(self, req, cancel, &mut on_event);
         }
         let resp = self.post("chat/completions", &body_for(self, req, true), cancel)?;
         let mut state = OpenAiStream::default();
@@ -611,6 +645,7 @@ pub(crate) fn parse_openai_usage(u: &Value) -> Option<Usage> {
         total_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        estimated: false,
     })
 }
 

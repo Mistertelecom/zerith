@@ -66,6 +66,10 @@ de forma objetiva, fiel e técnica para o modelo principal que não possui visã
 /// custom endpoints (fail-open so native vision models keep receiving images
 /// directly without extra latency).
 pub fn model_supports_vision(provider: ProviderKind, model: &str) -> bool {
+    // Muse's transport carries text only: images go through the describer.
+    if provider == ProviderKind::Muse {
+        return false;
+    }
     if let Some(known) = zerith_providers::models::catalog_supports_vision(model) {
         return known;
     }

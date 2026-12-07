@@ -1266,6 +1266,49 @@ pub fn fresh_oauth_with(
     Ok(fresh)
 }
 
+/// A Muse account's plan, for the Cotas screen and `zerith quota`: cached
+/// for 15 min, past that a headless browser reads muse.ai's Settings. Saves
+/// the cookies that visit rotated, and puts an exhausted account on cooldown
+/// until its weekly reset so routing skips it without a failed turn first.
+pub fn muse_plan_quota(
+    account: &str,
+    cred: &zerith_providers::OAuthCredential,
+    store: Option<&zerith_sessions::Store>,
+) -> std::result::Result<zerith_providers::oauth::Quota, String> {
+    let q = zerith_providers::oauth::fetch_quota_for(cred)
+        .map_err(|e| zerith_providers::muse::redact(&e.to_string()));
+    if let Some(newer) = zerith_providers::muse::newer_credential(cred) {
+        let lock = refresh_lock(account);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ =
+            zerith_core::secrets::save_oauth(&zerith_core::secrets::Configured, account, &newer);
+    }
+    if let (Some(until), Some(store)) = (zerith_providers::muse::exhausted_until(cred), store) {
+        let _ = store.set_account_cooldown(
+            account,
+            until.saturating_mul(1000),
+            Some("muse: limite semanal do plano esgotado"),
+        );
+    }
+    q
+}
+
+/// Muse renews its Noise tokens inside the provider, right before it
+/// connects, and muse.ai rotates the session cookies on each bootstrap: this
+/// writes what the provider renewed back to the OS vault. Once per process.
+pub fn install_muse_persistence() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        zerith_providers::muse::set_persist_hook(|account, cred| {
+            let lock = refresh_lock(account);
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // ponytail: a failed write only costs one more bootstrap later
+            let _ =
+                zerith_core::secrets::save_oauth(&zerith_core::secrets::Configured, account, cred);
+        });
+    });
+}
+
 fn refresh_lock(account: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1401,6 +1444,13 @@ pub fn candidate_from_account_with(
         cfg.auth = zerith_providers::AuthMode::Oauth;
         cfg.oauth = hydrate_oauth(acc, store);
         cfg.api_key = None;
+        if cfg
+            .oauth
+            .as_ref()
+            .is_some_and(|c| c.tool == zerith_providers::OAuthTool::Muse)
+        {
+            install_muse_persistence();
+        }
     }
 
     RouteCandidate {

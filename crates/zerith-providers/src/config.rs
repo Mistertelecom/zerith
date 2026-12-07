@@ -20,6 +20,9 @@ pub enum Protocol {
     /// `POST {base}:streamGenerateContent`: Gemini's own wire, as an
     /// Antigravity subscription speaks it (`v1internal`, wrapped request).
     Gemini,
+    /// muse.ai's web protocol: Noise over WebSocket, the account's own login
+    /// (`crate::muse`). Unofficial; not Meta's Model API.
+    Muse,
 }
 
 impl Protocol {
@@ -29,6 +32,7 @@ impl Protocol {
             Protocol::Anthropic => "anthropic",
             Protocol::Responses => "responses",
             Protocol::Gemini => "gemini",
+            Protocol::Muse => "muse",
         }
     }
 }
@@ -61,6 +65,9 @@ pub enum OAuthTool {
     ClaudeCode,
     Codex,
     Antigravity,
+    /// A muse.ai login (cookies captured from a browser, not OAuth proper):
+    /// the vault entry has the same shape, see `crate::muse::MuseSecret`.
+    Muse,
 }
 
 impl OAuthTool {
@@ -69,6 +76,7 @@ impl OAuthTool {
             "claude-code" | "claude" | "anthropic" => Some(Self::ClaudeCode),
             "codex" | "openai" => Some(Self::Codex),
             "antigravity" | "google" => Some(Self::Antigravity),
+            "muse" | "meta-muse" | "muse.ai" => Some(Self::Muse),
             _ => None,
         }
     }
@@ -78,6 +86,7 @@ impl OAuthTool {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Muse => "muse",
         }
     }
 }
@@ -128,6 +137,13 @@ impl OAuthCredential {
     }
 
     pub fn needs_refresh(&self, now: i64) -> bool {
+        // Muse mints its short Noise tokens itself, right before it connects,
+        // and saves them back through `muse::set_persist_hook`: renewing at
+        // gateway build would bootstrap (maybe in a headless browser) on every
+        // turn, even when Muse is not the account that answers.
+        if self.tool == OAuthTool::Muse {
+            return false;
+        }
         const SKEW: i64 = 300;
         self.expires_at - now < SKEW
     }
@@ -149,6 +165,8 @@ pub enum ProviderKind {
     Codex,
     /// An Antigravity subscription: OAuth only, Gemini's wire.
     Antigravity,
+    /// A muse.ai account (Muse Spark): browser login, unofficial protocol.
+    Muse,
     Custom,
 }
 
@@ -179,6 +197,7 @@ impl ProviderKind {
             "lmstudio" | "lm-studio" => Self::LmStudio,
             "codex" => Self::Codex,
             "antigravity" => Self::Antigravity,
+            "muse" => Self::Muse,
             _ => Self::Custom,
         }
     }
@@ -194,6 +213,7 @@ impl ProviderKind {
             ProviderKind::LmStudio => "http://localhost:1234/v1",
             ProviderKind::Codex => "https://chatgpt.com/backend-api/codex",
             ProviderKind::Antigravity => crate::antigravity::BASE_URL,
+            ProviderKind::Muse => crate::muse::bootstrap::SITE,
             ProviderKind::Custom => "",
         }
     }
@@ -203,8 +223,21 @@ impl ProviderKind {
             ProviderKind::Anthropic => Protocol::Anthropic,
             ProviderKind::Codex => Protocol::Responses,
             ProviderKind::Antigravity => Protocol::Gemini,
+            ProviderKind::Muse => Protocol::Muse,
             _ => Protocol::OpenAi,
         }
+    }
+
+    /// Whether the provider takes OpenAI-style tool definitions. Muse does
+    /// not: its tool calls are emulated through the prompt
+    /// (`crate::muse::tools`).
+    pub fn native_tools(self) -> bool {
+        !matches!(self, ProviderKind::Muse)
+    }
+
+    /// Whether usage comes from Zerith's estimate instead of the provider.
+    pub fn usage_is_estimated(self) -> bool {
+        matches!(self, ProviderKind::Muse)
     }
 
     /// Whether the provider usually needs a key. Local servers do not, and
@@ -224,6 +257,7 @@ impl ProviderKind {
             ProviderKind::LmStudio => "lmstudio",
             ProviderKind::Codex => "codex",
             ProviderKind::Antigravity => "antigravity",
+            ProviderKind::Muse => "muse",
             ProviderKind::Custom => "custom",
         }
     }
@@ -420,6 +454,40 @@ mod tests {
         assert_eq!(ProviderKind::PRESETS, ProviderKind::all_presets());
         assert_eq!(ProviderKind::PRESETS.len(), 8);
         assert!(!ProviderKind::PRESETS.contains(&ProviderKind::Custom));
+    }
+
+    #[test]
+    fn muse_is_an_account_provider_with_its_own_protocol() {
+        let k = ProviderKind::parse("muse");
+        assert_eq!(k, ProviderKind::Muse);
+        assert_eq!(k.as_str(), "muse");
+        assert_eq!(k.default_protocol(), Protocol::Muse);
+        assert_eq!(k.default_base_url(), "https://muse.ai");
+        // capabilities hosts read: no native tools, estimated usage
+        assert!(!k.native_tools());
+        assert!(k.usage_is_estimated());
+        assert!(ProviderKind::Codex.native_tools());
+        assert!(!ProviderKind::Codex.usage_is_estimated());
+        // a login like Antigravity's, never a preset with a key
+        assert!(!ProviderKind::PRESETS.contains(&ProviderKind::Muse));
+        assert_eq!(OAuthTool::parse("muse"), Some(OAuthTool::Muse));
+        assert_eq!(OAuthTool::parse("Meta-Muse"), Some(OAuthTool::Muse));
+        assert_eq!(OAuthTool::Muse.as_str(), "muse");
+        // its short Noise tokens are minted by the provider, not at gateway build
+        let cred = OAuthCredential {
+            access_token: "{}".into(),
+            refresh_token: None,
+            expires_at: 0,
+            account_id: None,
+            tool: OAuthTool::Muse,
+            imported: Some(false),
+        };
+        assert!(!cred.needs_refresh(1_000_000));
+        assert!(OAuthCredential {
+            tool: OAuthTool::Codex,
+            ..cred
+        }
+        .needs_refresh(1_000_000));
     }
 
     #[test]

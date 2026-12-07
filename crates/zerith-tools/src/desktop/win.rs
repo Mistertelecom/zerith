@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -496,7 +497,23 @@ thread_local! {
     static UIA: std::cell::RefCell<Option<Uia>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Keeps the process's multithreaded apartment alive for good. The `windows`
+/// crate caches WinRT activation factories (OCR, imaging, language) in
+/// process-wide statics and never releases them; when the last thread in the
+/// MTA leaves COM (a retired tool thread), COM unloads their DLLs and the
+/// next call jumps into freed code: 0xC0000005 on the second
+/// `desktop_inspect launch` of a run. Call before any COM or WinRT use.
+fn keep_mta() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: no preconditions. The cookie is never given back, so the
+        // apartment outlives every cached factory.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+}
+
 fn uia_new() -> windows::core::Result<Uia> {
+    keep_mta();
     // SAFETY: COM on this thread (MTA: UIA wants no message pump on the
     // client side); every interface below is reference-counted.
     unsafe {
@@ -676,13 +693,15 @@ pub(crate) fn tree(hwnd: isize, origin: (i32, i32)) -> windows::core::Result<(Ve
 
 // ------------------------------------------------------------------- OCR
 
+thread_local! {
+    static ENGINES: std::cell::RefCell<HashMap<String, OcrEngine>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 /// The OCR engine for a BCP-47 tag (`pt-BR`), or the user's profile
 /// languages; cached per thread and language.
 fn engine(lang: Option<&str>) -> windows::core::Result<OcrEngine> {
-    thread_local! {
-        static ENGINES: std::cell::RefCell<HashMap<String, OcrEngine>> =
-            std::cell::RefCell::new(HashMap::new());
-    }
+    keep_mta();
     let key = lang.unwrap_or("").to_string();
     ENGINES.with(|m| {
         if let Some(e) = m.borrow().get(&key) {
@@ -759,6 +778,41 @@ pub(crate) fn wait_for<T>(limit: Duration, mut cond: impl FnMut() -> Option<T>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second `desktop_inspect launch` of a run crashed the process
+    /// (0xC0000005 in the OCR factory): the tool thread that first made an
+    /// engine had left COM, the apartment went away with the OCR DLL, and the
+    /// factory the `windows` crate cached process-wide pointed at freed code.
+    #[test]
+    fn ocr_still_works_after_the_first_ocr_thread_left_com() {
+        use windows::Win32::System::Com::CoUninitialize;
+        let first = std::thread::spawn(|| {
+            // SAFETY: balanced init/uninit on this thread, as a pool thread
+            // that retires would leave it.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let made = engine(None).is_ok();
+            ENGINES.with(|m| m.borrow_mut().clear());
+            // SAFETY: pairs the init above; the engine was released first.
+            unsafe { CoUninitialize() };
+            made
+        })
+        .join()
+        .unwrap();
+        // A new thread, a new apartment: this call jumped into the unloaded
+        // DLL before the fix.
+        let again = std::thread::spawn(|| {
+            // SAFETY: COM init on a fresh thread, as `uia_new` does.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            engine(None).is_ok()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(first, again, "the engine must still be available");
+    }
 
     #[test]
     fn crop_rect_stays_in_bounds_when_frame_moves_past_bitmap() {

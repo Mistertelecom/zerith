@@ -743,7 +743,7 @@ fn apply_memory(
     // Memory stays on this machine: a project's folder is the fact worth
     // keeping. Only a secret is refused (skills, which can be shared, also
     // refuse home-folder paths).
-    if zerith_security::redact(text) != text || names_a_secret_value(text) {
+    if zerith_security::mentions_secret(text) || names_a_secret_value(text) {
         out.refused
             .push("fato parece conter uma chave ou segredo".into());
         return;

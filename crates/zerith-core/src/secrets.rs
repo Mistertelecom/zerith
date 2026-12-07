@@ -152,11 +152,12 @@ impl<S: SecretStore> SecretStore for CachedSecretStore<S> {
 
 impl SecretStore for OsKeyring {
     fn get(&self, name: &str) -> Result<String, SecretError> {
+        // Only values are served from the cache. A miss is asked again: the
+        // desktop app and a `zerith` CLI are separate processes, and a
+        // password saved in one stayed "not found" in the other until restart.
         if let Ok(guard) = secret_cache().read() {
-            if let Some(hit) = guard.get(name) {
-                return hit
-                    .clone()
-                    .ok_or_else(|| SecretError::NotFound(name.to_string()));
+            if let Some(Some(hit)) = guard.get(name) {
+                return Ok(hit.clone());
             }
         }
         match Self::entry(name)?
@@ -345,6 +346,13 @@ impl SecretStore for Configured {
 }
 
 pub fn set_secret(name: &str, value: &str) -> Result<(), SecretError> {
+    // The mask marker read back from a log is never a password: storing it
+    // would turn every later login into a silent failure.
+    if value.trim() == "[redacted]" {
+        return Err(SecretError::Unavailable(format!(
+            "o valor de '{name}' é o marcador `[redacted]`, não a senha real; nada foi gravado"
+        )));
+    }
     remember_known(value);
     Configured.set(name, value)
 }

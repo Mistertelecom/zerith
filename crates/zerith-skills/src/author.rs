@@ -75,8 +75,9 @@ const ALLOWED_DIRS: &[&str] = &["references", "templates", "assets"];
 
 /// True for text that looks like a credential or a user-profile path.
 pub fn leaks_private_data(text: &str) -> Option<&'static str> {
-    // `redact` rewrites key-shaped strings; if it changes the text, there was one.
-    if zerith_security::redact(text) != text {
+    // A key, a vault value or a password value; a skill may still show code
+    // that names a password field.
+    if zerith_security::mentions_secret(text) {
         return Some("parece conter uma chave ou segredo");
     }
     let lower = text.to_ascii_lowercase();

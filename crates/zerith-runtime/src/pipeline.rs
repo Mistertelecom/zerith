@@ -310,6 +310,9 @@ impl Pipeline<'_> {
                 inv.name = real;
             }
         }
+        if let Some(why) = masked_marker_misuse(&inv.name, &inv.args, &inv.cwd) {
+            return settle(inv, false, why);
+        }
 
         let mut ask: Option<String> = None;
         let original = inv.args.clone();
@@ -900,14 +903,14 @@ impl Pipeline<'_> {
         for m in self.middleware {
             m.after(&p.inv, &mut outcome);
         }
-        // A `show run`, an `/export` or a `.env` read carries passwords,
-        // communities and keys: they never reach the model, the history or
-        // the spill file. After the hooks, so a hook still sees the raw text.
-        // Idea from Hermes Agent's terminal-output redaction (MIT); the rules
-        // are Zerith's own `redact`.
-        if redacts_output(&p.inv.name) {
-            outcome.output = zerith_security::redact(&outcome.output);
-        }
+        // A `show run` or an `/export` carries passwords, communities and
+        // keys: they never reach the model, the history or the spill file.
+        // Everything else loses only certain secrets (vault values, keys):
+        // a project file read back as `password = [redacted]` was copied
+        // into scripts verbatim. After the hooks, so a hook still sees the
+        // raw text. Idea from Hermes Agent's terminal-output redaction (MIT);
+        // the rules are Zerith's own.
+        outcome.output = output_redaction(&p.inv.name, &p.inv.args, &outcome.output);
         // Before the spill: the header lands in the head the model sees and
         // the footer in the tail, and the scan reads the whole text.
         if let Some(origin) = ran_tool
@@ -1087,20 +1090,60 @@ fn jobs_can_run_parallel(tools: &Registry, jobs: &[Prepared], todo: &[usize]) ->
     true
 }
 
-/// Tools whose output can carry device or service secrets. Edits are left
-/// out on purpose: the model must see what it wrote to edit it again, and it
-/// wrote that text itself.
-fn redacts_output(tool: &str) -> bool {
-    !matches!(
-        tool,
-        "write_file"
-            | "edit_file"
-            | "multi_edit"
-            | "task_plan"
-            | "task_create"
-            | "task_update"
-            | "task_list"
-    )
+const MASK: &str = "[redacted]";
+
+/// A call that would pass the mask marker on as if it were a value: a
+/// device login typed as `[redacted]`, or a write that puts `[redacted]`
+/// into a file that did not have it. The marker came from reading masked
+/// text back; sending it on breaks the login or the script silently.
+fn masked_marker_misuse(tool: &str, args: &Value, cwd: &Path) -> Option<String> {
+    const WHY: &str = "erro: valor mascarado `[redacted]` não é um valor real; releia o arquivo de origem, peça o valor ao usuário ou use `secret_ref`/`fill_secret` com o nome do cofre";
+    let has = |v: &Value| v.as_str().is_some_and(|s| s.contains(MASK));
+    if zerith_security::is_device_tool(tool) && args.to_string().contains(MASK) {
+        return Some(WHY.into());
+    }
+    let new_text: Vec<&Value> = match tool {
+        "write_file" => vec![&args["content"]],
+        "edit_file" => vec![&args["new_string"]],
+        "multi_edit" => args["edits"]
+            .as_array()
+            .map(|a| a.iter().map(|e| &e["new_string"]).collect())
+            .unwrap_or_default(),
+        _ => return None,
+    };
+    if !new_text.into_iter().any(has) {
+        return None;
+    }
+    // The file already holds the marker (a doc about masking, a fixture):
+    // an edit keeping it is not new.
+    let old_has = match tool {
+        "edit_file" => has(&args["old_string"]),
+        "multi_edit" => args["edits"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| has(&e["old_string"]))),
+        _ => false,
+    };
+    let path = args["path"].as_str().map(|p| cwd.join(p));
+    let file_has = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|t| t.contains(MASK));
+    (!old_has && !file_has).then(|| WHY.into())
+}
+
+/// The masking a tool's output gets. Strict ([`zerith_security::redact`])
+/// for network equipment, a session on another machine, or text that reads
+/// as a device configuration: those carry production passwords. Anything
+/// else is project text the model must read as written, so only certain
+/// secrets go ([`zerith_security::redact_exact`]).
+fn output_redaction(tool: &str, args: &Value, out: &str) -> String {
+    if zerith_security::is_strict_call(tool, args)
+        || remote_access(tool, args)
+        || zerith_security::looks_like_device_config(out)
+    {
+        zerith_security::redact(out)
+    } else {
+        zerith_security::redact_exact(out)
+    }
 }
 
 // Saída escrita por terceiros (página, busca, servidor MCP) chega ao modelo
@@ -1398,6 +1441,7 @@ fn vault_secret_named(args: &Value) -> Option<String> {
     obj.iter().find_map(|(k, v)| {
         let k = k.to_ascii_lowercase();
         let named = k == "secret" || k == "secret_ref" || k.ends_with("_secret");
+        debug_assert!(!named || zerith_security::is_vault_ref_key(&k));
         named
             .then(|| v.as_str())
             .flatten()

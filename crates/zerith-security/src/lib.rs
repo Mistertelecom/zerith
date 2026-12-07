@@ -1291,7 +1291,7 @@ pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let secret_key = |k: &str| {
         let low = k.to_ascii_lowercase();
-        !low.ends_with("_ref") && (is_secret_name(&low) || low.contains("community"))
+        !is_vault_ref_key(&low) && (is_secret_name(&low) || low.contains("community"))
     };
     match v {
         Value::Object(m) => Value::Object(
@@ -1317,6 +1317,15 @@ pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
         Value::String(s) => Value::String(redact(s)),
         other => other.clone(),
     }
+}
+
+/// An argument that names a vault entry rather than holding its value:
+/// `secret_ref`, `enable_secret_ref`, `secret` (browser `fill_secret`),
+/// `token_secret`, `url_secret`, `secret_name`. Masking the name left the
+/// model with a literal `[redacted]` to pass back, which never resolved.
+pub fn is_vault_ref_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k.ends_with("_ref") || k == "secret" || k.ends_with("_secret") || k == "secret_name"
 }
 
 /// The secrets the vault handed out (and passwords typed for a device),
@@ -1403,27 +1412,315 @@ fn redact_pem(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Text that must not go into memory or a skill: a key-shaped string, or a
-/// password written in prose ("a senha do roteador é X"), which no pattern
-/// can cut out reliably. Credentials belong in the OS vault.
+/// Text that must not go into memory or a skill: a secret the vault handed
+/// out, a key-shaped string, a private key, or a password *value* written in
+/// prose or `key=value` ("a senha do roteador é Admin@123",
+/// `DB_PASSWORD=dev123`). Merely naming a password ("tela de login com campo
+/// senha", `const password = form.password`) is fine: refusing the word kept
+/// ordinary project notes out of memory. Credentials belong in the OS vault.
 pub fn mentions_secret(text: &str) -> bool {
-    if redact(text) != text {
+    redact_exact(text) != text || !learn_secret_values(text).is_empty()
+}
+
+/// Masks only what is certainly a secret: values the vault handed out or a
+/// device login used (with their base64 and URL forms), private-key blocks,
+/// and key-shaped tokens (`sk-…`, `ghp_…`, `AKIA…`, JWTs). Code and prose
+/// that only *name* a password stay readable, and so do hashes in lock files:
+/// the model must see what it wrote to edit it again, and a masked
+/// `password = [redacted]` read back was copied into scripts verbatim.
+/// Device output keeps the blunt [`redact`].
+pub fn redact_exact(text: &str) -> String {
+    let known = mask_known(text);
+    let pem = redact_pem(&known);
+    let mut out = String::with_capacity(pem.len());
+    for token in pem.split_inclusive(char::is_whitespace) {
+        let body = token.trim_end();
+        out.push_str(&redact_token_with(body, is_key_shaped));
+        out.push_str(&token[body.len()..]);
+    }
+    out
+}
+
+/// [`redact_exact`] over every string of a JSON value; keys are kept.
+pub fn redact_exact_json(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, val)| (k.clone(), redact_exact_json(val)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(redact_exact_json).collect()),
+        Value::String(s) => Value::String(redact_exact(s)),
+        other => other.clone(),
+    }
+}
+
+/// A tool that talks to network equipment or another machine's prompt: its
+/// arguments and output carry production passwords and stay strictly masked.
+pub fn is_device_tool(name: &str) -> bool {
+    name.starts_with("net_") || name.starts_with("terminal_") || name.starts_with("remote_")
+}
+
+/// A shell command that logs into another machine (ssh, plink, telnet...).
+/// Any word counts, not only the program: over-matching only keeps the old
+/// strict masking for that one call.
+pub fn is_remote_command(cmd: &str) -> bool {
+    const REMOTE: &[&str] = &[
+        "ssh", "plink", "telnet", "sshpass", "scp", "sftp", "putty", "kitty",
+    ];
+    cmd.split(|c: char| c.is_whitespace() || "&|;()\"'".contains(c))
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            let base = w
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(w)
+                .to_ascii_lowercase();
+            let base = base.strip_suffix(".exe").unwrap_or(&base);
+            REMOTE.contains(&base)
+        })
+}
+
+/// Text that reads as a router, switch or VPN configuration: one line is
+/// enough (`enable secret`, `snmp-server community`, `/ppp secret`,
+/// `local-user x password`, `pre-shared-key`, a WireGuard `PrivateKey`).
+pub fn looks_like_device_config(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = config_body(l).to_ascii_lowercase();
+        l.starts_with("enable secret")
+            || l.starts_with("enable password")
+            || (l.starts_with("username ") && (l.contains(" secret ") || l.contains(" password ")))
+            || l.starts_with("snmp-server community")
+            || l.starts_with("snmp-agent community")
+            || l.starts_with("set snmp community")
+            || l.starts_with("/snmp community")
+            || l.starts_with("/ppp secret")
+            || l.starts_with("/user add")
+            || l.starts_with("set system login")
+            || (l.starts_with("local-user ") && l.contains(" password "))
+            || l.contains("password cipher ")
+            || l.contains("password irreversible-cipher")
+            || l.contains("pre-shared-key")
+            || l.contains("key-string ")
+            || l.starts_with("tacacs-server key")
+            || l.starts_with("radius-server key")
+            || l.starts_with("privatekey")
+            || l.starts_with("presharedkey")
+    })
+}
+
+/// A line of a config without what a tool put before it: `read_file`'s line
+/// number (`12\tsnmp-server ...`) or grep's `file:12:` / `12:` prefix.
+fn config_body(line: &str) -> &str {
+    let l = line.trim_start();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some((n, rest)) = l.split_once('\t') {
+        if digits(n.trim()) {
+            return rest.trim_start();
+        }
+    }
+    let colons: Vec<usize> = l.match_indices(':').map(|(i, _)| i).take(4).collect();
+    if let Some(&first) = colons.first() {
+        if digits(&l[..first]) {
+            return l[first + 1..].trim_start();
+        }
+    }
+    for w in colons.windows(2) {
+        if digits(&l[w[0] + 1..w[1]]) {
+            return l[w[1] + 1..].trim_start();
+        }
+    }
+    l
+}
+
+/// Code that logs into another machine: an SSH/Telnet/device library, an
+/// `ssh`/`telnet` command it runs, or a `connect(...)` with a password to an
+/// address that is not this machine. Its arguments and output carry
+/// production passwords, as a `net_connect` call does.
+pub fn is_remote_code(code: &str) -> bool {
+    let low = code.to_ascii_lowercase();
+    const LIBS: &[&str] = &[
+        "paramiko",
+        "netmiko",
+        "connecthandler",
+        "telnetlib",
+        "asyncssh",
+        "scrapli",
+        "napalm",
+        "librouteros",
+        "routeros_api",
+        "sshclient",
+        "ssh2.client",
+        "node-ssh",
+        "telnet-client",
+    ];
+    if LIBS.iter().any(|k| low.contains(k)) || is_remote_command(code) {
         return true;
     }
-    let lower = text.to_lowercase();
-    [
-        "senha",
-        "password",
-        "passwd",
-        "community",
-        "secret ",
-        "secret_",
-        "token de acesso",
-        "api key",
-        "chave de api",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
+    // `c.connect("10.0.0.1", username=..., password=...)`; a local dev
+    // database (`localhost`, 127.0.0.1) keeps its password readable.
+    low.contains(".connect(")
+        && low.contains("password")
+        && low
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .filter_map(|w| w.parse::<std::net::Ipv4Addr>().ok())
+            .any(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+/// A call whose arguments and output get the strict masking: network
+/// equipment, a shell command that logs into another machine, or code that
+/// does ([`is_remote_code`]).
+pub fn is_strict_call(name: &str, args: &serde_json::Value) -> bool {
+    if is_device_tool(name) {
+        return true;
+    }
+    match name {
+        "shell" | "monitor" => args["command"].as_str().is_some_and(is_remote_command),
+        "execute_code" => args["code"].as_str().is_some_and(is_remote_code),
+        _ => false,
+    }
+}
+
+/// Tool calls as they are stored, logged and replayed: an array of calls or
+/// one call (`{"id","name","arguments"}`, `arguments` as JSON text or as an
+/// object). A device tool or a shell command that logs into another machine
+/// keeps the strict [`redact_json`]: its arguments carry production
+/// passwords. Every other call is the model's own text (code it wrote, the
+/// name of a vault entry for `fill_secret`) and loses only certain secrets
+/// ([`redact_exact`]); arguments that lose nothing keep their exact text.
+pub fn redact_calls(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(redact_calls).collect()),
+        Value::Object(m) if m.contains_key("name") && m.contains_key("arguments") => {
+            let name = m["name"].as_str().unwrap_or("");
+            let raw = &m["arguments"];
+            let parsed = match raw {
+                Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                other => Some(other.clone()),
+            };
+            let strict =
+                is_device_tool(name) || parsed.as_ref().is_some_and(|a| is_strict_call(name, a));
+            if strict {
+                return redact_json(v);
+            }
+            let masked = match (raw, parsed) {
+                (Value::String(_), Some(inner)) => {
+                    let m = redact_exact_json(&inner);
+                    if m == inner {
+                        raw.clone()
+                    } else {
+                        Value::String(m.to_string())
+                    }
+                }
+                (Value::String(s), None) => Value::String(redact_exact(s)),
+                (other, _) => redact_exact_json(other),
+            };
+            let mut out = m.clone();
+            out.insert("arguments".into(), masked);
+            Value::Object(out)
+        }
+        other => redact_json(other),
+    }
+}
+
+/// Password values written in prose or `key=value`: "a senha do roteador é
+/// Admin@123", `DB_PASSWORD=dev123`, `"password": "S3nh@Forte"`. Code that
+/// only names a password (`password = form.password`, `password: string`,
+/// `password = input("Senha: ")`) yields nothing. Used to keep values out of
+/// memory and skills, never to mask what the model reads.
+pub fn learn_secret_values(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for (i, tok) in tokens.iter().enumerate() {
+            // `password=x`, `"password":"x"`, `DB_PASSWORD=x` in one token.
+            if let Some(p) = tok.find(['=', ':']) {
+                let (k, v) = (&tok[..p], &tok[p + 1..]);
+                if !v.is_empty() && is_value_key(k) {
+                    if let Some(v) = plausible_password(v) {
+                        found.push(v.to_string());
+                    }
+                    continue;
+                }
+            }
+            if !is_value_key(tok) {
+                continue;
+            }
+            // "senha do roteador é X", "password: X": skip prose words and
+            // separators for a few tokens; stop at code.
+            for t in tokens.iter().skip(i + 1).take(8) {
+                if let Some(v) = plausible_password(t) {
+                    found.push(v.to_string());
+                    break;
+                }
+                let bare = t.trim_end_matches([':', '=', ',']);
+                let prose = !bare.is_empty() && bare.chars().all(char::is_alphabetic);
+                let sep = matches!(*t, "=" | ":" | "-" | "=>" | "->");
+                if t.ends_with(';') || !(prose || sep) {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A word (or `key` of `key=value`) after which a password value follows.
+fn is_value_key(w: &str) -> bool {
+    let w = w
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    matches!(
+        w.as_str(),
+        "senha"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pw"
+            | "secret"
+            | "segredo"
+            | "community"
+            | "psk"
+            | "contraseña"
+            | "contrasena"
+            | "token"
+    ) || (w.contains('_') && is_secret_name(&w))
+}
+
+/// A token that can be a password value: 6 to 64 characters, a digit or a
+/// symbol, and nothing that reads as code, a path, an address, a number or a
+/// placeholder (`form.password`, `os.environ["PW"]`, `${PASS}`, `******`).
+fn plausible_password(tok: &str) -> Option<&str> {
+    let v = tok.trim_matches(|c: char| "\"'`,;{}[]()".contains(c));
+    let v = v.strip_suffix('.').unwrap_or(v);
+    let n = v.chars().count();
+    if !(6..=64).contains(&n)
+        || v.chars()
+            .any(|c| c.is_whitespace() || "()[]{}<>\"'`\\/|".contains(c))
+        || v.starts_with(['$', '%', '-', '*'])
+        || v.ends_with([':', '='])
+        || v.contains("::")
+        || v.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b':')
+    {
+        return None;
+    }
+    let c: Vec<char> = v.chars().collect();
+    // `form.password`, `req.body`, `admin@x.com`: member access or a domain.
+    if c.windows(3)
+        .any(|w| w[1] == '.' && w[0].is_alphabetic() && w[2].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if c.iter().all(|&x| x == c[0]) {
+        return None;
+    }
+    let symbol = c.iter().any(|x| "!@#$%^&*+=?~".contains(*x));
+    let digit = c.iter().any(char::is_ascii_digit);
+    let letter = c.iter().any(|x| x.is_alphabetic());
+    ((digit && letter) || symbol).then_some(v)
 }
 
 /// Cisco `secret 5`, Huawei `password cipher`: the type word, not the secret.
@@ -1435,6 +1732,10 @@ fn is_cipher_type(w: &str) -> bool {
 }
 
 fn redact_token(token: &str) -> String {
+    redact_token_with(token, is_secret)
+}
+
+fn redact_token_with(token: &str, is_secret: fn(&str) -> bool) -> String {
     // The secret may sit inside JSON or `key=value`: `{"token":"eyJ…","n":1}`,
     // so every run of token characters is checked, not the word as a whole.
     let word = |c: char| c.is_ascii_alphanumeric() || "-_.~+/".contains(c);
@@ -1454,6 +1755,11 @@ fn redact_token(token: &str) -> String {
 }
 
 fn is_secret(s: &str) -> bool {
+    is_key_shaped(s) || is_high_entropy(s)
+}
+
+/// A provider key by its prefix, or a JWT: certain, whatever surrounds it.
+fn is_key_shaped(s: &str) -> bool {
     let prefixes = [
         "sk-",
         "sk_",
@@ -1477,9 +1783,12 @@ fn is_secret(s: &str) -> bool {
         return true;
     }
     // A JWT: three base64url parts, the first one a JSON header.
-    if s.starts_with("eyJ") && s.split('.').filter(|p| !p.is_empty()).count() == 3 {
-        return true;
-    }
+    s.starts_with("eyJ") && s.split('.').filter(|p| !p.is_empty()).count() == 3
+}
+
+/// A long hex or random-looking base64 run: a key, or a hash. Only the blunt
+/// [`redact`] uses it; lock-file checksums and SRI hashes look the same.
+fn is_high_entropy(s: &str) -> bool {
     if s.len() > 40
         && s.chars()
             .all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_')
@@ -2131,7 +2440,135 @@ mod tests {
         ] {
             assert_eq!(redact(plain), plain);
         }
-        assert!(mentions_secret("my secret_value here"));
+        // Naming a secret is not holding one.
+        assert!(!mentions_secret("my secret_value here"));
+        assert!(mentions_secret("client_secret=abc123def"));
+    }
+
+    #[test]
+    fn code_that_names_a_password_survives_redact_exact() {
+        for code in [
+            "const password = form.password;",
+            "password: string;",
+            "const [password, setPassword] = useState(\"\");",
+            "password = input(\"Senha: \")",
+            "let hash = hash_password(&password)?;",
+            "<input type=\"password\" name=\"senha\" />",
+            "checksum = \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"",
+            "\"integrity\": \"sha512-Q2aU3NcwPgIvYOb1y8Uu4u0+K0Mp7Zbqa4y3Hk5n1kQ8wXoLz7sFJ3lV0s2Zg==\"",
+        ] {
+            assert_eq!(redact_exact(code), code, "{code}");
+            assert!(learn_secret_values(code).is_empty(), "{code}");
+            assert!(!mentions_secret(code), "{code}");
+        }
+        // Key-shaped tokens and private keys still go.
+        let key = format!("sk-{}", "a1b2".repeat(6));
+        assert!(!redact_exact(&format!("OPENAI={key}")).contains(&key));
+        assert!(
+            !redact_exact("-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----")
+                .contains("MIIE")
+        );
+    }
+
+    #[test]
+    fn password_values_in_prose_are_learned() {
+        for (text, value) in [
+            ("a senha do roteador é Admin@123", "Admin@123"),
+            ("senha do wifi: casa1234", "casa1234"),
+            ("DB_PASSWORD=dev123", "dev123"),
+            ("{\"password\":\"S3nh@Forte\"}", "S3nh@Forte"),
+            ("password = \"hunter22\"", "hunter22"),
+        ] {
+            assert_eq!(learn_secret_values(text), vec![value.to_string()], "{text}");
+            assert!(mentions_secret(text), "{text}");
+        }
+        for plain in [
+            "tela de login com campo senha",
+            "a senha fica no cofre",
+            "password must be at least 8 chars",
+            "token budget 200000",
+            "senha trocada em 2024-01-15",
+        ] {
+            assert!(learn_secret_values(plain).is_empty(), "{plain}");
+            assert!(!mentions_secret(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn stored_calls_keep_code_and_vault_names_but_not_device_passwords() {
+        use serde_json::json;
+        let write = json!([{"id": "1", "name": "write_file",
+            "arguments": "{\"path\":\"a.ts\",\"content\":\"const password = form.password\"}"}]);
+        assert_eq!(redact_calls(&write), write);
+        let fill = json!({"id": "2", "name": "browser",
+            "arguments": {"action": "fill_secret", "secret": "gmail", "ref": 3}});
+        assert_eq!(redact_calls(&fill), fill);
+        let net = json!([{"id": "3", "name": "net_connect",
+            "arguments": "{\"host\":\"10.0.0.1\",\"password\":\"Adm1n@x\"}"}]);
+        let s = redact_calls(&net).to_string();
+        assert!(!s.contains("Adm1n@x") && s.contains("10.0.0.1"), "{s}");
+        let term = json!({"id": "4", "name": "terminal_send",
+            "arguments": {"id": "t1", "text": "password Adm1n@x"}});
+        assert!(!redact_calls(&term).to_string().contains("Adm1n@x"));
+        let ssh = json!({"id": "5", "name": "shell",
+            "arguments": {"command": "sshpass -p Adm1n@x ssh admin@10.0.0.1"}});
+        assert!(!redact_calls(&ssh).to_string().contains("Adm1n@x"));
+        let snmp = json!({"id": "6", "name": "net_snmp",
+            "arguments": {"host": "10.0.0.1", "community_secret_ref": "olt-ro"}});
+        assert_eq!(
+            redact_calls(&snmp)["arguments"]["community_secret_ref"],
+            "olt-ro"
+        );
+    }
+
+    #[test]
+    fn device_configs_are_recognised() {
+        assert!(looks_like_device_config(
+            "hostname R1\nenable secret 5 $1$abc\n"
+        ));
+        assert!(looks_like_device_config(
+            "/ppp secret\nadd name=x password=y"
+        ));
+        assert!(looks_like_device_config("[Interface]\nPrivateKey = abc"));
+        assert!(!looks_like_device_config("const password = form.password"));
+        // Through read_file (line numbers) and grep -n (file:line:).
+        assert!(looks_like_device_config(
+            "1\thostname R1\n2\tsnmp-server community PublicRO RO"
+        ));
+        assert!(looks_like_device_config(
+            r"C:\cfg\r1.cfg:2:snmp-server community PublicRO RO"
+        ));
+        assert!(looks_like_device_config("2:enable secret 5 x"));
+        assert!(is_remote_command("plink.exe -pw x admin@10.0.0.1"));
+        assert!(!is_remote_command("cargo test --release"));
+    }
+
+    #[test]
+    fn remote_logins_in_code_are_strict_and_local_databases_are_not() {
+        for code in [
+            r#"c.connect("10.0.0.1", username="root", password="x")"#,
+            "import paramiko\nssh = paramiko.SSHClient()",
+            "from netmiko import ConnectHandler",
+            r#"subprocess.run(["ssh", "admin@10.0.0.1"])"#,
+        ] {
+            assert!(is_remote_code(code), "{code}");
+            assert!(is_strict_call(
+                "execute_code",
+                &serde_json::json!({ "code": code })
+            ));
+        }
+        for code in [
+            r#"psycopg2.connect(host="localhost", password="dev123")"#,
+            r#"sqlite3.connect("app.db")"#,
+            r#"db.connect("127.0.0.1", password="dev")"#,
+        ] {
+            assert!(!is_remote_code(code), "{code}");
+        }
+        assert!(is_strict_call("net_connect", &serde_json::json!({})));
+        assert!(!is_strict_call(
+            "write_file",
+            &serde_json::json!({"content": "ssh"})
+        ));
     }
 
     #[test]

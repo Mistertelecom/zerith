@@ -81,10 +81,9 @@ impl FileVersion {
     }
 }
 
+/// The changed lines, without certain secrets (vault values, keys). A file
+/// that merely has a password field still shows its diff.
 pub(crate) fn file_diff(before: &str, after: &str) -> Option<String> {
-    if zerith_security::mentions_secret(before) || zerith_security::mentions_secret(after) {
-        return None;
-    }
     let old: Vec<_> = before.lines().collect();
     let new: Vec<_> = after.lines().collect();
     let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -119,7 +118,7 @@ pub(crate) fn file_diff(before: &str, after: &str) -> Option<String> {
             diff.push_str("…\n");
         }
     }
-    Some(diff)
+    Some(zerith_security::redact_exact(&diff))
 }
 
 type FileChangeHook = Arc<dyn Fn(AgentFileChange) + Send + Sync>;

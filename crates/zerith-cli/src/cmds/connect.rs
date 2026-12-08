@@ -1004,12 +1004,15 @@ mod tests {
 
     #[test]
     fn cli_fallback_picks_reachable_endpoint_when_primary_refuses() {
+        // Both ports are taken before the dead one is released: Windows hands
+        // a just-freed port straight back to the next bind, and the "dead"
+        // primary then answered as the live fallback (CI of v0.4.66).
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
-
         let open_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_port = open_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        assert_ne!(dead_port, live_port);
         let _accept_handle = std::thread::spawn(move || {
             let _ = open_listener.accept();
         });

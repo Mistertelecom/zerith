@@ -235,28 +235,40 @@ pub const SKILLS_TOP_K: usize = 12;
 /// production network takes customers down, and the skill carries the right
 /// commands and the known traps.
 ///
-/// Everything else: a clearly matching skill is loaded, and method skills
-/// (planning, debugging, review, TDD, brainstorming) are optional. The old
-/// "even in part, MUST; when in doubt, load" for every skill made the model
-/// load method skills on every turn and follow their rituals over its own
-/// judgment.
+/// Everything else, as in Claude Code: the skill for the kind of work about
+/// to be done (an interface, a chart, a document, a file format) is loaded
+/// before that part. In the benchmark Claude Code loaded its chart skill
+/// before drawing the chart and the Zerith model, with design skills
+/// installed but only "suggested", loaded none. Method skills (planning,
+/// debugging, review, TDD, brainstorming) are optional: the old "even in
+/// part, MUST; when in doubt, load" for every skill made the model follow
+/// their rituals over its own judgment.
 const SKILLS_HEADER: &str = "# Skills disponíveis\nRede e infraestrutura (roteador, switch, OLT, \
-firewall, servidor, MikroTik, Huawei, Cisco, Proxmox, WireGuard, Zabbix, BGP, OSPF, VLAN…): havendo \
-skill do equipamento, sistema ou protocolo envolvido, você DEVE carregá-la com `skill` antes do \
-primeiro comando ou diagnóstico, mesmo sabendo fazer.\nOutras tarefas: carregue a skill que \
-corresponder claramente ao pedido; as de método (planejamento, depuração, revisão, TDD) são \
-opcionais.";
+firewall, servidor, MikroTik, Huawei, Cisco, Proxmox, BGP, VLAN…): havendo skill do equipamento, \
+sistema ou protocolo, você DEVE carregá-la com `skill` antes do primeiro comando ou diagnóstico, \
+mesmo sabendo fazer.\nOutras tarefas: a skill do trabalho que vai fazer (interface, gráfico, \
+documento, formato) é carregada antes dessa parte; as de método (planejamento, depuração, revisão, \
+TDD) são opcionais.";
 
 /// A request about networks or infrastructure: two network words, one
 /// platform, vendor or protocol name (MikroTik, OLT, BGP, Proxmox…), or a
 /// device of the inventory by name or address. Its skills are loaded before
-/// acting.
+/// acting. Building software whose subject is networks is not acting on the
+/// gear: "crie um app que monitora roteadores e OLTs" names them as data.
 fn is_network_turn(prompt: &str, devices: &[zerith_tools::network::DeviceEntry]) -> bool {
-    zerith_skills::search::is_network_request(prompt)
-        || zerith_skills::search::names_platform(prompt)
-        || devices
-            .iter()
-            .any(|d| names_skill(prompt, &d.name) || names_skill(prompt, &d.host))
+    devices
+        .iter()
+        .any(|d| names_skill(prompt, &d.name) || names_skill(prompt, &d.host))
+        || ((zerith_skills::search::is_network_request(prompt)
+            || zerith_skills::search::names_platform(prompt))
+            && !builds_software(prompt))
+}
+
+/// A request to build an interface (a site, an app, a screen, a desktop
+/// GUI): its skills are design ones, whatever the app is about.
+fn builds_software(prompt: &str) -> bool {
+    zerith_skills::search::is_ui_request(prompt)
+        || zerith_skills::search::is_desktop_ui_request(prompt)
 }
 
 /// A ranked line's description is cut here, so twelve fit in the budget.
@@ -784,7 +796,7 @@ pub fn build_prompt_context_with_skill_query(
                         let how = if is_network_turn(skill_query, &devices) {
                             "Pedido de rede/infraestrutura: antes do primeiro comando, configuração ou diagnóstico, carregue com `skill` as skills acima que correspondem ao equipamento, sistema ou protocolo envolvido."
                         } else {
-                            "Carregue uma com `skill` se ela de fato corresponder ao que foi pedido."
+                            "Antes de fazer cada parte, carregue com `skill` a que corresponder ao trabalho dela."
                         };
                         dyn_parts.push(format!(
                             "Skills mais prováveis para este pedido: {}\n{how}",
@@ -2364,7 +2376,8 @@ pub fn likely_skills(
     // outside the block that looks obvious). First in the list when the
     // request is about the network and the skill is installed.
     const WHOLE_CONFIG: &str = "config-completa-primeiro";
-    let network = zerith_skills::search::is_network_request(prompt) || !boost.is_empty();
+    let network = (zerith_skills::search::is_network_request(prompt) && !builds_software(prompt))
+        || !boost.is_empty();
     if network
         && !out.iter().any(|n| n == WHOLE_CONFIG)
         && lib
@@ -3669,14 +3682,20 @@ mod gateway_tests {
             ..Default::default()
         }];
         assert!(is_network_turn("veja o concentrador-norte", &inv));
-        // code and screens are not
+        // code and screens are not, also when the app is about networks
         for p in [
             "crie um app Tauri com React",
             "corrija o teste do parser em Rust",
             "melhore o layout da tela de login",
+            "Crie um aplicativo desktop com Tauri e interface em português: cadastro de dispositivos (roteador, switch, OLT), porta TCP e painel de latência.",
         ] {
             assert!(!is_network_turn(p, &[]), "{p}");
         }
+        // a script that configures the gear is acting on it
+        assert!(is_network_turn(
+            "escreva um script python que cria a VLAN 20 no MikroTik",
+            &[]
+        ));
     }
 
     #[test]

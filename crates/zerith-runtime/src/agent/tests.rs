@@ -889,3 +889,29 @@ mod ends_turn_tests {
         assert!(!is_task_document("data.json"));
     }
 }
+
+#[cfg(test)]
+mod job_verification_tests {
+    use super::super::*;
+
+    /// A test run in a background job counts as verification when the job
+    /// ends with exit 0; a failed or cut command does not.
+    #[test]
+    fn a_finished_background_test_run_verifies_the_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let mut unverified = vec!["src/lib.rs".to_string()];
+
+        let failed = "<system-reminder>\n[Job job-2: cargo test 2>&1] terminou (exit 101). Últimas linhas:\nerror";
+        credit_finished_jobs(failed, dir.path(), &mut unverified);
+        assert_eq!(unverified, ["src/lib.rs"]);
+
+        let cut = "[Job job-3: cargo test --workspace --all-features --no-fail-fast -- --test-threads 1 --nocaptu…] terminou (exit 0).";
+        credit_finished_jobs(cut, dir.path(), &mut unverified);
+        assert_eq!(unverified, ["src/lib.rs"]);
+
+        let ok = "Notas:\n\n[Job job-4: cargo test 2>&1] terminou (exit 0). Últimas linhas:\ntest result: ok";
+        credit_finished_jobs(ok, dir.path(), &mut unverified);
+        assert!(unverified.is_empty(), "{unverified:?}");
+    }
+}

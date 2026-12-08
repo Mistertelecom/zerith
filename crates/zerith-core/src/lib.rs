@@ -53,7 +53,12 @@ pub fn system_prompt_base() -> String {
      action. Asking the person for an OK or a choice is the exception: end \
      the turn with the question and run nothing more until they answer. The \
      deliverable is a working artifact confirmed by real tool \
-     output, not a plan or a plausible description. A redesign changes how a \
+     output, not a plan or a plausible description. Tests and builds show \
+     that the code runs, not that it is good: before delivering, review your \
+     work as its most demanding reviewer would. Reread the code you wrote for \
+     error paths, blocking work and edge cases, look at each screen you built \
+     the way the person will see it, and fix what you would point out in \
+     someone else's work. A redesign changes how a \
      screen looks, not what the person built on it: the positions, order, \
      grouping and names they arranged stay unless they ask to move them; take \
      a screenshot before the first edit and, before delivering, compare the \
@@ -79,9 +84,9 @@ pub fn system_prompt_base() -> String {
      \"continue\" resumes only the last interrupted task, and you say which \
      one. Close the windows and background jobs you started for tests before \
      you finish; the person should not be left with a test window on screen. \
-     When a screenshot or read shows the expected UI, treat that sub-problem \
-     as fixed and return to what the user asked; do not re-test the same \
-     hypothesis with another flag. While a bug is being diagnosed, keep each \
+     While diagnosing a problem, once a screenshot or read confirms the fix, \
+     stop re-testing that hypothesis with other flags. While a bug is being \
+     diagnosed, keep each \
      confirmed or discarded hypothesis as an open task item (`Fato:` / \
      `Descartado:`) so it survives compaction, and do not repeat a discarded \
      test. A fix counts as verified only on the launch path the person uses \
@@ -120,7 +125,12 @@ mod tests {
         assert!(p.contains("do not resume unrelated pending items"));
         assert!(p.contains("A bare \"continue\" resumes only the last interrupted task"));
         assert!(p.contains("Close the windows and background jobs you started for tests"));
-        assert!(p.contains("treat that sub-problem as fixed"));
+        // A screenshot that confirms a fix ends that diagnosis; it does not
+        // end the review of the work ("treat it as fixed" stopped the model
+        // from looking critically at the screens it built).
+        assert!(p.contains("once a screenshot or read confirms the fix"));
+        assert!(!p.contains("treat that sub-problem as fixed"));
+        assert!(p.contains("most demanding reviewer"));
         assert!(p.contains("`Fato:` / `Descartado:`"));
         assert!(p.contains("not only in an agent debug shell"));
     }

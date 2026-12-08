@@ -1366,6 +1366,7 @@ fn turn_body(
                     if text.is_empty() {
                         continue;
                     }
+                    credit_finished_jobs(&text, &cwd, &mut unverified);
                     let id = store.append(
                         session_id,
                         &NewMessage {
@@ -1858,7 +1859,11 @@ fn turn_body(
         // Lines the turn's monitors printed meanwhile: after every result of
         // the step, like any extra context, so tool pairing stays intact.
         if let Some(r) = agent.tools {
-            context.extend(monitor_report(r.host().monitor_notices()));
+            let notices = r.host().monitor_notices();
+            for n in &notices {
+                credit_finished_jobs(n, &cwd, &mut unverified);
+            }
+            context.extend(monitor_report(notices));
         }
         // Steps and window spent, told once per threshold; the schemas ride
         // on every request, so they count as used.
@@ -2738,6 +2743,45 @@ fn track_verification(
         "lsp_diagnostics" | "diagnostics" if ok => unverified.clear(),
         "lsp" if ok && args["action"] == "diagnostics" => unverified.clear(),
         _ => {}
+    }
+}
+
+/// A build or test run in the background counts as verification when its
+/// job ends: the notice (`[Job job-2: cargo test 2>&1] terminou (exit 0).`)
+/// carries the command and the exit code. Without it, a turn that built and
+/// tested in background jobs was told at the end that it "ran nothing".
+fn credit_finished_jobs(text: &str, cwd: &Path, unverified: &mut Vec<String>) {
+    if unverified.is_empty() {
+        return;
+    }
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("[Job ") else {
+            continue;
+        };
+        let Some((head, tail)) = rest.split_once("] terminou (") else {
+            continue;
+        };
+        let Some((_, cmd)) = head.split_once(": ") else {
+            continue;
+        };
+        // The notice cuts long commands: a cut one cannot be judged.
+        if cmd.ends_with('…') {
+            continue;
+        }
+        let Some(code) = tail.split(')').next() else {
+            continue;
+        };
+        if crate::verify::exit_of(code).is_none() {
+            continue;
+        }
+        track_verification(
+            "shell",
+            &json!({ "command": cmd }),
+            code,
+            true,
+            cwd,
+            unverified,
+        );
     }
 }
 

@@ -235,6 +235,10 @@ export interface Routing {
   decision_model?: string | null;
   vision_model?: string | null;
   review_model?: string | null;
+  /** Effort of a turn that asks none; `model_effort` wins per model. */
+  effort?: string | null;
+  /** Effort per model id (or whole route), like Claude Code's modelSettings. */
+  model_effort?: Record<string, string>;
   role_models?: Record<string, string>;
   /** With `subagent_model` set, a combo is a delegation profile the chat can pick. */
   combos?: { name: string; models: string[]; subagent_model?: string | null }[];

@@ -1442,6 +1442,23 @@ button.item-row {
   border-radius: var(--r-md);
   background: var(--layer-1);
 }
+/* ---- Delegação: esforço por modelo --------------------------------- */
+.dg-effort-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(170px, 220px) 32px;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--layer-1);
+}
+.dg-effort-all {
+  font-weight: 600;
+}
+.dg-effort-level {
+  height: 34px;
+}
 .dg-profile-name {
   grid-area: name;
   height: 34px;

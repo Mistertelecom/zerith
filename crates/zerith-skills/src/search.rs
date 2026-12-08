@@ -276,6 +276,43 @@ pub fn is_ui_request(text: &str) -> bool {
     !ui.is_empty() && (ui.len() >= 2 || words.iter().any(|w| MAKE.contains(&w.as_str())))
 }
 
+/// Whether `text` is a backend task inside a UI project: its backend words
+/// (Rust files, Cargo, "backend") outnumber its interface words two to one
+/// (a backend task still names the frontend another agent builds). A subagent told to "fix db.rs and commands.rs in src-tauri, another
+/// agent edits the frontend" got ui-ux-pro-max preloaded because the task
+/// said "Tauri app"; a request for a whole app names both sides and stays a
+/// UI request.
+pub fn is_backend_only(text: &str) -> bool {
+    // Not `.py` (a PyQt window is Python too) nor `api` (`src/api.ts`).
+    const BACKEND: &[&str] = &["rs", "rust", "cargo", "backend", "rusqlite", "tokio"];
+    const FRONT: &[&str] = &[
+        "tsx",
+        "jsx",
+        "css",
+        "scss",
+        "html",
+        "vue",
+        "svelte",
+        "react",
+        "frontend",
+        "componente",
+        "componentes",
+        "component",
+        "components",
+        "tela",
+        "telas",
+        "layout",
+        "estilo",
+        "estilos",
+        "tipografia",
+        "cores",
+    ];
+    let words = tokens(text);
+    let count = |list: &[&str]| words.iter().filter(|w| list.contains(&w.as_str())).count();
+    let (back, front) = (count(BACKEND), count(FRONT));
+    back >= 3 && back >= 2 * front
+}
+
 /// Desktop GUI toolkits and words: with an app/UI word or a making verb they
 /// say "build or review a desktop interface". No `janela`/`window`: in an ISP
 /// that is a maintenance window far more often than a GUI one.
@@ -981,6 +1018,37 @@ fn query_words(query: &str) -> Vec<Vec<String>> {
 mod tests {
     use super::*;
 
+    /// The shapes of the 2026-12-08 orchestrator tasks: the backend ones
+    /// name the frontend another agent builds, and still are backend work.
+    #[test]
+    fn a_backend_task_in_a_ui_project_is_backend_only() {
+        let fix = "Projeto Tauri 2 em `src-tauri/`. Edite SOMENTE arquivos em `src-tauri/src/` \
+            (outro agente edita o frontend). 1. `db.rs`: ordene por id. 2. `commands.rs`: \
+            Argon2 em spawn_blocking. 3. `monitor.rs`: pule dispositivo excluído. \
+            Rode cargo test e cargo clippy.";
+        assert!(is_backend_only(fix));
+        let create =
+            "Crie o backend Rust (Tauri 2) do app desktop em `src-tauri` (outro agente cria \
+            o frontend: package.json, vite, src/, index.html). Arquivos: Cargo.toml, build.rs, \
+            src/main.rs, src/lib.rs, src/db.rs (rusqlite bundled), src/monitor.rs (tokio), \
+            src/auth.rs. Rode cargo test.";
+        assert!(is_backend_only(create));
+        let front =
+            "Crie o frontend React + TypeScript em `src/`: App.tsx, components/DeviceList.tsx, \
+            components/LatencyChart.tsx, styles.css com tema escuro. Os comandos do backend Rust \
+            são list_devices e test_now.";
+        assert!(!is_backend_only(front));
+        // A whole app names both sides: a UI request, design skills apply.
+        let app = "Crie um aplicativo desktop com Tauri 2 (backend Rust) e frontend React + \
+            TypeScript + Vite. Interface em português, tema escuro, tela de desbloqueio, gráfico \
+            em SVG. Testes Rust com cargo test e rusqlite.";
+        assert!(!is_backend_only(app));
+        // A PyQt window is Python: no `.py` counts as backend.
+        assert!(!is_backend_only(
+            "edite main.py, janela.py e estilos.py para melhorar a tela"
+        ));
+    }
+
     #[test]
     fn a_network_request_needs_two_network_words() {
         assert!(is_network_request("liberar syslog no firewall da MikroTik"));
@@ -1152,6 +1220,53 @@ mod tests {
             "{:?}",
             search(&lib, q, 3)
         );
+    }
+
+    /// The chart skill (zerith-dev plugin) leads a chart request, ahead of
+    /// the general interface skills that also name "painel" and "React".
+    #[test]
+    fn a_chart_request_ranks_the_chart_skill_first() {
+        fn description(skill_md: &str) -> String {
+            skill_md
+                .lines()
+                .find_map(|l| l.strip_prefix("description: "))
+                .unwrap()
+                .trim_matches('"')
+                .to_string()
+        }
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = Library::open(tmp.path().join("skills")).unwrap();
+        for (name, md) in [
+            (
+                "chart-design",
+                include_str!("../../../plugins/zerith-dev/skills/chart-design/SKILL.md"),
+            ),
+            (
+                "gui-engineering",
+                include_str!("../../../plugins/zerith-dev/skills/gui-engineering/SKILL.md"),
+            ),
+        ] {
+            add(&lib, tmp.path(), name, &description(md), "# corpo");
+        }
+        add(
+            &lib,
+            tmp.path(),
+            "frontend-design",
+            "Create distinctive, production-grade frontend interfaces with high design quality.",
+            "# corpo",
+        );
+        for q in [
+            "gráfico de latência do dispositivo selecionado em SVG próprio",
+            "os rótulos do eixo do gráfico estão sobrepostos",
+            "painel com indicadores e gráfico de tráfego por interface",
+        ] {
+            assert_eq!(
+                names(&lib, q)[0],
+                "chart-design",
+                "{q}: {:?}",
+                search(&lib, q, 3)
+            );
+        }
     }
 
     #[test]

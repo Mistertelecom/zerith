@@ -946,6 +946,8 @@ export function installMock(theme: string) {
             decision_model: null,
             vision_model: "claude-assinatura:claude-sonnet-5-5",
             review_model: "claude-assinatura:claude-opus-5-5",
+            effort: null,
+            model_effort: { "claude-opus-5-5": "xhigh" },
             role_models: { reviewer: "claude-assinatura:claude-opus-5-5" },
             combos: [
               {

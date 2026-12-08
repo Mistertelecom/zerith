@@ -481,7 +481,7 @@ fn run_one(
     let effort =
         settings
             .routing
-            .resolve_subagent_effort(None, resolved.def.effort.as_deref(), None);
+            .resolve_subagent_effort(None, resolved.def.effort.as_deref(), None, None);
     let steps = ctx
         .budget
         .max_steps

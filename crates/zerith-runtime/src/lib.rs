@@ -2357,6 +2357,17 @@ fn device_terms(prompt: &str, devices: &[zerith_tools::network::DeviceEntry]) ->
 /// (the full list is in the cached prompt). BM25 with platform words weighed
 /// up, the vendor of a named inventory device added, and the same floor as
 /// the ranked list.
+/// Skills about how a screen looks: none of them helps a backend task.
+const DESIGN_SKILLS: &[&str] = &[
+    "impeccable",
+    "frontend-design",
+    "claude-design",
+    "ui-ux-pro-max",
+    "native-feel-cross-platform-desktop",
+    "apple-design",
+    "network-map-ui",
+];
+
 pub fn likely_skills(
     lib: &zerith_skills::Library,
     prompt: &str,
@@ -2386,6 +2397,13 @@ pub fn likely_skills(
     {
         out.insert(0, WHOLE_CONFIG.to_string());
         out.truncate(LIKELY_SKILLS);
+    }
+    // A backend task inside a UI project ("fix db.rs and commands.rs in
+    // src-tauri"): no design skill, neither boosted nor ranked in by the
+    // word "desktop".
+    if zerith_skills::search::is_backend_only(prompt) {
+        out.retain(|n| !DESIGN_SKILLS.contains(&n.as_str()));
+        return out;
     }
     // Building a screen: a visual direction before the code. Word ranking
     // never brought one ("site" matched a downloader), and the page came out

@@ -57,8 +57,9 @@ pub fn system_prompt_base() -> String {
      that the code runs, not that it is good: before delivering, review your \
      work as its most demanding reviewer would. Reread the code you wrote for \
      error paths, blocking work and edge cases, look at each screen you built \
-     the way the person will see it, and fix what you would point out in \
-     someone else's work. A redesign changes how a \
+     the way the person will see it, also after the actions that change its \
+     data, check that the README states what the code does, and fix what you \
+     would point out in someone else's work. A redesign changes how a \
      screen looks, not what the person built on it: the positions, order, \
      grouping and names they arranged stay unless they ask to move them; take \
      a screenshot before the first edit and, before delivering, compare the \
@@ -131,6 +132,10 @@ mod tests {
         assert!(p.contains("once a screenshot or read confirms the fix"));
         assert!(!p.contains("treat that sub-problem as fixed"));
         assert!(p.contains("most demanding reviewer"));
+        // A chart overlap showed only after "test now" added a sample, and a
+        // README contradicted the code: both are part of the review.
+        assert!(p.contains("also after the actions that change its data"));
+        assert!(p.contains("the README states what the code does"));
         assert!(p.contains("`Fato:` / `Descartado:`"));
         assert!(p.contains("not only in an agent debug shell"));
     }

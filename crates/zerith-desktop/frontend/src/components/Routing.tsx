@@ -874,6 +874,14 @@ export function RoutingTab(p: {
           onSave={p.onSave}
         />
 
+        <EffortPanel
+          routing={r}
+          groups={groups}
+          show={show}
+          onChange={p.onChange}
+          onSave={p.onSave}
+        />
+
         {r.combos?.some((c) => c.subagent_model == null) ? (
           <div className="dg-combos">
             <span className="dg-section-title">
@@ -925,6 +933,124 @@ export function RoutingTab(p: {
           </span>
         </div>
       </Card>
+    </div>
+  );
+}
+
+/** Reasoning levels the providers accept, lowest first. */
+export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_LABEL: Record<string, string> = {
+  low: "baixo",
+  medium: "médio",
+  high: "alto",
+  xhigh: "muito alto (xhigh)",
+  max: "máximo",
+};
+
+/** The model id a picked route names: `claude:claude-opus-5-5` -> `claude-opus-5-5`,
+ * so the level applies on every account that runs the model. */
+export function effortKey(spec: string): string {
+  const s = spec.trim();
+  return s.split(/[:/]/).pop() ?? s;
+}
+
+/** The effort per model, as Claude Code's `modelSettings`: used when a turn asks
+ * for none (CLI, headless) and as the ceiling Auto reaches on a heavy task. */
+function EffortPanel(p: {
+  routing: Routing;
+  groups: Group[];
+  show: (v: string) => Shown;
+  onChange: (r: Routing) => void;
+  onSave: () => void;
+}) {
+  const map = p.routing.model_effort ?? {};
+  const rows = Object.entries(map);
+  const [draft, setDraft] = useState(false);
+  const setMap = (next: Record<string, string>) =>
+    p.onChange({ ...p.routing, model_effort: next });
+  const put = (oldKey: string | null, key: string, level: string) => {
+    const next: Record<string, string> = {};
+    for (const [k, v] of rows) {
+      if (k === oldKey) continue;
+      next[k] = v;
+    }
+    if (key) next[key] = level;
+    setMap(next);
+  };
+  const level = (value: string, onPick: (v: string) => void, label: string, blank?: string) => (
+    <select
+      className="input dg-effort-level"
+      aria-label={label}
+      value={value}
+      onChange={(e) => onPick(e.target.value)}
+    >
+      {blank != null ? <option value="">{blank}</option> : null}
+      {EFFORT_LEVELS.map((l) => (
+        <option key={l} value={l}>
+          {EFFORT_LABEL[l]}
+        </option>
+      ))}
+    </select>
+  );
+  return (
+    <div className="dg-profiles">
+      <span className="dg-section-title">
+        <Zap size={14} strokeWidth={2} /> Esforço de raciocínio por modelo
+        <span>quando o turno não escolhe um, e o teto do Auto em tarefa pesada</span>
+        <button className="btn btn-sm dg-profile-add" onClick={() => setDraft(true)}>
+          <Plus size={14} strokeWidth={2} /> Adicionar modelo
+        </button>
+      </span>
+      <div className="dg-effort-row">
+        <span className="dg-effort-all">Todos os modelos</span>
+        {level(
+          p.routing.effort ?? "",
+          (v) => p.onChange({ ...p.routing, effort: v || null }),
+          "Esforço padrão",
+          "padrão (alto no Claude)",
+        )}
+      </div>
+      {rows.map(([k, v]) => (
+        <div key={k} className="dg-effort-row">
+          <Picker
+            label={`Modelo com esforço ${EFFORT_LABEL[v] ?? v}`}
+            value={k}
+            groups={p.groups}
+            show={p.show}
+            inherit={PICK}
+            onPick={(x) => (x ? put(k, effortKey(x), v) : put(k, "", v))}
+          />
+          {level(v, (l) => put(k, k, l), `Esforço de ${k}`)}
+          <button
+            className="icon-btn"
+            title="Remover"
+            aria-label={`Remover o esforço de ${k}`}
+            onClick={() => put(k, "", v)}
+          >
+            <Trash2 size={15} strokeWidth={1.75} />
+          </button>
+        </div>
+      ))}
+      {draft ? (
+        <div className="dg-effort-row">
+          <Picker
+            label="Modelo novo"
+            value=""
+            groups={p.groups}
+            show={p.show}
+            inherit={PICK}
+            onPick={(x) => {
+              if (x) put(null, effortKey(x), "high");
+              setDraft(false);
+            }}
+          />
+        </div>
+      ) : null}
+      <div className="dg-profile-foot">
+        <button className="btn btn-primary btn-sm" onClick={p.onSave}>
+          <Save size={14} strokeWidth={2} /> Salvar esforço
+        </button>
+      </div>
     </div>
   );
 }

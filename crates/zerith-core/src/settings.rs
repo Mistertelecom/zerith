@@ -461,6 +461,17 @@ pub struct RoutingSettings {
     /// child runs at its definition's `effort`, else at its parent's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_effort: Option<String>,
+    /// Reasoning effort of a turn that asks for none (CLI and headless runs
+    /// without `--effort`), for every model; `model_effort` wins per model.
+    /// Absent: Claude routes run at `high`, other providers send none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Reasoning effort per model, as Claude Code's `modelSettings`:
+    /// `"claude-opus-5-5" = "xhigh"`. The key is the model id or the whole
+    /// route (`claude:claude-opus-5-5`). Also the ceiling `auto` reaches on
+    /// a heavy task, so a model set to `xhigh` gets it where it counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_effort: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explore_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -485,6 +496,16 @@ pub struct RoutingSettings {
 
 fn non_empty(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Position of an effort level in [`crate::agents::EFFORTS`] (`off` lowest,
+/// `max` highest); an unknown level ranks as `high`, the usual default.
+pub fn effort_rank(level: &str) -> usize {
+    let l = level.trim().to_ascii_lowercase();
+    crate::agents::EFFORTS
+        .iter()
+        .position(|e| *e == l)
+        .unwrap_or(3)
 }
 
 impl RoutingSettings {
@@ -534,11 +555,19 @@ impl RoutingSettings {
     /// pick it: the call's `explicit` value -> the agent definition's
     /// (`review` is `high`) -> `subagent_effort` -> the parent's own. `None`
     /// sends no effort (the provider's default).
+    ///
+    /// `inherit_cap` bounds only the level taken from the parent: an
+    /// executor that inherits `high` runs at `medium`. On the 2026-12-08
+    /// orchestrator run, DeepSeek executors at the parent's `high` spent
+    /// 60-80% of their output reasoning (one took 16 minutes to fix five
+    /// small findings). A level set on purpose (the call, a definition such
+    /// as `review`, `subagent_effort`) is never capped.
     pub fn resolve_subagent_effort(
         &self,
         explicit: Option<&str>,
         def_effort: Option<&str>,
         parent_effort: Option<&str>,
+        inherit_cap: Option<&str>,
     ) -> Option<String> {
         fn set(v: Option<&str>) -> Option<&str> {
             non_empty(v).filter(|s| !s.eq_ignore_ascii_case("inherit"))
@@ -546,8 +575,37 @@ impl RoutingSettings {
         set(explicit)
             .or_else(|| set(def_effort))
             .or_else(|| set(self.subagent_effort.as_deref()))
-            .or_else(|| set(parent_effort))
             .map(str::to_ascii_lowercase)
+            .or_else(|| {
+                let parent = set(parent_effort)?.to_ascii_lowercase();
+                Some(match inherit_cap {
+                    Some(cap) if effort_rank(&parent) > effort_rank(cap) => {
+                        cap.to_ascii_lowercase()
+                    }
+                    _ => parent,
+                })
+            })
+    }
+
+    /// The effort configured for `model` (a route like `claude:claude-opus-5-5`
+    /// or a bare id): `model_effort` by the whole route, then by the id after
+    /// the account or provider prefix, then `effort`.
+    pub fn effort_for(&self, model: &str) -> Option<String> {
+        let route = model.trim();
+        let id = route.rsplit([':', '/']).next().unwrap_or(route);
+        self.model_effort
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(route))
+            .or_else(|| {
+                self.model_effort
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(id))
+            })
+            .map(|(_, v)| v.as_str())
+            .or(self.effort.as_deref())
+            .and_then(|v| non_empty(Some(v)))
+            .map(str::to_ascii_lowercase)
+            .filter(|v| crate::agents::EFFORTS.contains(&v.as_str()))
     }
 
     /// The last combo with this name: a project can redefine a combo the user
@@ -889,6 +947,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("ZERITH_PROFILE", "profile"),
     ("ZERITH_SUBAGENT_MODEL", "routing.subagent_model"),
     ("ZERITH_SUBAGENT_EFFORT", "routing.subagent_effort"),
+    ("ZERITH_EFFORT", "routing.effort"),
     ("ZERITH_DECISION_MODEL", "routing.decision_model"),
     ("ZERITH_VISION_MODEL", "routing.vision_model"),
     ("ZERITH_REVIEW_MODEL", "routing.review_model"),
@@ -2060,7 +2119,7 @@ output_dir = \"C:/Windows/Temp/evil\"
     #[test]
     fn subagent_effort_goes_call_then_definition_then_setting_then_parent() {
         let mut r = RoutingSettings::default();
-        let pick = |r: &RoutingSettings, c, d, p| r.resolve_subagent_effort(c, d, p);
+        let pick = |r: &RoutingSettings, c, d, p| r.resolve_subagent_effort(c, d, p, None);
         assert_eq!(pick(&r, None, None, None), None);
         assert_eq!(
             pick(&r, None, None, Some("medium")).as_deref(),
@@ -2082,6 +2141,76 @@ output_dir = \"C:/Windows/Temp/evil\"
             pick(&r, Some(" "), Some("inherit"), None).as_deref(),
             Some("low")
         );
+    }
+
+    #[test]
+    fn an_executor_inherits_at_most_medium_but_a_chosen_level_stands() {
+        let mut r = RoutingSettings::default();
+        let exec =
+            |r: &RoutingSettings, c, d, p| r.resolve_subagent_effort(c, d, p, Some("medium"));
+        assert_eq!(
+            exec(&r, None, None, Some("high")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            exec(&r, None, None, Some("XHIGH")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(exec(&r, None, None, Some("low")).as_deref(), Some("low"));
+        assert_eq!(exec(&r, None, None, Some("off")).as_deref(), Some("off"));
+        assert_eq!(exec(&r, None, None, None), None, "nothing to inherit");
+        // Chosen on purpose: never capped.
+        assert_eq!(
+            exec(&r, Some("high"), None, Some("high")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            exec(&r, None, Some("xhigh"), Some("high")).as_deref(),
+            Some("xhigh")
+        );
+        r.subagent_effort = Some("high".into());
+        assert_eq!(exec(&r, None, None, Some("max")).as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn the_effort_of_a_model_is_its_own_then_the_default() {
+        let mut r = RoutingSettings::default();
+        assert_eq!(r.effort_for("claude:claude-opus-5-5"), None);
+        r.effort = Some("high".into());
+        assert_eq!(
+            r.effort_for("claude:claude-opus-5-5").as_deref(),
+            Some("high")
+        );
+        r.model_effort
+            .insert("claude-opus-5-5".into(), "XHIGH".into());
+        r.model_effort
+            .insert("claude:claude-sonnet-5-5".into(), "medium".into());
+        // By bare id, from any account or provider prefix.
+        assert_eq!(
+            r.effort_for("claude:claude-opus-5-5").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            r.effort_for("claude-2:claude-opus-5-5").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            r.effort_for("anthropic/claude-opus-5-5").as_deref(),
+            Some("xhigh")
+        );
+        // By whole route, only on that route.
+        assert_eq!(
+            r.effort_for("claude:claude-sonnet-5-5").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            r.effort_for("claude-2:claude-sonnet-5-5").as_deref(),
+            Some("high")
+        );
+        // A level no provider knows is dropped, not sent.
+        r.model_effort
+            .insert("deepseek-v4.1-flash".into(), "turbo".into());
+        assert_eq!(r.effort_for("opencode-go:deepseek-v4.1-flash"), None);
     }
 
     #[test]
@@ -2283,7 +2412,18 @@ enabled = true
             Some("claude:x")
         );
         Settings::set_user_key(&paths, "accounts[0].enabled", Some("false")).unwrap();
+        // A per-model effort, as Claude Code's modelSettings.
+        Settings::set_user_key(
+            &paths,
+            "routing.model_effort.claude-opus-5-5",
+            Some("xhigh"),
+        )
+        .unwrap();
         let st = Settings::load(&paths, None).settings;
+        assert_eq!(
+            st.routing.effort_for("claude:claude-opus-5-5").as_deref(),
+            Some("xhigh")
+        );
         assert_eq!(st.context.comfort_tokens, 90_000);
         assert_eq!(st.routing.main_model.as_deref(), Some("openrouter:y"));
         assert!(!st.accounts[0].enabled);

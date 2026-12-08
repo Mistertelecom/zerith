@@ -319,6 +319,10 @@ mod approval_grant_tests {
             "net_grafana",
             "generate_image",
             "generate_video",
+            // Targeted edits for a review's small findings.
+            "edit_file",
+            "multi_edit",
+            "apply_patch",
         ] {
             assert!(
                 is_orchestrator_root_tool(allowed),
@@ -327,8 +331,8 @@ mod approval_grant_tests {
         }
         for excluded in [
             "shell",
-            "edit_file",
             "write_file",
+            "replace_files",
             "net_connect",
             "terminal_batch",
             // Dead legacy aliases removed from root whitelist:
@@ -913,5 +917,24 @@ mod job_verification_tests {
         let ok = "Notas:\n\n[Job job-4: cargo test 2>&1] terminou (exit 0). Últimas linhas:\ntest result: ok";
         credit_finished_jobs(ok, dir.path(), &mut unverified);
         assert!(unverified.is_empty(), "{unverified:?}");
+    }
+}
+
+#[cfg(test)]
+mod auto_effort_tests {
+    use super::super::*;
+
+    #[test]
+    fn auto_raises_a_heavy_task_to_the_level_set_for_the_model() {
+        // Heavy task: the configured level when higher, as Claude Code's
+        // per-model setting gives it.
+        assert_eq!(auto_effort("high", Some("xhigh")), "xhigh");
+        assert_eq!(auto_effort("high", Some("max")), "max");
+        // A lower configured level never pulls a heavy task down.
+        assert_eq!(auto_effort("high", Some("medium")), "high");
+        // Light tasks keep what the picker chose: no xhigh for "oi".
+        assert_eq!(auto_effort("low", Some("xhigh")), "low");
+        assert_eq!(auto_effort("medium", Some("xhigh")), "medium");
+        assert_eq!(auto_effort("high", None), "high");
     }
 }

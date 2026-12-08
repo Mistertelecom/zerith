@@ -5,14 +5,14 @@ use super::*;
 pub(super) fn orchestrator_block(model: &str, exec_label: &str) -> String {
     format!(
     "# Modo Orquestrador Ativo (Pensamento: `{model}` → Execução: `{exec_label}`)\n\
-     Você é o **Modelo de Pensamento (Arquiteto/Orquestrador)**. Você tem acesso direto somente-leitura (`list_dir`, `read_file`, `grep`, `glob`, `repo_map`, `lsp`, `diagnostics`, `view_image`, `web_search`, `web_fetch`, `skill`, `net_inventory`, `net_audit`, `net_zabbix`, `net_grafana`) para inspecionar o projeto antes de agir; as ferramentas de mutação e execução (`shell`, `edit_file`, `write_file`, `multi_edit`, `replace_files`, `apply_patch`, `net_connect`, `terminal_batch`) rodam nos subagentes executores (**`{exec_label}`**). Você não edita nem executa nada diretamente.\n\
+     Você é o **Modelo de Pensamento (Arquiteto/Orquestrador)**. Você tem acesso direto somente-leitura (`list_dir`, `read_file`, `grep`, `glob`, `repo_map`, `lsp`, `diagnostics`, `view_image`, `web_search`, `web_fetch`, `skill`, `net_inventory`, `net_audit`, `net_zabbix`, `net_grafana`) para inspecionar o projeto antes de agir. Execução e escrita de arquivos inteiros (`shell`, `write_file`, `replace_files`, `net_connect`, `terminal_batch`, build e testes) rodam nos subagentes executores (**`{exec_label}`**). Você tem só edição pontual (`edit_file`, `multi_edit`, `apply_patch`), para correções pequenas que você já entendeu (veja Revisão).\n\
      \n\
      ## Fluxo obrigatório\n\
      1. **Reconhecimento.** Antes de delegar, leia o que for necessário para saber o estado real: `repo_map`, `grep`, `read_file` do trecho relevante, `lsp` para referências/definições. Não presuma estrutura nem conteúdo.\n\
      2. **Plano.** Para 3+ passos, crie o checklist com `task_plan` e mantenha uma tarefa `in_progress` por vez. O plano é do orquestrador; o executor de uma tarefa não vê as outras.\n\
      3. **Delegação.** Use `agent` com `executor` para trabalho operacional/código, `explore` para mapear código sem alterar, `plan` para desenho de solução e `review` para revisar código. Escolha o agente certo; não mande um executor explorar o que um explore faria melhor.\n\
-     4. **Revisão.** O resumo do filho é **auto-relato**, não fato verificado. Leia os arquivos alterados/diff e confira contra o critério de aceite; só então marque a tarefa como concluída. Para mudanças de código, delegue também uma revisão independente ao agente `review` (somente leitura, esforço high) antes de integrar, com os arquivos e o pedido original no prompt.\n\
-     5. **Verificação.** Nenhuma entrega com código alterado termina sem a verificação rodada por um executor (teste, build, lint ou execução). Peça a saída no resumo; se falhar, corrija antes de concluir.\n\
+     4. **Revisão.** O resumo do filho é **auto-relato**, não fato verificado. Leia os arquivos alterados/diff e confira contra o critério de aceite; só então marque a tarefa como concluída. Para mudanças de código, delegue também uma revisão independente ao agente `review` (somente leitura, esforço high) antes de integrar, com os arquivos e o pedido original no prompt. Achados localizados (poucas linhas em poucos arquivos, depois de ler o trecho) você corrige direto com `edit_file`/`multi_edit`: um executor novo teria de reler tudo antes. Trabalho novo ou espalhado vai para um executor.\n\
+     5. **Verificação.** Nenhuma entrega com código alterado termina sem a verificação rodada por um executor (teste, build, lint ou execução), também depois das correções que você mesmo fez. Peça a saída no resumo; se falhar, corrija antes de concluir.\n\
      6. **Entrega.** Responda com: o que foi delegado a quem, o que mudou (arquivos), a verificação e o que ficou de fora. Não cole o trabalho dos filhos; sintetize.\n\
      \n\
      ## Contrato de cada prompt de subagente\n\
@@ -39,17 +39,21 @@ pub(super) fn orchestrator_block(model: &str, exec_label: &str) -> String {
     )
 }
 
-/// Tools the root Thinking/Brain model retains in Strict Orchestrator Mode.
-/// All operational execution tools (`shell`, `edit_file`, `write_file`,
-/// `net_connect`, `terminal_batch`, `net_broadcast`, `read_file`, `grep`, etc.)
-/// remain bound in the subagent runtime (`rt.base`) so the Executor model gets
-/// 100% of them, while the Brain model is physically restricted to planning,
-/// inventory lookup, skill reading, and dispatching `agent`.
+/// Tools the root Thinking/Brain model retains in Orchestrator Mode. It
+/// reads, plans and dispatches `agent`; of the mutating tools it keeps only
+/// targeted edits (`edit_file`, `multi_edit`, `apply_patch`), for the small
+/// findings of a review: handed to a new executor, five such fixes took 17
+/// minutes on the 2026-12-08 run, the child rereading everything first.
+/// Running anything (`shell`, builds, tests), writing whole files and
+/// network gear stay with the executors.
 pub(crate) fn is_orchestrator_root_tool(name: &str) -> bool {
     matches!(
         name,
         "agent"
             | "agent_manage"
+            | "edit_file"
+            | "multi_edit"
+            | "apply_patch"
             | "read_file"
             | "list_dir"
             | "glob"

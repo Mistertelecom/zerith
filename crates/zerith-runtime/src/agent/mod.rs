@@ -755,6 +755,11 @@ fn turn_body(
         remember_groups(session_id, &offered);
     }
 
+    // The level the person set for this model (`routing.model_effort`, then
+    // `routing.effort`), as Claude Code's `modelSettings`.
+    let configured_effort = ctx
+        .settings
+        .and_then(|st| st.routing.effort_for(active_model_id));
     let resolved_effort: Option<String> = match agent
         .reasoning_effort
         .as_deref()
@@ -762,29 +767,32 @@ fn turn_body(
         .filter(|s| !s.is_empty())
     {
         Some(off) if off.eq_ignore_ascii_case("off") => None,
-        // Nothing asked (CLI, headless, scripts): Claude used to run with no
-        // effort and so no thinking at all. Claude Code and the DeepSeek
-        // harness both default to high; other providers keep their own
-        // default, since some reject a reasoning field.
-        None if is_claude_route(model) => Some("high".to_string()),
+        // Nothing asked (CLI, headless, scripts): the configured level; else
+        // Claude at high (it used to run with no effort and so no thinking
+        // at all) and other providers at their own default, since some
+        // reject a reasoning field.
+        None => configured_effort
+            .clone()
+            .or_else(|| is_claude_route(model).then(|| "high".to_string())),
         Some(raw) if raw.eq_ignore_ascii_case("auto") => {
             let recent_summary = recent_turn_summary(&rows);
-            let chosen = decision
+            let picked = decision
                 .as_ref()
                 .map(|d| d.decide_effort(prompt, &recent_summary, cancel))
                 .unwrap_or_else(|| crate::decision::heuristic_effort(prompt));
+            let chosen = auto_effort(picked, configured_effort.as_deref());
             log.emit(
                 "turn/effort",
                 json!({
                     "requested": "auto",
+                    "picked": picked,
                     "resolved": chosen,
                     "decision_model": decision.as_ref().map(|d| d.model()),
                 }),
             );
-            Some(chosen.to_string())
+            Some(chosen)
         }
         Some(explicit) => Some(explicit.to_string()),
-        None => None,
     };
 
     let pipe = Pipeline {
@@ -1760,7 +1768,9 @@ fn turn_body(
                     outcome.ok,
                     &mut hist,
                 )?;
-                if outcome.ok || call.name == "shell" {
+                // The orchestrator root runs nothing: an executor verifies its
+                // edits (its rules say so), in a shell this loop never sees.
+                if (outcome.ok || call.name == "shell") && !is_root_orchestrator {
                     track_verification(
                         &call.name,
                         &p_args(&call.arguments),
@@ -2937,6 +2947,24 @@ fn automatic_notes(notes: &[String]) -> String {
         "<system-reminder>\nNotas automáticas do Zerith sobre este passo (não são mensagens do usuário):\n\n{}\n</system-reminder>",
         notes.join("\n\n")
     )
+}
+
+/// What `auto` sends: the picker's light tiers as they are, and for a heavy
+/// task (`high`) the level configured for the model when it is higher. The
+/// picker only knows low/medium/high, so before this a person who runs the
+/// model at `xhigh` everywhere else never got it in the chat, not even for
+/// building an app.
+fn auto_effort(picked: &str, configured: Option<&str>) -> String {
+    match configured {
+        Some(c)
+            if picked == "high"
+                && zerith_core::settings::effort_rank(c)
+                    > zerith_core::settings::effort_rank(picked) =>
+        {
+            c.to_string()
+        }
+        _ => picked.to_string(),
+    }
 }
 
 /// Whether `model` (a route, a bare id or a combo name) runs a Claude model.

@@ -3541,7 +3541,7 @@ mod parallel_panic_tests {
             decision: None,
         };
 
-        for blocked in ["shell", "write_file", "edit_file"] {
+        for blocked in ["shell", "write_file", "replace_files"] {
             let prep = pipe.prepare(
                 &ToolCall {
                     id: format!("id-{blocked}"),
@@ -3567,6 +3567,23 @@ mod parallel_panic_tests {
             &mut |_| {},
         );
         assert!(allowed.settled.is_none(), "read_file must stay allowed");
+        // A review's small finding is fixed at the root, not by a new child.
+        let edit = pipe.prepare(
+            &ToolCall {
+                id: "id-edit".into(),
+                name: "edit_file".into(),
+                arguments:
+                    serde_json::json!({"path": "a.rs", "old_string": "x", "new_string": "y"})
+                        .to_string(),
+            },
+            &mut |_| {},
+        );
+        assert!(
+            edit.settled
+                .as_ref()
+                .is_none_or(|s| !s.output.starts_with("modo orquestrador")),
+            "edit_file is a root tool now"
+        );
     }
 }
 

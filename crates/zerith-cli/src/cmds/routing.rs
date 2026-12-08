@@ -191,6 +191,15 @@ pub fn format_routing(r: &RoutingSettings) -> String {
         "decision_model  {}\n",
         r.decision_model.as_deref().unwrap_or("(padrão)")
     ));
+    out.push_str(&format!(
+        "effort          {}\n",
+        r.effort
+            .as_deref()
+            .unwrap_or("(padrão: high no Claude, nenhum nos outros)")
+    ));
+    for (model, level) in &r.model_effort {
+        out.push_str(&format!("  effort {model:<16} -> {level}\n"));
+    }
     if r.role_models.is_empty() {
         out.push_str("role_models     (nenhum)\n");
     } else {

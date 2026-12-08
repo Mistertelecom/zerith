@@ -34,6 +34,7 @@ O que esta skill acrescenta, valendo com qualquer uma delas:
 - **Paleta tirada do assunto e das fotos, com nomes do assunto** (`--sand`, `--clay`, `--deep`), nunca as cores padrão de framework. O azul do Tailwind (`#2563eb`, `#1d4ed8`, `#3b82f6`), o índigo (`#6366f1`) e os cinzas "slate" (`#f1f5f9`, `#0f172a`) na marca são o sinal mais forte de página feita por IA.
 - **O botão principal leva a cor profunda da marca**, com o texto na cor clara dela, numa forma só (pílula ou canto reto) em todos os botões. Os secundários são contorno fino ou texto com seta.
 - **Em projeto existente, respeite o design system dele** (tokens CSS, componentes base, biblioteca de ícones).
+- **Gráfico, painel com séries ou indicadores:** carregue `chart-design` antes de desenhar eixos, rótulos e legendas.
 
 ## 2. Ergonomia e estados completos
 Toda tela funcional deve cobrir os 4 estados:

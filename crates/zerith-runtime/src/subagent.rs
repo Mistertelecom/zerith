@@ -266,7 +266,10 @@ pub struct Resolved {
 /// Code's reviewers set it in their definition. A review's input is the
 /// whole change, and measured on DeepSeek a 32k-token review cost the same
 /// tokens at `high` as with no effort sent.
-const REVIEW: &str = "Você é um subagente de revisão de código, somente leitura e independente: você não escreveu este código. Leia os arquivos e o diff indicados e procure defeitos reais: bug de lógica, erro não tratado, segurança (segredo em claro, injeção, validação ausente), concorrência e vazamento de recurso, além de requisito do pedido que não foi atendido. Cada achado traz arquivo:linha, o cenário concreto que quebra e a correção em uma frase; ordene do mais grave ao menos grave. Confirme cada achado lendo o código antes de reportar; não liste estilo nem preferência. Se não achar nada sério, diga isso. Faça leituras e buscas independentes na mesma resposta, em paralelo. Você não executa comandos nem edita: quem roda testes e corrige é o executor.";
+const REVIEW: &str = "Você é um subagente de revisão de código, somente leitura e independente: você não escreveu este código. Leia os arquivos e o diff indicados e procure defeitos reais: bug de lógica, erro não tratado, segurança (segredo em claro, injeção, validação ausente), concorrência e vazamento de recurso, requisito do pedido que não foi atendido, e README ou texto da interface que contradiz o código (comando, caminho, valor de exemplo, campo obrigatório). Cada achado traz arquivo:linha, o cenário concreto que quebra e a correção em uma frase; ordene do mais grave ao menos grave. Confirme cada achado lendo o código antes de reportar; não liste estilo nem preferência. Se não achar nada sério, diga isso. Faça leituras e buscas independentes na mesma resposta, em paralelo. Você não executa comandos nem edita: quem roda testes e corrige é o executor.";
+
+/// The highest effort the built-in executor takes from its parent.
+pub(crate) const EXECUTOR_INHERITED_EFFORT: &str = "medium";
 
 fn builtin(name: &str) -> Option<(&'static str, Allow)> {
     Some(match name {
@@ -1300,6 +1303,7 @@ fn design_skills_for(lib: Option<&zerith_skills::Library>, prompt: &str) -> Vec<
     if !(zerith_skills::search::is_ui_request(prompt)
         || zerith_skills::search::is_desktop_ui_request(prompt)
         || zerith_skills::search::is_network_map_request(prompt))
+        || zerith_skills::search::is_backend_only(prompt)
     {
         return Vec::new();
     }
@@ -2311,10 +2315,15 @@ impl Services for Runtime {
             .effort
             .as_deref()
             .filter(|e| agents::EFFORTS.contains(&e.trim().to_ascii_lowercase().as_str()));
+        // The built-in executor implements what the parent already designed:
+        // it inherits at most `medium` (see `resolve_subagent_effort`).
+        let inherit_cap = (resolved.name == "executor" && resolved.allow != Allow::Def)
+            .then_some(EXECUTOR_INHERITED_EFFORT);
         let effort = settings.routing.resolve_subagent_effort(
             asked,
             resolved.def.effort.as_deref(),
             self.effort.as_deref(),
+            inherit_cap,
         );
         let steps = resolved
             .def

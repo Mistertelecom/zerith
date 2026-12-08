@@ -75,6 +75,9 @@ const TRANSCRIPT_CHARS: usize = 60_000;
 /// Tokens at the end of the history whose tool results the cheap passes never
 /// demote (opencode `PRUNE_PROTECT`).
 pub const PROTECT_TOKENS: usize = 40_000;
+/// The newest tool results that [`History::prune_tools`] leaves whole, on
+/// top of the unread ones: what the model is working from right now.
+const PRUNE_KEEP_RESULTS: usize = 6;
 /// A tool result shorter than this is not worth deduplicating: the marker
 /// would save next to nothing (Hermes `_PRUNE_MIN_CHARS`).
 const DEDUPE_MIN_CHARS: usize = 200;
@@ -311,17 +314,20 @@ impl History {
     /// Phase 1: old tool results, oldest first, until `budget` fits. A long
     /// one keeps a line naming its call and spill file (as phase 0 does), so
     /// the model can read it again; a short one or a second pass empties it.
-    /// Returns how many results changed: each one rewrites the prefix the
-    /// provider had cached, so the caller logs it.
+    /// Results the model has not read yet and the newest few are never
+    /// touched ([`Self::prune_floor`]); what they keep over `budget` is left
+    /// for the summary. Returns how many results changed: each one rewrites
+    /// the prefix the provider had cached, so the caller logs it.
     pub fn prune_tools(&mut self, budget: usize) -> usize {
         let mut total = self.tokens();
         let mut changed = 0;
+        let floor = self.prune_floor();
         let calls: Vec<Option<(String, String)>> = self
             .call_of()
             .into_iter()
             .map(|c| c.map(|(n, a)| (n.to_string(), a.to_string())))
             .collect();
-        for (i, it) in self.items.iter_mut().enumerate() {
+        for (i, it) in self.items.iter_mut().enumerate().take(floor) {
             if total <= budget {
                 break;
             }
@@ -340,6 +346,32 @@ impl History {
             total -= before.saturating_sub(cost(&it.msg));
         }
         changed
+    }
+
+    /// Where the tail [`Self::prune_tools`] never touches begins: the latest
+    /// assistant message (the results after it go to the model in the next
+    /// request, unread) or the newest [`PRUNE_KEEP_RESULTS`] results, whichever
+    /// reaches further back. Without it a long single-turn run, with every
+    /// older result already cut, cut the result of the step that had just
+    /// run: a subagent saw 25 steps of "[output removed…]", even for `echo`,
+    /// until its deadline, and the summary never ran because the cut made
+    /// the history "fit".
+    fn prune_floor(&self) -> usize {
+        let last_assistant = self
+            .items
+            .iter()
+            .rposition(|i| i.msg.role == PRole::Assistant)
+            .unwrap_or(self.items.len());
+        let newest_results = self
+            .items
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, i)| i.msg.role == PRole::Tool)
+            .take(PRUNE_KEEP_RESULTS)
+            .last()
+            .map_or(self.items.len(), |(i, _)| i);
+        last_assistant.min(newest_results)
     }
 
     /// Index of the latest message the person typed (not a synthetic note).
@@ -1888,6 +1920,55 @@ mod tests {
         assert!(
             SUMMARY_PROMPT.contains("## Next move") && SUMMARY_PROMPT.contains("commit confirmed")
         );
+    }
+
+    /// One long task (a subagent): every step adds results, the older ones
+    /// are already cut. The prune never reaches the results of the step that
+    /// just ran nor the newest few, so what is left over the budget goes to
+    /// the summary instead of blinding the model.
+    #[test]
+    fn the_prune_never_takes_the_results_the_model_has_not_read() {
+        let mut msgs = vec![ChatMessage::user("redesenhe o mapa")];
+        for i in 0..12 {
+            let id = format!("t{i}");
+            msgs.push(call(&id, "read_file", &format!(r#"{{"path":"f{i}.tsx"}}"#)));
+            msgs.push(ChatMessage::tool(
+                &id,
+                format!("conteudo {i}\n{}", "z".repeat(4_000)),
+            ));
+        }
+        // The step that just ran: a trivial echo, unread.
+        msgs.push(call("echo", "shell", r#"{"command":"echo ok"}"#));
+        msgs.push(ChatMessage::tool("echo", "exit 0\n--- stdout\nok"));
+        let mut h = items(msgs);
+        let n = h.items.len();
+
+        // A budget nothing can meet: older results go, the tail stays.
+        h.prune_tools(10);
+        assert_eq!(h.items[n - 1].msg.content, "exit 0\n--- stdout\nok");
+        let whole = h
+            .items
+            .iter()
+            .filter(|i| i.msg.role == PRole::Tool && i.msg.content.starts_with("conteudo"))
+            .count();
+        assert_eq!(
+            whole,
+            PRUNE_KEEP_RESULTS - 1,
+            "the newest results stay whole"
+        );
+        assert!(h.items[2]
+            .msg
+            .content
+            .starts_with("[old output of read_file"));
+        assert!(h.tokens() > 10, "the rest is left for the summary");
+
+        // Again and again, step after step: the tail is never taken.
+        for _ in 0..3 {
+            h.prune_tools(10);
+        }
+        assert_eq!(h.items[n - 1].msg.content, "exit 0\n--- stdout\nok");
+        assert!(h.items[n - 3].msg.content.starts_with("conteudo 11"));
+        assert_eq!(pair(h.items.clone()).len(), h.items.len(), "pairing intact");
     }
 
     /// Old big results become one line naming the call and the spill file;

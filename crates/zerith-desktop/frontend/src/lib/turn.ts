@@ -40,6 +40,8 @@ export type Block =
       sub?: string;
       /** `/btw`: pergunta paralela, mostrada à parte e nunca enviada ao modelo. */
       btw?: { id: number; question: string; answer?: string; error?: string; model?: string };
+      /** A message sent while the turn runs, not read yet (the exact text). */
+      queued?: string;
     }
   /** Antigravity-style live/expandable card for a delegated subagent. */
   | {
@@ -301,9 +303,14 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       state.blocks = [...state.blocks, { kind: "note", text: ev.text, sub: ev.state }];
       return state;
     }
-    case "steered":
-      state.blocks = [...state.blocks, { kind: "note", text: `Direcionado: ${ev.text}` }];
+    case "steered": {
+      // The queued bubble of this text gives way to the note that it was read.
+      const blocks = [...state.blocks];
+      const at = blocks.findIndex((b) => b.kind === "note" && b.queued === ev.text.trim());
+      if (at >= 0) blocks.splice(at, 1);
+      state.blocks = [...blocks, { kind: "note", text: `Direcionado: ${ev.text}` }];
       return state;
+    }
     case "approval":
       if (prev.approvals.some((a) => a.id === ev.id)) return prev;
       state.approvals = [
@@ -489,8 +496,24 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
 /** `turn:done`: the turn is over, whatever it said. Nothing is left to answer,
  * and a turn that ended without its own `done`/`failed` says so instead of
  * leaving a silent or still-"typing" answer behind. */
+/** A message typed while the turn runs: shown at once as queued, so it does
+ * not look gone while it waits for the next step to read it. */
+export function queueSteer(prev: TurnState, text: string): TurnState {
+  const t = text.trim();
+  return {
+    ...prev,
+    blocks: [...prev.blocks, { kind: "note", text: `Na fila (lido no próximo passo): ${t}`, queued: t }],
+  };
+}
+
+/** Drops the queued bubbles: their text was read, or went back to the box. */
+export function dropQueued(prev: TurnState): TurnState {
+  if (!prev.blocks.some((b) => b.kind === "note" && b.queued != null)) return prev;
+  return { ...prev, blocks: prev.blocks.filter((b) => !(b.kind === "note" && b.queued != null)) };
+}
+
 export function finishTurn(prev: TurnState, cancelled = false): TurnState {
-  const state = { ...prev, busy: false, approvals: [], question: null };
+  const state = { ...dropQueued(prev), busy: false, approvals: [], question: null };
   const last = [...state.blocks].reverse().find((b) => b.kind === "assistant");
   // Stop pressed: not a failure. Close the partial answer and say so neutrally.
   if (cancelled) {

@@ -50,8 +50,10 @@ import {
   applyEvent,
   attachUserMessageId,
   borrowIds,
+  dropQueued,
   emptyTurn,
   finishTurn,
+  queueSteer,
   toBlocks,
   tokenTotal,
   type Block,
@@ -1012,6 +1014,7 @@ export default function App() {
     const unread = onTurnUnread((id, texts) => {
       const back = texts.join("\n\n").trim();
       if (!back) return;
+      updateTurn(id, dropQueued);
       setDrafts((d) => {
         const now = (d[id] ?? "").trim();
         return { ...d, [id]: now ? `${back}\n\n${now}` : back };
@@ -1312,13 +1315,14 @@ export default function App() {
           setStatus("O turno já encerrou; envie novamente como nova mensagem");
           return;
         }
+        updateTurn(selected, (prev) => (prev.busy ? queueSteer(prev, trimmed) : prev));
         setStatus("Instrução enviada ao turno em andamento");
       } catch (e) {
         setDraft(trimmed);
         setError(String(e));
       }
     },
-    [selected, setDraft],
+    [selected, setDraft, updateTurn],
   );
 
   // "Editar" / "Ramificar daqui": a copy of the conversation up to `upto`

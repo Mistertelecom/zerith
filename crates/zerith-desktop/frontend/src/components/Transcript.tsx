@@ -3505,7 +3505,7 @@ export const Transcript = memo(function Transcript(props: {
               if (b.kind === "note") {
                 const goalBadge = b.sub ? goalStateLabel(b.sub, lang) : null;
                 rendered.push(
-                  <div key={`n-${nOrd++}`} className="msg-note">
+                  <div key={`n-${nOrd++}`} className={"msg-note" + (b.queued != null ? " queued" : "")}>
                     <Info size={14} strokeWidth={2} />
                     {goalBadge ? (
                       <span className={"badge msg-note-badge" + (goalBadge.tone ? " " + goalBadge.tone : "")}>

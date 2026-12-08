@@ -175,6 +175,11 @@
   font-size: var(--fs-small);
   line-height: 1.45;
 }
+/* A message typed during the turn, waiting for the next step to read it. */
+.msg-note.queued {
+  border-style: dashed;
+  font-style: italic;
+}
 .msg-note svg {
   flex: none;
   margin-top: 2px;

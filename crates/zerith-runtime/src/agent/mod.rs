@@ -1376,8 +1376,15 @@ fn turn_body(
             // working while the person was being asked, and the reply they
             // typed meanwhile was lost when they pressed stop.
             let asked = asks_the_person(&visible);
-            if asked && !unverified.is_empty() {
+            if asked
+                && !unverified.is_empty()
+                && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
+            {
                 log.emit("verify/skipped", json!({"why": "asks_person"}));
+                // The person is told instead, so the gap is not silent.
+                on_event(RunEvent::Notice {
+                    text: unverified_notice(&unverified),
+                });
             }
             if step < max_steps
                 && !verify_nudged
@@ -2548,6 +2555,30 @@ impl Drop for MaskTyped<'_> {
                 .mask_in_message(self.session_id, self.message_id, &typed);
         }
     }
+}
+
+/// What the person reads when a turn that asked them something leaves edited
+/// code without a test run: the verification note is skipped then.
+fn unverified_notice(files: &[String]) -> String {
+    let names: Vec<String> = files
+        .iter()
+        .take(4)
+        .map(|f| {
+            let f = f.replace('\\', "/");
+            format!("`{}`", f.rsplit('/').next().unwrap_or(&f))
+        })
+        .collect();
+    let more = if files.len() > 4 {
+        format!(" e mais {}", files.len() - 4)
+    } else {
+        String::new()
+    };
+    let n = files.len();
+    let s = if n == 1 { "" } else { "s" };
+    format!(
+        "{n} arquivo{s} editado{s} sem teste neste turno: {}{more}. Peça a verificação na resposta, se quiser.",
+        names.join(", ")
+    )
 }
 
 /// Whether a final answer hands a decision to the person: it ends on a

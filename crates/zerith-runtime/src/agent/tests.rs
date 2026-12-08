@@ -865,6 +865,21 @@ mod ends_turn_tests {
     }
 
     #[test]
+    fn edits_left_unchecked_by_a_question_are_named_to_the_person() {
+        let one = unverified_notice(&[r"D:\app\server\main.go".to_string()]);
+        assert!(one.starts_with("1 arquivo editado sem teste"), "{one}");
+        assert!(one.contains("`main.go`"), "{one}");
+        let many: Vec<String> = (1..=6).map(|i| format!("src/m{i}.rs")).collect();
+        let text = unverified_notice(&many);
+        assert!(text.starts_with("6 arquivos editados"), "{text}");
+        assert!(
+            text.contains("`m4.rs`") && !text.contains("m5.rs"),
+            "{text}"
+        );
+        assert!(text.contains("e mais 2"), "{text}");
+    }
+
+    #[test]
     fn only_a_document_read_can_suggest_a_skill() {
         assert!(is_task_document("TASK.md"));
         assert!(is_task_document(r"D:\proj\docs\SPEC.txt"));

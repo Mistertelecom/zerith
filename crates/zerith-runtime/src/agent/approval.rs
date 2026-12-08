@@ -375,6 +375,14 @@ impl InboxReceiver {
         }
         msgs
     }
+
+    /// What the person sent that the turn never read, once the turn is
+    /// over (stopped, failed): the host gives it back to them. A stop
+    /// dropped the receiver with the message in it, and the text typed to
+    /// answer the agent was gone from the box and from the chat.
+    pub fn take_unread(&self) -> Vec<String> {
+        self.drain(true)
+    }
 }
 
 impl InboxReceiver {

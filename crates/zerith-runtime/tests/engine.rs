@@ -2119,7 +2119,7 @@ fn shell_exe_inspection_does_not_trigger_desktop_relaunch_warning() {
             "unexpected desktop warning: {out}"
         );
         assert!(
-            !out.contains("has been started"),
+            !out.contains("foi iniciado"),
             "unexpected launch counter warning: {out}"
         );
     }

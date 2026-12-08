@@ -297,7 +297,54 @@ fn exe_file(tok: &str) -> Option<String> {
     let clean = tok.trim_matches(|c| matches!(c, '"' | '\''));
     let file = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
     let stem = file.strip_suffix(".exe")?;
-    (!stem.is_empty() && !RUNNERS.contains(&stem)).then(|| file.to_string())
+    (!stem.is_empty() && !RUNNERS.contains(&stem) && !is_console_exe(clean))
+        .then(|| file.to_string())
+}
+
+/// A program that opens no window: its PE header says console subsystem.
+/// `shellcheck.exe` and `wsl.exe` drew the "[Desktop] ... started by shell"
+/// warning meant for GUI apps. Only a file that can be found and read
+/// counts; an unknown one keeps the warning.
+fn is_console_exe(tok: &str) -> bool {
+    use std::io::Read;
+    let p = tok.replace('\\', "/");
+    // Git Bash spells `D:\x` as `/d/x`.
+    let b = p.as_bytes();
+    let p = if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        format!("{}:{}", b[1] as char, &p[2..])
+    } else {
+        p
+    };
+    let path = if p.contains('/') {
+        Some(std::path::PathBuf::from(&p)).filter(|f| f.is_file())
+    } else {
+        std::env::var_os("PATH").and_then(|dirs| {
+            std::env::split_paths(&dirs)
+                .map(|d| d.join(&p))
+                .find(|f| f.is_file())
+        })
+    };
+    let Some(path) = path else { return false };
+    let mut head = vec![0u8; 4096];
+    let Ok(n) = std::fs::File::open(&path).and_then(|mut f| f.read(&mut head)) else {
+        return false;
+    };
+    pe_subsystem(&head[..n]) == Some(3)
+}
+
+/// The Subsystem field of a PE image (2 = Windows GUI, 3 = console).
+fn pe_subsystem(head: &[u8]) -> Option<u16> {
+    if head.get(..2)? != b"MZ" {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if head.get(lfanew..lfanew + 4)? != b"PE\0\0" {
+        return None;
+    }
+    // Signature (4) + COFF header (20); Subsystem sits 68 bytes into the
+    // optional header in both PE32 and PE32+.
+    let at = lfanew + 4 + 20 + 68;
+    Some(u16::from_le_bytes(head.get(at..at + 2)?.try_into().ok()?))
 }
 
 fn shell_tokens(part: &str) -> Vec<String> {
@@ -432,7 +479,7 @@ fn desktop_hostile(name: &str, args: &str) -> Option<(&'static str, &'static str
     if low.contains("taskkill") && low.contains("/im") {
         return Some((
             "taskkill",
-            "[Desktop] `taskkill /IM` ends every copy of that program, the one the user has open included. End only what you started: process kill with its job id, or desktop_inspect close with its pid.",
+            "[Desktop] `taskkill /IM` encerra todas as cópias desse programa, inclusive a que o usuário tem aberta. Encerre só o que você iniciou: process kill com o id do job, ou desktop_inspect close com o pid.",
         ));
     }
     None
@@ -618,7 +665,7 @@ impl Stuck {
                 self.passed_tests.insert(s.clone());
             } else if self.passed_tests.contains(&s) {
                 out.push(format!(
-                    "[Flaky test] `{name}` with these same arguments passed earlier in this turn and fails now, with no file edited in between: the test is intermittent (a race, a thread touching the GUI, a timing wait, shared state). Do not rerun it to see which answer wins: find the nondeterminism and fix it, or make the test deterministic."
+                    "[Teste instável] `{name}` com estes mesmos argumentos passou antes neste turno e agora falha, sem nenhum arquivo editado no meio: o teste é intermitente (corrida, thread mexendo na GUI, espera por tempo, estado compartilhado). Não rode de novo para ver qual resultado ganha: ache o não determinismo e corrija, ou torne o teste determinístico."
                 ));
             }
         }
@@ -651,7 +698,7 @@ impl Stuck {
             }
             if *n >= 3 {
                 out.push(format!(
-                    "[Desktop] `{prog}` has been started {n}x this turn. Every start opens a window on the user's screen and the last ones may still be open. Use the copy already running (desktop_inspect read/windows), and test without a window (unit tests, a smoke mode) instead of reopening it."
+                    "[Desktop] `{prog}` foi iniciado {n}x neste turno. Cada início abre uma janela na tela do usuário e as últimas podem continuar abertas. Use a cópia que já está rodando (desktop_inspect read/windows) e teste sem janela (testes de unidade, um modo smoke) em vez de reabrir."
                 ));
             }
         }
@@ -887,6 +934,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn console_programs_are_not_window_apps() {
+        let mut head = vec![0u8; 512];
+        head[..2].copy_from_slice(b"MZ");
+        head[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        head[0x80..0x84].copy_from_slice(b"PE\0\0");
+        head[0x80 + 92..0x80 + 94].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(pe_subsystem(&head), Some(3));
+        head[0x80 + 92..0x80 + 94].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(pe_subsystem(&head), Some(2));
+        assert_eq!(pe_subsystem(b"#!/bin/sh\n"), None);
+        assert!(
+            !is_console_exe("/nao/existe/app.exe"),
+            "unknown keeps the warning"
+        );
+        if cfg!(windows) && std::path::Path::new("C:/Windows/System32/whoami.exe").is_file() {
+            assert!(is_console_exe("/c/Windows/System32/whoami.exe"));
+            assert!(!is_console_exe("C:\\Windows\\System32\\notepad.exe"));
+            let w = launched_programs(
+                "shell",
+                r#"{"command":"C:/Windows/System32/whoami.exe /all"}"#,
+            );
+            assert!(w.is_empty(), "{w:?}");
+        }
+    }
+
+    #[test]
     fn builds_and_tests_are_not_edits_and_toolchains_are_not_apps() {
         for c in [
             "cargo test",
@@ -931,7 +1004,7 @@ mod tests {
         let w = s.observe("desktop_inspect", launch, true);
         assert!(
             w.iter()
-                .any(|m| m.contains("`parks-ont.exe` has been started 3x")),
+                .any(|m| m.contains("`parks-ont.exe` foi iniciado 3x")),
             "{w:?}"
         );
         // Building it or running its tests is not opening it.
@@ -984,11 +1057,11 @@ mod tests {
         let suite = r#"{"command":"cd app && timeout 250 python -m unittest discover -s tests"}"#;
         assert!(s.observe("shell", suite, true).is_empty());
         let w = s.observe("shell", suite, false);
-        assert!(w.iter().any(|m| m.contains("[Flaky test]")), "{w:?}");
+        assert!(w.iter().any(|m| m.contains("[Teste instável]")), "{w:?}");
         // After an edit, a failure is a new result, not flakiness.
         s.observe("edit_file", r#"{"path":"app.py"}"#, true);
         let w = s.observe("shell", suite, false);
-        assert!(!w.iter().any(|m| m.contains("[Flaky test]")), "{w:?}");
+        assert!(!w.iter().any(|m| m.contains("[Teste instável]")), "{w:?}");
         // A plain command is never a test run.
         let mut s = Stuck::default();
         let ls = r#"{"command":"ls -la"}"#;

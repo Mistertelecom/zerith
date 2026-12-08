@@ -347,6 +347,16 @@ fn turn_body(
     // prompt, so a conversation rewind removes the prompt too. Storage and
     // SQLite row creation stay lazy until the first mutating file/shell tool.
     let prompt_row_id = store.append(session_id, &NewMessage::new(Role::User, prompt))?;
+    // However the turn ends: a password typed here that it vaulted or used
+    // for a device leaves the stored prompt (the model replays it masked
+    // anyway, and reaches it through the vault).
+    let _mask_typed = MaskTyped {
+        store,
+        session_id,
+        message_id: prompt_row_id,
+        prompt,
+        root: agent.subagents.depth == 0,
+    };
     let mut turn_checkpoint = agent.parent_checkpoint.clone();
     if turn_checkpoint.is_none() {
         if let (Some(_), Some(db_path)) = (
@@ -891,11 +901,16 @@ fn turn_body(
                 } else {
                     b
                 };
+                // Well under the line, not just under it: trimmed to the line
+                // itself, the next step crossed it again and one more old
+                // result went, every step. Each cut rewrites the cached
+                // prefix: a 45-step turn re-wrote ~115k tokens of cache per
+                // step (3.5x the input cost, +3 s to the first token).
                 shrink(
                     store,
                     session_id,
                     &mut hist,
-                    b,
+                    b * SHRINK_TO_PCT / 100,
                     summarizer,
                     &mut summary_backoff,
                     step,
@@ -1319,7 +1334,13 @@ fn turn_body(
                 // unseen. It waits for the next lines and hands them over;
                 // a message from the person ends the wait too (the next step
                 // reads it), so the chat is never stuck behind a monitor.
-                if let Some(text) = agent.tools.and_then(|r| wait_monitor(r, agent, cancel)) {
+                // Not when the answer asks the person something: the turn
+                // ends there, and the monitor's news reaches the next one.
+                if let Some(text) = agent
+                    .tools
+                    .filter(|_| !asks_the_person(&visible))
+                    .and_then(|r| wait_monitor(r, agent, cancel))
+                {
                     if cancel.is_cancelled() {
                         return Err(ProviderError::Cancelled.into());
                     }
@@ -1350,8 +1371,17 @@ fn turn_body(
             {
                 retain_existing_unverified(&cwd, &mut unverified);
             }
+            // An answer that asks the person (a question, "espero seu OK")
+            // ends the turn: the note woke the model up and it went on
+            // working while the person was being asked, and the reply they
+            // typed meanwhile was lost when they pressed stop.
+            let asked = asks_the_person(&visible);
+            if asked && !unverified.is_empty() {
+                log.emit("verify/skipped", json!({"why": "asks_person"}));
+            }
             if step < max_steps
                 && !verify_nudged
+                && !asked
                 && !unverified.is_empty()
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
@@ -1719,7 +1749,19 @@ fn turn_body(
                         loaded_skills.insert(n.to_string());
                     }
                 }
-                if !skill_hinted && outcome.ok && call.name == "read_file" && skill_tool {
+                // Only a document can be the task: on source code the ranking
+                // matched words like query/lock/transaction and offered
+                // Postgres skills for a Go file on SQLite (5 of 6 hints in
+                // one session were turned down, a step each).
+                let reads_document = p_args(&call.arguments)["path"]
+                    .as_str()
+                    .is_some_and(is_task_document);
+                if !skill_hinted
+                    && outcome.ok
+                    && call.name == "read_file"
+                    && skill_tool
+                    && reads_document
+                {
                     // A skill already suggested in this session is not
                     // suggested again: one session carried 67 of these.
                     let mut seen = loaded_skills.clone();
@@ -2111,14 +2153,14 @@ fn shrink(
 ) {
     let before = hist.tokens();
     let (deduped, demoted) = hist.cheap_passes(budget);
-    if deduped + demoted > 0 {
+    let pruned = hist.prune_tools(budget);
+    if deduped + demoted + pruned > 0 {
         log.emit(
             "compaction/cheap",
-            json!({"deduped": deduped, "demoted": demoted, "tokens_before": before,
-                   "tokens_after": hist.tokens()}),
+            json!({"deduped": deduped, "demoted": demoted, "pruned": pruned,
+                   "tokens_before": before, "tokens_after": hist.tokens()}),
         );
     }
-    hist.prune_tools(budget);
     let mut summary = None;
     if hist.tokens() > budget && backoff.ready(step) {
         let blocked = if let Some(st) = settings {
@@ -2273,6 +2315,10 @@ const OUTPUT_RESERVE: usize = 32_000;
 /// The comfort cap's floor: below this a turn summarizes its own tool output
 /// before it can use it.
 const MIN_COMFORT: usize = 60_000;
+/// Where a shrink brings the history, as a share of the line that set it
+/// off: the room left lets ~10-20 steps append to a cached prefix before the
+/// next cut.
+const SHRINK_TO_PCT: usize = 60;
 
 /// The output budget a 402 says the credit still covers (OpenRouter: "You
 /// requested up to 32768 tokens, but can only afford 3391"), kept a little
@@ -2451,6 +2497,16 @@ fn is_prose(path: &str) -> bool {
         ".ini",
         ".cfg",
         ".conf",
+        // Service and deploy configuration: nothing to run, and the nudge
+        // listed `orion.service`, `orion.env` and `nftables.nft` as code.
+        ".env",
+        ".service",
+        ".socket",
+        ".timer",
+        ".nft",
+        ".rules",
+        ".properties",
+        ".confd",
         ".rsc",
         ".html",
         ".css",
@@ -2464,6 +2520,84 @@ fn is_prose(path: &str) -> bool {
             name,
             "license" | "licence" | "notice" | "authors" | "changelog" | "codeowners"
         )
+}
+
+/// Masks, when dropped, the known secrets the person typed in this turn's
+/// prompt: a production root password stayed in clear text in `messages`
+/// and in the search index after it went to the vault.
+struct MaskTyped<'a> {
+    store: &'a Store,
+    session_id: &'a str,
+    message_id: i64,
+    prompt: &'a str,
+    root: bool,
+}
+
+impl Drop for MaskTyped<'_> {
+    fn drop(&mut self) {
+        if !self.root {
+            return;
+        }
+        let typed: Vec<String> = zerith_core::secrets::known_secrets()
+            .into_iter()
+            .filter(|v| self.prompt.contains(v.as_str()))
+            .collect();
+        if !typed.is_empty() {
+            let _ = self
+                .store
+                .mask_in_message(self.session_id, self.message_id, &typed);
+        }
+    }
+}
+
+/// Whether a final answer hands a decision to the person: it ends on a
+/// question, or waits for their OK in its last lines. Such a turn ends there.
+fn asks_the_person(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let start = trimmed.char_indices().rev().nth(299).map_or(0, |(i, _)| i);
+    let tail = &trimmed[start..];
+    let end = tail.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '*' | '_' | '`' | ')' | '"' | '\'' | '»' | '”')
+    });
+    if end.ends_with('?') {
+        return true;
+    }
+    let lower = tail.to_lowercase();
+    const WAITS: &[&str] = &[
+        "seu ok",
+        "ok seu",
+        "sua aprovação",
+        "sua aprovacao",
+        "sua confirmação",
+        "sua confirmacao",
+        "sua autorização",
+        "sua autorizacao",
+        "sua decisão",
+        "sua escolha",
+        "me diga",
+        "me avise",
+        "me confirme",
+        "your approval",
+        "your confirmation",
+        "your go-ahead",
+        "your ok",
+        "let me know",
+    ];
+    WAITS.iter().any(|w| lower.contains(w))
+}
+
+/// A file that can hold a task written for the agent: `TASK.md`, a spec in
+/// text, a README; not code or data.
+fn is_task_document(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase().replace('\\', "/");
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    match name.rsplit_once('.') {
+        Some((_, ext)) => matches!(
+            ext,
+            "md" | "markdown" | "mdx" | "txt" | "rst" | "adoc" | "org"
+        ),
+        None => true,
+    }
 }
 
 /// Updates the list of code files edited since the last check. A shell line
@@ -2536,6 +2670,9 @@ fn track_verification(
                 .unwrap_or_default();
             if crate::verify::is_verification(line, exit, &project, unverified) {
                 unverified.clear();
+            } else {
+                let done = crate::verify::checked_files(line, exit, unverified);
+                unverified.retain(|u| !done.contains(u));
             }
         }
         // Diagnostics read the code itself: a check of its own.
@@ -2565,12 +2702,13 @@ fn verify_nudge(files: &[String], affected: &[String]) -> String {
     if files.len() > 8 {
         list.push(format!("- ... e mais {}", files.len() - 8));
     }
-    // Model-facing text: English (docs/i18n-plan.md), the rest migrates later.
+    // In the language of the rest of the note: an English line in a
+    // Portuguese chat pulled the model's next replies to English.
     let hint = if affected.is_empty() {
         String::new()
     } else {
         format!(
-            "\nNarrowest tests for these files (start here, widen if they pass and the change reaches further): {}",
+            "\nTestes mais estreitos para esses arquivos (comece por eles; amplie se passarem e a mudança for além): {}",
             affected
                 .iter()
                 .map(|c| format!("`{c}`"))

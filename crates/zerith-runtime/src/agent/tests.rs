@@ -833,3 +833,44 @@ mod runtime_hardening_tests {
         assert_eq!(unverified, vec!["app.py".to_string()]);
     }
 }
+
+#[cfg(test)]
+mod ends_turn_tests {
+    use super::super::*;
+
+    #[test]
+    fn an_answer_that_asks_the_person_ends_the_turn() {
+        // The three endings seen in sessions that went on working anyway.
+        assert!(asks_the_person(
+            "Antes de executar, mostro os comandos e espero sua aprovação; a coleta só ligo com outro OK seu."
+        ));
+        assert!(asks_the_person(
+            "Quer que eu abra o `.exe` para você apontar na Globenet, ou prefere a prévia (sem aplicar)?"
+        ));
+        assert!(asks_the_person("Aplico a linha acima? **"));
+        assert!(asks_the_person("Should I apply it? Let me know."));
+        // A report that only states what was done does not.
+        assert!(!asks_the_person(
+            "Testes passaram (60 OK). O instalador está em dist/ e o serviço subiu."
+        ));
+        assert!(!asks_the_person(
+            "Implementação coerente. Aguardo os testes do agente."
+        ));
+        // A question early in a long answer is not its ending.
+        let long = format!(
+            "Por que caiu? Porque o MTU estava errado. {}",
+            "Corrigido e conferido. ".repeat(20)
+        );
+        assert!(!asks_the_person(&long));
+    }
+
+    #[test]
+    fn only_a_document_read_can_suggest_a_skill() {
+        assert!(is_task_document("TASK.md"));
+        assert!(is_task_document(r"D:\proj\docs\SPEC.txt"));
+        assert!(is_task_document("README"));
+        assert!(!is_task_document("server/internal/store/sqlite.go"));
+        assert!(!is_task_document("src/App.tsx"));
+        assert!(!is_task_document("data.json"));
+    }
+}

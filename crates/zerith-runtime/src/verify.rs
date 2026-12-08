@@ -14,6 +14,7 @@
 //! Idea and rules from Hermes (`verification_evidence.py`,
 //! `coding_context.py`); the code is Zerith's.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// package.json scripts / Makefile targets that verify.
@@ -595,6 +596,145 @@ pub(crate) fn is_verification(
     })
 }
 
+/// Programs that run or check a file named in their arguments: `sh -n x.sh`,
+/// `shellcheck x.sh`, `python export.py`, `nft -c -f x.nft`.
+const CHECKERS: &[&str] = &[
+    "shellcheck",
+    "shfmt",
+    "nft",
+    "tsc",
+    "eslint",
+    "ruff",
+    "mypy",
+    "pyflakes",
+    "flake8",
+    "black",
+    "prettier",
+    "gofmt",
+    "rustfmt",
+    "yamllint",
+    "jq",
+    "systemd-analyze",
+    "php",
+    "lua",
+    "luac",
+];
+
+/// Edited files that one successful command of `line` ran or checked
+/// directly: the file is the program itself, or an argument of an
+/// interpreter or checker. Unlike [`is_verification`] this holds when the
+/// project declares commands too: `sh -n deploy/install.sh` checks that
+/// script even in a Go repository, and the nudge kept asking for it.
+pub(crate) fn checked_files(line: &str, exit: i64, edited: &[String]) -> Vec<String> {
+    if exit != 0 || edited.is_empty() {
+        return Vec::new();
+    }
+    let vars = assignments(line);
+    let native_cmd =
+        zerith_core::shellparse::Dialect::NATIVE() == zerith_core::shellparse::Dialect::Cmd;
+    let (line, cmd) = unwrap_shell(line, native_cmd);
+    let segs = segments_in(&line, cmd);
+    let mut out: Vec<String> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        if !attributable(&segs, i, exit) {
+            continue;
+        }
+        let Some(first) = s.tokens.first() else {
+            continue;
+        };
+        // `SC=/c/.../shellcheck.exe; "$SC" x.sh` (the first word arrives
+        // lowercased, so names compare without case)
+        let program = first
+            .strip_prefix('$')
+            .map(|v| {
+                v.trim_matches(|c| c == '{' || c == '}')
+                    .to_ascii_lowercase()
+            })
+            .and_then(|v| vars.get(&v))
+            .map_or_else(|| first.clone(), |p| program_name(p));
+        let runs_edited = edited.iter().any(|e| same_file(first, e));
+        if !runs_edited
+            && !CHECKERS.contains(&program.as_str())
+            && !INTERPRETERS.contains(&program.as_str())
+        {
+            continue;
+        }
+        for e in edited {
+            if s.tokens.iter().any(|t| same_file(t, e)) && !out.contains(e) {
+                out.push(e.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `NAME=value` assignments anywhere in a shell line, quotes removed.
+fn assignments(line: &str) -> HashMap<String, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() || matches!(c, ';' | '&' | '|') => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    words.push(cur);
+    let mut vars = HashMap::new();
+    for word in words {
+        let Some((name, value)) = word.split_once('=') else {
+            continue;
+        };
+        let ok = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if ok && !value.is_empty() {
+            vars.insert(name.to_ascii_lowercase(), value.to_string());
+        }
+    }
+    vars
+}
+
+/// `C:/tools/shellcheck.exe` → `shellcheck`.
+fn program_name(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let name = p.rsplit('/').next().unwrap_or(&p).to_ascii_lowercase();
+    [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|e| name.strip_suffix(e).map(str::to_string))
+        .unwrap_or(name)
+}
+
+/// Whether a command argument names `edited`: the same path, or one is a
+/// suffix of the other at a `/`. Git Bash spells `D:\x` as `/d/x`; Windows
+/// paths compare without case. A bare word without `.` or `/` never matches.
+fn same_file(arg: &str, edited: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s
+            .trim_start_matches("./")
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let b = s.as_bytes();
+        if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+            format!("{}:{}", b[1] as char, &s[2..])
+        } else {
+            s
+        }
+    };
+    let (a, e) = (norm(arg), norm(edited));
+    if a.len() < 3 || !(a.contains('.') || a.contains('/')) || a.starts_with('-') {
+        return false;
+    }
+    e == a || e.ends_with(&format!("/{a}")) || a.ends_with(&format!("/{e}"))
+}
+
 /// The command inside `cmd /c "..."`, `powershell -Command "..."` or
 /// `bash -c '...'`, and whether it is read in cmd's grammar (a single `&`
 /// sequences). Anything else is returned as is, in the `cmd_default` grammar.
@@ -773,6 +913,32 @@ mod tests {
         assert!(!ok("python outro.py"), "a script the turn did not touch");
         assert!(!ok("python -c 'print(1)'"));
         assert!(!ok("ls"));
+    }
+
+    #[test]
+    fn checking_an_edited_script_counts_for_it_even_in_a_project() {
+        // SAMPLE-APP: a Go repository, deploy scripts edited and checked
+        // with `sh -n`, `python` and shellcheck, and the nudge still fired.
+        let root = "D:\\PROJETOS TESTE\\SAMPLE-APP";
+        let edited: Vec<String> = [
+            "deploy\\linux\\install.sh",
+            ".local-run\\export-data.py",
+            "deploy\\alpine\\create-vm.sh",
+            "server\\internal\\api\\server.go",
+        ]
+        .iter()
+        .map(|p| format!("{root}\\{p}"))
+        .collect();
+        let line = "cd \"/d/PROJETOS TESTE/SAMPLE-APP\" && cp dist/x deploy/linux/x && python .local-run/export-data.py && sh -n deploy/linux/install.sh";
+        let got = checked_files(line, 0, &edited);
+        assert_eq!(got, vec![edited[1].clone(), edited[0].clone()]);
+        let sc = "SC=/c/Users/J/AppData/Roaming/Python/Scripts/shellcheck.exe; cd \"/d/PROJETOS TESTE/SAMPLE-APP/deploy/alpine\" && \"$SC\" -s bash create-vm.sh";
+        assert_eq!(checked_files(sc, 0, &edited), vec![edited[2].clone()]);
+        // Copying, failing, or a Go file nobody ran: no credit.
+        assert!(checked_files("cp deploy/linux/install.sh /tmp/", 0, &edited).is_empty());
+        assert!(checked_files("sh -n deploy/linux/install.sh", 2, &edited).is_empty());
+        assert!(checked_files("sh -n deploy/linux/install.sh | tail", 0, &edited).is_empty());
+        assert!(checked_files("cat server/internal/api/server.go", 0, &edited).is_empty());
     }
 
     #[test]

@@ -58,8 +58,9 @@ a scheduled rollback, an uncommitted edit). Pending items first.\n\
 symbols, commands and error messages, copied literally.\n\
 ## Blocked\nWhat failed or waits on the person, and why.\n\
 ## Next move\nThe single next step the agent was about to take.\n\
-Write in the language the conversation uses. Never invent anything that is not in the text. \
-At most 700 words.";
+Write in the language the person writes in, section titles included (in a Portuguese conversation, \
+`## Objetivo`, `## Feito`, `## Próximo passo`...): an English summary turned the agent's next \
+replies to English. Never invent anything that is not in the text. At most 700 words.";
 
 /// How many rows `compact_now` reads.
 const COMPACT_WINDOW: usize = 500;
@@ -307,12 +308,14 @@ impl History {
         n
     }
 
-    /// Phase 1: oldest tool results lose their body until `budget` fits.
     /// Phase 1: old tool results, oldest first, until `budget` fits. A long
     /// one keeps a line naming its call and spill file (as phase 0 does), so
     /// the model can read it again; a short one or a second pass empties it.
-    pub fn prune_tools(&mut self, budget: usize) {
+    /// Returns how many results changed: each one rewrites the prefix the
+    /// provider had cached, so the caller logs it.
+    pub fn prune_tools(&mut self, budget: usize) -> usize {
         let mut total = self.tokens();
+        let mut changed = 0;
         let calls: Vec<Option<(String, String)>> = self
             .call_of()
             .into_iter()
@@ -320,7 +323,7 @@ impl History {
             .collect();
         for (i, it) in self.items.iter_mut().enumerate() {
             if total <= budget {
-                return;
+                break;
             }
             if it.msg.role != PRole::Tool || it.msg.content == DROPPED {
                 continue;
@@ -333,8 +336,10 @@ impl History {
                 }
                 _ => DROPPED.into(),
             };
+            changed += 1;
             total -= before.saturating_sub(cost(&it.msg));
         }
+        changed
     }
 
     /// Index of the latest message the person typed (not a synthetic note).
@@ -462,7 +467,7 @@ pub fn fit_context(msgs: &mut Vec<ChatMessage>, budget: usize) {
     let items = msgs.split_off(lead).into_iter().map(Item::plain).collect();
     let mut h = History::new(std::mem::take(msgs), items);
     h.cheap_passes(budget);
-    h.prune_tools(budget);
+    let _ = h.prune_tools(budget);
     let _ = h.drop_oldest(budget);
     *msgs = h.chat();
 }

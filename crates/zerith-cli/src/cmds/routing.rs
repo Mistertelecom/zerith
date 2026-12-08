@@ -297,8 +297,6 @@ pub fn routing_cmd(paths: &Paths, args: &[String]) -> Res {
 #[derive(Debug, PartialEq)]
 pub(super) enum TokenSaverAction {
     Show,
-    SetPonytail(PonytailLevel),
-    SetCaveman(CavemanLevel),
     SetRtk(bool),
 }
 
@@ -310,30 +308,9 @@ pub(super) fn parse_tokensaver(args: &[String]) -> Result<TokenSaverAction, Stri
             }
             Ok(TokenSaverAction::Show)
         }
-        Some("ponytail") => {
-            let raw = args
-                .get(2)
-                .ok_or("tokensaver ponytail precisa de <off|lite|full|ultra>")?;
-            if let Some(extra) = args.get(3) {
-                return Err(format!("argumento inesperado: {extra}"));
-            }
-            let level = PonytailLevel::parse(raw).ok_or_else(|| {
-                format!("nível ponytail inválido: {raw} (use off, lite, full ou ultra)")
-            })?;
-            Ok(TokenSaverAction::SetPonytail(level))
-        }
-        Some("caveman") => {
-            let raw = args
-                .get(2)
-                .ok_or("tokensaver caveman precisa de <off|lite|full|ultra|wenyan>")?;
-            if let Some(extra) = args.get(3) {
-                return Err(format!("argumento inesperado: {extra}"));
-            }
-            let level = CavemanLevel::parse(raw).ok_or_else(|| {
-                format!("nível caveman inválido: {raw} (use off, lite, full, ultra ou wenyan)")
-            })?;
-            Ok(TokenSaverAction::SetCaveman(level))
-        }
+        Some(old @ ("ponytail" | "caveman")) => Err(format!(
+            "tokensaver {old} foi removido: deixava o código e as respostas piores"
+        )),
         Some("rtk") => {
             let raw = args
                 .get(2)
@@ -358,8 +335,6 @@ pub(super) fn parse_tokensaver(args: &[String]) -> Result<TokenSaverAction, Stri
 
 pub fn format_tokensaver_show(ts: &TokenSaverSettings, summary: Option<&UsageSummary>) -> String {
     let mut out = String::new();
-    out.push_str(&format!("ponytail  {}\n", ts.ponytail.as_str()));
-    out.push_str(&format!("caveman   {}\n", ts.caveman.as_str()));
     out.push_str(&format!(
         "rtk       {}\n",
         if ts.rtk_enabled { "on" } else { "off" }
@@ -391,14 +366,6 @@ pub fn tokensaver_cmd(paths: &Paths, args: &[String]) -> Res {
                 "{}",
                 format_tokensaver_show(&settings.token_saver, summary.as_ref())
             );
-        }
-        TokenSaverAction::SetPonytail(level) => {
-            Settings::save_user(paths, |s| s.token_saver.ponytail = level)?;
-            println!("token_saver.ponytail definido para {}", level.as_str());
-        }
-        TokenSaverAction::SetCaveman(level) => {
-            Settings::save_user(paths, |s| s.token_saver.caveman = level)?;
-            println!("token_saver.caveman definido para {}", level.as_str());
         }
         TokenSaverAction::SetRtk(enabled) => {
             Settings::save_user(paths, |s| s.token_saver.rtk_enabled = enabled)?;

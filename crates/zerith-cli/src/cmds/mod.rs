@@ -7,8 +7,7 @@ use std::path::Path;
 
 use zerith_core::settings::WireProtocol;
 use zerith_core::{
-    secrets, AccountEntry, CavemanLevel, ComboEntry, Paths, PonytailLevel, RoutingSettings,
-    Settings, TokenSaverSettings,
+    secrets, AccountEntry, ComboEntry, Paths, RoutingSettings, Settings, TokenSaverSettings,
 };
 use zerith_mcp::config::{
     add_server, approve_project_server, load_servers, parse_add, remove_server, user_file,
@@ -1059,11 +1058,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            token_saver: TokenSaverSettings {
-                ponytail: PonytailLevel::Full,
-                caveman: CavemanLevel::Lite,
-                rtk_enabled: true,
-            },
+            token_saver: TokenSaverSettings { rtk_enabled: true },
             ..Default::default()
         };
 
@@ -1093,28 +1088,16 @@ mod tests {
         assert!(report.contains("deepseek-chat"), "{report}");
         assert!(report.contains("subagent"), "{report}");
 
-        assert!(
-            report.contains("Token Saver — Economia por Protocolo:"),
-            "{report}"
-        );
+        // The rows above carry Ponytail/Caveman estimates, as rows written
+        // before their removal do: only the measured RTK saving is shown.
+        assert!(report.contains("Token Saver:"), "{report}");
         assert!(report.contains("[ativo]:"), "{report}");
+        assert!(report.contains("250 tokens"), "{report}");
+        assert!(!report.contains("Ponytail"), "{report}");
+        assert!(!report.contains("Caveman"), "{report}");
+        // total_saved = 250 (RTK); gross = 1500 + 350 + 250 = 2100 -> 11.9%
         assert!(
-            report.contains("250 tokens  (50.0% da economia)"),
-            "{report}"
-        );
-        assert!(report.contains("[full]:"), "{report}");
-        assert!(
-            report.contains("150 tokens  (30.0% da economia)"),
-            "{report}"
-        );
-        assert!(report.contains("[lite]:"), "{report}");
-        assert!(
-            report.contains("100 tokens  (20.0% da economia)"),
-            "{report}"
-        );
-        // total_saved = 500; gross = 1500 + 350 + 500 = 2350 -> 21.3%
-        assert!(
-            report.contains("Total economizado: 500 tokens (-21.3% sobre o consumo bruto)"),
+            report.contains("Total economizado: 250 tokens (-11.9% sobre o consumo bruto)"),
             "{report}"
         );
     }
@@ -1349,13 +1332,9 @@ mod tests {
         tokensaver_cmd(&paths, &v(&["tokensaver", "show"])).unwrap();
         assert!(!paths.db().exists());
 
-        tokensaver_cmd(&paths, &v(&["tokensaver", "ponytail", "ultra"])).unwrap();
-        tokensaver_cmd(&paths, &v(&["tokensaver", "caveman", "wenyan"])).unwrap();
         tokensaver_cmd(&paths, &v(&["tokensaver", "rtk", "off"])).unwrap();
 
         let loaded = Settings::load_with_env(&paths, None, |_| None).settings;
-        assert_eq!(loaded.token_saver.ponytail, PonytailLevel::Ultra);
-        assert_eq!(loaded.token_saver.caveman, CavemanLevel::Wenyan);
         assert!(!loaded.token_saver.rtk_enabled);
 
         tokensaver_cmd(&paths, &v(&["tokensaver", "rtk", "true"])).unwrap();
@@ -1379,13 +1358,16 @@ mod tests {
             .unwrap();
         let summary = store.usage_summary(24).unwrap();
         let shown = format_tokensaver_show(&loaded.token_saver, Some(&summary));
-        assert!(shown.contains("ponytail  ultra"), "{shown}");
-        assert!(shown.contains("caveman   wenyan"), "{shown}");
         assert!(shown.contains("rtk       on"), "{shown}");
-        assert!(shown.contains("Total economizado: 300 tokens"), "{shown}");
+        assert!(!shown.contains("ponytail"), "{shown}");
+        // a row from before the removal keeps its estimates; only RTK counts
+        assert!(shown.contains("Total economizado: 150 tokens"), "{shown}");
 
-        assert!(tokensaver_cmd(&paths, &v(&["tokensaver", "ponytail", "mega"])).is_err());
-        assert!(tokensaver_cmd(&paths, &v(&["tokensaver", "caveman", "turbo"])).is_err());
+        let gone = tokensaver_cmd(&paths, &v(&["tokensaver", "ponytail", "full"]))
+            .unwrap_err()
+            .to_string();
+        assert!(gone.contains("removido"), "{gone}");
+        assert!(tokensaver_cmd(&paths, &v(&["tokensaver", "caveman", "full"])).is_err());
         assert!(tokensaver_cmd(&paths, &v(&["tokensaver", "rtk", "maybe"])).is_err());
         assert!(tokensaver_cmd(&paths, &v(&["tokensaver", "bogus"])).is_err());
     }

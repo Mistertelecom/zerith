@@ -2321,7 +2321,7 @@ fn a_child_in_ask_mode_is_refused_when_the_person_denies() {
 }
 
 #[test]
-fn a_delegating_turn_reports_what_its_children_saved() {
+fn a_delegating_turn_reports_what_its_children_spent() {
     let url = serve(|b| match prompt_of(b).as_str() {
         "PAI" if tool_msgs(b).is_empty() => calls(&[(
             "c1",
@@ -2329,7 +2329,7 @@ fn a_delegating_turn_reports_what_its_children_saved() {
             json!({"description": "x", "prompt": "FILHO", "agent": "explore"}),
         )]),
         "PAI" => text("ok"),
-        // Prose with real usage: Caveman counts a saving on the child's request.
+        // Prose with real usage: the child's request has a cost of its own.
         _ => Reply::Whole(format!(
             "{HEAD}{}{}data: [DONE]\n\n",
             chunk(&json!({"choices":[{"delta":{"content":"o filho respondeu em prosa"}}]})),
@@ -2340,13 +2340,7 @@ fn a_delegating_turn_reports_what_its_children_saved() {
     });
     let e = env(Mode::Default);
     let reg = Registry::new();
-    let settings = zerith_core::Settings {
-        token_saver: zerith_core::TokenSaverSettings {
-            caveman: zerith_core::CavemanLevel::Full,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let settings = zerith_core::Settings::default();
     let r = turn(
         &e,
         &url,
@@ -2364,31 +2358,9 @@ fn a_delegating_turn_reports_what_its_children_saved() {
         |_| {},
     )
     .unwrap();
-    // One row per request, as before: the child's own row holds its saving.
-    let rows: Vec<(String, i64)> = {
-        let mut st = e
-            .store
-            .conn()
-            .prepare("SELECT session_id, saved_caveman_tokens FROM usage_records")
-            .unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-    let parent_own: i64 = rows.iter().filter(|r| r.0 == e.sid).map(|r| r.1).sum();
-    let child: i64 = rows.iter().filter(|r| r.0 != e.sid).map(|r| r.1).sum();
-    assert!(child > 0, "{rows:?}");
-    assert_eq!(
-        r.saved_caveman_tokens as i64,
-        parent_own + child,
-        "{rows:?}"
-    );
-    assert_eq!(
-        r.saved_tokens,
-        r.saved_rtk_tokens + r.saved_ponytail_tokens + r.saved_caveman_tokens
-    );
-    // And what the child spent: the report used to show the root's requests
+    // Prose is never counted as a saving: only RTK, measured on tool output.
+    assert_eq!(r.saved_tokens, r.saved_rtk_tokens);
+    // What the child spent: the report used to show the root's requests
     // only, so a delegating turn looked cheaper than it was.
     let (prompt, completion): (i64, i64) = e
         .store

@@ -30,7 +30,7 @@ não significa paridade de comportamento.
 | Compactação de contexto | Existe em `zerith-runtime` (`compact.rs`); critérios em constante evolução | |
 | Rebobinar e interface na janela | Implementado em Tauri 2 (`zerith-desktop`): alterações por arquivo com `Desfazer`, `/rewind` e `/mode`, diffs inline, edição/fork de conversa e auto-updater com assinatura Ed25519 | `zerith-desktop` |
 | Gateway nativo multi-conta, cotas e delegação entre modelos | Implementado: `[[accounts]]`, cooldown + failover antes do primeiro token, `usage_records`/`account_cooldowns` (`V7`), `[routing]` (`main_model` + `subagent_model`/`explore_model`/`plan_model`/`role_models` + combos), CLI `usage`/`quota`/`accounts`/`routing` e tela **Contas / Cotas / Delegação** | `zerith-providers`, `zerith-sessions`, `zerith-runtime`, `zerith-cli`, `zerith-desktop` |
-| Token Saver (`Ponytail`, `Caveman`, `RTK`) | Implementado com métricas individuais por protocolo (`saved_rtk_tokens`, `saved_ponytail_tokens`, `saved_caveman_tokens`) em `tokensaver.rs`, `usage_records`, CLI `tokensaver`/`usage` e **Ajustes** | `zerith-runtime`, `zerith-sessions`, `zerith-cli`, `zerith-desktop` |
+| Token Saver (`RTK`) | Implementado com métrica medida (`saved_rtk_tokens`) em `tokensaver.rs`, `usage_records`, CLI `tokensaver`/`usage` e **Ajustes**. Os estilos de prompt Ponytail e Caveman foram removidos: pioravam o código e as respostas | `zerith-runtime`, `zerith-sessions`, `zerith-cli`, `zerith-desktop` |
 
 ## Conceitos do DeepSeek Harness
 

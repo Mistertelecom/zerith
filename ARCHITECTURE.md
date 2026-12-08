@@ -24,7 +24,7 @@ zerith-desktop ── Tauri 2 + React/TypeScript + os mesmos crates de núcleo
 | `zerith-sessions` | Schema, migrações (até `V7` com `usage_records` e `account_cooldowns`), sessões, mensagens, planos, checkpoints e estatísticas de cota/economia |
 | `zerith-memory` | `MemoryBackend`, `SqliteMemory`, extração explícita |
 | `zerith-providers` | Clientes OpenAI-compatible e Anthropic, presets nativos (`ProviderKind::PRESETS`), `ModelSpec`, SSE, `Cancel` e `Gateway` multi-conta com failover antes do primeiro token |
-| `zerith-runtime` | Um turno: histórico → gateway nativo → Token Saver (`ponytail`, `caveman`, `rtk`) → provider → ferramentas → mensagem gravada e contabilizada; delegação multi-modelo de subagentes, planos, compactação, hooks e checkpoints |
+| `zerith-runtime` | Um turno: histórico → gateway nativo → Token Saver (`rtk`) → provider → ferramentas → mensagem gravada e contabilizada; delegação multi-modelo de subagentes, planos, compactação, hooks e checkpoints |
 | `zerith-tools` | Registry de ferramentas com permissão, timeout, política e `Host` (`before_write`) |
 | `zerith-security` | Presets de sandbox, modos, regras (`allow`/`ask`/`deny`), `Verdict`, redação de segredos |
 | `zerith-skills` | Formato Agent Skills, catálogo, instalação com rollback |
@@ -45,7 +45,7 @@ zerith-desktop ── Tauri 2 + React/TypeScript + os mesmos crates de núcleo
    checkpoint do turno (`Checkpoint::begin` ligado a `write_file`/`edit_file`
    via `Host::on_before_write`), grava a mensagem do usuário, monta o prompt
    fixo (`zerith_core::system_prompt_with_instructions`), anexa instruções do
-   agente, instruções do Token Saver (`Ponytail` + `Caveman`), memória e
+   agente, memória e
    skills **depois** dele (preservando o prefix cache do provider) e reenvia
    até `Profile::limits().history_window` mensagens.
 3. O gateway nativo (`resolve_gateway` / `zerith-providers::Gateway`) filtra
@@ -61,9 +61,10 @@ zerith-desktop ── Tauri 2 + React/TypeScript + os mesmos crates de núcleo
    interativa via `ApprovalGate`, `PostToolUse`/`PostToolUseFailure`), com
    `PreCompact` antes da compactação por pressão de contexto e `Stop` ao
    encerrar sem chamadas de ferramenta.
-4. Ao final de cada chamada de modelo, o consumo e os tokens economizados por
-   protocolo (`saved_rtk_tokens`, `saved_ponytail_tokens`,
-   `saved_caveman_tokens`) são persistidos em `usage_records`; a resposta
+4. Ao final de cada chamada de modelo, o consumo e os tokens economizados
+   pelo RTK (`saved_rtk_tokens`) são persistidos em `usage_records` (as
+   colunas `saved_ponytail_tokens`/`saved_caveman_tokens` só guardam o
+   histórico de antes da remoção desses estilos); a resposta
    inteira é gravada; nada parcial é persistido. Nos hosts CLI (`headless` e
    `chat`), `SessionEnd` roda ao encerrar.
 

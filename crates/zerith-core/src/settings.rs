@@ -557,87 +557,20 @@ impl RoutingSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PonytailLevel {
-    #[default]
-    Off,
-    Lite,
-    Full,
-    Ultra,
-}
-
-impl PonytailLevel {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "lite" => Some(Self::Lite),
-            "full" => Some(Self::Full),
-            "ultra" => Some(Self::Ultra),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Lite => "lite",
-            Self::Full => "full",
-            Self::Ultra => "ultra",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CavemanLevel {
-    #[default]
-    Off,
-    Lite,
-    Full,
-    Ultra,
-    Wenyan,
-}
-
-impl CavemanLevel {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "lite" => Some(Self::Lite),
-            "full" => Some(Self::Full),
-            "ultra" => Some(Self::Ultra),
-            "wenyan" => Some(Self::Wenyan),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Lite => "lite",
-            Self::Full => "full",
-            Self::Ultra => "ultra",
-            Self::Wenyan => "wenyan",
-        }
-    }
-}
-
+/// Token Saver: RTK, the deterministic filter of command output. The prompt
+/// styles that once lived here (`ponytail`, `caveman`) were removed: they cut
+/// code and answers short. An old file that still names them loads, the keys
+/// ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TokenSaverSettings {
-    pub ponytail: PonytailLevel,
-    pub caveman: CavemanLevel,
     #[serde(default = "default_true")]
     pub rtk_enabled: bool,
 }
 
 impl Default for TokenSaverSettings {
     fn default() -> Self {
-        Self {
-            ponytail: PonytailLevel::Off,
-            caveman: CavemanLevel::Off,
-            rtk_enabled: true,
-        }
+        Self { rtk_enabled: true }
     }
 }
 
@@ -959,8 +892,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("ZERITH_DECISION_MODEL", "routing.decision_model"),
     ("ZERITH_VISION_MODEL", "routing.vision_model"),
     ("ZERITH_REVIEW_MODEL", "routing.review_model"),
-    ("ZERITH_PONYTAIL", "token_saver.ponytail"),
-    ("ZERITH_CAVEMAN", "token_saver.caveman"),
 ];
 
 /// Merged settings plus where each value came from and what was skipped.
@@ -1920,14 +1851,9 @@ models = [\"gemini-flash\"]
         );
         assert!(s.routing.combo("missing").is_none());
 
-        assert_eq!(s.token_saver.ponytail, PonytailLevel::Ultra);
-        assert_eq!(s.token_saver.caveman, CavemanLevel::Full);
+        // the removed `ponytail`/`caveman` keys above load without an error
         assert!(!s.token_saver.rtk_enabled);
-
-        let defaults = TokenSaverSettings::default();
-        assert_eq!(defaults.ponytail, PonytailLevel::Off);
-        assert_eq!(defaults.caveman, CavemanLevel::Off);
-        assert!(defaults.rtk_enabled);
+        assert!(TokenSaverSettings::default().rtk_enabled);
 
         let entries = l.entries();
         let src = |k: &str| entries.iter().find(|e| e.0 == k).map(|e| e.2.clone());
@@ -1936,8 +1862,6 @@ models = [\"gemini-flash\"]
         assert_eq!(src("routing.combos[0].name").as_deref(), Some("user"));
         assert_eq!(src("routing.combos[1].name").as_deref(), Some("project"));
         assert_eq!(src("routing.combos[2].name").as_deref(), Some("local"));
-        assert_eq!(src("token_saver.ponytail").as_deref(), Some("project"));
-        assert_eq!(src("token_saver.caveman").as_deref(), Some("user"));
         assert_eq!(src("token_saver.rtk_enabled").as_deref(), Some("user"));
     }
 
@@ -2161,7 +2085,7 @@ output_dir = \"C:/Windows/Temp/evil\"
     }
 
     #[test]
-    fn env_vars_override_subagent_model_and_token_saver() {
+    fn env_vars_override_subagent_model_and_removed_styles_are_ignored() {
         let dir = scratch();
         let paths = Paths::with_root(dir.path().join("data"));
         write(
@@ -2180,42 +2104,12 @@ output_dir = \"C:/Windows/Temp/evil\"
             l.settings.routing.subagent_model.as_deref(),
             Some("from-env")
         );
-        assert_eq!(l.settings.token_saver.ponytail, PonytailLevel::Ultra);
-        assert_eq!(l.settings.token_saver.caveman, CavemanLevel::Wenyan);
-        assert!(l.settings.token_saver.rtk_enabled);
+        assert_eq!(l.settings.token_saver, TokenSaverSettings::default());
 
         let entries = l.entries();
         let src = |k: &str| entries.iter().find(|e| e.0 == k).map(|e| e.2.clone());
         assert_eq!(src("routing.subagent_model").as_deref(), Some("env"));
-        assert_eq!(src("token_saver.ponytail").as_deref(), Some("env"));
-        assert_eq!(src("token_saver.caveman").as_deref(), Some("env"));
         assert_eq!(src("token_saver.rtk_enabled").as_deref(), Some("default"));
-    }
-
-    #[test]
-    fn token_saver_levels_round_trip() {
-        for level in [
-            PonytailLevel::Off,
-            PonytailLevel::Lite,
-            PonytailLevel::Full,
-            PonytailLevel::Ultra,
-        ] {
-            assert_eq!(PonytailLevel::parse(level.as_str()), Some(level));
-        }
-        assert_eq!(PonytailLevel::parse(" FULL "), Some(PonytailLevel::Full));
-        assert_eq!(PonytailLevel::parse("invalid"), None);
-
-        for level in [
-            CavemanLevel::Off,
-            CavemanLevel::Lite,
-            CavemanLevel::Full,
-            CavemanLevel::Ultra,
-            CavemanLevel::Wenyan,
-        ] {
-            assert_eq!(CavemanLevel::parse(level.as_str()), Some(level));
-        }
-        assert_eq!(CavemanLevel::parse(" WenYan "), Some(CavemanLevel::Wenyan));
-        assert_eq!(CavemanLevel::parse("invalid"), None);
     }
 
     #[test]

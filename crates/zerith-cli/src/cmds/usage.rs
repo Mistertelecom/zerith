@@ -33,14 +33,6 @@ pub(super) fn parse_usage_hours(args: &[String]) -> Result<u32, String> {
     Ok(hours)
 }
 
-pub(super) fn pct_share(part: u64, total: u64) -> f64 {
-    if total == 0 {
-        0.0
-    } else {
-        (part as f64 * 100.0) / total as f64
-    }
-}
-
 pub(super) fn format_limit_col(used: u64, limit: Option<u64>) -> String {
     match limit {
         Some(q) => format!("{used}/{q}"),
@@ -94,10 +86,9 @@ pub(super) fn account_status_and_remaining(
 }
 
 pub fn format_token_saver_savings(ts: &TokenSaverSettings, summary: &UsageSummary) -> String {
-    let total = summary.total_saved_tokens;
-    let rtk = summary.total_saved_rtk_tokens;
-    let ponytail = summary.total_saved_ponytail_tokens;
-    let caveman = summary.total_saved_caveman_tokens;
+    // RTK alone: rows from before Ponytail and Caveman were removed still
+    // hold their estimates, which were never a measured saving.
+    let total = summary.total_saved_rtk_tokens;
     let gross = summary
         .total_prompt_tokens
         .saturating_add(summary.total_completion_tokens)
@@ -109,31 +100,12 @@ pub fn format_token_saver_savings(ts: &TokenSaverSettings, summary: &UsageSummar
     };
 
     let rtk_tag = format!("[{}]:", if ts.rtk_enabled { "ativo" } else { "desligado" });
-    let pt_tag = format!("[{}]:", ts.ponytail.as_str());
-    let cv_tag = format!("[{}]:", ts.caveman.as_str());
 
     let mut out = String::new();
-    out.push_str("Token Saver — Economia por Protocolo:\n");
+    out.push_str("Token Saver:\n");
     out.push_str(&format!(
-        "  {:<32} {:<13} {:>8} tokens  ({:.1}% da economia)\n",
-        "RTK (compressão de ferramentas)",
-        rtk_tag,
-        rtk,
-        pct_share(rtk, total),
-    ));
-    out.push_str(&format!(
-        "  {:<32} {:<13} {:>8} tokens  ({:.1}% da economia)\n",
-        "Ponytail (lazy senior dev)",
-        pt_tag,
-        ponytail,
-        pct_share(ponytail, total),
-    ));
-    out.push_str(&format!(
-        "  {:<32} {:<13} {:>8} tokens  ({:.1}% da economia)\n",
-        "Caveman (respostas concisas)",
-        cv_tag,
-        caveman,
-        pct_share(caveman, total),
+        "  {:<32} {:<13} {:>8} tokens\n",
+        "RTK (compressão de ferramentas)", rtk_tag, total,
     ));
     out.push_str(&format!(
         "  Total economizado: {total} tokens (-{pct_bruto:.1}% sobre o consumo bruto)"

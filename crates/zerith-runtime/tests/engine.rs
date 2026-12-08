@@ -1888,7 +1888,7 @@ impl Tool for FakeBuildTool {
 }
 
 #[test]
-fn token_saver_full_injects_prompts_compresses_build_output_and_records_savings() {
+fn token_saver_compresses_build_output_records_rtk_and_adds_no_prompt_style() {
     let mut build_out = String::new();
     for i in 0..25 {
         build_out.push_str(&format!("   Compiling pkg-{i:02} v0.1.0\n"));
@@ -1929,11 +1929,7 @@ fn token_saver_full_injects_prompts_compresses_build_output_and_records_savings(
     let sid = session(&store);
 
     let settings = zerith_core::Settings {
-        token_saver: zerith_core::TokenSaverSettings {
-            ponytail: zerith_core::PonytailLevel::Full,
-            caveman: zerith_core::CavemanLevel::Full,
-            rtk_enabled: true,
-        },
+        token_saver: zerith_core::TokenSaverSettings { rtk_enabled: true },
         ..Default::default()
     };
 
@@ -1960,12 +1956,8 @@ fn token_saver_full_injects_prompts_compresses_build_output_and_records_savings(
 
     assert!(report.text.contains("corrigido"), "{}", report.text);
     assert!(report.saved_rtk_tokens > 0);
-    assert!(report.saved_ponytail_tokens > 0);
-    assert!(report.saved_caveman_tokens > 0);
-    assert_eq!(
-        report.saved_tokens,
-        report.saved_rtk_tokens + report.saved_ponytail_tokens + report.saved_caveman_tokens
-    );
+    // RTK is the whole saving: no estimate is added for prose or code.
+    assert_eq!(report.saved_tokens, report.saved_rtk_tokens);
     assert!(events.iter().any(|e| matches!(
         e,
         RunEvent::TokenSaved { tool, before_bytes, after_bytes, filter }
@@ -1976,8 +1968,9 @@ fn token_saver_full_injects_prompts_compresses_build_output_and_records_savings(
 
     let seen = fake.seen.lock().unwrap();
     let sys = seen[0]["messages"][0]["content"].as_str().unwrap();
-    assert!(sys.contains("Ponytail Full"), "{sys}");
-    assert!(sys.contains("Caveman Full"), "{sys}");
+    assert!(!sys.contains("Token Saver"), "{sys}");
+    assert!(!sys.contains("Ponytail"), "{sys}");
+    assert!(!sys.contains("Caveman"), "{sys}");
 
     let second_msgs = seen[1]["messages"].as_array().unwrap();
     let tool_msg = second_msgs.iter().find(|m| m["role"] == "tool").unwrap()["content"]
@@ -1993,14 +1986,8 @@ fn token_saver_full_injects_prompts_compresses_build_output_and_records_savings(
 
     let summary = store.usage_summary(24).unwrap();
     assert_eq!(summary.total_saved_rtk_tokens, report.saved_rtk_tokens);
-    assert_eq!(
-        summary.total_saved_ponytail_tokens,
-        report.saved_ponytail_tokens
-    );
-    assert_eq!(
-        summary.total_saved_caveman_tokens,
-        report.saved_caveman_tokens
-    );
+    assert_eq!(summary.total_saved_ponytail_tokens, 0);
+    assert_eq!(summary.total_saved_caveman_tokens, 0);
     assert_eq!(summary.total_saved_tokens, report.saved_tokens);
 }
 

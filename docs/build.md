@@ -43,8 +43,6 @@ npx @tauri-apps/cli@2 dev              # janela em desenvolvimento com hot reloa
 | `ZERITH_ACCOUNT_ID` | ID explícito da conta para atribuir uso/roteamento |
 | `ZERITH_SUBAGENT_MODEL` | Sobrescreve `[routing] subagent_model` |
 | `ZERITH_SUBAGENT_EFFORT` | Sobrescreve `[routing] subagent_effort` (esforço de todo subagente; sem ele vale o `effort:` do agente, senão o do pai) |
-| `ZERITH_PONYTAIL` | Nível Ponytail (`off`, `lite`, `full`, `ultra`) |
-| `ZERITH_CAVEMAN` | Nível Caveman (`off`, `lite`, `full`, `ultra`, `wenyan`) |
 | `ZERITH_USER` | Identidade do escopo de memória (`user:<id>`) |
 | `ZERITH_SANDBOX` | `read-only`, `workspace-write` (padrão) ou `danger-full-access` |
 
@@ -57,7 +55,7 @@ No Windows, `ZERITH_HOME` precisa ser caminho Windows (`C:\...`), não MSYS
 zerith doctor                     # banco, schema, integrity_check, contagens
 zerith accounts list              # contas do gateway local e prioridades
 zerith routing show               # orquestrador, subagentes e combos
-zerith tokensaver show            # níveis Ponytail/Caveman/RTK e economia
+zerith tokensaver show            # RTK ligado ou não, e a economia
 zerith usage [--hours 24]         # conta/modelo ativo, cota restante e economia
 zerith quota [--hours 24]         # alias de `usage`
 zerith chat "pergunta"            # turno com streaming, memória e persistência

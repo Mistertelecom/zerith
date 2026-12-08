@@ -455,7 +455,7 @@ export function applyEvent(prev: TurnState, ev: TurnEvent): TurnState {
       const a = assistant(state);
       a.streaming = false;
       a.finishedAt = Date.now();
-      // the turn's full saving: RTK plus the Ponytail/Caveman estimates
+      // the turn's full saving (RTK)
       state.saved = Math.max(state.saved, ev.savedTokens);
       if (!a.text && ev.text) a.text = ev.text;
       if (ev.stored != null) a.stored = ev.stored;

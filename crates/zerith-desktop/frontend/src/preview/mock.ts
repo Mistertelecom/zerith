@@ -1177,7 +1177,7 @@ export function installMock(theme: string) {
             { name: "rea", transport: "stdio", target: "C:\\Program Files\\nodejs\\node.exe rea.mjs mcp", status: "importavel", enabled: true, envKeys: ["GHIDRA_INSTALL_DIR", "JAVA_HOME"] },
           ];
         case "token_saver":
-          return { ponytail: "full", caveman: "off", rtkEnabled: true };
+          return { rtkEnabled: true };
         case "long_context":
         case "set_long_context":
         case "install_billion_context":

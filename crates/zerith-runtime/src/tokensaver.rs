@@ -1,9 +1,9 @@
-//! Token Saver: prompt-level compression (Ponytail + Caveman) and
-//! deterministic tool-output filtering (RTK).
+//! Token Saver: deterministic tool-output filtering (RTK).
+//!
+//! The prompt styles that once lived here (Ponytail "lazy senior dev",
+//! Caveman terse answers) were removed: they made code and answers worse.
 
 use std::collections::HashMap;
-
-use zerith_core::{CavemanLevel, PonytailLevel};
 
 /// Minimum input size (bytes) before RTK attempts to compress tool output.
 const RTK_MIN_BYTES: usize = 500;
@@ -17,152 +17,6 @@ pub struct RtkOutcome {
     pub saved_bytes: usize,
     pub saved_tokens: u64,
     pub filter: Option<&'static str>,
-}
-
-/// Static Ponytail engineering-economy instructions appended to the system prompt.
-pub fn ponytail_prompt(level: PonytailLevel) -> Option<&'static str> {
-    match level {
-        PonytailLevel::Off => None,
-        PonytailLevel::Lite => Some(
-            "[Token Saver: Ponytail Lite]\n\
-             Act like a lazy senior dev (YAGNI, minimum code). Follow the ladder: \
-             1) delete or skip unnecessary work, 2) reuse existing code, \
-             3) stdlib and native features before abstractions or dependencies, \
-             4) minimum code that solves what was asked. \
-             Keep security, validation, error handling, and boundary checks intact. \
-             Leave brief `ponytail:` comments where an obvious generalization was intentionally skipped. \
-             Lite: build what's asked, but name the lazier alternative in one line. User picks.",
-        ),
-        PonytailLevel::Full => Some(
-            "[Token Saver: Ponytail Full]\n\
-             Act like a lazy senior dev (YAGNI, minimum code). Follow the ladder: \
-             1) delete or skip unnecessary work, 2) reuse existing code, \
-             3) stdlib and native first, 4) minimum diff that solves what was asked. \
-             Keep security, validation, error handling, and boundary checks intact. \
-             Mark skipped generalizations with a brief `ponytail:` comment. \
-             Full: the ladder enforced. Stdlib and native first. Shortest diff, shortest explanation. \
-             Code first, then at most three short lines: `[code] -> skipped: [X], add when [Y].`",
-        ),
-        PonytailLevel::Ultra => Some(
-            "[Token Saver: Ponytail Ultra]\n\
-             Ultra: YAGNI extremist. Deletion before addition. Stdlib/native only when code is truly required. \
-             Keep security, validation, and boundary checks intact. \
-             Ship only the minimal working code and tests requested; skip speculative abstractions, unused helpers, and boilerplate.",
-        ),
-    }
-}
-
-/// Static Caveman response-compression instructions appended to the system prompt.
-pub fn caveman_prompt(level: CavemanLevel) -> Option<&'static str> {
-    match level {
-        CavemanLevel::Off => None,
-        CavemanLevel::Lite => Some(
-            "[Token Saver: Caveman Lite]\n\
-             Respond with terse grammar. Drop filler, hedging, and pleasantries. \
-             Keep code, file paths, commands, identifiers, error messages, and URLs verbatim. \
-             Preserve the user's language. \
-             Auto-Clarity: switch to clear full prose for security warnings, irreversible actions, or critical confirmations.",
-        ),
-        CavemanLevel::Full => Some(
-            "[Token Saver: Caveman Full]\n\
-             Terse caveman style. Drop articles (a/an/the), filler, pleasantries, and hedging. Fragments OK. \
-             Pattern: `[thing] [action] [reason]. [next step].` \
-             Keep code, file paths, commands, identifiers, error messages, and URLs verbatim. \
-             Preserve the user's language. \
-             Auto-Clarity: use full clear prose for security warnings and irreversible actions.",
-        ),
-        CavemanLevel::Ultra => Some(
-            "[Token Saver: Caveman Ultra]\n\
-             Telegraphic maximum compression. Strip articles, filler, pleasantries, hedging, and conjunctions. One word when enough. \
-             Keep code, file paths, commands, identifiers, error messages, and URLs verbatim. \
-             Preserve the user's language. \
-             Auto-Clarity: use full clear prose for security warnings and irreversible actions.",
-        ),
-        CavemanLevel::Wenyan => Some(
-            "[Token Saver: Caveman Wenyan]\n\
-             Use Classical Chinese (文言文) maximum compression for explanatory prose: terse archaic verbs and particles. \
-             Keep all code, identifiers, file paths, commands, error messages, and URLs in original form verbatim. \
-             Use clear plain text for security warnings or irreversible actions.",
-        ),
-    }
-}
-
-/// Splits `text` into `(prose_bytes, code_bytes)` by toggling on ```` ``` ````
-/// fenced code blocks. `prose_bytes + code_bytes == text.len()`.
-fn split_prose_and_code_bytes(text: &str) -> (usize, usize) {
-    let mut prose_bytes = 0usize;
-    let mut code_bytes = 0usize;
-    for (idx, chunk) in text.split("```").enumerate() {
-        if idx == 0 {
-            prose_bytes += chunk.len();
-        } else if idx % 2 == 1 {
-            code_bytes += 3 + chunk.len();
-        } else {
-            code_bytes += 3;
-            prose_bytes += chunk.len();
-        }
-    }
-    (prose_bytes, code_bytes)
-}
-
-/// Estimates output tokens saved by Caveman prose compression for one step.
-pub fn estimate_caveman_saved_tokens(
-    level: CavemanLevel,
-    text: &str,
-    completion_tokens: u64,
-) -> u64 {
-    if level == CavemanLevel::Off {
-        return 0;
-    }
-    let (prose_bytes, code_bytes) = split_prose_and_code_bytes(text);
-    if prose_bytes == 0 && text.is_empty() && completion_tokens == 0 {
-        return 0;
-    }
-    let total_bytes = prose_bytes + code_bytes;
-    let prose_tokens = if completion_tokens > 0 && total_bytes > 0 {
-        let min_tok = if prose_bytes > 0 { 1 } else { 0 };
-        (completion_tokens.saturating_mul(prose_bytes as u64) / total_bytes as u64).max(min_tok)
-    } else {
-        prose_bytes.div_ceil(4) as u64
-    };
-    match level {
-        CavemanLevel::Off => 0,
-        CavemanLevel::Lite => prose_tokens.saturating_mul(33) / 100,
-        CavemanLevel::Full => prose_tokens.saturating_mul(82) / 100,
-        CavemanLevel::Ultra => prose_tokens.saturating_mul(150) / 100,
-        CavemanLevel::Wenyan => prose_tokens.saturating_mul(233) / 100,
-    }
-}
-
-/// Estimates output tokens saved by Ponytail code/diff minimalism for one step.
-///
-/// ponytail: an estimate, not a measurement: there is no "without Ponytail"
-/// answer to compare against. Only fenced code counts (prose is Caveman's,
-/// tool arguments such as a `write_file` body are content the user asked for).
-pub fn estimate_ponytail_saved_tokens(
-    level: PonytailLevel,
-    text: &str,
-    _tool_args_bytes: usize,
-    completion_tokens: u64,
-) -> u64 {
-    if level == PonytailLevel::Off {
-        return 0;
-    }
-    let (_prose_bytes, code_bytes) = split_prose_and_code_bytes(text);
-    if code_bytes == 0 {
-        return 0;
-    }
-    let code_tokens = if completion_tokens > 0 && !text.is_empty() {
-        (completion_tokens.saturating_mul(code_bytes as u64) / text.len() as u64).max(1)
-    } else {
-        code_bytes.div_ceil(4) as u64
-    };
-    match level {
-        PonytailLevel::Off => 0,
-        PonytailLevel::Lite => code_tokens.saturating_mul(25) / 100,
-        PonytailLevel::Full => code_tokens.saturating_mul(54) / 100,
-        PonytailLevel::Ultra => code_tokens,
-    }
 }
 
 fn unchanged(text: &str) -> RtkOutcome {
@@ -1422,31 +1276,6 @@ mod tests {
     }
 
     #[test]
-    fn ponytail_and_caveman_prompts_match_levels() {
-        assert_eq!(ponytail_prompt(PonytailLevel::Off), None);
-        let pt_lite = ponytail_prompt(PonytailLevel::Lite).unwrap();
-        assert!(pt_lite.contains(
-            "Lite: build what's asked, but name the lazier alternative in one line. User picks."
-        ));
-        assert!(pt_lite.contains("ponytail:"));
-        let pt_full = ponytail_prompt(PonytailLevel::Full).unwrap();
-        assert!(pt_full.contains("Full: the ladder enforced."));
-        assert!(pt_full.contains("[code] -> skipped: [X], add when [Y]."));
-        let pt_ultra = ponytail_prompt(PonytailLevel::Ultra).unwrap();
-        assert!(pt_ultra.contains("Ultra: YAGNI extremist."));
-
-        assert_eq!(caveman_prompt(CavemanLevel::Off), None);
-        let cv_lite = caveman_prompt(CavemanLevel::Lite).unwrap();
-        assert!(cv_lite.contains("Auto-Clarity"));
-        let cv_full = caveman_prompt(CavemanLevel::Full).unwrap();
-        assert!(cv_full.contains("[thing] [action] [reason]. [next step]."));
-        let cv_ultra = caveman_prompt(CavemanLevel::Ultra).unwrap();
-        assert!(cv_ultra.contains("Telegraphic maximum compression"));
-        let cv_wenyan = caveman_prompt(CavemanLevel::Wenyan).unwrap();
-        assert!(cv_wenyan.contains("文言文"));
-    }
-
-    #[test]
     fn small_or_huge_outputs_pass_through_unchanged() {
         let small = "Compiling foo v0.1.0\n".repeat(10);
         assert!(small.len() < 500);
@@ -1682,96 +1511,5 @@ mod tests {
         assert_eq!(out.filter, Some("tree"));
         assert!(!out.text.contains("0 directories, 230 files"));
         assert!(out.text.contains("(+31 lines omitted)"), "{}", out.text);
-    }
-
-    #[test]
-    fn estimate_caveman_saved_tokens_splits_prose_and_code_across_levels() {
-        let prose_only = "Use concise output without filler words or pleasantries here.";
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Off, prose_only, 100),
-            0
-        );
-        assert_eq!(estimate_caveman_saved_tokens(CavemanLevel::Off, "", 0), 0);
-        assert_eq!(estimate_caveman_saved_tokens(CavemanLevel::Full, "", 0), 0);
-
-        // Pure prose with completion_tokens = 100 -> exact percentage factors
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Lite, prose_only, 100),
-            33
-        );
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Full, prose_only, 100),
-            82
-        );
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Ultra, prose_only, 100),
-            150
-        );
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Wenyan, prose_only, 100),
-            233
-        );
-
-        // Code inside triple backticks is excluded from prose compression
-        let pure_code = "```rust\nfn main() {\n    println!(\"hello\");\n}\n```";
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Full, pure_code, 80),
-            0
-        );
-
-        // Mixed prose + fenced code: only the prose share is scaled
-        let mixed = format!("{}{}", "a".repeat(20), "```rs\nlet x = 1;\n```"); // 20 prose + 20 code = 40 bytes
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Full, &mixed, 40),
-            20 * 82 / 100
-        );
-
-        // Fallback when completion_tokens == 0 uses (prose_bytes + 3) / 4
-        let forty_bytes = "x".repeat(40); // 10 tokens
-        assert_eq!(
-            estimate_caveman_saved_tokens(CavemanLevel::Full, &forty_bytes, 0),
-            10 * 82 / 100
-        );
-    }
-
-    #[test]
-    fn estimate_ponytail_saved_tokens_counts_only_code() {
-        let code = "```rust
-fn add(a: i32, b: i32) -> i32 { a + b }
-```";
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Off, code, 0, 100),
-            0
-        );
-        // Pure code with completion_tokens = 100
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Lite, code, 0, 100),
-            25
-        );
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Full, code, 0, 100),
-            54
-        );
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Ultra, code, 0, 100),
-            100
-        );
-        // No code, no Ponytail saving: prose belongs to Caveman.
-        let prose = "Here is a plain explanation without any code blocks.";
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Ultra, prose, 0, 100),
-            0
-        );
-        // Tool arguments (a write_file body) are not counted.
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Full, "", 80, 0),
-            0
-        );
-        // Half prose, half code: only the code share counts.
-        let mixed = format!("{}{}", "p".repeat(code.len()), code);
-        assert_eq!(
-            estimate_ponytail_saved_tokens(PonytailLevel::Ultra, &mixed, 0, 100),
-            50
-        );
     }
 }

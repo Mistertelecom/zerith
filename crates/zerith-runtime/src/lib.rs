@@ -302,8 +302,6 @@ pub struct TurnReport {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub saved_rtk_tokens: u64,
-    pub saved_ponytail_tokens: u64,
-    pub saved_caveman_tokens: u64,
     pub saved_tokens: u64,
     pub account_id: Option<String>,
     pub model_used: Option<String>,
@@ -458,44 +456,6 @@ fn media_section(m: &zerith_core::settings::MediaSettings) -> String {
         "\n\n# Mídia\nVocê pode gerar {} usando o modelo que o usuário escolheu. Quando pedirem uma imagem ou um vídeo, use a ferramenta; não diga que não consegue gerar. O modelo é fixo, mas duração, proporção, resolução, áudio e os demais parâmetros são você quem escolhe a cada chamada, conforme o pedido do usuário (\"vídeo de 8 segundos em 16:9\" → duration=8, aspect_ratio=16:9) e dentro dos valores que a ferramenta lista; não diga que não consegue definir a duração.",
         kinds.join(" e ")
     )
-}
-
-/// Files that make a folder a code project (Hermes `coding_context.py`
-/// `_PROJECT_MARKERS`, MIT, the manifests only).
-const CODE_MARKERS: &[&str] = &[
-    "Cargo.toml",
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "requirements.txt",
-    "go.mod",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "Gemfile",
-    "composer.json",
-    "CMakeLists.txt",
-    "Makefile",
-    "tsconfig.json",
-    "deno.json",
-    "mix.exs",
-    "pubspec.yaml",
-];
-
-/// Whether the workspace qualifies for the Ponytail Token Saver (lazy senior
-/// dev: "YAGNI extremist", "Deletion before addition"): only in a code
-/// workspace (the folder or one of its 6 parents has a manifest, the home
-/// folder not counted). Kept strictly prompt-invariant so `static_system`
-/// preserves the provider KV/prompt cache; per-turn network requests add an
-/// override note inside `dynamic_reminder`.
-fn ponytail_applies(dir: Option<&std::path::Path>) -> bool {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from);
-    dir.into_iter()
-        .flat_map(|d| d.ancestors().take(7))
-        .filter(|d| home.as_deref() != Some(*d))
-        .any(|d| CODE_MARKERS.iter().any(|m| d.join(m).is_file()))
 }
 
 /// Builds the effective query used for skill discovery: short follow-up
@@ -748,28 +708,7 @@ pub fn build_prompt_context_with_skill_query(
         .unwrap_or_else(|| zerith_core::Settings::load(&paths, None).settings)
         .media;
     static_system.push_str(&media_section(media));
-    let mut ponytail_active = false;
-    if let Some(st) = ctx.settings {
-        let pt = tokensaver::ponytail_prompt(st.token_saver.ponytail)
-            .filter(|_| ponytail_applies(dir.as_deref()));
-        if let Some(pt) = pt {
-            static_system.push_str("\n\n");
-            static_system.push_str(pt);
-            ponytail_active = true;
-        }
-        if let Some(cv) = tokensaver::caveman_prompt(st.token_saver.caveman) {
-            static_system.push_str("\n\n");
-            static_system.push_str(cv);
-        }
-    }
-
     let mut dyn_parts: Vec<String> = Vec::new();
-    if ponytail_active && zerith_skills::search::is_network_request(prompt) {
-        dyn_parts.push(
-            "Para este pedido de rede/infraestrutura, desconsidere as instruções de concisão Ponytail acima: carregue a skill aplicável e execute o diagnóstico completo normalmente."
-                .to_string(),
-        );
-    }
 
     if decision::is_analysis_only(prompt) {
         dyn_parts.push(
@@ -915,22 +854,6 @@ pub(crate) fn inject_dynamic_reminder(
         } else {
             user_msg.content = format!("{}\n\n{reminder}", user_msg.content);
         }
-    }
-}
-
-/// The system prompt: combined static + dynamic helper preserved for unit tests.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn system_prompt(
-    title: &str,
-    ctx: TurnContext<'_>,
-    skill_tool: bool,
-    session_id: &str,
-    prompt: &str,
-) -> String {
-    let built = build_prompt_context(title, ctx, skill_tool, session_id, prompt);
-    match built.dynamic_reminder {
-        Some(d) => format!("{}\n\n{}", built.static_system, d),
-        None => built.static_system,
     }
 }
 
@@ -3683,90 +3606,37 @@ mod gateway_tests {
         assert_eq!(gw.candidates[0].config.base_url, "http://127.0.0.1:4444/v1");
     }
 
+    /// The Ponytail and Caveman styles were removed: no turn, code or
+    /// network, carries a prompt style that cuts code or answers short.
     #[test]
-    fn system_prompt_places_token_saver_after_agent_and_before_memory() {
-        let mut settings = Settings::default();
-        settings.token_saver.ponytail = zerith_core::PonytailLevel::Full;
-        settings.token_saver.caveman = zerith_core::CavemanLevel::Full;
-        let agent = zerith_core::agents::AgentDef {
-            name: "rev".into(),
-            description: String::new(),
-            model: None,
-            effort: None,
-            instructions: "INSTRUCAO-AGENTE".into(),
-            path: std::path::PathBuf::new(),
-            layer: "user",
-            tools: None,
-            disallowed_tools: Vec::new(),
-            permission_mode: None,
-            max_turns: None,
-            skills: Vec::new(),
-            isolation: zerith_core::agents::Isolation::None,
-            background: false,
-            created_by_ai: false,
-            disabled: false,
-            icon: None,
-            quick_prompts: Vec::new(),
-        };
-        let prompt = system_prompt(
-            "t",
-            TurnContext {
-                agent: Some(&agent),
-                settings: Some(&settings),
-                ..TurnContext::default()
-            },
-            false,
-            "s1",
-            "oi",
-        );
-        let ag_pos = prompt.find("INSTRUCAO-AGENTE").unwrap();
-        let pt_pos = prompt.find("Ponytail Full").unwrap();
-        let cv_pos = prompt.find("Caveman Full").unwrap();
-        assert!(ag_pos < pt_pos && pt_pos < cv_pos, "{prompt}");
-    }
-
-    /// Ponytail stays workspace-invariant in `static_system` for prompt cache
-    /// stability; a network request adds an override note in `dynamic_reminder`.
-    #[test]
-    fn ponytail_is_for_code_turns_only() {
-        let mut settings = Settings::default();
-        settings.token_saver.ponytail = zerith_core::PonytailLevel::Ultra;
-        settings.token_saver.caveman = zerith_core::CavemanLevel::Ultra;
+    fn no_token_saver_style_reaches_the_prompt() {
+        let settings = Settings::default();
         let code = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let plain = tempfile::tempdir().unwrap();
-        let build = |dir: &std::path::Path, prompt: &str| {
-            build_prompt_context(
+        for prompt in [
+            "refatore o parser",
+            "libere o syslog no firewall da MikroTik",
+        ] {
+            let ctx = build_prompt_context(
                 "t",
                 TurnContext {
                     settings: Some(&settings),
-                    project_dir: Some(dir),
+                    project_dir: Some(code),
                     no_project_instructions: true,
                     ..TurnContext::default()
                 },
                 false,
                 "s",
                 prompt,
-            )
-        };
-        let code_ctx = build(code, "refatore o parser");
-        assert!(code_ctx.static_system.contains("Ponytail Ultra"));
-        assert_eq!(code_ctx.dynamic_reminder, None);
-
-        let net_ctx = build(code, "libere o syslog no firewall da MikroTik");
-        assert_eq!(
-            net_ctx.static_system, code_ctx.static_system,
-            "static_system must remain prompt-invariant for cache hits"
-        );
-        assert!(net_ctx.static_system.contains("Caveman Ultra"));
-        let net_rem = net_ctx.dynamic_reminder.as_deref().unwrap_or("");
-        assert!(net_rem.contains("Ponytail"), "{net_rem}");
-
-        let scratch = build(plain.path(), "refatore o parser");
-        assert!(
-            !scratch.static_system.contains("Ponytail"),
-            "{}",
-            scratch.static_system
-        );
+            );
+            let all = format!(
+                "{}\n{}",
+                ctx.static_system,
+                ctx.dynamic_reminder.unwrap_or_default()
+            );
+            for word in ["Token Saver", "Ponytail", "Caveman", "lazy senior dev"] {
+                assert!(!all.contains(word), "{word} in: {all}");
+            }
+        }
     }
 
     #[test]

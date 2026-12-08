@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use zerith_core::settings::{CavemanLevel, PonytailLevel, TokenSaverSettings};
+use zerith_core::settings::TokenSaverSettings;
 use zerith_sessions::Store;
 
 use crate::state::AppState;
@@ -15,21 +15,17 @@ use crate::wire;
 
 type Cmd<T> = Result<T, String>;
 
-/// The token saver as the window sees it: levels are plain strings, so the
-/// window does not need a table of the enum variants.
+/// The token saver as the window sees it: RTK only, since the Ponytail and
+/// Caveman prompt styles were removed.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaverView {
-    pub ponytail: String,
-    pub caveman: String,
     pub rtk_enabled: bool,
 }
 
 impl SaverView {
     fn of(s: &TokenSaverSettings) -> Self {
         Self {
-            ponytail: s.ponytail.as_str().to_string(),
-            caveman: s.caveman.as_str().to_string(),
             rtk_enabled: s.rtk_enabled,
         }
     }
@@ -37,8 +33,6 @@ impl SaverView {
 
 #[derive(Deserialize)]
 pub struct SaverPatch {
-    pub ponytail: Option<String>,
-    pub caveman: Option<String>,
     pub rtk_enabled: Option<bool>,
 }
 
@@ -54,12 +48,6 @@ pub async fn token_saver(state: State<'_, AppState>) -> Cmd<SaverView> {
 pub async fn set_token_saver(state: State<'_, AppState>, patch: SaverPatch) -> Cmd<SaverView> {
     let root = state.root().to_path_buf();
     let mut ts = wire::load_token_saver(&root);
-    if let Some(v) = patch.ponytail.as_deref() {
-        ts.ponytail = PonytailLevel::parse(v).ok_or_else(|| format!("nível desconhecido: {v}"))?;
-    }
-    if let Some(v) = patch.caveman.as_deref() {
-        ts.caveman = CavemanLevel::parse(v).ok_or_else(|| format!("nível desconhecido: {v}"))?;
-    }
     if let Some(v) = patch.rtk_enabled {
         ts.rtk_enabled = v;
     }

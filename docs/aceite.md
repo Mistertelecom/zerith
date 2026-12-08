@@ -17,7 +17,7 @@ evidência executada, não código escrito. Onde falta, está dito o que falta.
 | Item | Estado | Evidência |
 | --- | --- | --- |
 | Usuário configura um provider | Feito | `ZERITH_PROVIDER`, `ZERITH_BASE_URL`, `ZERITH_API_KEY`, `ZERITH_MODEL`; `zerith providers probe` |
-| Gateway local nativo multi-conta + failover + Quota Tracker + Token Saver | Feito | `zerith-providers::gateway` (multi-conta + failover + combos), `zerith-sessions::usage` (migração `V7` com `usage_records`/`account_cooldowns`), `zerith-runtime::tokensaver` (`Ponytail`/`Caveman`/`RTK`), CLI `usage`/`quota`/`accounts`/`routing`/`tokensaver` e tela de Contas/Cotas em `zerith-desktop`, verificados em `cargo test --workspace` |
+| Gateway local nativo multi-conta + failover + Quota Tracker + Token Saver | Feito | `zerith-providers::gateway` (multi-conta + failover + combos), `zerith-sessions::usage` (migração `V7` com `usage_records`/`account_cooldowns`), `zerith-runtime::tokensaver` (`RTK`), CLI `usage`/`quota`/`accounts`/`routing`/`tokensaver` e tela de Contas/Cotas em `zerith-desktop`, verificados em `cargo test --workspace` |
 | Streaming funciona | Feito | turno real com `DEEPSEEKV4.1`: `[turn] tokens 2878→83`; SSE com `reasoning_content` |
 | Cancelamento funciona | Feito | botão "parar" com `Cancel`; `stream::for_each_data_reader` verifica `Cancel` a cada 80 ms durante o SSE, `retry::send` verifica a cada 50 ms enquanto aguarda o primeiro byte (teste `cancels_while_waiting_for_first_byte`), além de `stop_cancels_the_token_and_does_nothing_without_a_turn` |
 | Erros de rede úteis | Feito | `ProviderError::Http{status,body}`; `main()` imprime com `redact` |

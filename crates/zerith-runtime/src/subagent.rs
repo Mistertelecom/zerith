@@ -478,8 +478,6 @@ pub struct ChildOutput {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Saved {
     pub rtk: u64,
-    pub ponytail: u64,
-    pub caveman: u64,
     pub prompt: u64,
     pub completion: u64,
     pub cache_read: u64,
@@ -489,8 +487,6 @@ pub struct Saved {
 impl Saved {
     fn add(&mut self, o: Saved) {
         self.rtk += o.rtk;
-        self.ponytail += o.ponytail;
-        self.caveman += o.caveman;
         self.prompt += o.prompt;
         self.completion += o.completion;
         self.cache_read += o.cache_read;
@@ -1232,8 +1228,6 @@ pub(crate) fn run_child_with(
             } else {
                 Saved {
                     rtk: report.saved_rtk_tokens,
-                    ponytail: report.saved_ponytail_tokens,
-                    caveman: report.saved_caveman_tokens,
                     prompt: report.prompt_tokens,
                     completion: report.completion_tokens,
                     cache_read: report.cache_read_tokens,
@@ -1547,8 +1541,7 @@ fn spent(store: &Store, session: &str) -> Saved {
     store
         .conn()
         .query_row(
-            "SELECT COALESCE(SUM(saved_rtk_tokens), 0), COALESCE(SUM(saved_ponytail_tokens), 0),
-                    COALESCE(SUM(saved_caveman_tokens), 0), COALESCE(SUM(prompt_tokens), 0),
+            "SELECT COALESCE(SUM(saved_rtk_tokens), 0), COALESCE(SUM(prompt_tokens), 0),
                     COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
                     COALESCE(SUM(cache_write_tokens), 0)
              FROM usage_records WHERE session_id = ?1 OR session_id IN
@@ -1558,12 +1551,10 @@ fn spent(store: &Store, session: &str) -> Saved {
                 let n = |i| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
                 Ok(Saved {
                     rtk: n(0)?,
-                    ponytail: n(1)?,
-                    caveman: n(2)?,
-                    prompt: n(3)?,
-                    completion: n(4)?,
-                    cache_read: n(5)?,
-                    cache_write: n(6)?,
+                    prompt: n(1)?,
+                    completion: n(2)?,
+                    cache_read: n(3)?,
+                    cache_write: n(4)?,
                 })
             },
         )

@@ -2777,12 +2777,10 @@ export default function App() {
                   const persistedIn = sessionUsage?.promptTokens ?? 0;
                   const persistedOut = sessionUsage?.completionTokens ?? 0;
                   const persistedCache = sessionUsage?.cacheReadTokens ?? 0;
-                  const persistedSaved = sessionUsage?.savedTokens ?? 0;
                   const persistedRtk = sessionUsage?.savedRtkTokens ?? 0;
                   const liveIn = turn.usage?.input ?? 0;
                   const liveOut = turn.usage?.output ?? 0;
                   const liveCache = turn.usage?.cacheRead ?? 0;
-                  const liveSaved = turn.saved;
                   const useLive =
                     includeLive ||
                     ((sessionUsage?.requests ?? 0) === 0 &&
@@ -2791,11 +2789,9 @@ export default function App() {
                   const totalOut = persistedOut + (useLive ? liveOut : 0);
                   const totalCache =
                     persistedCache + (useLive ? liveCache : 0);
-                  const totalSaved =
-                    persistedSaved + (useLive ? liveSaved : 0);
-                  // RTK is measured (bytes cut); Ponytail/Caveman are estimates.
+                  // RTK alone: it is measured (bytes cut). Old rows also
+                  // hold Ponytail/Caveman estimates, which are not shown.
                   const totalRtk = persistedRtk + (useLive ? turn.savedRtk : 0);
-                  const totalEstimated = Math.max(0, totalSaved - totalRtk);
                   const cacheDenom = Math.max(totalIn, totalCache);
                   const cachePct =
                     totalCache > 0 && cacheDenom > 0
@@ -2840,18 +2836,6 @@ export default function App() {
                           <div className="saved">
                             <dt>{tr(lang, "Economizados (RTK)", "Saved (RTK)")}</dt>
                             <dd>{num(totalRtk)}</dd>
-                          </div>
-                        ) : null}
-                        {totalEstimated > 0 ? (
-                          <div
-                            title={tr(
-                              lang,
-                              "Estimativa de Ponytail/Caveman: não há resposta sem eles para comparar.",
-                              "Ponytail/Caveman estimate: there is no answer without them to compare.",
-                            )}
-                          >
-                            <dt>{tr(lang, "Estimado (Ponytail/Caveman)", "Estimated (Ponytail/Caveman)")}</dt>
-                            <dd>~{num(totalEstimated)}</dd>
                           </div>
                         ) : null}
                       </dl>

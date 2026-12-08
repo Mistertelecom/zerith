@@ -299,8 +299,6 @@ export interface UsageSummary {
   total_cache_write_tokens?: number;
   total_saved_tokens: number;
   total_saved_rtk_tokens: number;
-  total_saved_ponytail_tokens: number;
-  total_saved_caveman_tokens: number;
   total_requests: number;
   active_account: string | null;
   active_model: string | null;
@@ -911,14 +909,10 @@ export type PluginAction =
   | "market-remove";
 
 export interface SaverView {
-  ponytail: string;
-  caveman: string;
   rtkEnabled: boolean;
 }
 
 export interface SaverPatch {
-  ponytail?: string;
-  caveman?: string;
   rtkEnabled?: boolean;
 }
 

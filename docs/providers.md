@@ -123,13 +123,11 @@ Formatos de alvo aceitos por `ModelSpec`: `modelo`, `<provider>/<modelo>` ou `<a
 
 ## Token Saver (`[token_saver]`)
 
-Conjunto de três protocolos com medição independente em `usage_records`:
+- **RTK** (`rtk_enabled = true|false`): filtragem determinística em saídas de ferramentas (`git-log`, `git-diff`, `git-status`, `build-output`, `grep`, `tree`, `find`, `dedup-log`, `smart-truncate`) antes de enviar ao modelo. A economia é medida em `usage_records`.
 
-- **RTK** (`rtk_enabled = true|false`): filtragem determinística em saídas de ferramentas (`git-log`, `git-diff`, `git-status`, `build-output`, `grep`, `tree`, `find`, `dedup-log`, `smart-truncate`) antes de enviar ao modelo.
-- **Ponytail** (`off | lite | full | ultra`): economia de engenharia ("lazy senior dev": YAGNI, reuso, stdlib antes de abstrações, diffs mínimos).
-- **Caveman** (`off | lite | full | ultra | wenyan`): compressão telegráfica de prosa nas respostas preservando código, caminhos, comandos e avisos críticos.
+Os estilos de prompt **Ponytail** ("lazy senior dev") e **Caveman** (respostas telegráficas) foram removidos: deixavam o código e as respostas piores. Um `settings.toml` antigo que ainda os cite carrega normalmente; as chaves são ignoradas.
 
-Via CLI: `zerith tokensaver [show|ponytail <nível>|caveman <nível>|rtk <on|off>]` e `zerith usage`.
+Via CLI: `zerith tokensaver [show|rtk <on|off>]` e `zerith usage`.
 
 ## Chave de API
 

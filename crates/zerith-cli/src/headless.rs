@@ -1085,8 +1085,6 @@ fn build_usage_json(report: &TurnReport) -> serde_json::Value {
         "completion_tokens": report.completion_tokens,
         "saved_tokens": report.saved_tokens,
         "saved_rtk_tokens": report.saved_rtk_tokens,
-        "saved_ponytail_tokens": report.saved_ponytail_tokens,
-        "saved_caveman_tokens": report.saved_caveman_tokens,
     });
     if let Some(acc) = &report.account_id {
         usage["account_id"] = serde_json::Value::String(acc.clone());
@@ -1357,9 +1355,7 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 40,
             saved_rtk_tokens: 20,
-            saved_ponytail_tokens: 15,
-            saved_caveman_tokens: 10,
-            saved_tokens: 45,
+            saved_tokens: 20,
             account_id: Some("acc-1".into()),
             model_used: Some("gpt-4o".into()),
             ..Default::default()
@@ -1367,10 +1363,9 @@ mod tests {
         let usage = build_usage_json(&report);
         assert_eq!(usage["prompt_tokens"], 100);
         assert_eq!(usage["completion_tokens"], 40);
-        assert_eq!(usage["saved_tokens"], 45);
+        assert_eq!(usage["saved_tokens"], 20);
         assert_eq!(usage["saved_rtk_tokens"], 20);
-        assert_eq!(usage["saved_ponytail_tokens"], 15);
-        assert_eq!(usage["saved_caveman_tokens"], 10);
+        assert!(usage.get("saved_ponytail_tokens").is_none());
         assert_eq!(usage["account_id"], "acc-1");
         assert_eq!(usage["model_used"], "gpt-4o");
     }

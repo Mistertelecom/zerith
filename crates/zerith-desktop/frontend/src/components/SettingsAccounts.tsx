@@ -1876,28 +1876,16 @@ export function UsageTab(p: { usage: UsageSummary | null; presets: Preset[] }) {
         />
         <Stat
           icon={Zap}
-          value={fmt(u.total_saved_tokens)}
+          value={fmt(u.total_saved_rtk_tokens)}
           label="tokens economizados"
           tone="ok"
         />
       </div>
       <p className="saver-split">
-        {(
-          [
-            ["Saídas resumidas", "RTK", u.total_saved_rtk_tokens, false],
-            ["Código enxuto", "Ponytail", u.total_saved_ponytail_tokens, true],
-            ["Respostas curtas", "Caveman", u.total_saved_caveman_tokens, true],
-          ] as const
-        ).map(([what, tech, n, est]) => (
-          <span
-            key={tech}
-            title={est ? "Estimativa: não há resposta sem esta opção para comparar." : "Medido: bytes cortados da saída das ferramentas."}
-          >
-            {what} <span className="setting-tech">({tech})</span>{" "}
-            <strong>{est ? `~${fmt(n)}` : fmt(n)}</strong>
-            {est ? " (estimado)" : null}
-          </span>
-        ))}
+        <span title="Medido: bytes cortados da saída das ferramentas.">
+          Saídas resumidas <span className="setting-tech">(RTK)</span>{" "}
+          <strong>{fmt(u.total_saved_rtk_tokens)}</strong>
+        </span>
       </p>
       <CostCard />
       <Card

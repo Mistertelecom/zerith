@@ -100,7 +100,7 @@ usage:
   zerith quota [--hours N]
   zerith accounts [list|add <id> <provider> ...|remove|enable|disable|reset-cooldown <id>]
   zerith routing [show|main|subagent|explore|plan|compact <model>|role <agent> <model>|combo <name> <m1,m2,...>]
-  zerith tokensaver [show|ponytail <off|lite|full|ultra>|caveman <off|lite|full|ultra|wenyan>|rtk <on|off>]
+  zerith tokensaver [show|rtk <on|off>]
   zerith repl [--session <id>|--resume [id|name]|--continue] [--model <id>] [--mode <mode>] [--effort <off|low|medium|high|xhigh|max>] [--remote <uri|alias>]
   zerith chat [--session <id>|--resume [id|name]|--continue] [--fork] [--model <id>] [--remote <uri|alias>] [<prompt>]
   zerith -p <prompt> | -p --goal <objetivo> [--output-format text|json|stream-json] [--model M]
@@ -1621,7 +1621,7 @@ fn format_chat_footer(report: &TurnReport, fallback_model: &str) -> String {
     let mdl = report.model_used.as_deref().unwrap_or(fallback_model);
     if report.saved_tokens > 0 {
         format!(
-            "\n[turn] {}  conta {}  modelo {}  tokens {}→{}  saved {} (rtk:{} ponytail:{} caveman:{})  msg {}",
+            "\n[turn] {}  conta {}  modelo {}  tokens {}→{}  saved {} (rtk:{})  msg {}",
             report.session_id,
             acc,
             mdl,
@@ -1629,8 +1629,6 @@ fn format_chat_footer(report: &TurnReport, fallback_model: &str) -> String {
             report.completion_tokens,
             report.saved_tokens,
             report.saved_rtk_tokens,
-            report.saved_ponytail_tokens,
-            report.saved_caveman_tokens,
             report.message_id,
         )
     } else {
@@ -2199,9 +2197,7 @@ mod tests {
             prompt_tokens: 120,
             completion_tokens: 45,
             saved_rtk_tokens: 30,
-            saved_ponytail_tokens: 15,
-            saved_caveman_tokens: 5,
-            saved_tokens: 50,
+            saved_tokens: 30,
             account_id: Some("acct-a".into()),
             model_used: Some("gpt-4o".into()),
             ..Default::default()
@@ -2209,7 +2205,7 @@ mod tests {
         let with_saved = format_chat_footer(&report, "fallback");
         assert_eq!(
             with_saved,
-            "\n[turn] s-1  conta acct-a  modelo gpt-4o  tokens 120→45  saved 50 (rtk:30 ponytail:15 caveman:5)  msg 9"
+            "\n[turn] s-1  conta acct-a  modelo gpt-4o  tokens 120→45  saved 30 (rtk:30)  msg 9"
         );
 
         report.saved_tokens = 0;

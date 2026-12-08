@@ -37,7 +37,7 @@ Common keys:
 | Run tests before finishing | `context.verify_on_stop true|false` |
 | Memory paused | `zerith memory pause|resume` (or `memory.paused`) |
 | Post-turn learning | `learning.enabled true|false`, `learning.model <provider:model>` |
-| Token saver | `token_saver.ponytail off|lite|full|ultra`, `token_saver.caveman off|lite|full|ultra` |
+| Token saver (long command output) | `token_saver.rtk_enabled true|false` |
 | Headless browser | `browser.headless true|false` |
 | Permission sandbox | `permissions.mode read-only|workspace-write|danger-full-access` |
 

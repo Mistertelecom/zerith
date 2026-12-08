@@ -19,21 +19,6 @@ const PROFILES = [
   ["performance", "Desempenho"],
 ] as const;
 
-const PONYTAIL = [
-  ["off", "Desligado"],
-  ["lite", "Leve"],
-  ["full", "Médio"],
-  ["ultra", "Máximo"],
-] as const;
-
-const CAVEMAN = [
-  ["off", "Desligado"],
-  ["lite", "Leve"],
-  ["full", "Médio"],
-  ["ultra", "Máximo"],
-  ["wenyan", "Wenyan"],
-] as const;
-
 export interface GeneralProps {
   theme: string;
   reduceMotion: boolean;
@@ -387,19 +372,17 @@ function LongContextRow() {
   );
 }
 
-/// The three ways to spend fewer tokens. Each one saves on change and reads
-/// back what the file accepted, so the control never lies.
+/// Spending fewer tokens: RTK, which shortens long command output. It saves
+/// on change and reads back what the file accepted, so the control never lies.
 function SaverRows() {
-  const [saver, setSaver] = useState<{ ponytail: string; caveman: string; rtkEnabled: boolean } | null>(
-    null,
-  );
+  const [saver, setSaver] = useState<{ rtkEnabled: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     api.tokenSaver().then(setSaver).catch((e) => setError(String(e)));
   }, []);
 
-  const patch = (p: { ponytail?: string; caveman?: string; rtkEnabled?: boolean }) => {
+  const patch = (p: { rtkEnabled?: boolean }) => {
     api
       .setTokenSaver(p)
       .then((s) => {
@@ -428,30 +411,6 @@ function SaverRows() {
           <span>{error}</span>
         </div>
       ) : null}
-      <Row
-        label="Código enxuto"
-        tech="Ponytail"
-        hint="Pede ao agente o mínimo que resolve: reaproveitar o que já existe, sem camadas a mais. Nível mais alto, diff menor."
-      >
-        <Segmented
-          label="Código enxuto"
-          value={saver.ponytail}
-          options={PONYTAIL}
-          onPick={(v) => patch({ ponytail: v })}
-        />
-      </Row>
-      <Row
-        label="Respostas curtas"
-        tech="Caveman"
-        hint="O agente explica em poucas palavras. Código, caminhos, comandos e avisos de segurança continuam completos."
-      >
-        <Segmented
-          label="Respostas curtas"
-          value={saver.caveman}
-          options={CAVEMAN}
-          onPick={(v) => patch({ caveman: v })}
-        />
-      </Row>
       <Row
         label="Resumir saídas longas"
         tech="RTK"

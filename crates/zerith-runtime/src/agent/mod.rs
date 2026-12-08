@@ -811,8 +811,6 @@ fn turn_body(
     let (mut cache_read_tokens, mut cache_write_tokens) = (0u64, 0u64);
     let mut pending_rtk_tokens: u64 = 0;
     let mut total_saved_rtk_tokens: u64 = 0;
-    let mut total_saved_ponytail_tokens: u64 = 0;
-    let mut total_saved_caveman_tokens: u64 = 0;
     let mut last_account_id: Option<String> = None;
     let mut last_model_used: Option<String> = None;
     let mut last = (0i64, String::new(), None::<String>);
@@ -1109,7 +1107,7 @@ fn turn_body(
         for f in failed {
             log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
         }
-        let (mut out, mut gw_outcome, mut ttft_ms, mut step_savings) = match out {
+        let (mut out, mut gw_outcome, mut ttft_ms) = match out {
             Ok(o) => o,
             Err(e) => {
                 keep_partial(store, session_id, &painted, &e, log, agent.subagents.depth)?;
@@ -1163,7 +1161,7 @@ fn turn_body(
                     &mut fb_failed,
                     &mut pending_rtk_tokens,
                 ) {
-                    (out, gw_outcome, ttft_ms, step_savings) = o;
+                    (out, gw_outcome, ttft_ms) = o;
                 }
                 for f in fb_failed {
                     log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
@@ -1201,8 +1199,6 @@ fn turn_body(
             on_event(RunEvent::Delta(note.clone()));
             out.text = note;
         }
-        total_saved_ponytail_tokens += step_savings.ponytail;
-        total_saved_caveman_tokens += step_savings.caveman;
         last_account_id = Some(gw_outcome.account_id);
         last_model_used = Some(gw_outcome.model);
         if let Some(u) = &out.usage {
@@ -2061,8 +2057,6 @@ fn turn_body(
     // `last_prompt_tokens` stays the root's: it measures this window.
     if let Some(k) = kids_saved.and_then(|k| k.lock().ok().map(|k| *k)) {
         total_saved_rtk_tokens += k.rtk;
-        total_saved_ponytail_tokens += k.ponytail;
-        total_saved_caveman_tokens += k.caveman;
         prompt_tokens += k.prompt;
         completion_tokens += k.completion;
         cache_read_tokens += k.cache_read;
@@ -2071,9 +2065,7 @@ fn turn_body(
     on_event(RunEvent::Done {
         stored: Some(last.0),
     });
-    let total_saved_tokens = total_saved_rtk_tokens
-        .saturating_add(total_saved_ponytail_tokens)
-        .saturating_add(total_saved_caveman_tokens);
+    let total_saved_tokens = total_saved_rtk_tokens;
     Ok((
         TurnReport {
             session_id: session_id.to_string(),
@@ -2087,8 +2079,6 @@ fn turn_body(
             cache_read_tokens,
             cache_write_tokens,
             saved_rtk_tokens: total_saved_rtk_tokens,
-            saved_ponytail_tokens: total_saved_ponytail_tokens,
-            saved_caveman_tokens: total_saved_caveman_tokens,
             saved_tokens: total_saved_tokens,
             account_id: last_account_id,
             model_used: last_model_used,
@@ -3125,8 +3115,6 @@ fn record_failover(
         prompt_tokens: 0,
         completion_tokens: 0,
         saved_rtk_tokens: 0,
-        saved_ponytail_tokens: 0,
-        saved_caveman_tokens: 0,
         saved_tokens: 0,
         status: status.to_string(),
         latency_ms: 0,
@@ -3304,12 +3292,6 @@ fn request_single(
     ))
 }
 
-#[derive(Default, Clone, Copy)]
-struct StepSavings {
-    ponytail: u64,
-    caveman: u64,
-}
-
 /// One model request routed through the local [`Gateway`].
 ///
 /// Streaming runs first; HTTP 400 falls back once to blocking completion.
@@ -3329,7 +3311,7 @@ fn request(
     log: &TurnLog<'_>,
     failed: &mut Vec<Value>,
     pending_rtk_tokens: &mut u64,
-) -> Result<(StepOut, GatewayOutcome<()>, u64, StepSavings)> {
+) -> Result<(StepOut, GatewayOutcome<()>, u64)> {
     let role_kind = if agent.subagents.depth > 0 {
         "subagent"
     } else {
@@ -3432,27 +3414,7 @@ fn request(
             )
         })
         .unwrap_or((0, 0, 0, 0));
-    let tool_args_bytes: usize = out.calls.iter().map(|c| c.arguments.len()).sum();
     let step_rtk = std::mem::take(pending_rtk_tokens);
-    let (step_ponytail, step_caveman) = match ctx.settings {
-        Some(st) => (
-            crate::tokensaver::estimate_ponytail_saved_tokens(
-                st.token_saver.ponytail,
-                &out.text,
-                tool_args_bytes,
-                completion_tokens,
-            ),
-            crate::tokensaver::estimate_caveman_saved_tokens(
-                st.token_saver.caveman,
-                &out.text,
-                completion_tokens,
-            ),
-        ),
-        None => (0, 0),
-    };
-    let step_saved_tokens = step_rtk
-        .saturating_add(step_ponytail)
-        .saturating_add(step_caveman);
 
     let _ = store.record_usage(&NewUsageRecord {
         session_id: Some(session_id.to_string()),
@@ -3465,21 +3427,12 @@ fn request(
         cache_read_tokens,
         cache_write_tokens,
         saved_rtk_tokens: step_rtk,
-        saved_ponytail_tokens: step_ponytail,
-        saved_caveman_tokens: step_caveman,
-        saved_tokens: step_saved_tokens,
+        saved_tokens: step_rtk,
         status: "ok".to_string(),
         latency_ms: gw_outcome.latency_ms,
         ttft_ms,
+        ..NewUsageRecord::default()
     });
 
-    Ok((
-        out,
-        gw_outcome,
-        ttft_ms,
-        StepSavings {
-            ponytail: step_ponytail,
-            caveman: step_caveman,
-        },
-    ))
+    Ok((out, gw_outcome, ttft_ms))
 }

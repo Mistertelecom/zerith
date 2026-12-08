@@ -1067,7 +1067,17 @@ pub fn redact(text: &str) -> String {
     let mut prev = String::new();
     // In RouterOS `/snmp community add name=X`, the community IS the name.
     let mut snmp_line = false;
+    // A file checksum (`sha256sum` output or command line) is not a key.
+    let mut digest_line = false;
+    let mut pos = 0usize;
+    let mut line_start = true;
     for token in text.split_inclusive(char::is_whitespace) {
+        if line_start {
+            let end = text[pos..].find('\n').map_or(text.len(), |e| pos + e);
+            digest_line = is_digest_context(&text[pos..end]);
+            line_start = false;
+        }
+        pos += token.len();
         let body = token.trim_end();
         let trail = &token[body.len()..];
         let lower = body.to_ascii_lowercase();
@@ -1107,7 +1117,11 @@ pub fn redact(text: &str) -> String {
             out.push_str(&body[..=i]);
             out.push_str("[redacted]");
         } else {
-            out.push_str(&redact_token(body));
+            out.push_str(&if digest_line {
+                redact_token_with(body, |s| !is_digest(s) && is_secret(s))
+            } else {
+                redact_token(body)
+            });
             hide_next = is_password_key(&lower, &prev);
         }
         if !body.is_empty() {
@@ -1119,10 +1133,41 @@ pub fn redact(text: &str) -> String {
         if trail.contains('\n') {
             hide_next = false;
             snmp_line = false;
+            line_start = true;
         }
         out.push_str(trail);
     }
     out
+}
+
+/// A hex run as long as a file digest (MD5 to SHA-512).
+fn is_digest(s: &str) -> bool {
+    matches!(s.len(), 32 | 40 | 56 | 64 | 96 | 128) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A line about file checksums: a checksum tool is named (`sha256sum -c`,
+/// `Get-FileHash`, `SHA256 (f) = ...`), or it is `sha256sum` output
+/// (`<digest>  <file>`). The model could not compare the hash of a binary
+/// it had uploaded: the strict mask took it for a key.
+fn is_digest_context(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if [
+        "sha1sum",
+        "sha256",
+        "sha512",
+        "md5sum",
+        "shasum",
+        "certutil",
+        "get-filehash",
+        "checksum",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return true;
+    }
+    let mut words = line.split_whitespace();
+    words.next().is_some_and(is_digest) && words.next().is_some()
 }
 
 /// A word whose next word (or `=value`) is a password. `-p` only after
@@ -1840,6 +1885,26 @@ pub fn redact_headers(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_checksums_survive_the_strict_mask_and_lone_hex_does_not() {
+        let h = "923a18f56c167ba3f9e758af013e28a1ba3e71fcafa23c3335b040586d368848";
+        for line in [
+            format!("{h}  orion-server"),
+            format!("{h} *../deploy/alpine/orion-server"),
+            format!("echo \"{h}  orion-server\" | sha256sum -c -"),
+            format!("SHA256 (orion-server) = {h}"),
+        ] {
+            assert_eq!(redact(&line), line);
+        }
+        let out = redact(&format!("ok\n{h}  a.bin\nchave {h} fim"));
+        assert!(out.starts_with(&format!("ok\n{h}  a.bin\n")), "{out}");
+        assert!(out.ends_with("chave [redacted] fim"), "{out}");
+        assert_eq!(
+            redact("password=abc123 sha256"),
+            "password=[redacted] sha256"
+        );
+    }
 
     #[test]
     fn a_key_is_replaced_and_ordinary_text_survives() {

@@ -1262,11 +1262,11 @@ pub(crate) fn is_gui_launch(cmd: &str, dir: &std::path::Path) -> bool {
 
 fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) -> Result<String> {
     let cmd = str_arg(args, "command")?;
+    let dir = shell_dir(args, ctx)?;
     if snapshot {
         // Before either branch: a background job mutates the workspace too.
-        exec.host.before_shell(cmd, ctx.workspace);
+        exec.host.before_shell_in(cmd, &dir, ctx.workspace);
     }
-    let dir = shell_dir(args, ctx)?;
     // A window app goes where `desktop_inspect launch` puts it: a tracked,
     // kill-on-close job without the UI limits. The command already passed
     // the same policy and approval as any shell command.

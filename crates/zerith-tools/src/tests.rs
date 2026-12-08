@@ -760,6 +760,48 @@ fn the_shell_hook_fires_only_for_commands_that_may_mutate() {
     assert_eq!(*seen.lock().unwrap(), vec![dir.path().to_path_buf(); 2]);
 }
 
+/// A command that works outside the workspace (or a chat whose workspace is
+/// the home folder) has its snapshot taken of the project it changes.
+#[test]
+fn the_snapshot_covers_the_project_the_command_works_in() {
+    use crate::host::snapshot_root;
+    let ws = scratch();
+    let other = scratch();
+    let app = other.path().join("apps").join("desktop");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(other.path().join(".git")).unwrap();
+
+    // Inside the workspace: the workspace, as always.
+    let inner = ws.path().join("src");
+    std::fs::create_dir_all(&inner).unwrap();
+    assert_eq!(
+        snapshot_root("sed -i s/a/b/ x.ts", &inner, ws.path()),
+        ws.path()
+    );
+    // `cd` into another project: that project's root (it has `.git`).
+    let cmd = format!("cd \"{}\" && sed -i s/a/b/ src/x.ts", app.display());
+    assert_eq!(snapshot_root(&cmd, ws.path(), ws.path()), other.path());
+    // The same through `workdir`.
+    assert_eq!(snapshot_root("cat >> x.ts", &app, ws.path()), other.path());
+    // A `cd` to a folder that does not exist changes nothing.
+    assert_eq!(
+        snapshot_root("cd /nao/existe && rm x", ws.path(), ws.path()),
+        ws.path()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_git_bash_cd_is_read_as_a_windows_path() {
+    let p = crate::host::snapshot_root(
+        "cd \"/c/Windows/System32\" && echo x > y",
+        Path::new("C:\\nada"),
+        Path::new("C:\\nada"),
+    );
+    // C:\Windows\System32 has no .git: the second level under the drive.
+    assert_eq!(p, PathBuf::from("C:\\Windows\\System32"));
+}
+
 #[test]
 fn at_file_mentions_attach_workspace_files_only() {
     let dir = scratch();

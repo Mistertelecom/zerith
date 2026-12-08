@@ -338,6 +338,79 @@ impl Drop for PathGuard {
     }
 }
 
+/// The folder a snapshot taken before `cmd` must cover. The workspace, as a
+/// rule; but a chat opened without a project has the home folder as its
+/// workspace, where no snapshot is taken, and its commands work elsewhere
+/// (`cd "/d/PROJETOS TESTE/APP/apps/desktop" && sed -i ...`). Then the
+/// project the command runs in: the nearest folder with `.git`, or the
+/// second level under the drive or the home folder (`D:\PROJETOS TESTE\APP`).
+/// Without it a redesign done with `sed`/`cat >>` could not be undone whole.
+pub(crate) fn snapshot_root(cmd: &str, dir: &Path, workspace: &Path) -> PathBuf {
+    let here = leading_cd(cmd)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(|| dir.to_path_buf());
+    if !is_broad(workspace) && here.starts_with(workspace) {
+        return workspace.to_path_buf();
+    }
+    if let Some(git) = here.ancestors().find(|a| a.join(".git").exists()) {
+        if !is_broad(git) {
+            return git.to_path_buf();
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|h| here.starts_with(h));
+    let base = home.unwrap_or_else(|| here.ancestors().last().unwrap_or(&here).to_path_buf());
+    match here.strip_prefix(&base) {
+        Ok(rest) if rest.components().count() > 2 => {
+            base.join(rest.components().take(2).collect::<PathBuf>())
+        }
+        _ => here,
+    }
+}
+
+/// A folder no snapshot covers: a drive root or the home folder.
+fn is_broad(p: &Path) -> bool {
+    if p.parent().is_none() {
+        return true;
+    }
+    ["USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .any(|h| Path::new(&h) == p)
+}
+
+/// The folder of a leading `cd X &&` (or `;`), with Git Bash `/d/x` paths
+/// read as `D:\x` on Windows.
+fn leading_cd(cmd: &str) -> Option<PathBuf> {
+    let rest = cmd.trim_start().strip_prefix("cd ")?.trim_start();
+    let rest = rest.strip_prefix("/d ").unwrap_or(rest).trim_start();
+    let target = if let Some(q) = rest.strip_prefix('"') {
+        q.split('"').next()?
+    } else if let Some(q) = rest.strip_prefix('\'') {
+        q.split('\'').next()?
+    } else {
+        rest.split(|c: char| c.is_whitespace() || c == '&' || c == ';')
+            .next()?
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let b = target.as_bytes();
+    if cfg!(windows)
+        && b.len() >= 2
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b.get(2).is_none_or(|c| *c == b'/')
+    {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        let tail = target[2..].trim_start_matches('/').replace('/', "\\");
+        return Some(PathBuf::from(format!("{drive}:\\{tail}")));
+    }
+    Some(PathBuf::from(target))
+}
+
 /// Runs before a tool mutates a file; an `Err` cancels the edit.
 type WriteHook = Arc<dyn Fn(&Path) -> std::result::Result<(), String> + Send + Sync>;
 /// Runs with the workspace before a shell command that may mutate it.
@@ -634,6 +707,12 @@ impl Host {
 
     /// Runs the registered pre-shell hook unless `cmd` is read-only.
     pub fn before_shell(&self, cmd: &str, workspace: &Path) {
+        self.before_shell_in(cmd, workspace, workspace);
+    }
+
+    /// [`Self::before_shell`] for a command that runs in `dir`: the snapshot
+    /// covers [`snapshot_root`], the project the command really changes.
+    pub fn before_shell_in(&self, cmd: &str, dir: &Path, workspace: &Path) {
         let hook = self
             .before_shell
             .lock()
@@ -641,7 +720,7 @@ impl Host {
             .clone();
         if let Some(f) = hook {
             if !zerith_core::shellparse::all_read_only(cmd) {
-                f(workspace);
+                f(&snapshot_root(cmd, dir, workspace));
             }
         }
     }

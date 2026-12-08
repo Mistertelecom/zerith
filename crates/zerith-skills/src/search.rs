@@ -196,6 +196,14 @@ fn off_topic_for_network(d: &Doc) -> bool {
         || n.starts_with("windows-")
 }
 
+/// Whether `text` names a network platform, vendor or protocol
+/// ([`PLATFORM`]: MikroTik, OLT, BGP, Proxmox, WireGuard…). One such name is
+/// enough to make a request about networks; a generic word ("porta",
+/// "interface") is not.
+pub fn names_platform(text: &str) -> bool {
+    tokens(text).iter().any(|w| PLATFORM.contains(&w.as_str()))
+}
+
 /// Whether `text` is a network/infra request: two or more distinct vendor,
 /// platform or network words ([`PLATFORM`], [`NETWORK`]), the same rule the
 /// ranking uses to demote off-topic skills.

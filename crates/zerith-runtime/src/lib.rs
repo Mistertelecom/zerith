@@ -226,18 +226,38 @@ pub const SKILLS_BUDGET_CHARS: usize = 4000;
 /// request names, then the best BM25 matches.
 pub const SKILLS_TOP_K: usize = 12;
 
-/// What the model reads above the skill list. It used to say a skill that
-/// matched "even in part" MUST be loaded and "when in doubt, load": the model
-/// then loaded method skills on every turn (brainstorming with its approval
-/// gate, TDD, a 30k-char Rust guide) and followed their rituals over its own
-/// judgment. Now, as in Claude Code: a skill that clearly matches the request
-/// (its domain, device or procedure) is loaded before acting on that part; a
-/// word in common is not a match.
-const SKILLS_HEADER: &str = "# Skills disponíveis\nQuando uma skill desta lista corresponde \
-claramente ao pedido (o domínio, o equipamento ou o procedimento dela), carregue-a com a \
-ferramenta `skill` antes de agir nessa parte e use o que ela traz: comandos, armadilhas e o jeito \
-de fazer aqui. Uma palavra em comum não é correspondência; sem uma skill que corresponda, siga \
-sem nenhuma.";
+/// What the model reads above the skill list, in two tiers.
+///
+/// Networks and infrastructure: a skill for the device, system, service or
+/// protocol involved MUST be loaded before the first command. In the
+/// benchmarks the model called a skill once in 13 runs, and on 2026-11-25 a
+/// softer "carregue" got no call in a whole MikroTik turn; a mistake on a
+/// production network takes customers down, and the skill carries the right
+/// commands and the known traps.
+///
+/// Everything else: a clearly matching skill is loaded, and method skills
+/// (planning, debugging, review, TDD, brainstorming) are optional. The old
+/// "even in part, MUST; when in doubt, load" for every skill made the model
+/// load method skills on every turn and follow their rituals over its own
+/// judgment.
+const SKILLS_HEADER: &str = "# Skills disponíveis\nRede e infraestrutura (roteador, switch, OLT, \
+firewall, servidor, MikroTik, Huawei, Cisco, Proxmox, WireGuard, Zabbix, BGP, OSPF, VLAN…): havendo \
+skill do equipamento, sistema ou protocolo envolvido, você DEVE carregá-la com `skill` antes do \
+primeiro comando ou diagnóstico, mesmo sabendo fazer.\nOutras tarefas: carregue a skill que \
+corresponder claramente ao pedido; as de método (planejamento, depuração, revisão, TDD) são \
+opcionais.";
+
+/// A request about networks or infrastructure: two network words, one
+/// platform, vendor or protocol name (MikroTik, OLT, BGP, Proxmox…), or a
+/// device of the inventory by name or address. Its skills are loaded before
+/// acting.
+fn is_network_turn(prompt: &str, devices: &[zerith_tools::network::DeviceEntry]) -> bool {
+    zerith_skills::search::is_network_request(prompt)
+        || zerith_skills::search::names_platform(prompt)
+        || devices
+            .iter()
+            .any(|d| names_skill(prompt, &d.name) || names_skill(prompt, &d.host))
+}
 
 /// A ranked line's description is cut here, so twelve fit in the budget.
 const SKILL_DESC_CHARS: usize = 160;
@@ -759,8 +779,15 @@ pub fn build_prompt_context_with_skill_query(
                         .unwrap_or_default();
                     let likely = likely_skills(lib, skill_query, &devices);
                     if !likely.is_empty() {
+                        // On a network turn the skill is the procedure: loaded
+                        // before acting. Elsewhere the list is a hint.
+                        let how = if is_network_turn(skill_query, &devices) {
+                            "Pedido de rede/infraestrutura: antes do primeiro comando, configuração ou diagnóstico, carregue com `skill` as skills acima que correspondem ao equipamento, sistema ou protocolo envolvido."
+                        } else {
+                            "Carregue uma com `skill` se ela de fato corresponder ao que foi pedido."
+                        };
                         dyn_parts.push(format!(
-                            "Skills mais prováveis para este pedido: {}\nCarregue uma com `skill` se ela de fato corresponder ao que foi pedido.",
+                            "Skills mais prováveis para este pedido: {}\n{how}",
                             likely.join(", ")
                         ));
                     }
@@ -2012,11 +2039,20 @@ pub fn skills_index(lib: &zerith_skills::Library, prompt: &str, budget: usize) -
         "\nHá {total} skills instaladas; use skill_search para achar outras (palavras-chave em inglês e português)."
     );
     let (picked, partial) = pick_skills(lib, catalog, prompt, budget.saturating_sub(out.len()));
-    if partial && !picked.is_empty() {
-        out.push_str("\nAs mais ligadas a este pedido:");
-    }
     let reserve = if partial { footer.len() } else { 0 };
-    for line in skill_lines(&picked, partial) {
+    // The intro only with room for it and at least one line: a tiny budget
+    // keeps the header and the footer, nothing more.
+    const INTRO: &str = "\nAs mais ligadas a este pedido:";
+    let lines = skill_lines(&picked, partial);
+    let first = lines.first().map_or(0, String::len);
+    let intro = partial && !picked.is_empty();
+    if intro && out.len() + INTRO.len() + first + reserve > budget {
+        return format!("{out}{footer}");
+    }
+    if intro {
+        out.push_str(INTRO);
+    }
+    for line in lines {
         if out.len() + line.len() + reserve > budget {
             break;
         }
@@ -2836,12 +2872,14 @@ mod skills_tests {
         let idx = skills_index(&lib, "qualquer coisa", SKILLS_BUDGET_CHARS);
         assert!(idx.contains("- demo: d-demo"), "{idx}");
         assert!(!idx.contains("skill_search"));
-        // A clearly matching skill is loaded before acting; a loose match is
-        // not ("when in doubt, load" made every turn load method skills).
-        assert!(idx.contains("claramente ao pedido"), "{idx}");
-        assert!(idx.contains("antes de agir nessa parte"), "{idx}");
+        // Networks: the skill MUST be loaded before the first command (a soft
+        // wording got no call in a whole MikroTik turn). Method skills are
+        // optional ("when in doubt, load" made every turn load them).
+        assert!(idx.contains("Rede e infraestrutura"), "{idx}");
+        assert!(idx.contains("DEVE carregá-la"), "{idx}");
+        assert!(idx.contains("antes do primeiro comando"), "{idx}");
+        assert!(idx.contains("são opcionais"), "{idx}");
         assert!(!idx.contains("Na dúvida, carregue"), "{idx}");
-        assert!(!idx.contains("DEVE"), "{idx}");
     }
 
     #[test]
@@ -3248,6 +3286,12 @@ CORPO-{name}
             .find(|l| l.starts_with("Skills mais prováveis para este pedido: "))
             .unwrap_or_else(|| panic!("{rem}"));
         assert!(line.contains("mikrotik-routeros-cli"), "{line}");
+        // A network turn: the skill is loaded before acting, not a hint.
+        assert!(
+            rem.contains("Pedido de rede/infraestrutura: antes do primeiro comando"),
+            "{rem}"
+        );
+        assert!(!rem.contains("se ela de fato corresponder"), "{rem}");
         // The inventory names the device the request calls "concentrador".
         let inv = [DeviceEntry {
             name: "concentrador".into(),
@@ -3600,6 +3644,38 @@ mod gateway_tests {
             for word in ["Token Saver", "Ponytail", "Caveman", "lazy senior dev"] {
                 assert!(!all.contains(word), "{word} in: {all}");
             }
+        }
+    }
+
+    #[test]
+    fn a_network_turn_is_any_network_platform_or_inventory_device() {
+        // one platform, vendor or protocol name is enough
+        for p in [
+            "reinicie a OLT do cliente",
+            "o túnel wireguard caiu",
+            "confira a sessão BGP com a operadora",
+            "ajuste a VM no Proxmox",
+            "o Zabbix parou de coletar",
+            "libere o syslog no firewall da MikroTik",
+        ] {
+            assert!(is_network_turn(p, &[]), "{p}");
+        }
+        // two generic network words, as before
+        assert!(is_network_turn("o dhcp não entrega rota", &[]));
+        // a device of the inventory by name
+        let inv = [zerith_tools::network::DeviceEntry {
+            name: "concentrador-norte".into(),
+            host: "10.0.0.1".into(),
+            ..Default::default()
+        }];
+        assert!(is_network_turn("veja o concentrador-norte", &inv));
+        // code and screens are not
+        for p in [
+            "crie um app Tauri com React",
+            "corrija o teste do parser em Rust",
+            "melhore o layout da tela de login",
+        ] {
+            assert!(!is_network_turn(p, &[]), "{p}");
         }
     }
 

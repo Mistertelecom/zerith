@@ -186,10 +186,24 @@ pub async fn memory_curate_plan(
     state: State<'_, AppState>,
 ) -> Result<zerith_memory::curate::Plan, String> {
     let db = state.db().to_path_buf();
+    let root = state.root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         let mem = open_at(&db)?;
-        zerith_memory::curate::plan(&mem, zerith_sessions::migrations::now_ms())
-            .map_err(|e| e.to_string())
+        let mut plan = zerith_memory::curate::plan(&mem, zerith_sessions::migrations::now_ms())
+            .map_err(|e| e.to_string())?;
+        // Repetitions and contradictions in other words: the model proposes
+        // the merges, which join the plan the person reviews. A failure
+        // leaves the word-similarity plan.
+        let settings =
+            zerith_core::Settings::load(&zerith_core::Paths::with_root(&root), None).settings;
+        let _ = zerith_runtime::learn::add_model_merges(
+            &mem,
+            &settings,
+            None,
+            &mut plan,
+            &zerith_providers::Cancel::default(),
+        );
+        Ok(plan)
     })
     .await
     .map_err(|e| e.to_string())?

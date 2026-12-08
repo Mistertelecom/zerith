@@ -557,7 +557,8 @@ impl RoutingSettings {
     /// sends no effort (the provider's default).
     ///
     /// `inherit_cap` bounds only the level taken from the parent: an
-    /// executor that inherits `high` runs at `medium`. On the 2026-12-08
+    /// orchestrator's executor on code work that inherits `high` runs at
+    /// `medium` (the caller decides when the cap applies). On the 2026-12-08
     /// orchestrator run, DeepSeek executors at the parent's `high` spent
     /// 60-80% of their output reasoning (one took 16 minutes to fix five
     /// small findings). A level set on purpose (the call, a definition such

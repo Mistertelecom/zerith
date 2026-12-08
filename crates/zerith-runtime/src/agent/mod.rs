@@ -396,6 +396,7 @@ fn turn_body(
             &ctx,
             model,
             agent.executor_model.as_deref(),
+            is_orchestrator_parent(agent),
             agent.reasoning_effort.as_deref(),
             session_id,
             &agent.subagents,
@@ -443,9 +444,7 @@ fn turn_body(
     if let Some(r) = agent.tools {
         prompt_ctx.static_system.push_str(&crate::tool_guidance(r));
     }
-    let is_root_orchestrator = agent.orchestrator
-        && agent.subagents.depth == 0
-        && agent.tools.is_some_and(|r| r.get("agent").is_some());
+    let is_root_orchestrator = is_orchestrator_parent(agent);
     let exec_label = agent
         .executor_model
         .as_deref()
@@ -2965,6 +2964,14 @@ fn auto_effort(picked: &str, configured: Option<&str>) -> String {
         }
         _ => picked.to_string(),
     }
+}
+
+/// The turn is an orchestrator root: it delegates with `agent` and keeps
+/// only the brain tools (see `is_orchestrator_root_tool`).
+fn is_orchestrator_parent(agent: &AgentOptions<'_>) -> bool {
+    agent.orchestrator
+        && agent.subagents.depth == 0
+        && agent.tools.is_some_and(|r| r.get("agent").is_some())
 }
 
 /// Whether `model` (a route, a bare id or a combo name) runs a Claude model.

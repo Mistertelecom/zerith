@@ -56,7 +56,8 @@ pub fn system_prompt_base() -> String {
      output, not a plan or a plausible description. Tests and builds show \
      that the code runs, not that it is good: before delivering, review your \
      work as its most demanding reviewer would. Reread the code you wrote for \
-     error paths, blocking work and edge cases, look at each screen you built \
+     error paths (a failure at startup or in a background task is reported, \
+     not a crash), blocking work and edge cases, look at each screen you built \
      the way the person will see it, also after the actions that change its \
      data, check that the README states what the code does, and fix what you \
      would point out in someone else's work. A redesign changes how a \
@@ -135,6 +136,9 @@ mod tests {
         // A chart overlap showed only after "test now" added a sample, and a
         // README contradicted the code: both are part of the review.
         assert!(p.contains("also after the actions that change its data"));
+        // 4 of 5 solo runs panicked if a background thread failed to start
+        // (`spawn(..).expect(..)`); Claude Code reported it both times.
+        assert!(p.contains("a failure at startup or in a background task is reported"));
         assert!(p.contains("the README states what the code does"));
         assert!(p.contains("`Fato:` / `Descartado:`"));
         assert!(p.contains("not only in an agent debug shell"));

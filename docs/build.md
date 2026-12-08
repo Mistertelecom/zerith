@@ -42,7 +42,7 @@ npx @tauri-apps/cli@2 dev              # janela em desenvolvimento com hot reloa
 | `ZERITH_MODEL` | Modelo padrão do chat |
 | `ZERITH_ACCOUNT_ID` | ID explícito da conta para atribuir uso/roteamento |
 | `ZERITH_SUBAGENT_MODEL` | Sobrescreve `[routing] subagent_model` |
-| `ZERITH_SUBAGENT_EFFORT` | Sobrescreve `[routing] subagent_effort` (esforço de todo subagente; sem ele vale o `effort:` do agente, senão o do pai, que o `executor` embutido herda até `medium`) |
+| `ZERITH_SUBAGENT_EFFORT` | Sobrescreve `[routing] subagent_effort` (esforço de todo subagente; sem ele vale o `effort:` do agente, senão o do pai; no modo orquestrador o `executor` embutido herda no máximo `medium`, exceto em tarefa de rede ou infraestrutura) |
 | `ZERITH_EFFORT` | Sobrescreve `[routing] effort` (esforço do turno que não pede nenhum; `[routing.model_effort]` define por modelo, como o `modelSettings` do Claude Code) |
 | `ZERITH_USER` | Identidade do escopo de memória (`user:<id>`) |
 | `ZERITH_SANDBOX` | `read-only`, `workspace-write` (padrão) ou `danger-full-access` |

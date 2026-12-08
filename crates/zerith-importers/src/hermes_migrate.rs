@@ -477,20 +477,16 @@ fn neutral_words(text: &str) -> String {
     .into_owned()
 }
 
-/// Tipo do fato: `USER.md` com regra → instrução, resto de `USER.md` →
-/// preferência; `MEMORY.md` → entidade.
+/// Tipo do fato: `USER.md` pelo que a linha diz ([`zerith_memory::profile_kind`]:
+/// regra → instrução, como quer ser atendido → preferência, o resto → fato);
+/// `MEMORY.md` → entidade. Antes todo o resto do `USER.md` virava preferência
+/// confirmada, o tipo que entra em todo turno: impressora, jogo e canal
+/// apareciam em qualquer pedido.
 fn memory_kind(is_user: bool, text: &str) -> zerith_memory::FactKind {
-    use zerith_memory::FactKind;
-    let low = text.to_lowercase();
-    if !is_user {
-        FactKind::Entity
-    } else if ["regra", "sempre", "nunca", "antes de"]
-        .iter()
-        .any(|w| low.contains(w))
-    {
-        FactKind::Instruction
+    if is_user {
+        zerith_memory::profile_kind(text)
     } else {
-        FactKind::Preference
+        zerith_memory::FactKind::Entity
     }
 }
 

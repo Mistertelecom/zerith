@@ -514,6 +514,56 @@ fn memory_save_writes_once_and_respects_the_pause() {
     assert_eq!(mem.list(&scope, 10).unwrap().len(), 1);
 }
 
+/// A fact on a subject already in memory is not saved beside it blind: the
+/// tool shows the related ones and the model says which one the new fact
+/// replaces (or 0). A limitation of Zerith itself is refused.
+#[test]
+fn saving_a_fact_on_a_known_subject_asks_what_it_replaces() {
+    use zerith_memory::{MemoryBackend, Scope, SqliteMemory};
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Default);
+    let mem = SqliteMemory::open(dir.path().join("m.db")).unwrap();
+    let scope = Scope::user("t");
+    let c = CallCtx {
+        memory: Some(&mem),
+        scope: Some(&scope),
+        ..ctx(&p)
+    };
+    let r = Registry::new();
+    let save = |args: serde_json::Value| r.call("memory", &args, &c);
+    let first = save(json!({"action": "save", "kind": "project",
+        "text": "O projeto Orion fica em F:\\PROJETOS TESTE\\SAMPLE-APP"}))
+    .unwrap();
+    assert!(first.starts_with("salvo"), "{first}");
+    let old: i64 = mem.list(&scope, 10).unwrap()[0].id;
+
+    let moved = json!({"action": "save", "kind": "project",
+        "text": "O projeto Orion agora fica em D:\\PROJETOS TESTE\\SAMPLE-APP"});
+    let asked = save(moved.clone()).unwrap();
+    assert!(asked.starts_with("não salvo ainda"), "{asked}");
+    assert!(asked.contains(&format!("[#{old}]")), "{asked}");
+    assert_eq!(mem.list(&scope, 10).unwrap().len(), 1, "nothing saved yet");
+
+    let mut with = moved.clone();
+    with["replaces"] = json!(old);
+    let done = save(with).unwrap();
+    assert!(done.contains(&format!("substitui o [#{old}]")), "{done}");
+    let live = mem.list(&scope, 10).unwrap();
+    assert_eq!(live.len(), 1, "the old one left: {live:?}");
+    assert!(live[0].text.contains("D:\\"));
+
+    // Another subject that shares words: replaces=0 keeps both.
+    let other = save(json!({"action": "save", "kind": "fact", "replaces": 0,
+        "text": "O backup do projeto Orion fica em D:\\PROJETOS TESTE\\SAMPLE-APP\\backup"}))
+    .unwrap();
+    assert!(other.starts_with("salvo"), "{other}");
+    assert_eq!(mem.list(&scope, 10).unwrap().len(), 2);
+
+    let bug = save(json!({"action": "save", "kind": "fact",
+        "text": "write_file recusa sobrescrever arquivo lido parcial"}));
+    assert!(matches!(bug, Err(ToolError::BadArguments(_))), "{bug:?}");
+}
+
 /// What the model saves is inferred, and it cannot rewrite or delete a fact
 /// the person confirmed, nor one in another scope.
 #[test]

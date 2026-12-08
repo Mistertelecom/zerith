@@ -663,7 +663,26 @@ fn memory(paths: &Paths, args: &[String], sub: &str) -> Result<(), Box<dyn std::
         }
         "curate" => {
             // Mostra o plano; só aplica com --yes ou com "s" na confirmação.
-            let plan = zerith_memory::curate::plan(&mem, zerith_sessions::migrations::now_ms())?;
+            let mut plan =
+                zerith_memory::curate::plan(&mem, zerith_sessions::migrations::now_ms())?;
+            // Repetições e contradições com outras palavras: o modelo propõe
+            // as fusões, que entram no mesmo plano para revisar.
+            let settings = zerith_core::Settings::load(paths, None).settings;
+            match zerith_runtime::learn::add_model_merges(
+                &mem,
+                &settings,
+                None,
+                &mut plan,
+                &zerith_providers::Cancel::default(),
+            ) {
+                Ok(0) => {}
+                Ok(n) => {
+                    eprintln!("zerith: o modelo propôs {n} fusão(ões) de fatos do mesmo assunto")
+                }
+                Err(e) => eprintln!(
+                    "zerith: consolidação pelo modelo falhou ({e}); segue o plano por semelhança"
+                ),
+            }
             if plan.is_empty() {
                 println!("memória em ordem: nada para fundir ou arquivar");
                 return Ok(());

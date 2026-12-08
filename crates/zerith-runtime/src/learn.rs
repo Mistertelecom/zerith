@@ -595,8 +595,10 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
 
     let mut shown = HashSet::new();
     if let Some((mem, scope)) = pass.memory {
+        // Every rule, not the 50 most recently updated: past 50 facts the
+        // oldest ones were never shown, so a correction added a second rule.
         let mut facts: Vec<_> = mem
-            .list(scope, 50)
+            .list(scope, 2000)
             .unwrap_or_default()
             .into_iter()
             .filter(|f| matches!(f.kind, FactKind::Instruction | FactKind::Preference))
@@ -746,6 +748,23 @@ fn apply_memory(
     if zerith_security::mentions_secret(text) || names_a_secret_value(text) {
         out.refused
             .push("fato parece conter uma chave ou segredo".into());
+        return;
+    }
+    // A limitation of Zerith itself is fixed by an update, and the saved
+    // workaround then misleads ("the agent tool in harness 0.4.45 only takes
+    // isolation=worktree" kept riding long after). The review prompt says
+    // so; this holds it for an answer that ignores it.
+    let new_kind = match op {
+        MemOp::Add { kind, .. } => *kind,
+        MemOp::Update { .. } => FactKind::Fact,
+    };
+    if zerith_memory::about_zerith_limitation(text)
+        && !matches!(new_kind, FactKind::Instruction | FactKind::Preference)
+    {
+        out.refused.push(format!(
+            "limitação do próprio Zerith não vira memória: {}",
+            clip(text, 60)
+        ));
         return;
     }
     let existing: Vec<_> = mem
@@ -943,6 +962,237 @@ pub fn undo(
 }
 
 /// The body of a `SKILL.md` (what follows the frontmatter).
+/// The model that consolidates memory: the learning model, else the main
+/// model, through the same gateway as a turn.
+pub fn consolidation_route(settings: &Settings, store: Option<&Store>) -> Option<(Client, String)> {
+    let main = settings
+        .routing
+        .main_model
+        .as_deref()
+        .or(settings.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    if main.is_empty() && settings.learning.model.trim().is_empty() {
+        return None;
+    }
+    route_with_store(settings, &main, &ProviderConfig::default(), store)
+}
+
+/// The instruction of the consolidation call.
+const CONSOLIDATE_PROMPT: &str = r#"You consolidate a person's long-term memory. The facts below come in groups that share a subject. For each group decide:
+- facts that say the same thing, or where one updates or outdates another (a folder, address, version or decision that changed): merge them into ONE fact. "keep" is the id of the most current one; "text" is one short, self-contained sentence with everything that is still true (leave out what is outdated); "drop" lists the other ids of the group that the new text covers.
+- facts about different things that only share words: leave them alone.
+Write "text" in the language of the facts. Never put a password, token or key in it. Do not merge across groups.
+Reply ONLY with JSON: {"merges":[{"keep":12,"drop":[7,9],"text":"..."}]}, or {"merges":[]} when nothing should be merged."#;
+
+/// Groups of facts on the same subject ([`zerith_memory::same_subject`]),
+/// at most 6 facts each, leaving out `skip` (already in a word-similarity
+/// merge). Each group is a seed and the facts like IT, not a chain: joined
+/// transitively, a WireGuard window, a Rust path and a Proxmox VM ended up
+/// in one group with nearly every other fact, and nothing could be merged.
+/// A group stays within a scope, or joins the user's scope with a project's
+/// (a project's chats read both).
+fn subject_groups(facts: &[zerith_memory::Fact], skip: &HashSet<i64>) -> Vec<Vec<usize>> {
+    // Rules and preferences merge among themselves, never with the facts a
+    // broad rule ("consults for several ISPs, Globenet is one") shares words with.
+    let rule =
+        |f: &zerith_memory::Fact| matches!(f.kind, FactKind::Instruction | FactKind::Preference);
+    let visible_together = |a: &str, b: &str| {
+        a == b
+            || (a.starts_with("user") && !b.starts_with("user"))
+            || (b.starts_with("user") && !a.starts_with("user"))
+    };
+    // Oldest first: the seed is the fact the others repeat or update.
+    let mut live: Vec<usize> = (0..facts.len())
+        .filter(|&i| facts[i].superseded_by.is_none() && !skip.contains(&facts[i].id))
+        .collect();
+    live.sort_by_key(|&i| facts[i].id);
+    let mut taken: HashSet<usize> = HashSet::new();
+    let mut groups = Vec::new();
+    for &seed in &live {
+        if taken.contains(&seed) {
+            continue;
+        }
+        let mut group = vec![seed];
+        for &j in &live {
+            if group.len() >= 6 {
+                break;
+            }
+            if j != seed
+                && !taken.contains(&j)
+                && rule(&facts[seed]) == rule(&facts[j])
+                && visible_together(&facts[seed].scope, &facts[j].scope)
+                && zerith_memory::same_subject(&facts[seed].text, &facts[j].text)
+            {
+                group.push(j);
+            }
+        }
+        if group.len() > 1 {
+            taken.extend(group.iter().copied());
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// Merges proposed by the model for facts that repeat or contradict each
+/// other in other words (a project that moved from F: to D: kept both
+/// paths; one switch was described in three facts). Word similarity, the
+/// curation's own check, only catches near copies. Nothing is applied here:
+/// the merges join the curation plan the person reviews.
+pub fn consolidation_merges(
+    mem: &dyn MemoryBackend,
+    client: &Client,
+    model: &str,
+    skip: &HashSet<i64>,
+    cancel: &Cancel,
+) -> Result<Vec<zerith_memory::curate::Merge>, String> {
+    let facts = mem
+        .list(&Scope("*".into()), 2000)
+        .map_err(|e| e.to_string())?;
+    let groups: Vec<Vec<usize>> = subject_groups(&facts, skip).into_iter().take(20).collect();
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut user = String::new();
+    for (n, g) in groups.iter().enumerate() {
+        user.push_str(&format!("\n## Group {}\n", n + 1));
+        for &i in g {
+            let f = &facts[i];
+            user.push_str(&format!(
+                "#{} [{}] {}\n",
+                f.id,
+                f.kind.as_str(),
+                clip(&f.text, 400)
+            ));
+        }
+    }
+    let req = ChatRequest::new(
+        model,
+        vec![
+            ChatMessage::system(CONSOLIDATE_PROMPT),
+            ChatMessage::user(user),
+        ],
+    )
+    // Reasoning models think before the JSON: at 8000 tokens a run came back
+    // with an empty answer, read as "nothing to merge".
+    .max_tokens(32_000);
+    let comp = client.complete(&req, cancel).map_err(|e| e.to_string())?;
+    let answer = comp.text;
+    if answer.trim().is_empty() {
+        return Err(format!(
+            "o modelo respondeu vazio (fim: {})",
+            comp.finish_reason.as_deref().unwrap_or("?")
+        ));
+    }
+    Ok(parse_merges(&answer, &facts, &groups))
+}
+
+/// Adds the model's merges ([`consolidation_merges`]) to a curation plan,
+/// for the person to review with the rest. Without a model, or when the call
+/// fails, the plan stays as the word-similarity curation made it.
+pub fn add_model_merges(
+    mem: &dyn MemoryBackend,
+    settings: &Settings,
+    store: Option<&Store>,
+    plan: &mut zerith_memory::curate::Plan,
+    cancel: &Cancel,
+) -> Result<usize, String> {
+    let Some((client, model)) = consolidation_route(settings, store) else {
+        return Ok(0);
+    };
+    let ids = |m: &zerith_memory::curate::Merge| {
+        std::iter::once(m.keep)
+            .chain(m.drop.iter().map(|d| d.0))
+            .collect::<Vec<_>>()
+    };
+    let skip: HashSet<i64> = plan.merges.iter().flat_map(ids).collect();
+    let more = consolidation_merges(mem, &client, &model, &skip, cancel)?;
+    let merged: HashSet<i64> = more.iter().flat_map(ids).collect();
+    plan.archives.retain(|a| !merged.contains(&a.id));
+    let n = more.len();
+    plan.merges.extend(more);
+    Ok(n)
+}
+
+/// The model's merges that hold: `keep` and every `drop` in the same group,
+/// a text of a sane length without a secret.
+fn parse_merges(
+    answer: &str,
+    facts: &[zerith_memory::Fact],
+    groups: &[Vec<usize>],
+) -> Vec<zerith_memory::curate::Merge> {
+    let (Some(a), Some(b)) = (answer.find('{'), answer.rfind('}')) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&answer[a..=b]) else {
+        return Vec::new();
+    };
+    let by_id = |id: i64| facts.iter().position(|f| f.id == id);
+    let mut used: HashSet<i64> = HashSet::new();
+    let mut out = Vec::new();
+    for m in v["merges"].as_array().into_iter().flatten() {
+        let (Some(keep), Some(text)) = (m["keep"].as_i64(), m["text"].as_str()) else {
+            continue;
+        };
+        let text = text.trim();
+        let drop: Vec<i64> = m["drop"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .filter(|d| *d != keep)
+            .collect();
+        let Some(ki) = by_id(keep) else { continue };
+        let Some(group) = groups.iter().find(|g| g.contains(&ki)) else {
+            continue;
+        };
+        let same_group = drop
+            .iter()
+            .all(|d| by_id(*d).is_some_and(|di| group.contains(&di)));
+        // A merge that joins the user's scope with a project's keeps the
+        // user's fact, whichever one the model named: kept in the project's,
+        // what every chat knew would only show inside that project.
+        let (keep, drop) = match std::iter::once(keep)
+            .chain(drop.iter().copied())
+            .find(|id| by_id(*id).is_some_and(|i| facts[i].scope.starts_with("user")))
+        {
+            Some(user_id) if user_id != keep && !facts[ki].scope.starts_with("user") => {
+                let mut d: Vec<i64> = drop.into_iter().filter(|x| *x != user_id).collect();
+                d.push(keep);
+                (user_id, d)
+            }
+            _ => (keep, drop),
+        };
+        // A merge carries two or three facts: twice a new fact's room.
+        let sane = (4..=MAX_FACT_CHARS * 2).contains(&text.chars().count())
+            && !zerith_security::mentions_secret(text)
+            && !names_a_secret_value(text);
+        if drop.is_empty()
+            || !same_group
+            || !sane
+            || std::iter::once(keep)
+                .chain(drop.iter().copied())
+                .any(|id| used.contains(&id))
+        {
+            continue;
+        }
+        used.insert(keep);
+        used.extend(drop.iter().copied());
+        out.push(zerith_memory::curate::Merge {
+            keep,
+            text: text.to_string(),
+            drop: drop
+                .iter()
+                .filter_map(|d| by_id(*d).map(|i| (*d, facts[i].text.clone())))
+                .collect(),
+        });
+    }
+    out
+}
+
 fn skill_body(full: &str) -> &str {
     zerith_skills::parse(full).map(|(_, b)| b).unwrap_or(full)
 }
@@ -1198,6 +1448,94 @@ mod tests {
         assert_eq!(r.calls.get(), 0);
         assert!(!out.reviewed && out.learned.is_empty());
         assert!(mem.list(&scope, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_zerith_limitation_is_refused_and_merges_stay_inside_their_group() {
+        let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
+        let scope = Scope::user("t");
+        let pass = Pass {
+            memory: Some((&mem, &scope)),
+            skills: None,
+            session_id: "s",
+        };
+        let r = Canned::new(
+            r#"{"memory":[{"op":"add","kind":"fact","text":"A ferramenta de subagentes do harness só aceita isolation=worktree, não há como omitir"}],"skill":{"op":"none"}}"#,
+        );
+        let out = after_turn(
+            &TurnDigest::new("prefiro que você delegue isso sempre"),
+            &pass,
+            &r,
+            &Cancel::default(),
+        );
+        assert!(out.learned.is_empty(), "{out:?}");
+        assert!(
+            out.refused
+                .iter()
+                .any(|w| w.contains("limitação do próprio Zerith")),
+            "{out:?}"
+        );
+
+        // Groups by subject; the model's merges are checked against them.
+        let i = Confidence::Inferred;
+        let a = mem
+            .remember(
+                &scope,
+                FactKind::Project,
+                "O projeto Orion fica em F:\\PROJETOS TESTE",
+                i,
+                None,
+            )
+            .unwrap();
+        let b = mem
+            .remember(
+                &scope,
+                FactKind::Project,
+                "O projeto Orion mudou para D:\\PROJETOS TESTE",
+                i,
+                None,
+            )
+            .unwrap();
+        let c = mem
+            .remember(
+                &scope,
+                FactKind::Entity,
+                "Parks Centro 10.27.30.2 com VLAN400 via VPS noc",
+                i,
+                None,
+            )
+            .unwrap();
+        let d = mem
+            .remember(
+                &scope,
+                FactKind::Entity,
+                "Acesso de contorno à Parks Centro pela borda 1.2.4.142 quando o VPS noc cai",
+                i,
+                None,
+            )
+            .unwrap();
+        let facts = mem.list(&Scope("*".into()), 100).unwrap();
+        let groups = subject_groups(&facts, &HashSet::new());
+        assert_eq!(groups.len(), 2, "{groups:?}");
+
+        let answer = format!(
+            r#"{{"merges":[
+                {{"keep":{b},"drop":[{a}],"text":"O projeto Orion fica em D:\\PROJETOS TESTE (antes F:)."}},
+                {{"keep":{c},"drop":[{a}],"text":"misturando grupos"}},
+                {{"keep":{d},"drop":[{c}],"text":"senha: Zx9fake4471 na Parks"}}
+            ]}}"#
+        );
+        let merges = parse_merges(&answer, &facts, &groups);
+        assert_eq!(
+            merges.len(),
+            1,
+            "cross-group and secret merges refused: {merges:?}"
+        );
+        assert_eq!(merges[0].keep, b);
+        assert_eq!(merges[0].drop[0].0, a);
+        // Already in a word-similarity merge: not offered again.
+        let skip: HashSet<i64> = [a, b].into_iter().collect();
+        assert_eq!(subject_groups(&facts, &skip).len(), 1);
     }
 
     #[test]

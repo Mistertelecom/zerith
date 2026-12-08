@@ -108,7 +108,7 @@ O perfil é relido a cada turno, então trocar na janela vale já no próximo.
 | --- | --- |
 | `model` / `routing.main_model` | `zerith chat`, `zerith -p`, `zerith-desktop` (quando `--model`/`ZERITH_MODEL` não estão definidos) |
 | `accounts[]` | Gateway local nativo (`zerith-runtime::resolve_gateway`, CLI e `zerith-desktop`), failover, cotas e cofre |
-| `routing.*` | Delegação de subagentes (`subagent_model`, `explore_model`, `plan_model`, `role_models`), `subagent_effort` (esforço dos filhos: o `effort` da chamada, senão o do agente — `review` usa `high` —, senão este, senão o do pai, que o `executor` embutido herda até `medium`), `effort` e `model_effort` (esforço do turno que não pede nenhum, geral e por modelo, como o `modelSettings` do Claude Code: `model_effort."claude-opus-5-5" = "xhigh"`; também é o teto que o `auto` alcança numa tarefa pesada) e `combos` |
+| `routing.*` | Delegação de subagentes (`subagent_model`, `explore_model`, `plan_model`, `role_models`), `subagent_effort` (esforço dos filhos: o `effort` da chamada, senão o do agente — `review` usa `high` —, senão este, senão o do pai; no modo orquestrador o `executor` embutido herda no máximo `medium`, exceto em tarefa de rede ou infraestrutura), `effort` e `model_effort` (esforço do turno que não pede nenhum, geral e por modelo, como o `modelSettings` do Claude Code: `model_effort."claude-opus-5-5" = "xhigh"`; também é o teto que o `auto` alcança numa tarefa pesada) e `combos` |
 | `token_saver.*` | Compressão RTK da saída de comandos (`rtk_enabled`) |
 | `providers[].api_key_ref` | `zerith chat`, `zerith -p`, `zerith providers` e `zerith-desktop` (busca no cofre) |
 | `memory.paused` | `zerith -p`, `zerith chat`, `zerith-desktop` |

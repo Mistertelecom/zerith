@@ -271,6 +271,22 @@ const REVIEW: &str = "Você é um subagente de revisão de código, somente leit
 /// The highest effort the built-in executor takes from its parent.
 pub(crate) const EXECUTOR_INHERITED_EFFORT: &str = "medium";
 
+/// The cap on the effort a child inherits (see `resolve_subagent_effort`):
+/// only an orchestrator's built-in executor, which implements what its
+/// parent already designed, and never on network or infrastructure work.
+/// A single-model turn's children inherit as before, and a child that
+/// touches routers, OLTs, firewalls or servers keeps the parent's level:
+/// on production gear a shallower plan costs an outage, not a point.
+fn executor_effort_cap(
+    orchestrator: bool,
+    agent: &str,
+    defined: bool,
+    task: &str,
+) -> Option<&'static str> {
+    (orchestrator && agent == "executor" && !defined && !crate::is_network_task(task))
+        .then_some(EXECUTOR_INHERITED_EFFORT)
+}
+
 fn builtin(name: &str) -> Option<(&'static str, Allow)> {
     Some(match name {
         "review" => (REVIEW, Allow::ReadOnly),
@@ -1900,6 +1916,9 @@ struct Runtime {
     skills_root: Option<zerith_skills::Library>,
     model: String,
     executor_model: Option<String>,
+    /// The parent is an orchestrator root: its executors implement what it
+    /// designed, the one place the inherited effort is capped.
+    orchestrator: bool,
     /// The turn's own effort as asked (`auto` included): what a child with
     /// no other source inherits.
     effort: Option<String>,
@@ -1927,6 +1946,7 @@ pub(crate) fn bind(
     ctx: &TurnContext<'_>,
     model: &str,
     executor_model: Option<&str>,
+    orchestrator: bool,
     effort: Option<&str>,
     session_id: &str,
     opts: &SubagentOptions,
@@ -1950,6 +1970,7 @@ pub(crate) fn bind(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        orchestrator,
         effort: effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2315,10 +2336,12 @@ impl Services for Runtime {
             .effort
             .as_deref()
             .filter(|e| agents::EFFORTS.contains(&e.trim().to_ascii_lowercase().as_str()));
-        // The built-in executor implements what the parent already designed:
-        // it inherits at most `medium` (see `resolve_subagent_effort`).
-        let inherit_cap = (resolved.name == "executor" && resolved.allow != Allow::Def)
-            .then_some(EXECUTOR_INHERITED_EFFORT);
+        let inherit_cap = executor_effort_cap(
+            self.orchestrator,
+            &resolved.name,
+            resolved.allow == Allow::Def,
+            &req.prompt,
+        );
         let effort = settings.routing.resolve_subagent_effort(
             asked,
             resolved.def.effort.as_deref(),
@@ -3000,6 +3023,48 @@ mod session_search_tests {
 }
 
 #[cfg(test)]
+mod effort_cap_tests {
+    use super::*;
+
+    /// The cap is for an orchestrator's executor writing an app; a network
+    /// task, a single-model turn's child and a defined agent keep the
+    /// parent's level.
+    #[test]
+    fn only_an_orchestrators_executor_on_code_is_capped() {
+        let app = "Crie o backend Rust do app em src-tauri: db.rs, commands.rs e monitor.rs; \
+            rode cargo test.";
+        assert_eq!(
+            executor_effort_cap(true, "executor", false, app),
+            Some("medium")
+        );
+        // Production gear: never capped, even under an orchestrator.
+        for net in [
+            "Conecte na OLT Huawei do POP Centro e libere a VLAN 120 na ONU 0/1/3.",
+            "Ajuste o firewall do MikroTik da borda e confira as rotas BGP.",
+            "reinicie a OLT do bloco B",
+        ] {
+            assert_eq!(
+                executor_effort_cap(true, "executor", false, net),
+                None,
+                "{net}"
+            );
+        }
+        // A single-model turn delegating: children inherit as before.
+        assert_eq!(executor_effort_cap(false, "executor", false, app), None);
+        // Not the built-in executor, or a definition the person wrote.
+        assert_eq!(executor_effort_cap(true, "explore", false, app), None);
+        assert_eq!(executor_effort_cap(true, "executor", true, app), None);
+        // An app about networks is still code work.
+        let noc = "Crie o frontend React do painel NOC que lista roteadores e OLTs, com \
+            gráfico de latência em SVG e tela de cadastro.";
+        assert_eq!(
+            executor_effort_cap(true, "executor", false, noc),
+            Some("medium")
+        );
+    }
+}
+
+#[cfg(test)]
 mod worktree_tests {
     use super::*;
 
@@ -3238,6 +3303,7 @@ mod worktree_tests {
             skills_root: None,
             model: "gpt-4o".into(),
             executor_model: Some("openrouter/anthropic/claude-sonnet-4".into()),
+            orchestrator: false,
             effort: Some("low".into()),
             depth: 0,
             gate: Gate::new(),

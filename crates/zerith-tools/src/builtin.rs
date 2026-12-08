@@ -303,9 +303,10 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
                 "text": {"type": "string", "description": "save/update: o fato, em uma frase autossuficiente"},
                 "kind": {"type": "string", "enum": ["instruction", "preference", "fact", "entity", "decision", "project"], "description": "save: instruction regra; preference gosto; entity pessoa/cliente/equipamento/IP; decision; project projeto atual; fact (padrão)"},
                 "query": {"type": "string", "description": "recall: termos ou \"*\""},
-                "id": {"type": "integer", "description": "update/forget: o [#id] devolvido por recall"}
+                "id": {"type": "integer", "description": "update/forget: o [#id] devolvido por recall"},
+                "replaces": {"type": "integer", "description": "save: quando já há fato sobre o mesmo assunto, o [#id] que o novo substitui (mudou de lugar, valor ou nome; o antigo sai e fica no histórico), ou 0 se é outro assunto"}
             }, "required": ["action"]}),
-            "save: o [#id] salvo ou que já existia; recall: linhas \"[#id] [confirmed|inferred] (kind) texto\"; update/forget: confirmação",
+            "save: o [#id] salvo ou que já existia, ou os fatos parecidos para decidir `replaces`; recall: linhas \"[#id] [confirmed|inferred] (kind) texto\"; update/forget: confirmação",
             Permission::Read,
             5,
             |_, _| Ok(None),
@@ -1911,7 +1912,7 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         ));
     }
     let known = mem
-        .list(scope, 100)
+        .list(scope, 2000)
         .map_err(|e| ToolError::Failed(e.to_string()))?;
     if let Some(existing) = known
         .iter()
@@ -1920,6 +1921,37 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
         return Ok(format!(
             "já estava na memória [#{id}]: {text}",
             id = existing.id
+        ));
+    }
+    // A limitation of Zerith itself is fixed by an update; the saved
+    // workaround then misleads. Rules and preferences about it are fine.
+    if zerith_memory::about_zerith_limitation(text)
+        && !matches!(
+            kind,
+            zerith_memory::FactKind::Instruction | zerith_memory::FactKind::Preference
+        )
+    {
+        return Err(ToolError::BadArguments(
+            "não salvo: uma limitação do próprio Zerith (suas ferramentas, o harness) não vira memória do usuário; ela é corrigida nas atualizações e o contorno salvo passaria a enganar".into(),
+        ));
+    }
+    // Facts on the same subject: the new one may update one of them (a
+    // project moved from F: to D:, a device changed address). Saved side by
+    // side, both rode on later turns and contradicted each other.
+    let replaces = args["replaces"].as_i64();
+    let related: Vec<&zerith_memory::Fact> = known
+        .iter()
+        .filter(|f| f.superseded_by.is_none() && zerith_memory::same_subject(&f.text, text))
+        .take(5)
+        .collect();
+    if replaces.is_none() && !related.is_empty() {
+        let list: Vec<String> = related
+            .iter()
+            .map(|f| format!("[#{}] ({}) {}", f.id, f.kind.as_str(), f.text.trim()))
+            .collect();
+        return Ok(format!(
+            "não salvo ainda: já há fato sobre o mesmo assunto:\n{}\nSe o novo atualiza um deles (mudou de lugar, valor ou nome), chame de novo com replaces=<id> e o texto completo e atualizado; se é outro assunto, chame com replaces=0.",
+            list.join("\n")
         ));
     }
     // What the model saves is its reading, not the person's word: a page or
@@ -1934,8 +1966,20 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             session.as_deref(),
         )
         .map_err(|e| ToolError::Failed(e.to_string()))?;
+    let mut note = String::new();
+    if let Some(old) = replaces.filter(|r| *r > 0) {
+        // Only a fact of this conversation that the person did not confirm:
+        // a confirmed fact is theirs to retire, on the memory screen.
+        match own_fact(mem, ctx, old).and_then(|_| {
+            mem.supersede(old, id)
+                .map_err(|e| ToolError::Failed(e.to_string()))
+        }) {
+            Ok(()) => note = format!("; substitui o [#{old}], que sai e fica no histórico"),
+            Err(e) => note = format!("; o [#{old}] continua ({e})"),
+        }
+    }
     Ok(format!(
-        "salvo na memória [#{id}] ({}): {text}",
+        "salvo na memória [#{id}] ({}): {text}{note}",
         kind.as_str()
     ))
 }

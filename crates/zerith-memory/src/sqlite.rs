@@ -19,12 +19,36 @@ const ZERITH_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A fact that describes a limitation of Zerith itself ("o mascaramento do
 /// Zerith reescreve...", "o preenchimento do Zerith não acha..."). Such a
 /// fact taught the workaround long after the bug was fixed. Preferences and
-/// instructions about Zerith are not this: only facts are.
-pub(crate) fn about_zerith_limitation(text: &str) -> bool {
+/// instructions about Zerith are not this: only facts are. It names Zerith,
+/// "the harness" or one of its tools: "a ferramenta de subagentes (agent) na
+/// versão 0.4.45 do harness só aceita isolation=worktree" and "write_file
+/// recusa sobrescrever arquivo lido parcial" both slipped past a check that
+/// looked for the word "zerith" alone.
+pub fn about_zerith_limitation(text: &str) -> bool {
     let t = text.to_lowercase();
-    let names_zerith = ["zerith", "[redacted]", "fill_secret", "mascaramento"]
-        .iter()
-        .any(|w| t.contains(w));
+    let names_zerith = [
+        "zerith",
+        "harness",
+        "[redacted]",
+        "fill_secret",
+        "mascaramento",
+        "ferramenta de subagente",
+        "isolation=",
+        "write_file",
+        "edit_file",
+        "read_file",
+        "multi_edit",
+        "apply_patch",
+        "replace_files",
+        "desktop_inspect",
+        "view_image",
+        "net_connect",
+        "terminal_batch",
+        "list_dir",
+        "web_fetch",
+    ]
+    .iter()
+    .any(|w| t.contains(w));
     let limitation = [
         "não ",
         "nao ",
@@ -50,6 +74,72 @@ pub(crate) fn about_zerith_limitation(text: &str) -> bool {
     names_zerith && limitation
 }
 
+/// What a line of a profile file (another agent's `USER.md`) is: a rule the
+/// person gave, how they want to be served, or a plain fact about them. The
+/// Hermes import filed every non-rule line as a confirmed preference, the
+/// kind that rides every turn, so a 3D printer, a game project and a video
+/// channel went into every request. Not "exige": "White Silence exige
+/// assets reais" is that project's requirement, not a standing rule.
+pub fn profile_kind(text: &str) -> FactKind {
+    let t = text.to_lowercase();
+    const RULE: &[&str] = &[
+        "regra",
+        "sempre",
+        "nunca",
+        "antes de",
+        "só voltar",
+        "so voltar",
+        "não faça",
+        "nao faca",
+        "cobra isso",
+    ];
+    const SERVED: &[&str] = &[
+        "prefere",
+        "preferência",
+        "preferencia",
+        "quer que",
+        "gosta de",
+        "não gosta",
+        "nao gosta",
+        "não quer",
+        "nao quer",
+        "odeia",
+        "estilo de",
+        "tom das",
+        "respostas",
+    ];
+    if RULE.iter().any(|w| t.contains(w)) {
+        FactKind::Instruction
+    } else if SERVED.iter().any(|w| t.contains(w)) {
+        FactKind::Preference
+    } else {
+        FactKind::Fact
+    }
+}
+
+/// Whether two facts are about the same subject: they share at least three
+/// words that name something (no filler, no single letters, no short
+/// numbers: two hosts on 10.77.76.x share three octets and nothing else).
+/// Near duplicates are a stricter case of this; a fact that moved ("o
+/// projeto mudou de F: para D:") is this but not a near duplicate.
+pub fn same_subject(a: &str, b: &str) -> bool {
+    // Words most facts carry ("O usuário ... fica em ..."): not a subject.
+    const COMMON: &[&str] = &[
+        "usuario", "usuarios", "user", "fica", "ficam", "esta", "tem", "pelo", "pela", "sobre",
+        "como", "mais", "quando", "onde", "qual", "sem", "seu", "sua", "usa",
+    ];
+    let words = |t: &str| {
+        let mut w = crate::curate::words(t);
+        w.retain(|x| {
+            let short_number = x.len() <= 3 && x.chars().all(|c| c.is_ascii_digit());
+            x.chars().count() >= 2 && !short_number && !COMMON.contains(&x.as_str())
+        });
+        w
+    };
+    let (wa, wb) = (words(a), words(b));
+    wa.intersection(&wb).count() >= 3
+}
+
 pub struct SqliteMemory {
     pub(crate) conn: Connection,
 }
@@ -64,12 +154,61 @@ impl SqliteMemory {
 
     /// Opens or creates the database, running the shared migrations. After
     /// a Zerith update, facts about Zerith's own limitations are archived
-    /// ([`Self::archive_stale_zerith_facts`]).
+    /// ([`Self::archive_stale_zerith_facts`]); once, the profile lines an
+    /// earlier import filed as preferences get their real kind
+    /// ([`Self::reclassify_imported_profile`]).
     pub fn open(path: impl AsRef<std::path::Path>) -> std::result::Result<Self, MemoryError> {
         let store = zerith_sessions::Store::open(path)?;
         let mem = Self::new(store.into_conn());
         let _ = mem.archive_stale_zerith_facts();
+        let _ = mem.reclassify_imported_profile();
         Ok(mem)
+    }
+
+    /// Once per database: the lines imported from a `USER.md` that the old
+    /// importer filed as preferences take the kind [`profile_kind`] gives
+    /// them (a rule becomes an instruction, a project or a device a fact).
+    /// Returns `(id, old kind, new kind)` for each change; the old kind is
+    /// kept in the settings under the same key, so the change can be read
+    /// back and undone.
+    pub fn reclassify_imported_profile(&self) -> Result<Vec<(i64, String, String)>> {
+        const KEY: &str = "memory.profile_reclassified";
+        if self.setting(KEY)?.is_some() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(i64, String)> = {
+            let mut st = self.conn.prepare(
+                "SELECT id, text FROM memory_facts
+                 WHERE kind = 'preference' AND deleted = 0 AND superseded_by IS NULL
+                   AND source LIKE 'hermes%' AND source LIKE '%USER.md%'",
+            )?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let mut changed = Vec::new();
+        for (id, text) in rows {
+            let kind = profile_kind(&text);
+            if kind == FactKind::Preference {
+                continue;
+            }
+            // A row identical in the new kind (the dedupe index) stays as it is.
+            if self
+                .conn
+                .execute(
+                    "UPDATE memory_facts SET kind = ?1 WHERE id = ?2",
+                    params![kind.as_str(), id],
+                )
+                .is_ok()
+            {
+                changed.push((id, "preference".to_string(), kind.as_str().to_string()));
+            }
+        }
+        let log: Vec<String> = changed
+            .iter()
+            .map(|(id, old, new)| format!("{id}:{old}->{new}"))
+            .collect();
+        self.set_setting(KEY, Some(&format!("done {}", log.join(","))))?;
+        Ok(changed)
     }
 
     pub fn open_in_memory() -> std::result::Result<Self, MemoryError> {
@@ -450,7 +589,8 @@ const STOPWORDS: &[&str] = &[
     // PT-BR
     "a", "ao", "aos", "as", "com", "como", "da", "das", "de", "do", "dos", "e", "em", "na", "nas",
     "no", "nos", "o", "os", "ou", "para", "por", "qual", "quando", "que", "se", "sem", "ser",
-    "seu", "sua", "um", "uma", "uns", "umas", // EN
+    "seu", "sua", "um", "uma", "uns", "umas", "esta", "está", "isso", "esse", "essa", "este",
+    "foi", "tem", "não", "nao", "mais", "pra", "meu", "minha", "você", "voce", // EN
     "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in", "is", "it", "of", "on",
     "or", "that", "the", "this", "to", "was", "were", "what", "when", "where", "which", "who",
     "will", "with",
@@ -486,6 +626,186 @@ fn fts_query(q: &str) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" OR "),
         )
+    }
+}
+
+#[cfg(test)]
+mod consolidation_tests {
+    use super::*;
+
+    /// Texts from the person's memory on 2026-12-08.
+    #[test]
+    fn a_fact_about_the_harness_or_its_tools_is_a_zerith_limitation() {
+        assert!(about_zerith_limitation(
+            "A ferramenta de subagentes (agent) na versão 0.4.45 do harness só aceita isolation=\"worktree\" — não há como omitir o campo"
+        ));
+        assert!(about_zerith_limitation(
+            "write_file recusa sobrescrever arquivo lido parcial: ler inteiro ou mv antigo e gravar novo."
+        ));
+        // The person's own tools and setup are not.
+        assert!(!about_zerith_limitation(
+            "Ferramenta OLT Parks em C:\\Users\\Joao\\globenet-parks: parks_ont.py (CLI telnet, dry-run por padrão, não grava sem --apply)"
+        ));
+        assert!(!about_zerith_limitation(
+            "A janela do WireGuard no Windows do usuário não renderiza off-screen"
+        ));
+    }
+
+    #[test]
+    fn profile_lines_get_their_real_kind() {
+        let k = profile_kind;
+        assert_eq!(
+            k("Trabalho duro: agentes em paralelo; só voltar com resultado."),
+            FactKind::Instruction
+        );
+        assert_eq!(
+            k("Regra do usuário: ANTES de alocar qualquer IP, verificar se não está em uso."),
+            FactKind::Instruction
+        );
+        assert_eq!(
+            k("Impressora 3D: Elegoo Centauri Carbon (CC1, bico 0.4)."),
+            FactKind::Fact
+        );
+        assert_eq!(
+            k("App pessoal de macOS: Print3DCusto (custos de impressão 3D)."),
+            FactKind::Fact
+        );
+        assert_eq!(
+            k("Canal faceless: Relatos do Escuro, terror PT-BR; prioridade é monetizar."),
+            FactKind::Fact
+        );
+        assert_eq!(
+            k("Também desenvolve jogos: White Silence, Godot 4. Exige assets REAIS."),
+            FactKind::Fact
+        );
+        assert_eq!(
+            k("Prefere respostas curtas e diretas."),
+            FactKind::Preference
+        );
+    }
+
+    #[test]
+    fn imported_profile_preferences_are_reclassified_once() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("local");
+        let c = Confidence::Confirmed;
+        let printer = mem
+            .remember(
+                &s,
+                FactKind::Preference,
+                "Impressora 3D: Elegoo Centauri Carbon.",
+                c,
+                Some("hermes:USER.md"),
+            )
+            .unwrap();
+        let work = mem
+            .remember(
+                &s,
+                FactKind::Preference,
+                "Trabalho duro: agentes em paralelo; só voltar com resultado.",
+                c,
+                Some("hermes:default/memories/USER.md"),
+            )
+            .unwrap();
+        let short = mem
+            .remember(
+                &s,
+                FactKind::Preference,
+                "Prefere respostas curtas.",
+                c,
+                Some("hermes:USER.md"),
+            )
+            .unwrap();
+        // Saved by the person in Zerith: never touched.
+        let own = mem
+            .remember(
+                &s,
+                FactKind::Preference,
+                "Impressora 3D nova: Bambu A1.",
+                c,
+                None,
+            )
+            .unwrap();
+        let changed = mem.reclassify_imported_profile().unwrap();
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!(mem.get(printer).unwrap().kind, FactKind::Fact);
+        assert_eq!(mem.get(work).unwrap().kind, FactKind::Instruction);
+        assert_eq!(mem.get(short).unwrap().kind, FactKind::Preference);
+        assert_eq!(mem.get(own).unwrap().kind, FactKind::Preference);
+        // Once: the log stays, a second run changes nothing.
+        let log = mem.setting("memory.profile_reclassified").unwrap().unwrap();
+        assert!(
+            log.contains(&format!("{printer}:preference->fact")),
+            "{log}"
+        );
+        assert!(mem.reclassify_imported_profile().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_moved_project_is_the_same_subject_and_unrelated_facts_are_not() {
+        assert!(same_subject(
+            "O usuário desenvolve em F:\\PROJETOS TESTE\\SAMPLE-APP uma plataforma de monitoramento",
+            "O projeto Orion mudou do drive F: para o D:; o caminho atual é D:\\PROJETOS TESTE\\SAMPLE-APP"
+        ));
+        assert!(same_subject(
+            "Globenet Nexus N5K-C5548UP SWITCH_10G: SVI 10.77.76.2",
+            "Globenet SW_CORE 10.77.76.2 (SVI) é um Cisco Nexus 5000"
+        ));
+        assert!(!same_subject(
+            "O usuário tem a VPS GW-01 acessível por SSH via WireGuard",
+            "Parks Centro 10.27.30.2 (sfp10); VLAN400 via VPS noc"
+        ));
+        assert!(!same_subject(
+            "O usuário usa Windows e tem AutoCAD instalado",
+            "O usuário usa Windows e mantém um bot do Telegram"
+        ));
+        // Two hosts on the same subnet are not the same subject.
+        assert!(!same_subject(
+            "Concentrador Norte em 10.77.76.20, MikroTik CCR",
+            "Switch Datacom do POP Centro em 10.77.76.5"
+        ));
+    }
+
+    #[test]
+    fn a_merge_written_by_the_model_replaces_the_kept_text() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("local");
+        let i = Confidence::Inferred;
+        let old = mem
+            .remember(
+                &s,
+                FactKind::Project,
+                "O Orion fica em F:\\PROJETOS TESTE\\SAMPLE-APP.",
+                i,
+                None,
+            )
+            .unwrap();
+        let new = mem
+            .remember(
+                &s,
+                FactKind::Project,
+                "O Orion mudou de F: para D:.",
+                i,
+                None,
+            )
+            .unwrap();
+        let plan = crate::curate::Plan {
+            merges: vec![crate::curate::Merge {
+                keep: new,
+                text: "O Orion fica em D:\\PROJETOS TESTE\\SAMPLE-APP (antes em F:).".into(),
+                drop: vec![(old, String::new())],
+            }],
+            archives: Vec::new(),
+        };
+        let done = crate::curate::apply(&mem, &plan).unwrap();
+        assert_eq!(done.merged, 1);
+        assert!(mem.get(new).unwrap().text.starts_with("O Orion fica em D:"));
+        assert_eq!(mem.get(old).unwrap().superseded_by, Some(new));
+        let hits = mem.recall(&s, "Orion D:", 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact.id == new),
+            "the index follows the new text"
+        );
     }
 }
 

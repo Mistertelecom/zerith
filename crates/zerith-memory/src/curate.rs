@@ -229,6 +229,18 @@ pub fn apply(mem: &SqliteMemory, plan: &Plan) -> Result<Applied> {
         if !keep_live {
             continue;
         }
+        // A merge written by the model carries a combined text ("the project
+        // moved to D:" + the project's description): the kept fact takes it.
+        // A secret in it is refused, as in `update`.
+        let text = m.text.trim();
+        if !text.is_empty() && !zerith_security::mentions_secret(text) {
+            tx.execute(
+                &format!(
+                    "UPDATE memory_facts SET text = ?1, updated_at = ?2 WHERE id = ?3 AND text <> ?1 AND {live}"
+                ),
+                params![text, ts, m.keep],
+            )?;
+        }
         let mut any = false;
         for (id, _) in &m.drop {
             any |= tx.execute(

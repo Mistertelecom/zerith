@@ -213,6 +213,144 @@ pub const PROFILE_BUDGET_CHARS: usize = 800;
 /// dump; the budget trims what the ranking offered.
 pub const MEMORY_HITS: usize = 12;
 
+/// Facts read when building a turn's memory block: every active one in any
+/// real library, so no rule falls out by age.
+const MEMORY_SCAN: usize = 2000;
+
+/// A fact brought by an importer (another agent's memory files or
+/// sessions), not saved by Zerith itself.
+fn is_imported_source(source: &str) -> bool {
+    ["hermes:", "hermes-", "claude-code:", "import:"]
+        .iter()
+        .any(|p| source.starts_with(p))
+}
+
+/// The search hits worth a place in the prompt. A hit is about the request
+/// when it matches two of its subject words, or half of them in a short
+/// request ("gato"), or it is the best match and matches one; a hit with a
+/// single word joins otherwise only when the request has a strong topic in
+/// memory and the hit scores close to the best. Before, every hit joined:
+/// "fix the failing test in the Rust parser" brought seven unrelated facts
+/// (a WireGuard tunnel, a VPS, how to open a URL) on "teste" and "falha".
+fn relevant_hits(
+    query: &str,
+    hits: Vec<zerith_memory::RecallHit>,
+) -> Vec<zerith_memory::RecallHit> {
+    let terms: std::collections::HashSet<String> = memory_words(query).collect();
+    let matched = |text: &str| {
+        memory_words(text)
+            .collect::<std::collections::HashSet<_>>()
+            .intersection(&terms)
+            .count()
+    };
+    let Some(best) = hits.first() else {
+        return hits;
+    };
+    let best_score = best.score;
+    let best_matched = matched(&best.fact.text);
+    // bm25: lower is better; -4 is a solid match in a small library.
+    let strong = best_matched >= 2 || best_score <= -4.0;
+    hits.into_iter()
+        .enumerate()
+        .filter(|(i, h)| {
+            let m = matched(&h.fact.text);
+            m >= 2
+                || (m >= 1 && m * 2 >= terms.len())
+                || (*i == 0 && m >= 1)
+                || (m >= 1 && strong && h.score <= best_score * 0.45)
+        })
+        .map(|(_, h)| h)
+        .collect()
+}
+
+/// Lowercased, accent-free words of 3+ letters, as the memory search sees
+/// them (FTS5's unicode61 folds case and accents).
+fn memory_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    /// Words that say nothing about the subject (accents already folded).
+    const FILLER: &[&str] = &[
+        "que",
+        "com",
+        "para",
+        "por",
+        "uma",
+        "uns",
+        "umas",
+        "das",
+        "dos",
+        "nas",
+        "nos",
+        "sem",
+        "ser",
+        "seu",
+        "sua",
+        "como",
+        "qual",
+        "quando",
+        "esta",
+        "estao",
+        "isso",
+        "esse",
+        "essa",
+        "este",
+        "foi",
+        "tem",
+        "ter",
+        "nao",
+        "mais",
+        "muito",
+        "pra",
+        "pro",
+        "meu",
+        "minha",
+        "voce",
+        "faca",
+        "faz",
+        "fazer",
+        "crie",
+        "criar",
+        "corrija",
+        "corrigir",
+        "verifique",
+        "veja",
+        "ver",
+        "agora",
+        "aqui",
+        "tudo",
+        "todo",
+        "toda",
+        "todos",
+        "todas",
+        "teste",
+        "testes",
+        "falha",
+        "falhando",
+        "erro",
+        "erros",
+        "problema",
+        "the",
+        "and",
+        "for",
+        "from",
+        "how",
+        "are",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "will",
+        "with",
+        "this",
+        "that",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| zerith_skills::search::tokens(w).concat())
+        .filter(|w| !w.is_empty() && !FILLER.contains(&w.as_str()))
+}
+
 /// How much of the per-turn ranked list may occupy, for libraries past
 /// [`SKILLS_FULL_MAX`] (and for [`skills_index`] / [`skills_block`] callers).
 ///
@@ -255,6 +393,12 @@ TDD) são opcionais.";
 /// device of the inventory by name or address. Its skills are loaded before
 /// acting. Building software whose subject is networks is not acting on the
 /// gear: "crie um app que monitora roteadores e OLTs" names them as data.
+/// A task on networks or infrastructure (a delegated child's prompt), by
+/// the same rule as a network turn, without the inventory.
+pub(crate) fn is_network_task(task: &str) -> bool {
+    is_network_turn(task, &[])
+}
+
 fn is_network_turn(prompt: &str, devices: &[zerith_tools::network::DeviceEntry]) -> bool {
     devices
         .iter()
@@ -911,12 +1055,14 @@ pub(crate) fn recall_block_within(
     query: &str,
     budget: usize,
 ) -> String {
-    // Instructions and decisions apply to every turn, whatever was asked.
-    // Preferences (a hobby, a printer, a side project), entities (people,
-    // clients, hosts, IPs), general facts and project notes join only when
-    // FTS matches or when the user asks a profile/memory question: a game
-    // project in a "check the switch" turn is noise.
-    let recent = memory.list(scope, 50).unwrap_or_default();
+    // Instructions (the person's rules) apply to every turn, whatever was
+    // asked. Decisions, entities (clients, hosts, IPs), facts and project
+    // notes join when the search matches the request, or when the person
+    // asks a profile/memory question: a project's decision in a "fix this
+    // Rust test" turn is noise. Every active fact is read here, not the 50
+    // most recently updated: past 50 facts the oldest rules ("never run
+    // commands on production gear without asking") silently stopped riding.
+    let recent = memory.list(scope, MEMORY_SCAN).unwrap_or_default();
     let q_low = query.to_lowercase();
     let asks_profile = [
         "quem sou",
@@ -938,30 +1084,37 @@ pub(crate) fn recall_block_within(
     // Rules ride on every turn, the ones the model saved too: blocking them
     // until confirmed broke the learning the person relies on. A rule the
     // model saved is marked as such below, so a planted one shows its origin.
-    let rules = recent.iter().filter(|f| {
-        asks_profile
-            || matches!(
-                f.kind,
-                zerith_memory::FactKind::Instruction | zerith_memory::FactKind::Decision
-            )
-    });
+    // Confirmed rules first, so a tight budget cuts the inferred ones.
+    let mut rules: Vec<&zerith_memory::Fact> = recent
+        .iter()
+        .filter(|f| asks_profile || matches!(f.kind, zerith_memory::FactKind::Instruction))
+        .collect();
+    rules.sort_by_key(|f| f.confidence != zerith_memory::Confidence::Confirmed);
     // Preferences the person confirmed are the profile: short, stable and
-    // worth every turn. Inferred ones still need a matching request.
+    // worth every turn, after what the request matched. Inferred ones still
+    // need a matching request, and so do imported ones: the profile notes
+    // brought from another agent mixed side projects and hobbies (a game, a
+    // 3D printer, a video channel) in with the person's way of working.
     let profile = recent.iter().filter(|f| {
         matches!(f.kind, zerith_memory::FactKind::Preference)
             && f.confidence == zerith_memory::Confidence::Confirmed
+            && !f.source.as_deref().is_some_and(is_imported_source)
     });
-    let hits = memory.recall(scope, query, MEMORY_HITS).unwrap_or_default();
+    let hits = relevant_hits(
+        query,
+        memory.recall(scope, query, MEMORY_HITS).unwrap_or_default(),
+    );
     let mut seen = std::collections::HashSet::new();
     let mut block = String::from("# O que você já sabe sobre o usuário\n");
     let mut used = block.len();
     let mut profile_used = 0usize;
     let mut injected = Vec::new();
     let facts = rules
+        .into_iter()
         .cloned()
         .map(|f| (f, false))
-        .chain(profile.cloned().map(|f| (f, true)))
-        .chain(hits.into_iter().map(|h| (h.fact, false)));
+        .chain(hits.into_iter().map(|h| (h.fact, false)))
+        .chain(profile.cloned().map(|f| (f, true)));
     for (fact, is_profile) in facts {
         if fact.superseded_by.is_some() || !seen.insert(fact.id) {
             continue;
@@ -973,8 +1126,9 @@ pub(crate) fn recall_block_within(
             }
             profile_used += line.len();
         }
+        // A long fact that does not fit leaves room for the shorter ones.
         if used + line.len() > budget {
-            break;
+            continue;
         }
         used += line.len();
         block.push_str(&line);
@@ -1717,7 +1871,7 @@ mod tests {
     #[test]
     fn facts_are_rendered_with_their_confidence() {
         let mem = Fixed(vec!["o projeto usa Rust".into()]);
-        let block = recall_block(&mem, &Scope::user("t"), "x");
+        let block = recall_block(&mem, &Scope::user("t"), "qual a linguagem? Rust?");
         assert!(block.contains("[confirmed] o projeto usa Rust"), "{block}");
     }
 
@@ -1739,6 +1893,115 @@ mod tests {
         assert!(
             block.contains("[inferred] o usuário quer respostas curtas"),
             "{block}"
+        );
+    }
+
+    /// The person's real library on 2026-12-08: past 50 facts the oldest
+    /// rules stopped riding, a project decision rode on every turn, and a
+    /// bug-fix request brought facts that only shared "teste" or "falha".
+    #[test]
+    fn rules_ride_past_fifty_facts_and_unrelated_facts_stay_out() {
+        let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("t");
+        let (c, i) = (
+            zerith_memory::Confidence::Confirmed,
+            zerith_memory::Confidence::Inferred,
+        );
+        let rule = "Regra: se o equipamento estiver EM PRODUÇÃO, nunca executar comandos sem perguntar antes.";
+        mem.remember(&s, FactKind::Instruction, rule, c, Some("hermes:MEMORY.md"))
+            .unwrap();
+        // Imported "preferences" that are really side projects.
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "Impressora 3D: Elegoo Centauri Carbon.",
+            c,
+            Some("hermes:USER.md"),
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "prefere respostas curtas e diretas",
+            c,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Decision,
+            "Container do Orion no Proxmox da Globenet usa IP privado.",
+            i,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Fact,
+            "Win (MSYS): abrir URL com rundll32, cmd start falha.",
+            i,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Fact,
+            "O backup do Orion fica em D:\\PROJETOS TESTE\\orion\\backup.tgz.",
+            i,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Fact,
+            "O Rust do PC fica em D:\\DEV\\.cargo, fora do PATH.",
+            i,
+            None,
+        )
+        .unwrap();
+        // 60 newer facts push the rule out of the 50 most recently updated.
+        for n in 0..60 {
+            mem.remember(
+                &s,
+                FactKind::Entity,
+                &format!("Cliente{n} tem o concentrador CCR{n} na VLAN {n}."),
+                i,
+                None,
+            )
+            .unwrap();
+        }
+
+        let fix = recall_block(&mem, &s, "corrija o teste que falha no parser em Rust");
+        assert!(
+            fix.contains("EM PRODUÇÃO"),
+            "the rule rides past 50 facts: {fix}"
+        );
+        assert!(
+            fix.contains("fora do PATH"),
+            "the Rust toolchain is about this: {fix}"
+        );
+        assert!(!fix.contains("rundll32"), "only shares 'falha': {fix}");
+        assert!(
+            !fix.contains("backup.tgz"),
+            "only shares 'teste' (a path): {fix}"
+        );
+        assert!(
+            !fix.contains("Container do Orion"),
+            "a project decision, unrelated: {fix}"
+        );
+        assert!(!fix.contains("Elegoo"), "an imported side project: {fix}");
+        assert!(
+            fix.contains("respostas curtas"),
+            "a preference confirmed in Zerith: {fix}"
+        );
+
+        let orion = recall_block(&mem, &s, "suba o container do Orion no Proxmox");
+        assert!(orion.contains("Container do Orion"), "{orion}");
+        assert!(orion.contains("EM PRODUÇÃO"), "{orion}");
+        let printer = recall_block(&mem, &s, "fatie a peça para a impressora Elegoo");
+        assert!(
+            printer.contains("Elegoo"),
+            "joins when asked about: {printer}"
         );
     }
 
@@ -2452,6 +2715,17 @@ pub fn likely_skills(
         out.insert(0, MAP_UI.to_string());
         out.truncate(LIKELY_SKILLS);
     }
+    // A chart in the request: the chart skill right after the lead design
+    // skill. The design boosts above filled all five slots, so an app with a
+    // latency chart never saw it (3 of 4 runs lost the visual point there).
+    const CHART: &str = "chart-design";
+    if zerith_skills::search::is_chart_request(prompt)
+        && installed().iter().any(|(n, _)| n == CHART)
+    {
+        out.retain(|n| n != CHART);
+        out.insert(out.len().min(1), CHART.to_string());
+        out.truncate(LIKELY_SKILLS);
+    }
     out
 }
 
@@ -2713,6 +2987,41 @@ mod skills_tests {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// The shipped skills plus the zerith-dev chart skill: an app with a
+    /// chart gets chart-design among the five likely skills (the desktop
+    /// design boosts used to take every slot), and a backend task in the
+    /// same project gets no design skill at all.
+    #[test]
+    fn a_chart_gets_the_chart_skill_and_a_backend_task_no_design_skill() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (added, failed) = lib.seed_disabled(&root.join("bundled-skills")).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        for n in &added {
+            lib.set_status(n, zerith_skills::Status::Enabled).unwrap();
+        }
+        for n in ["chart-design", "gui-engineering"] {
+            lib.install(&root.join("plugins/zerith-dev/skills").join(n), "t")
+                .unwrap();
+            lib.set_status(n, zerith_skills::Status::Enabled).unwrap();
+        }
+        let app = "Crie do zero um aplicativo desktop com Tauri 2 (backend Rust) e frontend \
+            React + TypeScript. Interface em português, tema escuro. Painel com indicadores e \
+            gráfico de latência do dispositivo selecionado em SVG próprio.";
+        let got = likely_skills(&lib, app, &[]);
+        assert!(got.iter().any(|n| n == "chart-design"), "{got:?}");
+        assert!(got.len() <= LIKELY_SKILLS);
+        let backend = "Edite SOMENTE `src-tauri/src/`: em `db.rs` ordene por id, em \
+            `commands.rs` rode o Argon2 em spawn_blocking, em `monitor.rs` pule o dispositivo \
+            excluído. Outro agente edita o frontend do app Tauri. Rode cargo test.";
+        let got = likely_skills(&lib, backend, &[]);
+        assert!(
+            !got.iter().any(|n| DESIGN_SKILLS.contains(&n.as_str())),
+            "{got:?}"
+        );
     }
 
     /// The shipped `bundled-skills`, all enabled: the skills offered for a
@@ -3817,7 +4126,7 @@ mod gateway_tests {
             },
             true,
             "s1",
-            "primeiro pedido",
+            "primeiro pedido: configure o Cisco IOS",
         );
         let b = build_prompt_context(
             "Titulo Dois",

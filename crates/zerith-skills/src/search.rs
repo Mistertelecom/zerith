@@ -276,12 +276,34 @@ pub fn is_ui_request(text: &str) -> bool {
     !ui.is_empty() && (ui.len() >= 2 || words.iter().any(|w| MAKE.contains(&w.as_str())))
 }
 
+/// Whether `text` asks for a chart or plot ("gráfico de latência", "chart",
+/// "sparkline", "histograma"). The general design skills filled every slot
+/// of the likely list, so the chart skill never showed for an app with a
+/// chart in it.
+pub fn is_chart_request(text: &str) -> bool {
+    const CHART: &[&str] = &[
+        "grafico",
+        "graficos",
+        "chart",
+        "charts",
+        "sparkline",
+        "sparklines",
+        "plot",
+        "plots",
+        "plotar",
+        "histograma",
+        "histogram",
+    ];
+    tokens(text).iter().any(|w| CHART.contains(&w.as_str()))
+}
+
 /// Whether `text` is a backend task inside a UI project: its backend words
 /// (Rust files, Cargo, "backend") outnumber its interface words two to one
-/// (a backend task still names the frontend another agent builds). A subagent told to "fix db.rs and commands.rs in src-tauri, another
-/// agent edits the frontend" got ui-ux-pro-max preloaded because the task
-/// said "Tauri app"; a request for a whole app names both sides and stays a
-/// UI request.
+/// (a backend task still names the frontend another agent builds). A
+/// subagent told to "fix db.rs and commands.rs in src-tauri, another agent
+/// edits the frontend" got ui-ux-pro-max preloaded because the task said
+/// "Tauri app"; a request for a whole app names both sides and stays a UI
+/// request.
 pub fn is_backend_only(text: &str) -> bool {
     // Not `.py` (a PyQt window is Python too) nor `api` (`src/api.ts`).
     const BACKEND: &[&str] = &["rs", "rust", "cargo", "backend", "rusqlite", "tokio"];

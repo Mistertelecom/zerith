@@ -304,6 +304,56 @@ impl Rule {
     }
 }
 
+/// Whether `path` is (or lies in) a place that holds credentials: SSH and
+/// cloud keys, `.env` files, key stores, browser logins. A read of one
+/// outside the workspace asks even where other reads go free (plan mode).
+pub fn holds_credentials(path: &Path) -> bool {
+    const DIRS: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".password-store",
+        "gcloud",
+        "keychains",
+        "microsoft\\credentials",
+    ];
+    const FILES: &[&str] = &[
+        ".netrc",
+        "_netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.json",
+        "login data",
+        "cookies",
+        "web data",
+        "logins.json",
+        "key4.db",
+    ];
+    const EXTS: &[&str] = &["pem", "key", "pfx", "p12", "ppk", "kdbx", "jks", "keystore"];
+    let lower = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    let parts: Vec<&str> = lower.split('\\').filter(|p| !p.is_empty()).collect();
+    if DIRS
+        .iter()
+        .any(|d| parts.contains(d) || (d.contains('\\') && lower.contains(&format!("\\{d}\\"))))
+    {
+        return true;
+    }
+    let name = parts.last().copied().unwrap_or("");
+    FILES.contains(&name)
+        || name.starts_with(".env")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && EXTS.contains(&ext))
+}
+
 /// `~/x` -> `<home>/x`, on already lowercased, slash-normalised text.
 fn expand_home(p: &str) -> String {
     let e = expand_home_raw(p);
@@ -606,6 +656,7 @@ impl Policy {
     /// `read_file` deny rule (`type .env` used to walk past both).
     fn read_only_verdict(&self, cmd: &str) -> Verdict {
         let bypass = self.mode() == Mode::Bypass;
+        let plan = self.mode() == Mode::Plan;
         for part in shellparse::analyze(cmd).inner {
             for path in shellparse::file_args(&part, shellparse::Dialect::NATIVE()) {
                 let ps = self.path_subject(&path);
@@ -614,7 +665,8 @@ impl Policy {
                 }) {
                     return Verdict::Deny(format!("bloqueado pela regra {}", r.describe()));
                 }
-                if !bypass && !self.inside_workspace(&path) {
+                let free = bypass || (plan && !holds_credentials(&path));
+                if !free && !self.inside_workspace(&path) {
                     return Verdict::Ask(format!("leitura fora do workspace: {}", path.display()));
                 }
             }
@@ -626,8 +678,15 @@ impl Policy {
         let mode = self.mode();
         let bypass = mode == Mode::Bypass;
         match action {
+            // Plan mode writes nothing and runs nothing that changes a thing:
+            // its reads go free, outside the workspace too (a chat opened in
+            // the home folder planned work in D:\ and asked on every file),
+            // except files that hold credentials.
             Action::Read(path) => {
-                if bypass || self.inside_workspace(path) {
+                if bypass
+                    || self.inside_workspace(path)
+                    || (mode == Mode::Plan && !holds_credentials(path))
+                {
                     Verdict::Allow
                 } else {
                     Verdict::Ask(format!("leitura fora do workspace: {}", path.display()))
@@ -2680,6 +2739,74 @@ mod tests {
             "write_file",
             &serde_json::json!({"content": "ssh"})
         ));
+    }
+
+    #[test]
+    fn plan_mode_reads_anywhere_without_asking_but_credentials() {
+        let dir = scratch_dir();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let other = dir.path().join("projeto").join("src").join("main.rs");
+        let plan = Policy::new(preset("workspace-write").unwrap(), Mode::Plan, &ws);
+        let default = Policy::new(preset("workspace-write").unwrap(), Mode::Default, &ws);
+        let read = Action::Read(other.clone());
+        assert_eq!(plan.check(&read), Verdict::Allow);
+        assert!(
+            matches!(default.check(&read), Verdict::Ask(_)),
+            "default still asks"
+        );
+        for secret in [
+            dir.path().join(".ssh").join("id_ed25519"),
+            dir.path().join("app").join(".env.local"),
+            dir.path().join("certs").join("server.key"),
+            dir.path().join(".aws").join("config"),
+        ] {
+            assert!(
+                matches!(plan.check(&Action::Read(secret.clone())), Verdict::Ask(_)),
+                "{}",
+                secret.display()
+            );
+        }
+        // A read-only command on a file outside goes free too.
+        let cmd = format!(
+            "{} \"{}\"",
+            if cfg!(windows) { "type" } else { "cat" },
+            other.display()
+        );
+        assert_eq!(plan.check(&Action::Shell(cmd.clone())), Verdict::Allow);
+        assert!(matches!(
+            default.check(&Action::Shell(cmd)),
+            Verdict::Ask(_)
+        ));
+        // And nothing that writes.
+        assert!(matches!(
+            plan.check(&Action::Write(other)),
+            Verdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn credential_places_are_told_apart_from_code() {
+        for p in [
+            "C:\\Users\\a\\.ssh\\config",
+            "/home/a/.kube/config",
+            "D:\\app\\.env",
+            "D:\\app\\.env.production",
+            "C:\\Users\\a\\.git-credentials",
+            "C:\\Users\\a\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data",
+            "/etc/ssl/private/site.pem",
+        ] {
+            assert!(holds_credentials(Path::new(p)), "{p}");
+        }
+        for p in [
+            "D:\\app\\src\\env.ts",
+            "D:\\app\\src\\keyboard.ts",
+            "D:\\app\\README.md",
+            "/home/a/proj/Cargo.toml",
+            "D:\\app\\src\\monkey.rs",
+        ] {
+            assert!(!holds_credentials(Path::new(p)), "{p}");
+        }
     }
 
     #[test]

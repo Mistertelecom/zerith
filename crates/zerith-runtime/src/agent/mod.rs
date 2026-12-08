@@ -467,12 +467,29 @@ fn turn_body(
             .static_system
             .push_str(&orchestrator_block(model, exec_label));
     }
-    let merged_dyn = agent
+    let mut merged_dyn = agent
         .dynamic_context
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // A turn that starts in plan mode is told what that mode is and what a
+    // plan must hold: with nothing said, the model found out by having its
+    // writes refused, and ended with a vague outline in the chat. Per turn,
+    // not in the cached prompt: the mode changes between turns.
+    if agent.subagents.depth == 0
+        && agent
+            .policy
+            .is_some_and(|p| p.mode() == zerith_security::Mode::Plan)
+        && agent
+            .tools
+            .is_some_and(|r| r.get(crate::guards::EXIT_PLAN_MODE).is_some())
+    {
+        merged_dyn = Some(match merged_dyn {
+            Some(d) => format!("{}\n\n{d}", crate::guards::PLAN_MODE_RULES),
+            None => crate::guards::PLAN_MODE_RULES.to_string(),
+        });
+    }
     let dynamic_reminder = match (prompt_ctx.dynamic_reminder, merged_dyn.as_deref()) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, None) => a,
@@ -856,6 +873,10 @@ fn turn_body(
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
     let mut verify_nudged = false;
+    // Plan mode: whether this turn handed a plan to `exit_plan_mode`, and
+    // whether it was already sent back once to do so.
+    let mut plan_offered = false;
+    let mut plan_nudged = false;
     // A wire-level compaction notice from the billion-context proxy: the
     // proxy wrote it, not the model. Its plan may have been folded away, so
     // re-anchor the open tasks after each notice, and never let the notice
@@ -1412,6 +1433,34 @@ fn turn_body(
                 hist.push(ChatMessage::synthetic_user(msg), id);
                 continue;
             }
+            // Plan mode, and the plan only in the text: back once to hand it
+            // to `exit_plan_mode`, the one way the person can approve it and
+            // let the work start. Not when the answer asks them something.
+            if step < max_steps
+                && !plan_nudged
+                && !plan_offered
+                && !asked
+                && agent.subagents.depth == 0
+                && agent
+                    .policy
+                    .is_some_and(|p| p.mode() == zerith_security::Mode::Plan)
+                && agent
+                    .tools
+                    .is_some_and(|r| r.get(crate::guards::EXIT_PLAN_MODE).is_some())
+            {
+                plan_nudged = true;
+                let msg = crate::guards::PLAN_NUDGE.to_string();
+                let id = store.append(
+                    session_id,
+                    &NewMessage {
+                        raw: Some(json!({"tool_context": true, "nudge": true})),
+                        ..NewMessage::new(Role::User, msg.clone())
+                    },
+                )?;
+                log.emit("plan/nudge", json!({"message_id": id}));
+                hist.push(ChatMessage::synthetic_user(msg), id);
+                continue;
+            }
             if step < max_steps {
                 if let Some(st) = ctx.settings {
                     let stop_out = run_hooks(
@@ -1504,6 +1553,9 @@ fn turn_body(
                         &json!({"id": call.id, "name": call.name, "arguments": call.arguments}),
                     ),
                 );
+                if call.name == crate::guards::EXIT_PLAN_MODE {
+                    plan_offered = true;
+                }
                 // A long task with no checklist cannot start changing files:
                 // the plan is the gate, and plan mode is how it is approved.
                 // Only when the host offers that path (a subagent does not).

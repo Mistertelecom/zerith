@@ -196,16 +196,30 @@ fn the_plan_gate_asks_with_the_plan_and_switches_the_mode() {
     let gate = g.plan_gate();
     assert!(gate.in_plan());
 
-    // Empty plan: refused. Real plan: the prompt carries its text.
+    // Empty plan: refused. An outline: back to the model, not to the
+    // person. Real plan: the prompt carries its text.
     let mut empty = call(dir.path(), EXIT_PLAN_MODE, json!({"plan": "  "}));
     assert!(matches!(g.before(&mut empty), Flow::Deny(_)));
-    let mut c = call(
+    let mut thin = call(
         dir.path(),
         EXIT_PLAN_MODE,
         json!({"plan": "1. mudar a\n2. testar"}),
     );
+    match g.before(&mut thin) {
+        Flow::Deny(s) => assert!(s.contains("plano raso"), "{s}"),
+        other => panic!("{other:?}"),
+    }
+    let plan = "## Objetivo\nO login aceita senha vazia; passar a recusar.\n\n\
+                ## O que muda\n- `src/auth/login.rs`, `validate()`: recusar senha vazia com `AuthError::Empty`.\n\
+                - `src/auth/tests.rs`: caso novo para senha vazia.\n\n\
+                ## Passos\n1. mudar a validação\n2. escrever o teste\n\n\
+                ## Verificação\n`cargo test -p auth`\n\n## Riscos\nNenhum cliente envia senha vazia de propósito.";
+    let mut c = call(dir.path(), EXIT_PLAN_MODE, json!({ "plan": plan }));
     match g.before(&mut c) {
-        Flow::Ask(s) => assert!(s.contains("1. mudar a") && s.contains("2. testar"), "{s}"),
+        Flow::Ask(s) => assert!(
+            s.contains("validate()") && s.contains("cargo test -p auth"),
+            "{s}"
+        ),
         other => panic!("{other:?}"),
     }
     assert_eq!(

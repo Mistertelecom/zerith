@@ -528,3 +528,77 @@ fn updated_input_is_reevaluated_by_the_policy_and_logged() {
     let n = recorded(&notes, 1);
     assert!(n[0]["message"].as_str().unwrap().contains("rm -rf build"));
 }
+
+/// A turn in plan mode is told what the mode is; ending with the plan only
+/// in the text sends it back once to hand it over with `exit_plan_mode`,
+/// and the person approves that plan.
+#[test]
+fn a_plan_mode_turn_is_told_the_rules_and_delivers_through_exit_plan_mode() {
+    const PLAN: &str = "## Objetivo\nO login aceita senha vazia; passar a recusar.\n\n\
+        ## O que muda\n- `src/auth/login.rs`, `validate()`: recusar senha vazia com `AuthError::Empty`.\n\
+        - `src/auth/tests.rs`: caso novo para senha vazia.\n\n\
+        ## Passos\n1. mudar a validação\n2. escrever o teste\n\n\
+        ## Verificação\n`cargo test -p auth`\n\n## Riscos\nNenhum cliente envia senha vazia de propósito.";
+    let dir = tmp();
+    let settings: Settings = toml::from_str("[permissions]\ndefault_mode = \"plan\"\n").unwrap();
+    let first_had_rules: Arc<Mutex<Option<bool>>> = Default::default();
+    let fr = first_had_rules.clone();
+    let url = serve(move |b| {
+        let all = b.to_string();
+        if has_tool_result(b) {
+            return text("plano aprovado, vou executar");
+        }
+        if all.contains("O turno ia terminar sem exit_plan_mode") {
+            return call("p1", "exit_plan_mode", json!({ "plan": PLAN }));
+        }
+        fr.lock()
+            .unwrap()
+            .get_or_insert(all.contains("Modo plano ativo"));
+        text("Plano: mexer no login e testar.")
+    });
+    let store = Store::open_in_memory().unwrap();
+    let sid = store.create_session("t", SessionSource::Native).unwrap().id;
+    let mut policy = Policy::from_settings_with_env(&settings, dir.path(), |_| None).unwrap();
+    let guards = Guards::new(settings.clone(), &mut policy, sid.clone());
+    let mut reg = Registry::new();
+    reg.register(guards.exit_plan_mode_tool());
+    let (tx, gate) = approval_channel();
+    let mut asked = Vec::new();
+    run_agent_turn(
+        &store,
+        &client(&url, None),
+        TurnContext {
+            settings: Some(&settings),
+            no_project_instructions: true,
+            ..TurnContext::default()
+        },
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&policy),
+            approvals: Some(&gate),
+            middleware: vec![Box::new(guards)],
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "o login aceita senha vazia, planeje a correção",
+        &Cancel::default(),
+        |e| {
+            if let RunEvent::ApprovalNeeded { id, summary, .. } = &e {
+                asked.push(summary.clone());
+                assert!(tx.answer(*id, Approval::AllowOnce));
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *first_had_rules.lock().unwrap(),
+        Some(true),
+        "rules in the first request"
+    );
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("src/auth/login.rs"), "{asked:?}");
+    assert_eq!(policy.mode(), Mode::AcceptEdits, "approved: plan mode left");
+    let ev = store.events(&sid, 0, 1000).unwrap();
+    assert_eq!(ev.iter().filter(|e| e.kind == "plan/nudge").count(), 1);
+}

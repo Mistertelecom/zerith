@@ -44,6 +44,30 @@ use crate::pipeline::{Flow, Middleware, ToolInvocation, ToolOutcome};
 pub const EXIT_PLAN_MODE: &str = "exit_plan_mode";
 pub const ENTER_PLAN_MODE: &str = "enter_plan_mode";
 
+/// What plan mode is, told to the model at the start of a turn in it and
+/// when it enters it. Without it the model learned the mode from refused
+/// writes and handed back a vague outline in the chat (after Claude Code's
+/// plan mode, which states the mode and the plan it expects).
+pub const PLAN_MODE_RULES: &str = "# Modo plano ativo\n\
+Você está no modo plano: investigue e proponha; nada muda até a pessoa aprovar.\n\
+- Leitura é livre e não pede permissão: read_file, grep, glob, list_dir, repo_map, lsp, comandos só de leitura, agent=explore. Escrita, edição e comandos que mudam algo são negados: não tente.\n\
+- Antes de propor, leia o código e o estado real que o plano vai tocar. Não planeje às cegas nem pergunte o que dá para descobrir lendo; para uma área grande, vários agent=explore em paralelo.\n\
+- Pergunte (ask_user) só a decisão que é da pessoa e muda o plano.\n\
+- Termine chamando exit_plan_mode com o plano completo em Markdown: é por ele que a pessoa aprova e o trabalho começa. Plano só no texto da resposta não pode ser aprovado.\n\
+- O plano é concreto, executável por alguém que não viu esta conversa:\n\
+  1. Objetivo e contexto em poucas linhas: o problema e o resultado esperado.\n\
+  2. O que muda, por arquivo ou sistema: caminho exato, função ou trecho, e a mudança em si (não \"melhorar X\").\n\
+  3. Passos em ordem, com o que depende do quê.\n\
+  4. Verificação: os comandos exatos (teste, build, lint) e o que conferir na tela ou no equipamento.\n\
+  5. Riscos, o que fica de fora e como desfazer.\n\
+- Cada passo é uma ação, não \"analisar\", \"avaliar\" ou \"considerar\": a análise você já fez lendo.";
+
+/// Sent once when a plan-mode turn ends with its plan only in the text.
+pub const PLAN_NUDGE: &str = "[Modo plano] O turno ia terminar sem exit_plan_mode, e a pessoa só consegue aprovar um plano por ele. Se o plano está pronto, chame exit_plan_mode agora com ele completo (arquivos, passos, verificação, riscos). Se falta ler algo para ele ser concreto, leia e então chame. Se falta uma decisão da pessoa, pergunte com ask_user.";
+
+/// A plan shorter than this is an outline, not a plan anyone could carry out.
+const MIN_PLAN_CHARS: usize = 280;
+
 /// Tools that are Zerith's own and need no rule.
 const INTERNAL: &[&str] = &[EXIT_PLAN_MODE, ENTER_PLAN_MODE, "memory_recall"];
 
@@ -103,10 +127,11 @@ impl PlanGate {
 pub fn exit_plan_mode_spec() -> ToolSpec {
     spec(
         EXIT_PLAN_MODE,
-        "Use no modo plan quando o plano estiver pronto. Mostra o plano ao usuário e, se \
-         aprovado, libera edições e comandos. Não use para perguntas: pergunte direto.",
+        "Use no modo plan quando o plano estiver pronto, depois de ler o que ele toca. Mostra o \
+         plano ao usuário e, se aprovado, libera edições e comandos. Não use para perguntas \
+         (use ask_user).",
         json!({"type": "object", "properties": {
-            "plan": {"type": "string", "description": "o plano completo, em Markdown"}
+            "plan": {"type": "string", "description": "o plano completo em Markdown: objetivo e contexto; o que muda por arquivo ou sistema (caminho exato e a mudança); passos em ordem; verificação com os comandos exatos; riscos, o que fica de fora e como desfazer"}
         }, "required": ["plan"]}),
     )
 }
@@ -171,7 +196,7 @@ impl Tool for PlanTool {
             ))
         } else {
             self.gate.enter();
-            Ok("modo plan ativo: somente leitura. Chame exit_plan_mode com o plano.".into())
+            Ok(PLAN_MODE_RULES.into())
         }
     }
 }
@@ -310,6 +335,14 @@ impl Guards {
         let plan = call.args.get("plan").and_then(Value::as_str).unwrap_or("");
         if plan.trim().is_empty() {
             return Flow::Deny("o plano está vazio; escreva o plano em `plan`".into());
+        }
+        // An outline would reach the person as a plan to approve; it goes
+        // back to the model instead, with what a plan holds.
+        if plan.trim().chars().count() < MIN_PLAN_CHARS {
+            return Flow::Deny(
+                "plano raso demais para aprovar: inclua o que muda por arquivo ou sistema (caminho exato e a mudança), os passos em ordem, a verificação com os comandos exatos e os riscos"
+                    .into(),
+            );
         }
         Flow::Ask(format!("Plano proposto:\n\n{}", plan.trim()))
     }

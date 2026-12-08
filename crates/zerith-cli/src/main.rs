@@ -206,6 +206,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             store.rename_session(&s.id, &title)?;
             println!("{} agora se chama {:?}", s.id, title.trim());
         }
+        ("session" | "sessions", Some("scrub")) => cmds::scrub_cmd(&paths, args)?,
         ("session", Some("show")) => {
             let key = args.get(2).ok_or("session show needs an id or name")?;
             let store = Store::open(paths.db())?;

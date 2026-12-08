@@ -21,7 +21,7 @@ pub use events::{Event, TurnEnd, TurnSummary};
 pub use ops::{MessageHit, SessionFilter};
 pub use plan::{NewTask, Task, TaskState};
 pub use schedules::{CronExpr, NewSchedule, Schedule};
-pub use store::Store;
+pub use store::{Rewritten, Store};
 pub use tasks::{Todo, TodoPatch, TodoStatus};
 pub use types::{Message, NewMessage, Role, Session, SessionSource};
 pub use usage::{

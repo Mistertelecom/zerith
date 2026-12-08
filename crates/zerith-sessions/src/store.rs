@@ -27,6 +27,13 @@ pub struct Store {
     conn: Connection,
 }
 
+/// What [`Store::rewrite_text`] changed (or would change).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rewritten {
+    pub messages: usize,
+    pub events: usize,
+}
+
 impl Store {
     /// Opens (creating if needed) the database and runs migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -244,6 +251,103 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// The text of every user message of `session` (of every session with
+    /// `None`): where a typed password is looked for before a scrub.
+    pub fn user_texts(&self, session: Option<&str>) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT content FROM messages WHERE role = 'user' AND (?1 IS NULL OR session_id = ?1)",
+        )?;
+        let rows = st.query_map(params![session], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Passes every stored text of `session` (of every session with `None`)
+    /// through `mask`: message content, tool calls, reasoning and raw, and
+    /// the payload of the audit events. `mask` returns the new text, or
+    /// `None` when nothing in it changes. With `apply` false only counts.
+    ///
+    /// Applied, the rows change in one transaction with `secure_delete` on,
+    /// so the freed pages are zeroed; the search index follows its trigger
+    /// and is then merged, which drops the old tokens; the WAL is folded
+    /// back into the file. A password typed before the vault existed then
+    /// stays nowhere on disk.
+    pub fn rewrite_text(
+        &self,
+        session: Option<&str>,
+        apply: bool,
+        mask: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Rewritten> {
+        type MsgRow = (i64, String, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<MsgRow> = {
+            let mut st = self.conn.prepare(
+                "SELECT id, content, tool_calls, reasoning, raw FROM messages
+                 WHERE ?1 IS NULL OR session_id = ?1",
+            )?;
+            let it = st.query_map(params![session], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let events: Vec<(i64, String)> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT id, payload FROM events WHERE ?1 IS NULL OR session_id = ?1")?;
+            let it = st.query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let opt = |v: &Option<String>| -> Option<Option<String>> {
+            v.as_deref().and_then(mask).map(Some)
+        };
+        let mut out = Rewritten::default();
+        let mut msg_updates = Vec::new();
+        for (id, content, calls, reasoning, raw) in &rows {
+            let c = mask(content);
+            let (tc, re, rw) = (opt(calls), opt(reasoning), opt(raw));
+            if c.is_none() && tc.is_none() && re.is_none() && rw.is_none() {
+                continue;
+            }
+            out.messages += 1;
+            msg_updates.push((
+                *id,
+                c.unwrap_or_else(|| content.clone()),
+                tc.unwrap_or_else(|| calls.clone()),
+                re.unwrap_or_else(|| reasoning.clone()),
+                rw.unwrap_or_else(|| raw.clone()),
+            ));
+        }
+        let ev_updates: Vec<(i64, String)> = events
+            .iter()
+            .filter_map(|(id, p)| mask(p).map(|m| (*id, m)))
+            .collect();
+        out.events = ev_updates.len();
+        if !apply || (msg_updates.is_empty() && ev_updates.is_empty()) {
+            return Ok(out);
+        }
+        self.conn.pragma_update(None, "secure_delete", "ON")?;
+        let tx = self.write_tx()?;
+        for (id, c, tc, re, rw) in &msg_updates {
+            tx.execute(
+                "UPDATE messages SET content = ?1, tool_calls = ?2, reasoning = ?3, raw = ?4 WHERE id = ?5",
+                params![c, tc, re, rw, id],
+            )?;
+        }
+        for (id, p) in &ev_updates {
+            tx.execute(
+                "UPDATE events SET payload = ?1 WHERE id = ?2",
+                params![p, id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+            [],
+        )?;
+        tx.commit()?;
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(out)
     }
 
     /// Replaces each of `values` in the text of message `message_id` with

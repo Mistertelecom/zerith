@@ -33,11 +33,13 @@ pub type Res = Result<(), Box<dyn std::error::Error>>;
 mod accounts;
 mod connect;
 mod routing;
+mod scrub;
 mod usage;
 
 pub use accounts::*;
 pub use connect::*;
 pub use routing::*;
+pub use scrub::scrub_cmd;
 pub use usage::*;
 
 fn when(ms: i64) -> String {

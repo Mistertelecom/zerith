@@ -37,6 +37,38 @@ pub(crate) const PAGED_NOTE: &str = "[paginação automática:";
 /// A terminal idle this long is closed (a pause in the conversation; the
 /// next call reopens a `net_connect` session, see `Remembered`).
 const IDLE_REAP: Duration = Duration::from_secs(30 * 60);
+/// A tunnel is never "used": it forwards a port and prints nothing. With the
+/// 30 min of [`IDLE_REAP`] the `ssh -N -L` a design turn had opened for its
+/// screenshots was closed while the turn waited on a subagent, and every
+/// later screenshot started by reopening it. A dead tunnel still goes at once.
+const TUNNEL_IDLE_REAP: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Whether `command` keeps a port forward open (`ssh -N -L 8080:host:80`,
+/// `ssh -D 1080`, `autossh`, `kubectl port-forward`).
+fn is_tunnel(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words
+        .iter()
+        .any(|w| *w == "port-forward" || w.ends_with("autossh") || w.ends_with("autossh.exe"))
+    {
+        return true;
+    }
+    let ssh = words.iter().any(|w| {
+        let w = w.trim_matches(['"', '\'']);
+        let base = w
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(w)
+            .to_ascii_lowercase();
+        base == "ssh" || base == "ssh.exe" || base == "plink" || base == "plink.exe"
+    });
+    ssh && words.iter().any(|w| {
+        w.starts_with('-')
+            && !w.starts_with("--")
+            && w[1..].chars().all(|c| c.is_ascii_alphabetic())
+            && w[1..].chars().any(|c| matches!(c, 'N' | 'L' | 'R' | 'D'))
+    })
+}
 const BUF_CAP: usize = 4 * 1024 * 1024;
 const BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 
@@ -894,11 +926,16 @@ fn reap() {
         let dead: Vec<String> = t
             .iter()
             .filter_map(|(id, term)| {
+                let limit = if is_tunnel(&term.meta.command) {
+                    TUNNEL_IDLE_REAP
+                } else {
+                    IDLE_REAP
+                };
                 let expired = term
                     .meta
                     .last_used
                     .lock()
-                    .map(|lu| lu.elapsed() >= IDLE_REAP)
+                    .map(|lu| lu.elapsed() >= limit)
                     .unwrap_or(false);
                 (expired || !term.proc.alive() || !term.meta.alive.load(Ordering::SeqCst))
                     .then(|| id.clone())
@@ -2893,6 +2930,30 @@ fn spawn_os(command: &str, cwd: &std::path::Path) -> std::io::Result<Spawned> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_is_told_apart_from_an_idle_shell() {
+        for t in [
+            "ssh -N -L 28443:10.0.0.5:8443 root@vm",
+            "ssh -i ~/.ssh/k -NL 8080:guest:8080 user@vps",
+            "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -D 1080 -N jump",
+            "plink.exe -N -L 3389:host:3389 jump",
+            "kubectl port-forward svc/web 8080:80",
+            "autossh -M 0 -N -R 2222:localhost:22 vps",
+        ] {
+            assert!(is_tunnel(t), "{t}");
+        }
+        for t in [
+            "ssh root@vm",
+            "ssh -p 2222 admin@olt",
+            "bash",
+            "powershell -NoLogo",
+            "ssh -o StrictHostKeyChecking=no root@vm",
+            "npm run dev -- --host",
+        ] {
+            assert!(!is_tunnel(t), "{t}");
+        }
+    }
 
     #[test]
     fn escape_sequences_and_padding_are_dropped() {

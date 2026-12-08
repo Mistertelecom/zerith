@@ -1466,6 +1466,15 @@ export function onTurnDone(
   return listen<string>("turn:done", (e) => handler(e.payload));
 }
 
+/** Messages typed while a turn ran that it never read (stop pressed first):
+ * they go back to the composer instead of being lost. Arrives before
+ * `turn:done`. */
+export function onTurnUnread(
+  handler: (sessionId: string, texts: string[]) => void,
+): Promise<UnlistenFn> {
+  return listen<[string, string[]]>("turn:unread", (e) => handler(e.payload[0], e.payload[1]));
+}
+
 /** The app started a turn on its own: a monitor kept running after the last
  * answer and printed something. `text` is the notice handed to the model. */
 export function onTurnWake(

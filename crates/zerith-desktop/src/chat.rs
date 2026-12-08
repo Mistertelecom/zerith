@@ -315,6 +315,12 @@ fn start_turn(
         }));
         // A setup error or a panic reaches the chat before `turn:done`.
         let final_outcome = outcome(result, &mut emit);
+        // Typed while it ran and never read (the person pressed stop): back
+        // to the composer before `turn:done`, instead of lost.
+        let unread = inbox_rx.take_unread();
+        if !unread.is_empty() {
+            let _ = app.emit("turn:unread", (&session, &unread));
+        }
         drop(end);
         if let Some((title, body)) = notification_for(&final_outcome) {
             crate::notify::ping(&app, title, &body);

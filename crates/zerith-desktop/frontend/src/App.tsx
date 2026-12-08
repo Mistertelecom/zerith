@@ -33,6 +33,7 @@ import {
   onTurnDone,
   onTurnEvent,
   onTurnWake,
+  onTurnUnread,
   onTurnLearned,
   onWorkflowsChanged,
   workflowsApi,
@@ -152,6 +153,9 @@ export default function App() {
   // is the open one.
   const lang = useLang();
   useDomTranslator(lang);
+  // For listeners registered once (the turn events effect).
+  const langRef = useRef(lang);
+  langRef.current = lang;
   const [turns, setTurns] = useState<Record<string, TurnState>>({});
   const turnsRef = useRef<Record<string, TurnState>>(turns);
   turnsRef.current = turns;
@@ -1003,12 +1007,32 @@ export default function App() {
       turnsRef.current = { ...turnsRef.current, [id]: busyTurn };
       updateTurn(id, () => busyTurn);
     });
+    // Typed while the turn ran, never read (stop came first): back in the
+    // box, ahead of anything typed since, to be sent as a normal message.
+    const unread = onTurnUnread((id, texts) => {
+      const back = texts.join("\n\n").trim();
+      if (!back) return;
+      setDrafts((d) => {
+        const now = (d[id] ?? "").trim();
+        return { ...d, [id]: now ? `${back}\n\n${now}` : back };
+      });
+      if (id === selectedRef.current) {
+        setStatus(
+          tr(
+            langRef.current,
+            "O turno parou antes de ler sua mensagem: ela voltou para a caixa de texto",
+            "The turn stopped before reading your message: it is back in the text box",
+          ),
+        );
+      }
+    });
     return () => {
       flushDeltas();
       void ev.then((u) => u());
       void done.then((u) => u());
       void learned.then((u) => u());
       void wake.then((u) => u());
+      void unread.then((u) => u());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [updateTurn, flushDeltas, bumpSessionEpoch]);

@@ -450,9 +450,14 @@ fn net_probe_detects_open_port_banner_and_closed_port() {
         }
     });
 
-    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed_listener.local_addr().unwrap().port();
-    drop(closed_listener);
+    // Bound without listening: refused, and no other test can take it (a
+    // port freed with drop() comes straight back to the next bind on
+    // Windows, and then answered as open).
+    let reserved =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    reserved.bind(&any.into()).unwrap();
+    let closed_port = reserved.local_addr().unwrap().as_socket().unwrap().port();
 
     let rows = probe_hosts_tcp(
         &["127.0.0.1".to_string()],

@@ -1002,16 +1002,25 @@ mod tests {
         );
     }
 
+    /// A loopback port that refuses connections and that no other socket
+    /// can take while the returned one lives: bound, never listening.
+    fn refused_port() -> (socket2::Socket, u16) {
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        s.bind(&any.into()).unwrap();
+        let port = s.local_addr().unwrap().as_socket().unwrap().port();
+        (s, port)
+    }
+
     #[test]
     fn cli_fallback_picks_reachable_endpoint_when_primary_refuses() {
-        // Both ports are taken before the dead one is released: Windows hands
-        // a just-freed port straight back to the next bind, and the "dead"
-        // primary then answered as the live fallback (CI of v0.4.66).
-        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_port = closed_listener.local_addr().unwrap().port();
+        // The dead port stays reserved, bound without listening: connecting
+        // is refused and no other bind can take it. A port freed with drop()
+        // came straight back on Windows to the next bind, here or in a test
+        // running alongside, and the "dead" primary answered (CI of v0.4.66).
+        let (_reserved, dead_port) = refused_port();
         let open_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_port = open_listener.local_addr().unwrap().port();
-        drop(closed_listener);
         assert_ne!(dead_port, live_port);
         let _accept_handle = std::thread::spawn(move || {
             let _ = open_listener.accept();

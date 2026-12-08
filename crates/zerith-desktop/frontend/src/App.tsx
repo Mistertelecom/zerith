@@ -1267,7 +1267,9 @@ export default function App() {
         prompt,
         mode,
         agent: activeAgent,
-        reasoningEffort: effort === "off" ? null : effort,
+        // "off" goes as it is: null means "nothing chosen", which the core
+        // turns into Claude's default (high), so Off used to think at high.
+        reasoningEffort: effort,
         orchestrator,
         executorModel: orchestrator ? executorModel || model : null,
         history: 0,

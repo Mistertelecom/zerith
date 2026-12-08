@@ -938,3 +938,35 @@ mod auto_effort_tests {
         assert_eq!(auto_effort("high", None), "high");
     }
 }
+
+#[cfg(test)]
+mod turn_effort_tests {
+    use super::super::*;
+
+    /// What the chat's effort picker sends is what the provider gets.
+    #[test]
+    fn the_chosen_level_is_sent_and_off_sends_none() {
+        let f = |l: &str| TurnEffort::Fixed(Some(l.to_string()));
+        assert_eq!(turn_effort(Some("xhigh"), None, true), f("xhigh"));
+        assert_eq!(
+            turn_effort(Some("XHigh"), Some("medium"), true),
+            f("xhigh"),
+            "a choice beats the setting"
+        );
+        assert_eq!(turn_effort(Some("max"), None, false), f("max"));
+        // Off is no reasoning, not "nothing chosen" (which is high on Claude):
+        // the chat used to send null for Off and got high.
+        assert_eq!(
+            turn_effort(Some("off"), Some("xhigh"), true),
+            TurnEffort::Fixed(None)
+        );
+        assert_eq!(turn_effort(Some("auto"), None, true), TurnEffort::Auto);
+        // Nothing chosen: the setting, else high on Claude, none elsewhere.
+        assert_eq!(turn_effort(None, Some("xhigh"), true), f("xhigh"));
+        assert_eq!(turn_effort(None, None, true), f("high"));
+        assert_eq!(
+            turn_effort(Some("  "), None, false),
+            TurnEffort::Fixed(None)
+        );
+    }
+}

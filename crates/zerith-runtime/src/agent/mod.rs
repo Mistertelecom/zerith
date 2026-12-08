@@ -759,21 +759,13 @@ fn turn_body(
     let configured_effort = ctx
         .settings
         .and_then(|st| st.routing.effort_for(active_model_id));
-    let resolved_effort: Option<String> = match agent
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(off) if off.eq_ignore_ascii_case("off") => None,
-        // Nothing asked (CLI, headless, scripts): the configured level; else
-        // Claude at high (it used to run with no effort and so no thinking
-        // at all) and other providers at their own default, since some
-        // reject a reasoning field.
-        None => configured_effort
-            .clone()
-            .or_else(|| is_claude_route(model).then(|| "high".to_string())),
-        Some(raw) if raw.eq_ignore_ascii_case("auto") => {
+    let resolved_effort: Option<String> = match turn_effort(
+        agent.reasoning_effort.as_deref(),
+        configured_effort.as_deref(),
+        is_claude_route(model),
+    ) {
+        TurnEffort::Fixed(level) => level,
+        TurnEffort::Auto => {
             let recent_summary = recent_turn_summary(&rows);
             let picked = decision
                 .as_ref()
@@ -791,7 +783,6 @@ fn turn_body(
             );
             Some(chosen)
         }
-        Some(explicit) => Some(explicit.to_string()),
     };
 
     let pipe = Pipeline {
@@ -2946,6 +2937,33 @@ fn automatic_notes(notes: &[String]) -> String {
         "<system-reminder>\nNotas automáticas do Zerith sobre este passo (não são mensagens do usuário):\n\n{}\n</system-reminder>",
         notes.join("\n\n")
     )
+}
+
+/// The effort a turn sends, before `auto` picks one.
+#[derive(Debug, PartialEq)]
+enum TurnEffort {
+    /// This level, or none (`off`).
+    Fixed(Option<String>),
+    /// `auto`: the picker decides.
+    Auto,
+}
+
+/// The level the person chose wins as it is (`xhigh` in the chat is
+/// `xhigh`); `off` sends none. Nothing chosen (CLI, headless, scripts): the
+/// configured level, else Claude at high (it used to run with no effort and
+/// so no thinking at all) and other providers at their own default, since
+/// some reject a reasoning field.
+fn turn_effort(requested: Option<&str>, configured: Option<&str>, claude: bool) -> TurnEffort {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(off) if off.eq_ignore_ascii_case("off") => TurnEffort::Fixed(None),
+        Some(auto) if auto.eq_ignore_ascii_case("auto") => TurnEffort::Auto,
+        Some(level) => TurnEffort::Fixed(Some(level.to_ascii_lowercase())),
+        None => TurnEffort::Fixed(
+            configured
+                .map(str::to_string)
+                .or_else(|| claude.then(|| "high".to_string())),
+        ),
+    }
 }
 
 /// What `auto` sends: the picker's light tiers as they are, and for a heavy

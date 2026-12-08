@@ -266,7 +266,73 @@ fn read_searchable_text(path: &Path) -> Option<String> {
     if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    // A Latin-1 file (an old config, a Portuguese comment saved by Notepad)
+    // is still text: skipping it whole hid every match in it.
+    Some(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+/// `{ts,tsx}` alternatives spelled out. Every model writes `**/*.{ts,tsx}`,
+/// and the shared matcher has no braces: such a glob matched nothing and
+/// the tool answered "nenhum arquivo encontrado" over a folder full of them.
+/// Capped at 64 alternatives.
+pub(crate) fn expand_braces(p: &str) -> Vec<String> {
+    let b = p.as_bytes();
+    let Some(open) = p.find('{') else {
+        return vec![p.to_string()];
+    };
+    let (mut depth, mut close, mut commas) = (0usize, None, Vec::new());
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return vec![p.to_string()];
+    };
+    let (head, tail) = (&p[..open], &p[close + 1..]);
+    let mut out = Vec::new();
+    let mut start = open + 1;
+    for end in commas.into_iter().chain(std::iter::once(close)) {
+        for e in expand_braces(&format!("{head}{}{tail}", &p[start..end])) {
+            if out.len() >= 64 {
+                return out;
+            }
+            out.push(e);
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// A path glob with brace alternatives.
+pub(crate) fn file_glob(pattern: &str, text: &str) -> bool {
+    expand_braces(pattern)
+        .iter()
+        .any(|p| glob_match(p, text, true))
+}
+
+/// A `glob` filter as ripgrep reads it: `!pat` keeps what does NOT match.
+/// Read literally, `!**/.tmp-probe/**` matched no file, every file was
+/// dropped, and grep answered "nenhuma ocorrência" for text that was there.
+fn filter_keeps(filter: &str, rel: &str, name: &str) -> bool {
+    let (negated, pat) = match filter.strip_prefix('!') {
+        Some(p) => (true, p),
+        None => (false, filter),
+    };
+    let hit = file_glob(pat, rel) || file_glob(pat, name);
+    hit != negated
 }
 
 pub(super) fn glob(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
@@ -277,7 +343,7 @@ pub(super) fn glob(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
     for item in walk(&base, exec) {
         let (rel, entry) = item?;
         let name = entry.file_name().to_string_lossy();
-        if glob_match(&pattern, &rel, true) || (bare_name && glob_match(&pattern, &name, true)) {
+        if file_glob(&pattern, &rel) || (bare_name && file_glob(&pattern, &name)) {
             hits.push(rel);
             if hits.len() >= MAX_MATCHES {
                 hits.push(format!("[parado em {MAX_MATCHES} resultados]"));
@@ -617,7 +683,7 @@ pub(super) fn grep(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
         let (rel, entry) = item?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(f) = filter {
-            if !glob_match(f, &rel, true) && !glob_match(f, &name, true) {
+            if !filter_keeps(f, &rel, &name) {
                 continue;
             }
         }
@@ -1439,7 +1505,7 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
         let (rel, entry) = item?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(f) = filter {
-            if !glob_match(f, &rel, true) && !glob_match(f, &name, true) {
+            if !filter_keeps(f, &rel, &name) {
                 continue;
             }
         } else if !is_mappable_ext(&rel) {
@@ -1630,6 +1696,27 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walker path (no ripgrep) reads filters the way ripgrep does.
+    #[test]
+    fn a_negated_filter_keeps_the_rest() {
+        assert!(filter_keeps("!**/.tmp-probe/**", "server/a.go", "a.go"));
+        assert!(!filter_keeps(
+            "!**/.tmp-probe/**",
+            "x/.tmp-probe/b.js",
+            "b.js"
+        ));
+        assert!(filter_keeps("*.{ts,tsx}", "src/a.tsx", "a.tsx"));
+        assert!(!filter_keeps("*.{ts,tsx}", "src/a.css", "a.css"));
+        assert!(!filter_keeps(
+            "!**/{node_modules,.tmp-probe}/**",
+            "a/node_modules/x.js",
+            "x.js"
+        ));
+        assert_eq!(expand_braces("a{b,c{d,e}}f"), ["abf", "acdf", "acef"]);
+        assert_eq!(expand_braces("no-braces"), ["no-braces"]);
+        assert_eq!(expand_braces("open{x"), ["open{x"]);
+    }
 
     #[test]
     fn tag_cache_round_trips_and_misses_on_a_changed_stamp() {

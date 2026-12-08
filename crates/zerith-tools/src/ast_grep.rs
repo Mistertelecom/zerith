@@ -49,9 +49,7 @@ fn files(
                 .file_name()
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default();
-            if !zerith_security::glob_match(g, &rel, true)
-                && !zerith_security::glob_match(g, &name, true)
-            {
+            if !crate::builtin::file_glob(g, &rel) && !crate::builtin::file_glob(g, &name) {
                 continue;
             }
         }

@@ -790,7 +790,18 @@ impl Policy {
     /// its old name, see `zerith_core::tool_alias`): a rule on any of them
     /// applies.
     pub fn check_tool_any(&self, tools: &[&str], action: &Action) -> Verdict {
-        let base = self.check_base(action);
+        let mut base = self.check_base(action);
+        // Plan mode asks before a command only for the shell tool itself.
+        // Tools that describe what they run as a pseudo-command
+        // (`workflow_run`, `execute_code`, device commands) still run it, and
+        // stay refused.
+        if self.mode() == Mode::Plan
+            && matches!(action, Action::Shell(_))
+            && matches!(base, Verdict::Ask(_))
+            && !tools.iter().any(|t| matches!(*t, "shell" | "bash"))
+        {
+            base = Verdict::Deny("modo plano: esta ferramenta executa algo e fica de fora".into());
+        }
         if matches!(base, Verdict::Deny(_)) {
             return base;
         }

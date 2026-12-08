@@ -866,6 +866,19 @@ pub fn is_read_only_in(part: &str, d: Dialect) -> bool {
             }
         }
         "rg" | "grep" | "egrep" | "fgrep" => !bad_arg(&["--pre", "--hostname-bin"]),
+        // Text filters that only print, minus the flags that write a file.
+        // `find src | grep -v x | sort` was asked for approval in plan mode.
+        "sort" => !args
+            .iter()
+            .any(|a| a.starts_with("-o") || a.starts_with("--output")),
+        "tree" => !args.iter().any(|a| a.starts_with("-o")),
+        "date" => !args
+            .iter()
+            .any(|a| a.starts_with("-s") || a.starts_with("--set")),
+        // `uniq in out` writes `out`.
+        "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() <= 1,
+        "cut" | "tr" | "nl" | "file" | "column" | "seq" | "comm" | "jq" | "md5sum" | "sha1sum"
+        | "sha256sum" | "od" => true,
         // POSIX find only lists unless an action runs or writes something.
         // cmd's `find` is a text search and stays out (not in `READ_ONLY`).
         "find" if d == Dialect::Sh => !args.iter().any(|a| {
@@ -1283,6 +1296,17 @@ mod discard_tests {
     fn a_read_that_silences_its_errors_is_still_a_read() {
         let cmd = r#"cd "/d/PROJETOS TESTE/SAMPLE-APP" && ls; ls docs 2>/dev/null; grep -ril "svcchat\|netdesk" --include=*.md . 2>/dev/null | grep -v node_modules | head"#;
         assert!(all_read_only_in(cmd, Dialect::Sh), "{cmd}");
+        // The bench plan run's line, refused for its `sort`.
+        let cmd = "cd apps/desktop && ls; find src -type f | grep -v node_modules | sort; cat package.json";
+        assert!(all_read_only_in(cmd, Dialect::Sh), "{cmd}");
+        for write in [
+            "sort -o out.txt a",
+            "uniq a b",
+            "tree -o t.txt",
+            "date -s 10:00",
+        ] {
+            assert!(!all_read_only_in(write, Dialect::Sh), "{write}");
+        }
         for ok in [
             "ls > /dev/null",
             "ls &>/dev/null",

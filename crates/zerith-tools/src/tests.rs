@@ -191,6 +191,58 @@ fn glob_and_grep_walk_the_tree_and_skip_target() {
     );
 }
 
+/// A plan run got "nenhum arquivo encontrado" for `src/**/*.{ts,tsx,css}`
+/// and "nenhuma ocorrência" for a grep filtered with `!**/.tmp-probe/**`,
+/// over a project where both had answers.
+#[test]
+fn braces_and_negated_filters_find_what_is_there() {
+    let dir = scratch();
+    std::fs::create_dir_all(dir.path().join("src/ui")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".tmp-probe")).unwrap();
+    std::fs::create_dir_all(dir.path().join("server")).unwrap();
+    std::fs::write(dir.path().join("src/ui/a.tsx"), "x").unwrap();
+    std::fs::write(dir.path().join("src/b.ts"), "x").unwrap();
+    std::fs::write(dir.path().join("src/c.css"), "x").unwrap();
+    std::fs::write(dir.path().join("src/d.md"), "x").unwrap();
+    std::fs::write(
+        dir.path().join("server/routes.go"),
+        "r.Post(\"/maps/{id}/auto-layout\", h)",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".tmp-probe/big.js"), "auto-layout").unwrap();
+    // Latin-1 bytes (é = 0xE9) are still searchable text.
+    std::fs::write(
+        dir.path().join("server/notas.txt"),
+        b"posi\xe7\xe3o auto-layout",
+    )
+    .unwrap();
+    let p = policy(dir.path(), Mode::Default);
+    let (r, c) = (Registry::new(), ctx(&p));
+    let g = r
+        .call("glob", &json!({"pattern": "src/**/*.{ts,tsx,css}"}), &c)
+        .unwrap();
+    assert_eq!(g, "src/b.ts\nsrc/c.css\nsrc/ui/a.tsx", "{g}");
+    let g = r
+        .call("glob", &json!({"pattern": "*.{md,go}"}), &c)
+        .unwrap();
+    assert_eq!(g, "server/routes.go\nsrc/d.md", "{g}");
+    let hits = r
+        .call(
+            "grep",
+            &json!({"query": "auto-layout|autoLayout", "output_mode": "files",
+                    "glob": "!**/.tmp-probe/**"}),
+            &c,
+        )
+        .unwrap();
+    assert!(hits.contains("server/routes.go"), "{hits}");
+    assert!(hits.contains("server/notas.txt"), "{hits}");
+    assert!(!hits.contains(".tmp-probe"), "{hits}");
+    assert!(crate::builtin::file_glob(
+        "**/{node_modules,.tmp-probe}/**",
+        "a/.tmp-probe/x.js"
+    ));
+}
+
 #[test]
 fn list_dir_sorts_and_marks_directories() {
     let dir = scratch();

@@ -657,8 +657,28 @@ impl Policy {
     fn read_only_verdict(&self, cmd: &str) -> Verdict {
         let bypass = self.mode() == Mode::Bypass;
         let plan = self.mode() == Mode::Plan;
+        let d = shellparse::Dialect::NATIVE();
+        // After `cd X`, relative paths are X's: `cd ~/proj && cat .env`
+        // reads ~/proj/.env, not the workspace's.
+        let mut base: Option<PathBuf> = None;
         for part in shellparse::analyze(cmd).inner {
-            for path in shellparse::file_args(&part, shellparse::Dialect::NATIVE()) {
+            let under = |p: PathBuf, base: &Option<PathBuf>| match base {
+                Some(b) if p.is_relative() => b.join(p),
+                _ => p,
+            };
+            // The folder a `cd` enters is itself a read.
+            let paths: Vec<PathBuf> = match shellparse::cd_target(&part, d) {
+                Some(to) => {
+                    let to = under(to, &base);
+                    base = Some(to.clone());
+                    vec![to]
+                }
+                None => shellparse::file_args(&part, d)
+                    .into_iter()
+                    .map(|p| under(p, &base))
+                    .collect(),
+            };
+            for path in paths {
                 let ps = self.path_subject(&path);
                 if let Some(r) = self.rules.iter().find(|r| {
                     r.kind == RuleKind::Deny && r.tool_matches("read_file") && r.path_matches(&ps)
@@ -732,7 +752,21 @@ impl Policy {
                     return self.read_only_verdict(cmd);
                 }
                 match mode {
-                    Mode::Plan => Verdict::Deny("modo plan: shell não é permitido".into()),
+                    // A command that plainly changes files stays refused.
+                    Mode::Plan
+                        if shellparse::visibly_writes_in(cmd, shellparse::Dialect::NATIVE()) =>
+                    {
+                        Verdict::Deny(
+                            "modo plano: comando que altera arquivos não é permitido".into(),
+                        )
+                    }
+                    // Any other is asked, not refused: a plan may need to read
+                    // what only a command reaches (`ssh vps 'ls /opt/app'`).
+                    // Refused, the plan the person asked for, built on a
+                    // server's code, could not look at it.
+                    Mode::Plan => Verdict::Ask(format!(
+                        "shell no modo plano (não é só leitura; aprove só se for para ler): {cmd}"
+                    )),
                     Mode::Bypass => Verdict::Allow,
                     _ => Verdict::Ask(format!("shell: {cmd}")),
                 }
@@ -2326,9 +2360,24 @@ mod tests {
         assert_eq!(p.check(&file), Verdict::Allow);
         assert!(matches!(p.check(&shell), Verdict::Ask(_)));
 
+        // Plan: files never written; a command that is not only a read is
+        // the person's call (a plan may need to read a server).
         let p = Policy::new(ws, Mode::Plan, dir.path());
         assert!(matches!(p.check(&file), Verdict::Deny(_)));
-        assert!(matches!(p.check(&shell), Verdict::Deny(_)));
+        assert!(matches!(p.check(&shell), Verdict::Ask(_)));
+        let ssh = Action::Shell("ssh vps 'ls /opt/app'".into());
+        assert!(matches!(p.check(&ssh), Verdict::Ask(_)));
+        for write in [
+            "rm -rf alvo",
+            "cargo test > out.txt",
+            "git commit -am x",
+            "sed -i s/a/b/ f",
+            "npm install",
+            "mkdir novo",
+        ] {
+            let v = p.check(&Action::Shell(write.into()));
+            assert!(matches!(v, Verdict::Deny(_)), "{write}: {v:?}");
+        }
 
         let p = Policy::new(ws, Mode::Bypass, dir.path());
         assert_eq!(p.check(&shell), Verdict::Allow);
@@ -2783,6 +2832,29 @@ mod tests {
             plan.check(&Action::Write(other)),
             Verdict::Deny(_)
         ));
+    }
+
+    #[test]
+    fn a_cd_moves_where_later_relative_reads_land() {
+        let dir = scratch_dir();
+        let ws = dir.path().join("ws");
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let plan = Policy::new(preset("workspace-write").unwrap(), Mode::Plan, &ws);
+        let default = Policy::new(preset("workspace-write").unwrap(), Mode::Default, &ws);
+        let into = |rest: &str| Action::Shell(format!("cd \"{}\" && {rest}", app.display()));
+        // Plan: reading another project goes; its .env does not.
+        let ls = into("ls 2>/dev/null");
+        assert_eq!(plan.check(&ls), Verdict::Allow);
+        assert!(matches!(plan.check(&into("cat .env")), Verdict::Ask(_)));
+        // Default: leaving the workspace with `cd` is a read outside it.
+        assert!(matches!(default.check(&ls), Verdict::Ask(_)));
+        // Inside the workspace a cd is nothing to ask about.
+        let sub = ws.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let inner = Action::Shell(format!("cd \"{}\" && cat main.rs", sub.display()));
+        assert_eq!(default.check(&inner), Verdict::Allow);
     }
 
     #[test]

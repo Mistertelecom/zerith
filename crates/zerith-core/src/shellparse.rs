@@ -544,6 +544,9 @@ fn cmd_name(t: &mut Vec<String>) {
 }
 
 const READ_ONLY: &[&str] = &[
+    // Moves only this line's shell; the policy reads later relative paths
+    // from its target (see `cd_target`).
+    "cd",
     "ls",
     "dir",
     "cat",
@@ -598,6 +601,210 @@ const GIT_READ_ONLY: &[&str] = &[
     "describe",
 ];
 
+/// `part` without the redirections that only throw output away:
+/// `2>/dev/null`, `> /dev/null`, `&>/dev/null`, `2>nul`, `2>&1`. In plan
+/// mode `ls docs 2>/dev/null` was refused as a write.
+fn without_discards(part: &str) -> String {
+    let b = part.as_bytes();
+    let mut out = String::with_capacity(part.len());
+    let (mut last, mut i) = (0, 0);
+    let ends = |k: usize| k >= b.len() || b[k].is_ascii_whitespace();
+    while i < b.len() {
+        let start = i;
+        let mut j = i;
+        if (b[j].is_ascii_digit() || b[j] == b'&') && b.get(j + 1) == Some(&b'>') {
+            j += 1;
+        }
+        let at_token = start == 0 || b[start - 1].is_ascii_whitespace();
+        if at_token && b.get(j) == Some(&b'>') {
+            let mut k = j + 1;
+            if b.get(k) == Some(&b'>') {
+                k += 1;
+            }
+            // `2>&1`: one stream into another, no file.
+            if b.get(k) == Some(&b'&')
+                && b.get(k + 1).is_some_and(u8::is_ascii_digit)
+                && ends(k + 2)
+            {
+                out.push_str(&part[last..start]);
+                (last, i) = (k + 2, k + 2);
+                continue;
+            }
+            while b.get(k) == Some(&b' ') {
+                k += 1;
+            }
+            let null = ["/dev/null", "nul"].iter().find(|t| {
+                part.len() >= k + t.len()
+                    && part[k..k + t.len()].eq_ignore_ascii_case(t)
+                    && ends(k + t.len())
+            });
+            if let Some(t) = null {
+                out.push_str(&part[last..start]);
+                (last, i) = (k + t.len(), k + t.len());
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&part[last..]);
+    out
+}
+
+/// The folder a `cd` part moves to (`cd "/d/x"`, `cd /d D:\x`, `cd ..`),
+/// with Git Bash paths read as Windows ones. `None`: not a `cd`, or one
+/// to `~`/`$X`/`-`, whose target the text does not name.
+pub fn cd_target(part: &str, d: Dialect) -> Option<PathBuf> {
+    let t = tokens(part, d);
+    if !t.first().is_some_and(|f| f.eq_ignore_ascii_case("cd")) {
+        return None;
+    }
+    let arg = t[1..]
+        .iter()
+        .find(|a| !(d == Dialect::Cmd && a.eq_ignore_ascii_case("/d")))?;
+    let arg = unquote(arg);
+    if arg.is_empty() || arg == "-" || arg.starts_with('~') || arg.contains('$') {
+        return None;
+    }
+    Some(native_path(&arg, d))
+}
+
+/// A path as the OS names it: on Windows, Git Bash's `/d/x` is `D:\x`.
+pub fn native_path(p: &str, d: Dialect) -> PathBuf {
+    let b = p.as_bytes();
+    if cfg!(windows)
+        && d == Dialect::Sh
+        && b.len() >= 2
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b.len() == 2 || b[2] == b'/')
+    {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        let tail = p[2..].trim_start_matches('/').replace('/', "\\");
+        return PathBuf::from(format!("{drive}:\\{tail}"));
+    }
+    PathBuf::from(p)
+}
+
+/// Programs whose job is to change files.
+const WRITES: &[&str] = &[
+    "rm",
+    "rmdir",
+    "del",
+    "erase",
+    "rd",
+    "mv",
+    "move",
+    "ren",
+    "rename",
+    "cp",
+    "copy",
+    "xcopy",
+    "robocopy",
+    "mkdir",
+    "md",
+    "touch",
+    "tee",
+    "truncate",
+    "dd",
+    "chmod",
+    "chown",
+    "ln",
+    "shred",
+    "unlink",
+    "patch",
+    "set-content",
+    "add-content",
+    "out-file",
+    "new-item",
+    "remove-item",
+    "move-item",
+    "copy-item",
+    "rename-item",
+    "clear-content",
+];
+
+const GIT_WRITES: &[&str] = &[
+    "commit",
+    "push",
+    "pull",
+    "reset",
+    "checkout",
+    "switch",
+    "restore",
+    "add",
+    "rm",
+    "mv",
+    "clean",
+    "stash",
+    "merge",
+    "rebase",
+    "cherry-pick",
+    "revert",
+    "tag",
+    "branch",
+    "apply",
+    "am",
+    "init",
+    "clone",
+    "worktree",
+    "gc",
+    "prune",
+    "config",
+];
+
+/// Some part of `cmd` plainly changes files: a redirection into one, a
+/// program like `rm`/`cp`/`mkdir`, `git commit`, `sed -i`, a package
+/// install. Plan mode refuses these outright; a command it cannot tell
+/// (`ssh host 'ls'`) is the person's call instead.
+pub fn visibly_writes_in(cmd: &str, d: Dialect) -> bool {
+    analyze_in(cmd, d).inner.iter().any(|p| {
+        let kept = without_discards(p);
+        if kept.contains('>') {
+            return true;
+        }
+        let t = tokens(&kept, d);
+        let Some(first) = t.first() else {
+            return false;
+        };
+        let args = &t[1..];
+        match base_name(first).as_str() {
+            "git" => {
+                let mut a = args;
+                while let Some(f) = a.first() {
+                    match f.as_str() {
+                        "--no-pager" => a = &a[1..],
+                        "-C" | "-c" if a.len() >= 2 => a = &a[2..],
+                        _ => break,
+                    }
+                }
+                a.first()
+                    .is_some_and(|s| GIT_WRITES.contains(&s.to_ascii_lowercase().as_str()))
+            }
+            "sed" | "perl" => args.iter().any(|a| a.starts_with("-i")),
+            "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "cargo" | "go" => {
+                args.first().is_some_and(|s| {
+                    matches!(
+                        s.as_str(),
+                        "install"
+                            | "i"
+                            | "ci"
+                            | "add"
+                            | "remove"
+                            | "uninstall"
+                            | "rm"
+                            | "update"
+                            | "upgrade"
+                            | "publish"
+                            | "get"
+                            | "fmt"
+                    )
+                })
+            }
+            n => WRITES.contains(&n),
+        }
+    })
+}
+
 /// One simple command that cannot write or run other programs, as far as
 /// its text shows. A redirection (`>`) always disqualifies it.
 pub fn is_read_only(part: &str) -> bool {
@@ -605,6 +812,9 @@ pub fn is_read_only(part: &str) -> bool {
 }
 
 pub fn is_read_only_in(part: &str, d: Dialect) -> bool {
+    // Output thrown away is not a write: `ls docs 2>/dev/null` reads.
+    let kept = without_discards(part);
+    let part = kept.as_str();
     if part.contains(['>', '<']) {
         return false;
     }
@@ -801,7 +1011,7 @@ pub fn file_args(part: &str, d: Dialect) -> Vec<PathBuf> {
         .skip(1)
         .filter(|a| !a.starts_with('-') && !(d == Dialect::Cmd && a.starts_with('/')))
         .filter(|a| a.contains(['\\', '/']) || a.rsplit('.').next().is_some_and(|e| e != *a))
-        .map(|a| PathBuf::from(unquote(a)))
+        .map(|a| native_path(&unquote(a), d))
         .collect()
 }
 
@@ -1061,5 +1271,59 @@ mod ipconfig_tests {
         assert!(!all_read_only("ipconfig /release"));
         assert!(!all_read_only("ipconfig /renew"));
         assert!(!all_read_only("ipconfig /flushdns"));
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+
+    /// The line a plan-mode turn had refused as "shell não é permitido".
+    #[test]
+    fn a_read_that_silences_its_errors_is_still_a_read() {
+        let cmd = r#"cd "/d/PROJETOS TESTE/SAMPLE-APP" && ls; ls docs 2>/dev/null; grep -ril "svcchat\|netdesk" --include=*.md . 2>/dev/null | grep -v node_modules | head"#;
+        assert!(all_read_only_in(cmd, Dialect::Sh), "{cmd}");
+        for ok in [
+            "ls > /dev/null",
+            "ls &>/dev/null",
+            "git status 2>&1",
+            "dir 2>nul",
+        ] {
+            let d = if ok.contains("nul") && !ok.contains("/dev") {
+                Dialect::Cmd
+            } else {
+                Dialect::Sh
+            };
+            assert!(all_read_only_in(ok, d), "{ok}");
+        }
+        for write in [
+            "ls > out.txt",
+            "ls 2>/dev/null > lista.txt",
+            "cat a >> /dev/nullx",
+            "grep x < entrada.txt",
+            "echo x >/dev/null2",
+        ] {
+            assert!(!all_read_only_in(write, Dialect::Sh), "{write}");
+        }
+        assert_eq!(without_discards("ls 2>/dev/null -la"), "ls  -la");
+        assert_eq!(without_discards("ação 2>&1 é"), "ação  é");
+    }
+
+    #[test]
+    fn a_cd_names_its_folder() {
+        assert_eq!(cd_target("cd ..", Dialect::Sh), Some(PathBuf::from("..")));
+        assert_eq!(cd_target("cd ~/x", Dialect::Sh), None);
+        assert_eq!(cd_target("cd $HOME", Dialect::Sh), None);
+        assert_eq!(cd_target("ls x", Dialect::Sh), None);
+        assert_eq!(
+            cd_target(r"cd /d D:\proj", Dialect::Cmd),
+            Some(PathBuf::from(r"D:\proj"))
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                cd_target(r#"cd "/d/PROJETOS TESTE/APP""#, Dialect::Sh),
+                Some(PathBuf::from(r"D:\PROJETOS TESTE\APP"))
+            );
+        }
     }
 }

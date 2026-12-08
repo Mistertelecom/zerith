@@ -2785,9 +2785,14 @@ pub(crate) fn search_store_messages(store: &Store, args: &Value) -> Result<Strin
             .map_err(|e| e.to_string())?;
         return Ok(format_hits(store, &hits));
     };
-    let Some(session) = store.session(sid).map_err(|e| e.to_string())? else {
-        return Err(format!("sessão não encontrada: {sid}"));
-    };
+    // The 8-character id the results show (and a title) must work too: a
+    // plan turn asked for `329244b7` twice and got "não encontrada".
+    let session = store.resolve_session(sid).map_err(|e| match e {
+        zerith_sessions::names::ResolveError::NotFound(_) => {
+            format!("sessão não encontrada: {sid}")
+        }
+        other => other.to_string(),
+    })?;
     let short: String = session.id.chars().take(8).collect();
     let header = format!("[sessão \"{}\" · {short}]", session.title);
     if let Some(mid) = args["around_message_id"].as_i64() {
@@ -2957,6 +2962,17 @@ mod session_search_tests {
         assert!(inside.contains("quarta:"), "{inside}");
         assert!(inside.contains("[rollback]"), "{inside}");
         assert!(!inside.contains("terceira"), "{inside}");
+
+        // The 8-character id the results print opens the same session.
+        let short: String = s.id.chars().take(8).collect();
+        let by_short = search_store_messages(
+            &store,
+            &serde_json::json!({"session_id": short, "around_message_id": ids[2], "window": 1}),
+        )
+        .unwrap();
+        assert!(by_short.contains("terceira: BGP confirmado"), "{by_short}");
+        let missing = search_store_messages(&store, &serde_json::json!({"session_id": "ffffffff"}));
+        assert!(missing.unwrap_err().contains("não encontrada"));
     }
 
     #[test]

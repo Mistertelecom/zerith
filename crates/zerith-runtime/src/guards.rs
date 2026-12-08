@@ -50,7 +50,8 @@ pub const ENTER_PLAN_MODE: &str = "enter_plan_mode";
 /// plan mode, which states the mode and the plan it expects).
 pub const PLAN_MODE_RULES: &str = "# Modo plano ativo\n\
 Você está no modo plano: investigue e proponha; nada muda até a pessoa aprovar.\n\
-- Leitura é livre e não pede permissão: read_file, grep, glob, list_dir, repo_map, lsp, comandos só de leitura, agent=explore. Escrita, edição e comandos que mudam algo são negados: não tente.\n\
+- Leitura é livre e não pede permissão: read_file, grep, glob, list_dir, repo_map, lsp, comandos só de leitura (ls, cat, grep, git log; `2>/dev/null` e `cd` valem), agent=explore. Escrita e edição de arquivos são negadas: não tente.\n\
+- Um comando que o Zerith não reconhece como só leitura (ssh para ler um servidor, um script de consulta) pede aprovação: use só para ler, e diga na justificativa o que ele lê. Antes, procure o que já existe localmente (cópias, docs, sessões anteriores).\n\
 - Antes de propor, leia o código e o estado real que o plano vai tocar. Não planeje às cegas nem pergunte o que dá para descobrir lendo; para uma área grande, vários agent=explore em paralelo.\n\
 - Pergunte (ask_user) só a decisão que é da pessoa e muda o plano.\n\
 - Termine chamando exit_plan_mode com o plano completo em Markdown: é por ele que a pessoa aprova e o trabalho começa. Plano só no texto da resposta não pode ser aprovado.\n\

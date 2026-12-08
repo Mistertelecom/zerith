@@ -402,7 +402,6 @@ fn turn_body(
             agent.approvals,
             inherited,
             turn_checkpoint.clone(),
-            agent.orchestrator && agent.subagents.depth == 0,
         ))
     } else {
         None
@@ -891,16 +890,16 @@ fn turn_body(
     // makes a turn eligible for extra steps past its budget.
     let mut last_progress_step = 0usize;
 
-    // The person spoke while the turn ran: the next request answers them in
-    // text (tool_choice none) instead of carrying on. One step only; a hint
-    // alone still left the model running 8-18 more tools in live runs.
-    let mut reply_now = false;
     let mut step = 0usize;
     while step < max_steps {
         step += 1;
         on_event(RunEvent::Step { n: step });
         crate::renew_gateway_oauth(&mut gateway);
-        reply_now |= steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0;
+        // What the person said meanwhile joins the conversation as a request
+        // like any other: the model takes it in and carries on, with its tools
+        // (as Claude Code does). Forcing a text-only reply stopped the work
+        // on every remark.
+        steer(store, session_id, agent, &mut hist, log, on_event, false)?;
 
         if let Some(b) = budget {
             // The estimate (4 chars a token) ran 2.3-4x under what Claude
@@ -1015,8 +1014,7 @@ fn turn_body(
                 && last_progress_step > 0
                 && step.saturating_sub(last_progress_step) <= STEP_EXTENSION_WINDOW;
             let last_word = step == max_steps && max_steps > 1 && !extendable;
-            let reply = std::mem::take(&mut reply_now) && agent.subagents.depth == 0;
-            let choice = if reply || last_word { "none" } else { "auto" };
+            let choice = if last_word { "none" } else { "auto" };
             req = req.tools(defs.clone()).tool_choice(choice);
         }
         let mut failed = Vec::new();
@@ -1252,8 +1250,6 @@ fn turn_body(
         acp_seen |= acp_compacted;
         last = (id, visible.clone(), out.reasoning.clone());
         let text_loop = stuck.observe_text(&visible);
-        let think_note =
-            stuck.observe_reasoning(out.reasoning.as_deref().unwrap_or(""), &out.calls);
         let pace_note = stuck.observe_step(&out.calls);
         // A notice-only response has no model content and no call: keep it in
         // the transcript, but do not put an empty assistant turn on the wire.
@@ -1316,7 +1312,6 @@ fn turn_body(
             if step < max_steps
                 && steer(store, session_id, agent, &mut hist, log, on_event, false)? > 0
             {
-                reply_now = true;
                 continue;
             }
             // Background children the model never collected: the turn waits
@@ -1494,14 +1489,12 @@ fn turn_body(
             if steer(store, session_id, agent, &mut hist, log, on_event, true)? > 0
                 && step < max_steps
             {
-                reply_now = true;
                 continue;
             }
             break;
         }
 
         let mut context: Vec<String> = text_loop.into_iter().collect();
-        context.extend(think_note);
         context.extend(pace_note);
         // Images `view_image` checked this step: sent as a real (non-synthetic)
         // message so the provider attaches them; only this exact text is.
@@ -1557,29 +1550,6 @@ fn turn_body(
                 );
                 if call.name == crate::guards::EXIT_PLAN_MODE {
                     plan_offered = true;
-                }
-                // A long task with no checklist cannot start changing files:
-                // the plan is the gate, and plan mode is how it is approved.
-                // Only when the host offers that path (a subagent does not).
-                if agent
-                    .tools
-                    .is_some_and(|r| r.get("enter_plan_mode").is_some())
-                {
-                    if let Some(msg) = stuck.plan_gate(&call.name, &call.arguments) {
-                        log.emit("tool/plan_gate", json!({"id": call.id, "name": call.name}));
-                        prepared.push(crate::pipeline::Prepared {
-                            inv: crate::ToolInvocation {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                args: p_args(&call.arguments),
-                                session_id: session_id.to_string(),
-                                cwd: cwd.clone(),
-                            },
-                            settled: Some(crate::pipeline::ToolOutcome::new(false, msg)),
-                            rewritten_from: None,
-                        });
-                        continue;
-                    }
                 }
                 // Já falhou idêntica vezes demais: não executa (nem pede
                 // aprovação) e diz ao modelo para mudar de abordagem.
@@ -1852,7 +1822,7 @@ fn turn_body(
                     call.name == "shell" && outcome.output.contains(zerith_tools::GUI_ROUTED_MARK);
                 context.extend(
                     stuck
-                        .observe(&call.name, &call.arguments, outcome.ok)
+                        .observe_output(&call.name, &call.arguments, outcome.ok, &outcome.output)
                         .into_iter()
                         .filter(|m| !(gui_routed && m.contains("foi iniciado pelo `shell`"))),
                 );
@@ -1905,8 +1875,11 @@ fn turn_body(
         // Extra context comes after every result of the step: a user message
         // between two tool results would break their pairing. Marked as a
         // nudge: it speaks to this step and leaves later replays
-        // (`replay_floor`).
-        for text in context {
+        // (`replay_floor`). One block, inside <system-reminder> and said to
+        // be automatic: as plain user text these notes read as orders from
+        // the person.
+        if !context.is_empty() {
+            let text = automatic_notes(&context);
             let id = store.append(
                 session_id,
                 &NewMessage {
@@ -2441,7 +2414,7 @@ fn sleep_unless_cancelled(wait: Duration, cancel: &Cancel) -> bool {
 /// Appended to a message the person sent while the turn ran.
 const STEER_HINT: &str = "
 
-[Sent by the user while you were working. Reply to it now, in text: say where you are and what you will do about it. Do not resume the previous plan unless the user asks.]";
+[Sent by the user while you were working. Take it into account as you continue: if it changes the task, follow the new direction; if it asks something, answer it and carry on.]";
 
 /// Appends what the user said while the turn ran. Returns how many messages.
 fn steer(
@@ -2472,9 +2445,8 @@ fn steer(
         on_event(RunEvent::Steered { text: text.clone() });
         // A child's inbox carries notes from the runtime (orchestrator or
         // relayed person), not a real user turn: synthetic, like a monitor's.
-        // The person interrupted: the model reads it as a correction to act
-        // on now, not one more note while it carries on with its plan. Only
-        // the request carries the hint; the stored message stays verbatim.
+        // Only the request carries the hint; the stored message stays
+        // verbatim.
         hist.push(
             if agent.subagents.depth > 0 {
                 ChatMessage::synthetic_user(text.clone())
@@ -2892,6 +2864,16 @@ fn background_report(joined: &[subagent::Joined]) -> String {
         }
     }
     s
+}
+
+/// The notes the harness adds after a step's results (loop notes, budget,
+/// monitors, hooks), as one `<system-reminder>` the model can tell apart
+/// from what the person wrote.
+fn automatic_notes(notes: &[String]) -> String {
+    format!(
+        "<system-reminder>\nNotas automáticas do Zerith sobre este passo (não são mensagens do usuário):\n\n{}\n</system-reminder>",
+        notes.join("\n\n")
+    )
 }
 
 /// Whether `model` (a route, a bare id or a combo name) runs a Claude model.

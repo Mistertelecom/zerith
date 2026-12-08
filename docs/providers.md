@@ -123,7 +123,7 @@ Formatos de alvo aceitos por `ModelSpec`: `modelo`, `<provider>/<modelo>` ou `<a
 
 ## Token Saver (`[token_saver]`)
 
-- **RTK** (`rtk_enabled = true|false`): filtragem determinística em saídas de ferramentas (`git-log`, `git-diff`, `git-status`, `build-output`, `grep`, `tree`, `find`, `dedup-log`, `smart-truncate`) antes de enviar ao modelo. A economia é medida em `usage_records`.
+- **RTK** (`rtk_enabled = true|false`): filtragem determinística em saídas de comandos (`git-log`, `git-status`, `grep`, `tree`, `find`, `dedup-log`, `smart-truncate`) antes de enviar ao modelo. No build e no teste só sai o ruído de progresso (`Compiling`, `Downloading`…); saída com código de erro e diffs (`git diff`, `git show`, `git log -p`) passam inteiros. A economia é medida em `usage_records`.
 
 Os estilos de prompt **Ponytail** ("lazy senior dev") e **Caveman** (respostas telegráficas) foram removidos: deixavam o código e as respostas piores. Um `settings.toml` antigo que ainda os cite carrega normalmente; as chaves são ignoradas.
 

@@ -1,18 +1,24 @@
-//! Detector de travamento do laço do agente. Avisa o modelo; não trava o
+//! Detector de travamento do laço do agente. Informa o modelo; não trava o
 //! agente. A única recusa é a repetição literal de uma chamada que já falhou
-//! [`FAIL_BLOCK`] vezes idêntica, e mesmo ela devolve um erro explicando o
-//! porquê (nenhuma ferramenta é bloqueada em geral).
+//! [`FAIL_BLOCK`] vezes com o mesmo erro, e mesmo ela devolve um erro
+//! explicando o porquê (nenhuma ferramenta é bloqueada em geral).
 //!
-//! O que ele vê, por turno:
-//! - mesma ação bem-sucedida repetida (`shell`, `agent`, edições);
-//! - mesma chamada falhando de novo (aviso a partir de [`FAIL_WARN`]);
-//! - ciclos de período 2 a 4 (A,B,A,B,A,B) sem edição de arquivo no meio;
+//! O que ele vê, por turno, e diz uma vez por tipo (ou por chamada):
+//! - mesma chamada bem-sucedida com o mesmo resultado, repetida;
+//! - mesma chamada falhando de novo com o mesmo erro;
+//! - ciclos de período 2 a 4 (A,B,A,B,A,B) com os mesmos resultados e sem
+//!   edição no meio; depois de 5 voltas o turno para;
 //! - a mesma resposta de texto (ou quase) em passos seguidos;
-//! - plano ausente depois de 12 chamadas, e plano parado depois de 3 edições
-//!   (o checklist precisa ser estado externo, não algo re-derivado a cada passo).
+//! - 12 chamadas sem checklist: uma nota, nunca uma trava.
 //!
-//! Editar arquivo com sucesso zera as falhas, os ciclos e as repetições de
-//! `shell`: editar e rodar o teste de novo é o laço de correção, não travamento.
+//! Uma chamada igual que traz saída nova (o status de um deploy, um log que
+//! cresceu) é informação nova, não repetição. Editar arquivo com sucesso zera
+//! as falhas, os ciclos e as repetições: editar e rodar o teste de novo é o
+//! laço de correção, não travamento.
+//!
+//! Não há mais trava de plano, nem avisos de "experimentos", de "pensamento
+//! longo" ou de app aberto várias vezes: eram regras sobre o processo do
+//! modelo, e o modelo decide o próprio processo.
 //!
 //! Ideias (só a lógica; código próprio): `tool_guardrails` e
 //! `repetition_guard` do Hermes Agent (MIT) e o `StuckDetector` do OpenHands
@@ -31,11 +37,12 @@ const EXEC_WARN: u8 = 3;
 /// Voltas completas de um ciclo que disparam o aviso.
 const CYCLE_LAPS: usize = 3;
 const MAX_PERIOD: usize = 4;
-/// Depois destes avisos de ciclo (ou passos de espera/texto repetido) o turno
-/// para de verdade: insistir depois disso só gasta o orçamento sem progresso.
+/// Voltas de ciclo contadas depois da detecção (na 3ª volta): com 3, o turno
+/// para na 5ª volta sem saída nova. Também esperas e textos repetidos.
 const GIVE_UP_CYCLES: u8 = 3;
 const GIVE_UP_POLLS: u8 = 8;
-const GIVE_UP_TEXT: u8 = 3;
+/// Repetições do mesmo texto: 4 é a 5ª resposta igual seguida.
+const GIVE_UP_TEXT: u8 = 4;
 /// Chamadas guardadas para achar ciclos: folga sobre 3 voltas de período 4.
 const HISTORY: usize = 64;
 /// Texto mais curto que isso ("Vou ler o arquivo.") não conta como repetição.
@@ -46,6 +53,17 @@ const TEXT_SIMILAR: f64 = 0.9;
 /// Ferramenta + argumentos canônicos (JSON reserializado: espaço e ordem das
 /// chaves não mudam a assinatura).
 type Sig = (String, String);
+
+/// Uma chamada e o resultado que ela trouxe: repetir a chamada e receber
+/// outra coisa não é repetição.
+type Seen = (Sig, u64);
+
+fn out_hash(output: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    output.hash(&mut h);
+    h.finish()
+}
 
 fn sig(name: &str, args: &str) -> Sig {
     let canon = serde_json::from_str::<serde_json::Value>(args)
@@ -139,66 +157,9 @@ fn is_poll(name: &str) -> bool {
     matches!(name, "sleep" | "process" | "shell_output" | "last_status")
 }
 
-/// A diagnostic shell command: inspecting processes, the WebView2/Chromium
-/// renderer, CDP, launch flags or crash dumps. These are the commands a model
-/// keeps re-running with one more flag when it is testing instead of deciding.
-/// Not every shell command is one: builds, tests and edits do not count.
-fn is_probe_command(name: &str, args: &str) -> bool {
-    if name != "shell" {
-        return false;
-    }
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(args) else {
-        return false;
-    };
-    let Some(command) = args["command"].as_str() else {
-        return false;
-    };
-    let command = command.to_ascii_lowercase();
-    const MARKS: &[&str] = &[
-        "get-process",
-        "get-ciminstance",
-        "get-nettcpconnection",
-        "get-winevent",
-        "get-processmitigation",
-        "get-mppreference",
-        "tasklist",
-        "wmic process",
-        "--remote-debugging",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-features=",
-        "--single-process",
-        "--no-zygote",
-        "--in-process-gpu",
-        "--disable-gpu-sandbox",
-        "cdp",
-        "devtools",
-        "renderer=",
-        "msedgewebview2",
-        "procdump",
-        "crashpad",
-        "werfault",
-        ".dmp",
-        "curl -s http://127.0.0.1",
-        "curl http://127.0.0.1",
-    ];
-    MARKS.iter().any(|mark| command.contains(mark))
-}
-
-/// Diagnostic commands before the turn asks for a summary instead of another
-/// variant, and before the stronger stop-testing note.
-const PROBE_NOTICE: u32 = 6;
-const PROBE_STOP: u32 = 12;
 /// Tool calls without a checklist before the turn asks for one. Twelve is
 /// past a quick look and well before a 60-step exploration.
 const PLAN_EARLY_CALLS: u32 = 12;
-/// Edits without a task update before the checklist is called stale.
-const PLAN_STALE_EDITS: u32 = 3;
-/// Reasoning shorter than this is ordinary narration, not a planning loop.
-const THINK_MIN: usize = 1_500;
-/// Long reasoning steps with an open plan but no edit/task update before the
-/// turn is told to execute or update the plan.
-const THINK_STREAK: u8 = 4;
 /// Single-read steps in a row before the turn is told to batch its reads.
 const SERIAL_READS: u8 = 5;
 
@@ -206,7 +167,9 @@ const SERIAL_READS: u8 = 5;
 pub(crate) struct Stuck {
     fails: HashMap<Sig, u8>,
     execs: HashMap<Sig, u8>,
-    calls: Vec<Sig>,
+    /// What each call returned last: a different result resets its counts.
+    outputs: HashMap<Sig, u64>,
+    calls: Vec<Seen>,
     /// Chamadas vistas desde a última edição, e onde o último aviso de ciclo saiu.
     seen: usize,
     cycle_warned: usize,
@@ -215,9 +178,6 @@ pub(crate) struct Stuck {
     /// Consecutive poll/wait calls (`sleep`, `process`, `shell_output`) without
     /// productive work in between (Hermes `process_registry_wait_policy`).
     poll_streak: u8,
-    /// Diagnostic shell commands this turn (process/CDP/flags/crash probes):
-    /// varied experiments are still experiments, not progress.
-    probes: u32,
     /// Calls this turn, and whether a checklist exists or was written in it.
     /// A long turn that never externalizes its plan re-derives it every step.
     plan_calls: u32,
@@ -227,10 +187,6 @@ pub(crate) struct Stuck {
     /// while files do is stale, and the next step is chosen from memory.
     edits_since_plan: u32,
     early_plan_nudge: bool,
-    stale_plan_nudge: bool,
-    /// Long reasoning steps with an open plan and no action: planning churn.
-    think_streak: u8,
-    think_warned: bool,
     last_text: String,
     text_repeats: u8,
     /// Logins a device refused this turn (wrong user or password).
@@ -242,10 +198,12 @@ pub(crate) struct Stuck {
     /// model round trip (~4 s, the whole prompt) for one file.
     serial_reads: u8,
     serial_warned: bool,
-    /// Times each desktop program was started this turn, by any tool.
-    launches: HashMap<String, u8>,
+    /// Desktop programs already started this turn, by any tool.
+    launches: HashSet<String>,
     /// Desktop-hostile calls already warned about this turn.
     desktop_warned: HashSet<&'static str>,
+    /// Notes already given this turn, by kind (and call): each is said once.
+    warned: HashSet<String>,
 }
 
 /// Interpreters and shells: starting one is not starting "the app".
@@ -564,7 +522,7 @@ impl Stuck {
         let n = *self.fails.get(&sig(name, args))?;
         (n >= FAIL_BLOCK).then(|| {
             format!(
-                "erro: [Loop Detectado] chamada não executada: `{name}` com estes mesmos argumentos já falhou {n}x neste turno sem nenhuma edição entre as tentativas. Mude de abordagem (outra ferramenta, outros argumentos, corrija a causa do erro) ou pergunte ao usuário com ask_user."
+                "erro: chamada não executada: `{name}` com estes mesmos argumentos já falhou {n}x neste turno com o mesmo erro, sem edição entre as tentativas. Outra tentativa igual daria o mesmo resultado: mude algo (a causa do erro, os argumentos, a ferramenta) ou pergunte ao usuário com ask_user."
             )
         })
     }
@@ -584,9 +542,39 @@ impl Stuck {
         }
     }
 
-    /// Registra o resultado de uma chamada e devolve os avisos para o modelo.
+    /// [`Self::observe_output`] with the same (empty) output every time.
+    #[cfg(test)]
     pub fn observe(&mut self, name: &str, args: &str, ok: bool) -> Vec<String> {
+        self.observe_output(name, args, ok, "")
+    }
+
+    /// Says `note` under `key` once per turn.
+    fn once(&mut self, key: String, note: String, out: &mut Vec<String>) {
+        if self.warned.insert(key) {
+            out.push(note);
+        }
+    }
+
+    /// Registra o resultado de uma chamada e devolve as notas para o modelo.
+    pub fn observe_output(
+        &mut self,
+        name: &str,
+        args: &str,
+        ok: bool,
+        output: &str,
+    ) -> Vec<String> {
         let s = sig(name, args);
+        let h = out_hash(output);
+        // The same call bringing back something else is new information:
+        // its repeat and failure counts start over.
+        let fresh = self
+            .outputs
+            .insert(s.clone(), h)
+            .is_some_and(|prev| prev != h);
+        if fresh {
+            self.execs.remove(&s);
+            self.fails.remove(&s);
+        }
         let mut out = Vec::new();
         self.plan_calls = self.plan_calls.saturating_add(1);
         if ok && (is_edit(name) || changes_workspace(name, args)) {
@@ -605,13 +593,6 @@ impl Stuck {
             self.poll_streak = 0;
             self.passed_tests.clear();
         }
-        // Only an edit is progress for the experiment counter: a shell probe
-        // that changes nothing (Get-Process, a CDP call) must not reset it.
-        if ok && is_edit(name) {
-            self.probes = 0;
-        }
-        // A checklist write is progress for the plan counters, whatever its
-        // status: the model is keeping the state current.
         if ok
             && matches!(
                 name,
@@ -621,6 +602,8 @@ impl Stuck {
             self.plan_seen = true;
             self.edits_since_plan = 0;
         }
+        // One note, never a gate: a long task may keep a checklist, a short
+        // one does not need it, and the model knows which this is.
         if !self.has_plan
             && !self.plan_seen
             && self.edits_since_plan == 0
@@ -629,32 +612,8 @@ impl Stuck {
         {
             self.early_plan_nudge = true;
             out.push(format!(
-                "[Plano] Você já fez {PLAN_EARLY_CALLS} chamadas sem um checklist. Se a tarefa tem 3+ passos, registre-o agora com `task_plan` (uma etapa `in_progress`) e mantenha-o atualizado; se é uma resposta única, ignore este aviso."
+                "[Plano] {PLAN_EARLY_CALLS} chamadas até aqui e nenhum checklist. Se a tarefa tiver vários passos, `task_plan` ajuda a não perder o fio; se não tiver, siga sem."
             ));
-        }
-        if (self.has_plan || self.plan_seen)
-            && self.edits_since_plan >= PLAN_STALE_EDITS
-            && !self.stale_plan_nudge
-        {
-            self.stale_plan_nudge = true;
-            out.push(format!(
-                "[Plano] Você editou {PLAN_STALE_EDITS} arquivos desde o último `task_plan`/`task_update`. Se a etapa atual terminou, marque-a como `completed` e mova a próxima para `in_progress` antes de continuar; se ainda não terminou, siga nela."
-            ));
-        }
-        // A new experiment can be a new idea; ten variants of the same probe
-        // are not. This is advisory: the model can still run another command,
-        // but it is told to summarize and decide instead of opening variant N.
-        if is_probe_command(name, args) {
-            self.probes = self.probes.saturating_add(1);
-            if self.probes == PROBE_NOTICE {
-                out.push(format!(
-                    "[Experimentos] Você já fez {PROBE_NOTICE} comandos de diagnóstico neste turno. Se o próximo teste não separa uma hipótese nova, pare de variar flags/scripts: resuma o que já sabe (o que renderizou, o que não renderizou e em qual contexto) e decida a correção ou pergunte."
-                ));
-            } else if self.probes == PROBE_STOP {
-                out.push(format!(
-                    "[Experimentos] {PROBE_STOP} comandos de diagnóstico neste turno. Pare de sondar agora: reporte a matriz de resultados e a hipótese em aberto; peça uma decisão em vez de abrir outra variante. Repetir o mesmo experimento com outra flag não é progresso."
-                ));
-            }
         }
         // The Parks ONT app: a Tkinter suite passed, then failed with no
         // edit in between, and was run again and again (150 s a run). A
@@ -664,18 +623,26 @@ impl Stuck {
             if ok {
                 self.passed_tests.insert(s.clone());
             } else if self.passed_tests.contains(&s) {
-                out.push(format!(
-                    "[Teste instável] `{name}` com estes mesmos argumentos passou antes neste turno e agora falha, sem nenhum arquivo editado no meio: o teste é intermitente (corrida, thread mexendo na GUI, espera por tempo, estado compartilhado). Não rode de novo para ver qual resultado ganha: ache o não determinismo e corrija, ou torne o teste determinístico."
-                ));
+                self.once(
+                    format!("flaky\0{}\0{}", s.0, s.1),
+                    format!(
+                        "[Teste instável] `{name}` com estes mesmos argumentos passou antes neste turno e agora falha, sem arquivo editado no meio: o teste é intermitente (corrida, thread mexendo na GUI, espera por tempo, estado compartilhado). Rodar de novo não decide; o caminho é achar o não determinismo."
+                    ),
+                    &mut out,
+                );
             }
         }
         if is_poll(name) {
             self.poll_streak = self.poll_streak.saturating_add(1);
             if self.poll_streak >= 3 {
-                out.push(format!(
-                    "[Loop de Espera Detectado] Você chamou ferramentas de espera/consulta (sleep/process) {}x seguidas sem avançar a tarefa. Pare de fazer sleep/poll em loop: se for app/teste GUI, use `desktop_inspect{{action: \"windows\"}}` ou encerre o job travado com `process(kill)`; se for um job legítimo longo, encerre o turno que o aviso chega sozinho quando terminar.",
-                    self.poll_streak
-                ));
+                let n = self.poll_streak;
+                self.once(
+                    "poll".into(),
+                    format!(
+                        "[Espera] {n} esperas/consultas seguidas sem outro trabalho. Num job longo legítimo, dá para encerrar o turno: o aviso de término chega sozinho. Num app ou teste de GUI parado, `desktop_inspect{{action: \"windows\"}}` mostra o estado e `process(kill)` encerra o job."
+                    ),
+                    &mut out,
+                );
             }
         } else {
             self.poll_streak = 0;
@@ -686,19 +653,12 @@ impl Stuck {
             }
         }
         for prog in launched_programs(name, args) {
-            let n = self.launches.entry(prog.clone()).or_insert(0);
-            *n = n.saturating_add(1);
-            if *n == 1 && name == "shell" {
+            if self.launches.insert(prog.clone()) && name == "shell" {
                 // A GUI app started by `shell` inherits the sandbox job, whose
                 // UI limits keep WebView2/Chromium renderers from starting:
                 // the tool has an interactive launch just for this.
                 out.push(format!(
-                    "[Desktop] `{prog}` foi iniciado pelo `shell`. Se ele abre uma janela/GUI, feche essa instância (desktop_inspect{{action:\"close\"}}) e relance com `desktop_inspect{{action:\"launch\"}}`: o shell roda no job do sandbox e o renderer do WebView2/Chromium pode não abrir (janela preta)."
-                ));
-            }
-            if *n >= 3 {
-                out.push(format!(
-                    "[Desktop] `{prog}` foi iniciado {n}x neste turno. Cada início abre uma janela na tela do usuário e as últimas podem continuar abertas. Use a cópia que já está rodando (desktop_inspect read/windows) e teste sem janela (testes de unidade, um modo smoke) em vez de reabrir."
+                    "[Desktop] `{prog}` foi iniciado pelo `shell`. Se ele abre uma janela, o `shell` roda no job do sandbox e o renderer do WebView2/Chromium pode não abrir (janela preta): `desktop_inspect{{action:\"launch\"}}` abre fora dele."
                 ));
             }
         }
@@ -718,29 +678,27 @@ impl Stuck {
             {
                 let n = self.execs.entry(s.clone()).or_insert(0);
                 *n = n.saturating_add(1);
-                if *n >= EXEC_WARN {
+                if *n == EXEC_WARN {
                     let extra = if name == "read_file" {
-                        " Para ver outro trecho, passe `offset` e `limit` diferentes ou use `grep`."
+                        " Outro trecho sai com `offset`/`limit` diferentes ou com `grep`."
                     } else {
                         ""
                     };
                     out.push(format!(
-                        "[Loop Detectado] A ferramenta `{name}` foi executada {n}x com os mesmos argumentos neste turno sem nenhuma edição entre elas. NÃO repita a mesma ação: use o resultado anterior ou mude de estratégia.{extra}"
+                        "[Repetição] `{name}` rodou {EXEC_WARN}x com os mesmos argumentos e o mesmo resultado neste turno, sem edição no meio: o resultado anterior continua valendo.{extra}"
                     ));
                 }
             }
         } else {
             let n = self.fails.entry(s.clone()).or_insert(0);
             *n = n.saturating_add(1);
-            // Passado do bloqueio, a recusa sintética já diz tudo.
-            if (FAIL_WARN..=FAIL_BLOCK).contains(n) {
-                let next = if *n == FAIL_BLOCK {
-                    " Uma próxima chamada idêntica não será executada."
-                } else {
-                    ""
-                };
+            if *n == FAIL_WARN {
                 out.push(format!(
-                    "[Loop Detectado] A chamada `{name}` com os mesmos argumentos falhou {n}x neste turno sem nenhuma edição entre elas. Não repita sem mudar algo: leia o erro, corrija a causa ou explique o bloqueio ao usuário. Se travou por ser app GUI ou servidor contínuo, use `run_in_background: true` uma única vez.{next}"
+                    "[Repetição] `{name}` com os mesmos argumentos falhou {FAIL_WARN}x com o mesmo erro neste turno, sem edição no meio. Antes de tentar de novo, mude algo: a causa do erro, os argumentos ou a abordagem. Se o comando não termina porque abre uma janela ou um servidor, `run_in_background: true`."
+                ));
+            } else if *n == FAIL_BLOCK {
+                out.push(format!(
+                    "[Repetição] `{name}` falhou {FAIL_BLOCK}x igual. Uma próxima chamada idêntica não será executada."
                 ));
             }
         }
@@ -748,17 +706,21 @@ impl Stuck {
             if self.calls.len() == HISTORY {
                 self.calls.remove(0);
             }
-            self.calls.push(s);
+            self.calls.push((s, h));
             self.seen += 1;
             if let Some((period, laps)) = cycle(&self.calls) {
-                // Um aviso por volta, não um por chamada.
+                // Counted once a lap (the stop comes on the 5th); said once.
                 if self.seen >= self.cycle_warned + period {
                     self.cycle_warned = self.seen;
                     self.cycle_warns = self.cycle_warns.saturating_add(1);
-                    out.push(format!(
-                        "[Loop Detectado] As últimas {} chamadas repetem o mesmo ciclo de {period} ferramentas ({laps} voltas) sem nenhuma edição de arquivo no meio. Repetir o ciclo não é progresso: use os resultados que já tem, mude de abordagem ou pergunte ao usuário.",
-                        period * laps
-                    ));
+                    self.once(
+                        "cycle".into(),
+                        format!(
+                            "[Repetição] As últimas {} chamadas repetem um ciclo de {period} ferramentas ({laps} voltas) com os mesmos resultados e nenhuma edição. Vale usar o que já tem, mudar a abordagem ou perguntar ao usuário; na 5ª volta igual o turno para.",
+                            period * laps
+                        ),
+                        &mut out,
+                    );
                 }
             }
         }
@@ -769,60 +731,6 @@ impl Stuck {
     /// even before this turn touches it.
     pub fn note_plan_exists(&mut self, yes: bool) {
         self.has_plan = yes;
-    }
-
-    /// A write/execute call attempted before a checklist exists, after enough
-    /// reading to know the task is multi-step. `None` means "run it".
-    ///
-    /// The runtime only calls this when the host registered `enter_plan_mode`;
-    /// the refusal names the exact path (plan mode, approve, then execute).
-    pub fn plan_gate(&self, name: &str, args: &str) -> Option<String> {
-        if self.has_plan
-            || self.plan_seen
-            || self.plan_calls < PLAN_EARLY_CALLS
-            || !(is_edit(name) || changes_workspace(name, args))
-        {
-            return None;
-        }
-        Some(format!(
-            "[Plano obrigatório] Esta tarefa já fez {PLAN_EARLY_CALLS} chamadas de leitura e ainda não tem checklist. Antes de editar ou executar, chame `enter_plan_mode`, escreva o plano e use `exit_plan_mode` para o usuário aprovar; depois execute. A chamada `{name}` não foi executada."
-        ))
-    }
-
-    /// Planning churn: long reasoning on a step with an open plan but no
-    /// edit, test or task update. Unlike a repetition detector this looks at
-    /// state, not wording, so differently-worded re-plans still count.
-    /// Advisory only: reasoning budget and turn length are untouched.
-    pub fn observe_reasoning(&mut self, reasoning: &str, calls: &[ToolCall]) -> Option<String> {
-        let changed = calls.iter().any(|c| {
-            is_edit(&c.name)
-                || changes_workspace(&c.name, &c.arguments)
-                || is_test_run(&c.name, &c.arguments)
-                || matches!(
-                    c.name.as_str(),
-                    "task_plan"
-                        | "task_create"
-                        | "task_update"
-                        | "exit_plan_mode"
-                        | "enter_plan_mode"
-                )
-        });
-        if changed || !(self.has_plan || self.plan_seen) {
-            self.think_streak = 0;
-            return None;
-        }
-        if reasoning.chars().count() < THINK_MIN {
-            self.think_streak = 0;
-            return None;
-        }
-        self.think_streak = self.think_streak.saturating_add(1);
-        if self.think_streak >= THINK_STREAK && !self.think_warned {
-            self.think_warned = true;
-            return Some(format!(
-                "[Pensamento] Você está há {THINK_STREAK} passos com raciocínio longo e um plano aberto, sem editar, testar nem atualizar o checklist. Se já tem o diagnóstico, execute a etapa `in_progress` agora; se falta um dado, faça a chamada que o obtém. Não reescreva o plano."
-            ));
-        }
-        None
     }
 
     /// One read per step, step after step: says once per turn to batch the
@@ -883,9 +791,9 @@ impl Stuck {
             0
         };
         self.last_text = norm;
-        (self.text_repeats > 0).then(|| {
+        (self.text_repeats > 0 && self.warned.insert("text".into())).then(|| {
             format!(
-                "[Loop Detectado] Sua resposta repetiu a do passo anterior ({}x seguidas). Não repita: avance a tarefa com outra ação ou, se está travado, explique ao usuário o que falta.",
+                "[Repetição] Esta resposta repete a do passo anterior ({}x seguidas). O próximo passo pode ser outra ação ou, se falta algo, dizer ao usuário o quê.",
                 self.text_repeats + 1
             )
         })
@@ -894,14 +802,14 @@ impl Stuck {
 
 /// `(período, voltas)` do menor ciclo 2..=4 que fecha na última chamada.
 /// Período 1 é a repetição simples, coberta pelos contadores.
-fn cycle(calls: &[Sig]) -> Option<(usize, usize)> {
+fn cycle(calls: &[Seen]) -> Option<(usize, usize)> {
     let n = calls.len();
     for p in 2..=MAX_PERIOD {
         if n < p * CYCLE_LAPS {
             continue;
         }
         let tail = &calls[n - p..];
-        if tail.iter().all(|s| *s == tail[0]) || tail.iter().all(|s| is_poll(&s.0)) {
+        if tail.iter().all(|s| *s == tail[0]) || tail.iter().all(|s| is_poll(&s.0 .0)) {
             continue;
         }
         let laps = 1
@@ -985,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_app_started_three_times_by_any_tool_warns() {
+    fn a_gui_app_started_by_shell_gets_one_note_and_no_launch_counter() {
         let mut s = Stuck::default();
         let bg = r#"{"command":"cd /c/app && ./dist/Parks-ONT.exe","run_in_background":true}"#;
         let popen = serde_json::json!({
@@ -997,16 +905,12 @@ mod tests {
         // Starting a GUI app through `shell` gets the interactive-launch hint.
         let first = s.observe("shell", bg, true);
         assert!(
-            first.iter().all(|m| m.contains("desktop_inspect")),
+            first.iter().any(|m| m.contains("desktop_inspect")),
             "{first:?}"
         );
         assert!(s.observe("execute_code", popen, true).is_empty());
-        let w = s.observe("desktop_inspect", launch, true);
-        assert!(
-            w.iter()
-                .any(|m| m.contains("`parks-ont.exe` foi iniciado 3x")),
-            "{w:?}"
-        );
+        // Opening it a third time is the model's call: no counter.
+        assert!(s.observe("desktop_inspect", launch, true).is_empty());
         // Building it or running its tests is not opening it.
         let mut s = Stuck::default();
         for _ in 0..4 {
@@ -1117,7 +1021,7 @@ mod tests {
         let ok = r#"{"command":"ls"}"#;
         s.observe("shell", ok, true);
         assert!(s.observe("shell", ok, true).is_empty());
-        assert!(s.observe("shell", ok, true)[0].contains("executada 3x"));
+        assert!(s.observe("shell", ok, true)[0].contains("rodou 3x"));
         s.observe("write_file", r#"{"path":"b.rs"}"#, true);
         assert!(s.observe("shell", ok, true).is_empty());
     }
@@ -1158,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn cycles_of_two_three_and_four_warn_once_per_lap() {
+    fn cycles_of_two_three_and_four_are_said_once() {
         for period in 2..=4usize {
             let mut s = Stuck::default();
             let names: Vec<String> = (0..period).map(|i| format!("t{i}")).collect();
@@ -1168,14 +1072,14 @@ mod tests {
                     for w in s.observe(n, "{}", true) {
                         // Twelve calls without a plan also earns its own note;
                         // this test is about the cycle warning only.
-                        if w.contains("repetem o mesmo ciclo") {
+                        if w.contains("repetem um ciclo") {
                             warns.push((lap, w));
                         }
                     }
                 }
             }
-            // Avisa ao fechar a 3ª volta e de novo na 4ª.
-            assert_eq!(warns.len(), 2, "período {period}: {warns:?}");
+            // Dito ao fechar a 3ª volta, e só então.
+            assert_eq!(warns.len(), 1, "período {period}: {warns:?}");
             assert_eq!(warns[0].0, 2);
             assert!(
                 warns[0].1.contains(&format!("ciclo de {period}")),
@@ -1201,7 +1105,7 @@ mod tests {
         assert!(p.observe("shell_output", r#"{"id":"1"}"#, true).is_empty());
         let w = p.observe("sleep", r#"{"seconds":15}"#, true);
         assert!(
-            w.iter().any(|m| m.contains("[Loop de Espera Detectado]")),
+            w.iter().any(|m| m.contains("[Espera]")),
             "expected wait-loop warning on 3rd consecutive poll, got {w:?}"
         );
         // Any productive tool resets the streak.
@@ -1253,10 +1157,14 @@ mod tests {
         }
         assert!(p.give_up().is_some());
 
-        // The same answer, step after step.
+        // The same answer, step after step: the fifth stops the turn.
         let mut t = Stuck::default();
         let line = "Vou verificar o arquivo de configuração e rodar os testes de novo.";
         for _ in 0..4 {
+            t.observe_text(line);
+        }
+        assert!(t.give_up().is_none());
+        for _ in 0..1 {
             t.observe_text(line);
         }
         assert!(t.give_up().is_some());
@@ -1346,32 +1254,10 @@ Permission denied, please try again.";
             let args = format!(r#"{{"path":"file-{i}.rs"}}"#);
             let notes = s.observe("read_file", &args, true);
             assert!(
-                notes.iter().all(|n| !n.contains("registre-o agora")),
+                notes.iter().all(|n| !n.contains("task_plan")),
                 "call {i}: {notes:?}"
             );
         }
-    }
-
-    #[test]
-    fn three_edits_since_the_last_task_update_warn_the_plan_is_stale() {
-        let mut s = Stuck::default();
-        s.note_plan_exists(true);
-        for i in 0..2 {
-            let notes = s.observe("edit_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
-            assert!(
-                notes.iter().all(|n| !n.contains("editou")),
-                "edit {i}: {notes:?}"
-            );
-        }
-        let notes = s.observe("edit_file", r#"{"path":"f2.rs"}"#, true);
-        assert!(notes.iter().any(|n| n.contains("task_update")), "{notes:?}");
-        // One reminder per turn: the model has been told; repeating it is noise.
-        let more = s.observe("edit_file", r#"{"path":"f3.rs"}"#, true);
-        assert!(more.iter().all(|n| !n.contains("editou")), "{more:?}");
-        // A real task update resets the edit counter.
-        s.observe("task_update", r#"{"id":1,"status":"completed"}"#, true);
-        let after = s.observe("edit_file", r#"{"path":"g0.rs"}"#, true);
-        assert!(after.iter().all(|n| !n.contains("editou")), "{after:?}");
     }
 
     fn call(name: &str, arguments: &str) -> ToolCall {
@@ -1379,27 +1265,6 @@ Permission denied, please try again.";
             id: format!("id-{name}"),
             name: name.into(),
             arguments: arguments.into(),
-        }
-    }
-
-    #[test]
-    fn planning_churn_warns_after_four_long_reasoning_steps_with_a_plan() {
-        let mut s = Stuck::default();
-        s.note_plan_exists(true);
-        let long = "gap: imports icons labels spacing ".repeat(80);
-        for i in 0..3 {
-            assert!(
-                s.observe_reasoning(&long, &[]).is_none(),
-                "step {i} is not the threshold"
-            );
-        }
-        let note = s.observe_reasoning(&long, &[]).expect("fourth step");
-        assert!(note.contains("[Pensamento]"), "{note}");
-        // One reminder per turn; an edit resets the streak but not the notice.
-        let edit = [call("edit_file", r#"{"path":"x"}"#)];
-        assert!(s.observe_reasoning(&long, &edit).is_none());
-        for _ in 0..4 {
-            assert!(s.observe_reasoning(&long, &[]).is_none());
         }
     }
 
@@ -1425,99 +1290,64 @@ Permission denied, please try again.";
     }
 
     #[test]
-    fn planning_churn_waits_for_a_plan() {
+    fn the_same_call_with_new_output_is_not_a_repetition() {
         let mut s = Stuck::default();
-        let long = "gap: imports icons labels spacing ".repeat(80);
-        for _ in 0..6 {
-            assert!(s.observe_reasoning(&long, &[]).is_none());
+        let st = r#"{"command":"git status --short"}"#;
+        // a deploy that moves: every answer differs
+        for out in ["1/3 ready", "2/3 ready", "3/3 ready", "done"] {
+            assert!(s.observe_output("shell", st, true, out).is_empty(), "{out}");
         }
+        // the same answer three times is a repetition, said once
+        let mut s = Stuck::default();
+        assert!(s.observe_output("shell", st, true, "1/3").is_empty());
+        assert!(s.observe_output("shell", st, true, "1/3").is_empty());
+        assert!(s.observe_output("shell", st, true, "1/3")[0].contains("rodou 3x"));
+        assert!(s.observe_output("shell", st, true, "1/3").is_empty());
+
+        // a failure with a new error each time is not blocked
+        let mut s = Stuck::default();
+        let t = r#"{"command":"cargo test"}"#;
+        for i in 0..6 {
+            s.observe_output("shell", t, false, &format!("error at line {i}"));
+        }
+        assert!(s.blocked("shell", t).is_none());
+
+        // a cycle whose results keep changing is not a loop
+        let mut s = Stuck::default();
+        for lap in 0..6 {
+            s.observe_output("shell", st, true, &format!("lap {lap}"));
+            s.observe_output(
+                "read_file",
+                r#"{"path":"log"}"#,
+                true,
+                &format!("log {lap}"),
+            );
+        }
+        assert!(s.give_up().is_none());
     }
 
     #[test]
-    fn plan_gate_denies_a_write_after_twelve_reads_without_a_plan() {
+    fn there_is_no_plan_gate_and_no_process_detectors() {
         let mut s = Stuck::default();
-        for i in 0..12 {
-            s.observe("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
-        }
-        let gate = s
-            .plan_gate("edit_file", r#"{"path":"x"}"#)
-            .expect("write must be gated");
-        assert!(gate.contains("enter_plan_mode"), "{gate}");
-        assert!(s.plan_gate("read_file", r#"{"path":"y"}"#).is_none());
-        assert!(s.plan_gate("shell", r#"{"command":"ls -la"}"#).is_none());
-        assert!(s
-            .plan_gate("write_file", r#"{"path":"y","content":"x"}"#)
-            .is_some());
-        // A checklist is the same gate, satisfied.
-        s.observe(
-            "task_plan",
-            r#"{"steps":[{"title":"a","status":"in_progress"}]}"#,
-            true,
-        );
-        assert!(s.plan_gate("edit_file", r#"{"path":"x"}"#).is_none());
-    }
-
-    #[test]
-    fn plan_gate_accepts_an_approved_plan_mode() {
-        let mut s = Stuck::default();
-        for i in 0..12 {
-            s.observe("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
-        }
-        s.observe("exit_plan_mode", r#"{"plan":"fazer"}"#, true);
-        assert!(s.plan_gate("edit_file", r#"{"path":"x"}"#).is_none());
-    }
-
-    #[test]
-    fn plan_gate_does_not_fire_before_twelve_calls() {
-        let mut s = Stuck::default();
-        for i in 0..11 {
-            s.observe("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true);
-        }
-        assert!(s.plan_gate("edit_file", r#"{"path":"x"}"#).is_none());
-    }
-
-    #[test]
-    fn varied_diagnostic_commands_ask_for_a_summary_at_six_and_twelve() {
-        let mut s = Stuck::default();
-        for i in 0..5 {
-            let args = format!(r#"{{"command":"powershell Get-Process orion-{i}"}}"#);
-            assert!(s.observe("shell", &args, true).is_empty(), "probe {i}");
-        }
-        let w = s.observe(
-            "shell",
-            r#"{"command":"powershell Get-Process orion-5"}"#,
-            true,
-        );
-        assert!(
-            w.iter().any(|l| l.contains("Experimentos")),
-            "sixth probe: {w:?}"
-        );
-        // A normal build is not an experiment.
-        assert!(s
-            .observe("shell", r#"{"command":"cargo build"}"#, true)
-            .is_empty());
-        // An edit resets the count: the next probe starts over.
-        s.observe("edit_file", r#"{"path":"app.py"}"#, true);
-        assert!(s
-            .observe(
+        let mut notes = Vec::new();
+        for i in 0..14 {
+            notes.extend(s.observe(
                 "shell",
-                r#"{"command":"powershell Get-Process orion-6"}"#,
-                true
-            )
-            .is_empty());
-        let mut s = Stuck::default();
-        for i in 0..11 {
-            let args = format!(r#"{{"command":"curl -s http://127.0.0.1:{i}"}}"#);
-            s.observe("shell", &args, true);
+                &format!(r#"{{"command":"powershell Get-Process orion-{i}"}}"#),
+                true,
+            ));
         }
-        let w = s.observe(
-            "shell",
-            r#"{"command":"curl -s http://127.0.0.1:99"}"#,
-            true,
-        );
+        for i in 0..5 {
+            notes.extend(s.observe("edit_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true));
+        }
         assert!(
-            w.iter().any(|l| l.contains("Pare de sondar")),
-            "twelfth probe: {w:?}"
+            notes.iter().all(|n| !n.contains("Experimentos")),
+            "{notes:?}"
+        );
+        assert!(notes.iter().all(|n| !n.contains("editou")), "{notes:?}");
+        assert!(
+            notes.iter().all(|n| !n.contains("obrigatório")),
+            "{notes:?}"
         );
     }
 }

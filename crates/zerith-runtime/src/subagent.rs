@@ -1501,21 +1501,13 @@ fn is_visual_work(prompt: &str) -> bool {
         || is_network_map_request(prompt))
 }
 
-/// True the first time this conversation delegates this visual task: the
-/// call is turned back once, and the same delegation sent again goes.
-fn first_visual_refusal(session: &str, prompt: &str) -> bool {
-    use std::hash::{Hash, Hasher};
-    static SEEN: OnceLock<Mutex<std::collections::HashSet<(String, u64)>>> = OnceLock::new();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    prompt.trim().hash(&mut h);
-    SEEN.get_or_init(Default::default)
-        .lock()
-        .map(|mut s| s.insert((session.to_string(), h.finish())))
-        .unwrap_or(false)
-}
+/// Added to a visual task's prompt: the child does not see the conversation
+/// or the screen the person is looking at. A redesign delegated without it
+/// came back with the person's arrangement undone and text unreadable.
+const VISUAL_CHILD_NOTE: &str = "\n\n[Trabalho visual: tire um print da tela antes de mudar; mantenha o que a pessoa construiu (posições, ordem, agrupamento e nomes); mude em camadas, com print depois de cada uma, e compare com o antes. No relatório, diga o que mudou na aparência e onde estão os prints.]";
 
-/// Why a visual task came back to the parent (see [`is_visual_work`]).
-const VISUAL_STAYS: &str = "trabalho visual não delegado: redesign, layout, cores e ajuste de tela ficam com você, que viu o pedido inteiro e a tela atual. O subagente não vê esta conversa, e um redesign delegado já voltou com o arranjo da pessoa desfeito e texto ilegível. Faça você: print antes, mudança em camadas com print depois de cada uma, e compare com o antes. Delegue o que não muda a aparência (testes, build, lógica) ou uma revisão com agent=review. Se esta tarefa não muda a aparência, chame agent de novo com o mesmo prompt.";
+/// Added to what the parent gets back from a visual task.
+const VISUAL_PARENT_NOTE: &str = "\n\n[nota: trabalho visual feito por um subagente, que não viu esta conversa; antes de entregar, confira a tela com um print e compare com a de antes.]";
 
 /// A final text shorter than this, after at least `THIN_SUMMARY_MIN_STEPS`
 /// steps, is not a report ("OK — C:\Users\x" was a real one): the child is
@@ -1917,8 +1909,6 @@ struct Runtime {
     middleware: Vec<SharedMiddleware>,
     saved: SavedTotals,
     parent_checkpoint: Option<Arc<zerith_sessions::checkpoints::Checkpoint>>,
-    /// A strict orchestrator root: it cannot edit, so it delegates all work.
-    orchestrator: bool,
 }
 
 /// Binds the turn's session to its registry so the session tools work. Called
@@ -1939,7 +1929,6 @@ pub(crate) fn bind(
     approvals: Option<&ApprovalGate>,
     middleware: &[SharedMiddleware],
     parent_checkpoint: Option<Arc<zerith_sessions::checkpoints::Checkpoint>>,
-    orchestrator: bool,
 ) -> SavedTotals {
     let db = store
         .conn()
@@ -1971,7 +1960,6 @@ pub(crate) fn bind(
         middleware: middleware.to_vec(),
         saved: SavedTotals::default(),
         parent_checkpoint,
-        orchestrator,
     };
     let saved = rt.saved.clone();
     tools.host().bind(session_id, Arc::new(rt));
@@ -2288,17 +2276,10 @@ impl Services for Runtime {
             ));
         }
         let resolved = resolve_agent(&self.policy.workspace, req.agent.as_deref())?;
-        // The look of a screen stays with a root that can edit it. A strict
-        // orchestrator cannot, so its children do it, with the screenshots
-        // its block asks for.
-        if self.depth == 0
-            && !self.orchestrator
-            && resolved.allow != Allow::ReadOnly
-            && is_visual_work(&req.prompt)
-            && first_visual_refusal(session, &req.prompt)
-        {
-            return Err(VISUAL_STAYS.into());
-        }
+        // Visual work used to be refused once at the root. The model decides
+        // what to delegate; the child gets the method a redesign needs and
+        // the parent a reminder to check the screen itself.
+        let visual = resolved.allow != Allow::ReadOnly && is_visual_work(&req.prompt);
         let registry = child_registry(&self.base, &resolved, depth);
         let policy = child_policy(&self.policy, resolved.def.permission_mode.as_deref());
         let id = format!("sub-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
@@ -2370,7 +2351,11 @@ impl Services for Runtime {
             registry,
             parent: session.to_string(),
             title: format!("subagente: {}", req.description),
-            prompt: req.prompt.clone(),
+            prompt: if visual {
+                format!("{}{VISUAL_CHILD_NOTE}", req.prompt)
+            } else {
+                req.prompt.clone()
+            },
             model,
             raw_model: Some(raw_model),
             def: Some(resolved.def),
@@ -2476,7 +2461,11 @@ impl Services for Runtime {
                         t.add(o.saved);
                     }
                     announce("done", &o.text);
-                    Ok(o.text)
+                    Ok(if visual {
+                        format!("{}{VISUAL_PARENT_NOTE}", o.text)
+                    } else {
+                        o.text
+                    })
                 }
                 Err(ChildError::Stopped(text, s)) => {
                     if let Ok(mut t) = totals.lock() {
@@ -3251,7 +3240,6 @@ mod worktree_tests {
             middleware: Vec::new(),
             saved: SavedTotals::default(),
             parent_checkpoint: None,
-            orchestrator: false,
         };
 
         let sink = rt.base.host().sink();
@@ -3520,15 +3508,6 @@ mod delegation_tests {
         ] {
             assert!(!is_visual_work(p), "{p}");
         }
-    }
-
-    #[test]
-    fn a_visual_delegation_is_turned_back_once() {
-        let p = "Redesenhe o mapa";
-        assert!(first_visual_refusal("s-vis-1", p));
-        assert!(!first_visual_refusal("s-vis-1", p));
-        assert!(!first_visual_refusal("s-vis-1", &format!("  {p} ")));
-        assert!(first_visual_refusal("s-vis-2", p));
     }
 
     #[test]

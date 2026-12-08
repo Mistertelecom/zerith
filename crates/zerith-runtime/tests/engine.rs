@@ -668,9 +668,13 @@ fn middleware_replace_skips_the_tool_and_after_can_add_context() {
     let n = msgs.len();
     assert_eq!(msgs[n - 2]["role"], "tool");
     assert_eq!(msgs[n - 1]["role"], "user");
-    assert_eq!(msgs[n - 1]["content"], "AVISO-DO-HOOK");
+    // inside one <system-reminder>, marked as automatic, not the person's
+    let note = msgs[n - 1]["content"].as_str().unwrap();
+    assert!(note.starts_with("<system-reminder>"), "{note}");
+    assert!(note.contains("AVISO-DO-HOOK"), "{note}");
+    assert!(note.contains("não são mensagens do usuário"), "{note}");
     let stored = store.messages(&sid, 100, 0).unwrap();
-    assert!(stored.iter().any(|m| m.content == "AVISO-DO-HOOK"));
+    assert!(stored.iter().any(|m| m.content.contains("AVISO-DO-HOOK")));
     assert!(kinds(&store, &sid).contains(&"tool/context".to_string()));
 }
 
@@ -1418,9 +1422,10 @@ fn an_inbox_message_sent_mid_turn_joins_the_next_request() {
     assert_eq!(second[n - 2]["role"], "tool");
     let steered = second[n - 1]["content"].as_str().unwrap();
     assert!(steered.starts_with("MUDE DE RUMO"), "{steered}");
-    assert!(steered.contains("Reply to it now"), "{steered}");
-    // That request answers in text; the one before could still call tools.
-    assert_eq!(seen[1]["tool_choice"], "none");
+    assert!(steered.contains("as you continue"), "{steered}");
+    assert!(!steered.contains("Do not resume"), "{steered}");
+    // A normal request: the model keeps its tools and carries on.
+    assert_eq!(seen[1]["tool_choice"], "auto");
     assert_eq!(seen[0]["tool_choice"], "auto");
     assert_eq!(second[n - 1]["role"], "user");
     // Persisted and logged.

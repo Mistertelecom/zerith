@@ -3329,35 +3329,25 @@ fn a_child_out_of_time_after_work_hands_back_where_it_stopped() {
 }
 
 #[test]
-fn a_visual_task_comes_back_to_the_parent_once_and_goes_when_sent_again() {
+fn a_visual_task_is_delegated_with_the_redesign_method_and_a_note_back() {
     const VISUAL: &str = "Redesenhe o visual do mapa de rede: cores e layout legíveis.";
-    let first: Arc<Mutex<String>> = Default::default();
-    let second: Arc<Mutex<String>> = Default::default();
-    let ran = Arc::new(AtomicUsize::new(0));
-    let (f, s, r) = (first.clone(), second.clone(), ran.clone());
+    let back: Arc<Mutex<String>> = Default::default();
+    let child_prompt: Arc<Mutex<String>> = Default::default();
+    let (bk, cp) = (back.clone(), child_prompt.clone());
     let url = serve(move |b| {
         if prompt_of(b) == "PAI" {
             let tools = tool_msgs(b);
-            let delegate = |id: &str| {
-                calls(&[(
-                    id,
+            if tools.is_empty() {
+                return calls(&[(
+                    "c1",
                     "agent",
                     json!({"description": "visual", "prompt": VISUAL, "agent": "general"}),
-                )])
-            };
-            return match tools.len() {
-                0 => delegate("c1"),
-                1 => {
-                    *f.lock().unwrap() = tools[0]["content"].as_str().unwrap_or("").into();
-                    delegate("c2")
-                }
-                _ => {
-                    *s.lock().unwrap() = tools[1]["content"].as_str().unwrap_or("").into();
-                    text("ok")
-                }
-            };
+                )]);
+            }
+            *bk.lock().unwrap() = tools[0]["content"].as_str().unwrap_or("").into();
+            return text("ok");
         }
-        r.fetch_add(1, Ordering::SeqCst);
+        *cp.lock().unwrap() = prompt_of(b);
         text("feito pelo filho")
     });
     let e = env(Mode::Bypass);
@@ -3376,11 +3366,17 @@ fn a_visual_task_comes_back_to_the_parent_once_and_goes_when_sent_again() {
         |_| {},
     )
     .unwrap();
-    let first = first.lock().unwrap();
-    assert!(first.contains("trabalho visual não delegado"), "{first}");
-    assert_eq!(ran.load(Ordering::SeqCst), 1, "only the repeated call ran");
-    let second = second.lock().unwrap();
-    assert!(second.contains("feito pelo filho"), "{second}");
+    // Not refused: the first delegation runs.
+    let back = back.lock().unwrap();
+    assert!(back.contains("feito pelo filho"), "{back}");
+    assert!(!back.contains("não delegado"), "{back}");
+    assert!(back.contains("confira a tela"), "{back}");
+    let child_prompt = child_prompt.lock().unwrap();
+    assert!(child_prompt.starts_with(VISUAL), "{child_prompt}");
+    assert!(
+        child_prompt.contains("print da tela antes"),
+        "{child_prompt}"
+    );
 }
 
 /// The subagent's account (its own server) is out of credit; the parent's

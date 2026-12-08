@@ -226,21 +226,18 @@ pub const SKILLS_BUDGET_CHARS: usize = 4000;
 /// request names, then the best BM25 matches.
 pub const SKILLS_TOP_K: usize = 12;
 
-/// What the model reads above the skill list. In the benchmarks the model
-/// called a skill once in 13 runs, never `security-audit` on a security
-/// review: a bare "to use one, call `skill`" reads as optional. On
-/// 2026-11-25 the softer "carregue" version still got no call in a whole
-/// MikroTik turn. Now in Hermes' words (agent/prompt_builder.py, `## Skills`
-/// section of `build_skills_system_prompt`, MIT): a matching skill, even
-/// partly, MUST be loaded, and "err on the side of loading — it is always
-/// better to have context you don't need than to miss critical steps,
-/// pitfalls"; Hermes users report it flows. Only a matching one: loading
-/// everything costs tokens and adds noise.
-const SKILLS_HEADER: &str = "# Skills disponíveis\nAntes de agir, confira a lista: se uma skill \
-corresponde ao pedido, mesmo em parte, você DEVE carregá-la com a ferramenta `skill` e seguir as \
-instruções dela, ainda que saiba fazer sozinho, porque a skill traz os comandos, as armadilhas e \
-o jeito certo de fazer aqui. Na dúvida, carregue: é melhor ter contexto sobrando do que errar um \
-passo, um comando ou uma armadilha conhecida. Siga sem skill só se nenhuma tiver relação.";
+/// What the model reads above the skill list. It used to say a skill that
+/// matched "even in part" MUST be loaded and "when in doubt, load": the model
+/// then loaded method skills on every turn (brainstorming with its approval
+/// gate, TDD, a 30k-char Rust guide) and followed their rituals over its own
+/// judgment. Now, as in Claude Code: a skill that clearly matches the request
+/// (its domain, device or procedure) is loaded before acting on that part; a
+/// word in common is not a match.
+const SKILLS_HEADER: &str = "# Skills disponíveis\nQuando uma skill desta lista corresponde \
+claramente ao pedido (o domínio, o equipamento ou o procedimento dela), carregue-a com a \
+ferramenta `skill` antes de agir nessa parte e use o que ela traz: comandos, armadilhas e o jeito \
+de fazer aqui. Uma palavra em comum não é correspondência; sem uma skill que corresponda, siga \
+sem nenhuma.";
 
 /// A ranked line's description is cut here, so twelve fit in the budget.
 const SKILL_DESC_CHARS: usize = 160;
@@ -763,7 +760,7 @@ pub fn build_prompt_context_with_skill_query(
                     let likely = likely_skills(lib, skill_query, &devices);
                     if !likely.is_empty() {
                         dyn_parts.push(format!(
-                            "Skills mais prováveis para este pedido: {}\nAntes de agir ou rodar comandos, chame `skill(name=\"...\")` para a skill mais relevante acima e siga o procedimento dela.",
+                            "Skills mais prováveis para este pedido: {}\nCarregue uma com `skill` se ela de fato corresponder ao que foi pedido.",
                             likely.join(", ")
                         ));
                     }
@@ -1792,98 +1789,64 @@ mod tests {
     }
 }
 
-/// The working-method skills that should be loaded for a task, named only
-/// when installed. A library with a hundred network/device skills would
-/// otherwise never surface these on a plain "corrija isso": the route is
-/// explicit so the trigger does not depend on BM25 luck.
+/// At most this many routes go in the prompt.
+const MAX_SKILL_ROUTES: usize = 5;
+
+/// Hints for the method and fact skills a task may call for, named only when
+/// installed: a library with a hundred device skills would otherwise bury
+/// them. At most [`MAX_SKILL_ROUTES`], in this order: tools that give facts
+/// (a calculator, a rule analyzer, the RFC text) and the checks before
+/// "done" first. Never a route to a skill that imposes a ritual on every
+/// task: `brainstorming` (stops until a person approves a design),
+/// `test-driven-development`, `writing-plans`, `rust-best-practices` (30k
+/// characters) or the thinking frameworks; the model chooses its process.
 fn skill_routes(installed: &[String]) -> String {
     let has = |n: &str| installed.iter().any(|x| x == n);
-    let mut lines: Vec<&str> = Vec::new();
-    if has("brainstorming") {
-        lines.push(
-            "- Feature/ideia nova ou requisito vago: `brainstorming` ANTES de planejar ou codar.",
-        );
-    }
-    if has("systematic-debugging") {
-        lines.push("- Bug, teste falhando ou comportamento inesperado: carregue `systematic-debugging` ANTES de propor a correção.");
-    }
-    if has("thinking-scientific-method") {
-        lines.push("- Bug com mais de uma causa plausível: use `thinking-scientific-method` para ranquear hipóteses e testar a mais barata primeiro.");
-    }
-    if has("thinking-kepner-tregoe") {
-        lines.push("- Defeito seletivo (só um cliente, horário ou equipamento): `thinking-kepner-tregoe` (IS/IS-NOT).");
-    }
-    if has("thinking-map-territory") {
-        lines.push("- Documentação/config diz uma coisa e o comportamento real outra: `thinking-map-territory`; vale o observado.");
-    }
-    if has("thinking-five-whys-plus") {
-        lines.push(
-            "- Causa imediata localizada mas a raiz sistêmica não: `thinking-five-whys-plus`.",
-        );
-    }
-    if has("thinking-ooda") {
-        lines.push(
-            "- Incidente em andamento sob pressão: `thinking-ooda` (agir com ~70% e reobservar).",
-        );
-    }
-    if has("writing-plans") {
-        lines.push("- Tarefa com 3+ passos ou requisitos: carregue `writing-plans` e monte o plano com `task_plan` antes de editar.");
-    }
-    if has("subagent-driven-development") {
-        lines.push("- Plano com tarefas independentes: `subagent-driven-development` (um `agent` por tarefa, revisão entre elas).");
-    }
-    if has("test-driven-development") {
-        lines.push("- Vai implementar ou corrigir comportamento: `test-driven-development` (teste falhando primeiro).");
-    }
-    if has("rust-best-practices") {
-        lines.push("- Qualquer código Rust (novo, refactor, debug): `rust-best-practices` antes de editar.");
-    }
-    if has("rust-review") {
-        lines.push("- Revisar Rust/crate/diff antes de PR: `rust-review`, com achados `file:line` e correção.");
-    }
-    if has("thinking-pre-mortem") {
-        lines.push("- Deploy, migração, mudança de rede ou decisão cara de reverter: `thinking-pre-mortem` antes de executar.");
-    }
-    if has("thinking-reversibility") {
-        lines.push("- Decisão de arquitetura: `thinking-reversibility` separa porta de mão dupla de compromisso caro.");
-    }
-    if has("verification-before-completion") {
-        lines.push("- Antes de dizer que terminou/corrigiu: `verification-before-completion` (rode a verificação e leia a saída).");
-    }
-    if has("requesting-code-review") {
-        lines.push("- Antes de merge/PR: `requesting-code-review` (revisor independente com contexto do diff).");
-    }
-    if has("subnet-calculator") {
-        lines.push("- Sub-rede, wildcard, VLSM ou “mesma rede?”: `subnet-calculator` (números vêm da ferramenta, não de memória).");
-    }
-    if has("fwrule-analyzer") {
-        lines.push(
-            "- Regras de firewall sombreadas/conflitantes: `fwrule-analyzer` antes de opinar.",
-        );
-    }
-    if has("bgp-registry-intel") {
-        lines.push("- RPKI/RDAP/prefixos anunciados/PeeringDB: `bgp-registry-intel`.");
-    }
-    if has("rfc-lookup") {
-        lines.push("- Citar RFC/seção: `rfc-lookup`, nunca de memória.");
-    }
-    if has("eve-lab-topology-design") {
-        lines.push("- Lab EVE-NG/`.unl`: `eve-lab-topology-design` valida órfãos, links e partições antes de montar.");
-    }
-    if has("pg-indexing") || has("pg-query-patterns") || has("pg-online-migrations") {
-        lines.push("- SQL/Postgres (consulta lenta, índice, migração, lock): carregue a skill `pg-*` correspondente antes de escrever SQL.");
-    }
-    if has("db-explain") {
-        lines.push("- Explicar um SELECT lento no banco real: `db-explain` (read-only, sem aplicar mudança).");
-    }
-    if has("engineering-discipline") {
-        lines.push("- Requisito ambíguo ou risco de inflar o diff: `engineering-discipline` (suposições explícitas, mudança cirúrgica).");
-    }
+    let candidates: [(bool, &str); 8] = [
+        (
+            has("systematic-debugging"),
+            "- Bug difícil, teste falhando sem causa clara: `systematic-debugging`.",
+        ),
+        (
+            has("verification-before-completion"),
+            "- Antes de dizer que terminou: `verification-before-completion` (rodar a verificação e ler a saída).",
+        ),
+        (
+            has("subnet-calculator"),
+            "- Sub-rede, wildcard, VLSM ou \u{201c}mesma rede?\u{201d}: `subnet-calculator` (números da ferramenta, não de memória).",
+        ),
+        (
+            has("fwrule-analyzer"),
+            "- Regras de firewall sombreadas ou conflitantes: `fwrule-analyzer`.",
+        ),
+        (
+            has("thinking-pre-mortem"),
+            "- Mudança de rede em produção, deploy ou migração cara de reverter: `thinking-pre-mortem`.",
+        ),
+        (
+            has("rfc-lookup"),
+            "- Citar RFC ou seção: `rfc-lookup`, não de memória.",
+        ),
+        (
+            has("bgp-registry-intel"),
+            "- RPKI, RDAP, prefixos anunciados, PeeringDB: `bgp-registry-intel`.",
+        ),
+        (
+            has("pg-indexing") || has("pg-query-patterns") || has("pg-online-migrations"),
+            "- Postgres (consulta lenta, índice, migração, lock): a skill `pg-*` correspondente.",
+        ),
+    ];
+    let lines: Vec<&str> = candidates
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, l)| *l)
+        .take(MAX_SKILL_ROUTES)
+        .collect();
     if lines.is_empty() {
         return String::new();
     }
     format!(
-        "[Skills de raciocínio] Para este tipo de tarefa, carregue a skill indicada antes de agir:\n{}",
+        "[Skills de apoio] Quando a tarefa for de um destes tipos, a skill indicada ajuda:\n{}",
         lines.join("\n")
     )
 }
@@ -2873,11 +2836,12 @@ mod skills_tests {
         let idx = skills_index(&lib, "qualquer coisa", SKILLS_BUDGET_CHARS);
         assert!(idx.contains("- demo: d-demo"), "{idx}");
         assert!(!idx.contains("skill_search"));
-        // The list must tell the model to load a matching skill before acting,
-        // not just how to (it treated "to use one, call skill" as optional).
-        assert!(idx.contains("Antes de agir"), "{idx}");
-        assert!(idx.contains("mesmo em parte"), "{idx}");
-        assert!(idx.contains("Na dúvida, carregue"), "{idx}");
+        // A clearly matching skill is loaded before acting; a loose match is
+        // not ("when in doubt, load" made every turn load method skills).
+        assert!(idx.contains("claramente ao pedido"), "{idx}");
+        assert!(idx.contains("antes de agir nessa parte"), "{idx}");
+        assert!(!idx.contains("Na dúvida, carregue"), "{idx}");
+        assert!(!idx.contains("DEVE"), "{idx}");
     }
 
     #[test]
@@ -3640,20 +3604,50 @@ mod gateway_tests {
     }
 
     #[test]
-    fn skill_routes_name_only_installed_skills() {
+    fn skill_routes_name_only_installed_skills_and_never_force_a_ritual() {
         let names = vec![
             "systematic-debugging".to_string(),
             "rust-best-practices".to_string(),
+            "brainstorming".to_string(),
+            "writing-plans".to_string(),
+            "test-driven-development".to_string(),
             "pg-indexing".to_string(),
             "network-consulting".to_string(),
         ];
         let routes = skill_routes(&names);
         assert!(routes.contains("systematic-debugging"), "{routes}");
-        assert!(routes.contains("rust-best-practices"), "{routes}");
         assert!(routes.contains("pg-*"), "{routes}");
-        assert!(!routes.contains("test-driven-development"), "{routes}");
-        assert!(!routes.contains("network-consulting"), "{routes}");
+        for ritual in [
+            "rust-best-practices",
+            "brainstorming",
+            "writing-plans",
+            "test-driven-development",
+            "network-consulting",
+        ] {
+            assert!(!routes.contains(ritual), "{ritual}: {routes}");
+        }
+        assert!(!routes.contains("ANTES"), "{routes}");
         assert!(skill_routes(&["network-consulting".to_string()]).is_empty());
+
+        // every route skill installed: still at most five lines
+        let all: Vec<String> = [
+            "systematic-debugging",
+            "verification-before-completion",
+            "subnet-calculator",
+            "fwrule-analyzer",
+            "thinking-pre-mortem",
+            "rfc-lookup",
+            "bgp-registry-intel",
+            "pg-indexing",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let routes = skill_routes(&all);
+        assert_eq!(
+            routes.lines().filter(|l| l.starts_with("- ")).count(),
+            MAX_SKILL_ROUTES
+        );
     }
 
     #[test]

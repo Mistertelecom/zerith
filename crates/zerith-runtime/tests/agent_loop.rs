@@ -1251,7 +1251,7 @@ fn the_step_budget_is_told_to_the_model_as_synthetic_context() {
         .messages(&sid, 100, 0)
         .unwrap()
         .into_iter()
-        .find(|m| m.content.starts_with("[orçamento: passo 3 de 4"))
+        .find(|m| m.content.contains("[orçamento: passo 3 de 4"))
         .expect("budget line stored");
     assert_eq!(row.role, Role::User);
     let raw = row.raw.unwrap();

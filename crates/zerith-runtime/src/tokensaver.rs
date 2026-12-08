@@ -69,11 +69,27 @@ pub fn compress_tool_output(tool_name: &str, text: &str) -> RtkOutcome {
     if is_routeros_listing(text) {
         return unchanged(text);
     }
+    // A failing command is shown whole: the error to fix is in it, and a
+    // summary drops lines the compiler or the test runner printed.
+    if exit_code(text).is_some_and(|c| c != 0) {
+        return unchanged(text);
+    }
     let mut out = compress_command_output(tool_name, text);
     if out.filter.is_some() {
         keep_frame(text, &mut out);
     }
     out
+}
+
+/// The `exit N` line the shell tools put first, if any.
+fn exit_code(text: &str) -> Option<i64> {
+    text.lines()
+        .find(|l| !l.trim().is_empty())?
+        .trim()
+        .strip_prefix("exit ")?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Tools whose output is raw command/terminal text. `grep` and `glob` are
@@ -178,14 +194,14 @@ fn compress_command_output(tool_name: &str, text: &str) -> RtkOutcome {
         })
     };
 
-    if is_git_log(head) {
-        if let Some(res) = accept(filter_git_log(text), "git-log") {
-            return res;
-        }
+    // A diff is what was asked for (`git diff`, `git show`, `git log -p`):
+    // every hunk stays. Only the spill cap of the pipeline applies.
+    if is_git_diff(head) || text.contains("\ndiff --git ") {
+        return unchanged(text);
     }
 
-    if is_git_diff(head) {
-        if let Some(res) = accept(filter_git_diff(text), "git-diff") {
+    if is_git_log(head) {
+        if let Some(res) = accept(filter_git_log(text), "git-log") {
             return res;
         }
     }
@@ -198,9 +214,10 @@ fn compress_command_output(tool_name: &str, text: &str) -> RtkOutcome {
 
     let grep_like = is_grep_output(&head_lines);
     if is_build_output(head, grep_like) {
-        if let Some(res) = accept(filter_build_output(text), "build-output") {
-            return res;
-        }
+        // Only the progress noise goes; never on to the cutting filters
+        // below, which could drop an error from the middle of the log.
+        return accept(filter_build_output(text), "build-output")
+            .unwrap_or_else(|| unchanged(text));
     }
 
     if grep_like {
@@ -265,21 +282,12 @@ fn is_git_log(head: &str) -> bool {
 
 fn filter_git_log(text: &str) -> Option<String> {
     let mut kept = Vec::new();
-    let mut in_diff = false;
     let mut kept_subject = false;
 
     for line in text.lines() {
         if is_commit_line(line) {
-            in_diff = false;
             kept_subject = false;
             kept.push(line);
-            continue;
-        }
-        if line.starts_with("diff --git ") {
-            in_diff = true;
-            continue;
-        }
-        if in_diff {
             continue;
         }
         // `--stat` rows (` path | 12 ++-`) are what the caller asked for: keep them
@@ -314,88 +322,6 @@ fn filter_git_log(text: &str) -> Option<String> {
 
 fn is_git_diff(head: &str) -> bool {
     head.contains("diff --git ") || head.lines().any(|l| l.starts_with("@@ "))
-}
-
-struct DiffFile<'a> {
-    header: Option<&'a str>,
-    meta: Vec<&'a str>,
-    hunks: Vec<&'a str>,
-    added: usize,
-    removed: usize,
-}
-
-fn filter_git_diff(text: &str) -> Option<String> {
-    let mut files: Vec<DiffFile<'_>> = Vec::new();
-
-    for line in text.lines() {
-        if line.starts_with("diff --git ") {
-            files.push(DiffFile {
-                header: Some(line),
-                meta: Vec::new(),
-                hunks: Vec::new(),
-                added: 0,
-                removed: 0,
-            });
-            continue;
-        }
-        if files.is_empty() {
-            files.push(DiffFile {
-                header: None,
-                meta: Vec::new(),
-                hunks: Vec::new(),
-                added: 0,
-                removed: 0,
-            });
-        }
-        let cur = files.last_mut().expect("non-empty diff files");
-        if cur.hunks.is_empty()
-            && (line.starts_with("index ")
-                || line.starts_with("old mode ")
-                || line.starts_with("new mode ")
-                || line.starts_with("similarity index ")
-                || line.starts_with("dissimilarity index "))
-        {
-            continue;
-        }
-        if cur.hunks.is_empty()
-            && (line.starts_with("--- ")
-                || line.starts_with("+++ ")
-                || line.starts_with("rename ")
-                || line.starts_with("copy "))
-        {
-            cur.meta.push(line);
-            continue;
-        }
-        if line.starts_with('+') && !line.starts_with("+++") {
-            cur.added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            cur.removed += 1;
-        }
-        cur.hunks.push(line);
-    }
-
-    if files.is_empty() {
-        return None;
-    }
-
-    let mut out = Vec::new();
-    for f in files {
-        match f.header {
-            Some(h) => out.push(format!("{h} (+{} -{})", f.added, f.removed)),
-            None => out.push(format!("diff (+{} -{})", f.added, f.removed)),
-        }
-        for m in f.meta {
-            out.push(m.to_string());
-        }
-        for h in f.hunks.iter().take(100) {
-            out.push((*h).to_string());
-        }
-        if f.hunks.len() > 100 {
-            out.push(format!("... (+{} hunk lines omitted)", f.hunks.len() - 100));
-        }
-    }
-
-    Some(out.join("\n"))
 }
 
 // --- git-status -------------------------------------------------------------
@@ -558,148 +484,52 @@ fn is_build_output(head: &str, grep_like: bool) -> bool {
         || (!grep_like && (head.contains("error:") || head.contains("ERROR:")))
 }
 
-fn is_numbered_pipe_line(trimmed: &str) -> bool {
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return false;
-    }
-    let rest = trimmed[digits..].trim_start();
-    rest.starts_with('|')
-}
-
+/// Drops the progress noise of a build (`Compiling`, `Downloading`,
+/// `Checking`…) and keeps every other line where it was: errors, warnings,
+/// test names, failures and summaries all reach the model.
 fn filter_build_output(text: &str) -> Option<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum DiagState {
-        None,
-        Error,
-        Warning,
-        SkipWarning,
-    }
-
+    const NOISE: &[&str] = &[
+        "Compiling ",
+        "Checking ",
+        "Fresh ",
+        "Blocking ",
+        "Updating ",
+        "Locking ",
+        "Adding ",
+    ];
+    const FETCH: &[&str] = &["Downloading ", "Downloaded ", "Fetching "];
     let mut compiled = 0usize;
     let mut downloaded = 0usize;
-    let mut warnings_seen = 0usize;
-    let mut warnings: Vec<&str> = Vec::new();
-    let mut errors: Vec<&str> = Vec::new();
-    let mut summaries: Vec<&str> = Vec::new();
-    let mut state = DiagState::None;
-
+    let mut kept: Vec<&str> = Vec::new();
+    // The count goes where the first noise line was, so the `exit` line and
+    // anything printed before the build keep their place.
+    let mut count_at: Option<usize> = None;
     for line in text.lines() {
         let t = line.trim_start();
-
-        if t.starts_with("Compiling ") {
-            compiled += 1;
-            state = DiagState::None;
+        if NOISE.iter().any(|p| t.starts_with(p)) {
+            compiled += usize::from(t.starts_with("Compiling ") || t.starts_with("Checking "));
+            count_at.get_or_insert(kept.len());
             continue;
         }
-        if t.starts_with("Downloading ")
-            || t.starts_with("Downloaded ")
-            || t.starts_with("Fetching ")
-        {
+        if FETCH.iter().any(|p| t.starts_with(p)) {
             downloaded += 1;
-            state = DiagState::None;
+            count_at.get_or_insert(kept.len());
             continue;
         }
-        if t.starts_with("Fresh ")
-            || t.starts_with("Checking ")
-            || t.starts_with("Blocking ")
-            || t.starts_with("Updating ")
-            || t.starts_with("Locking ")
-        {
-            state = DiagState::None;
-            continue;
-        }
-
-        if t.starts_with("warning:") && (t.contains("generated ") || t.contains("emitted")) {
-            summaries.push(line);
-            state = DiagState::None;
-            continue;
-        }
-        if t.starts_with("Finished ")
-            || t.starts_with("test result:")
-            || t.starts_with("BUILD FAILED")
-            || t.starts_with("BUILD SUCCESS")
-        {
-            summaries.push(line);
-            state = DiagState::None;
-            continue;
-        }
-
-        if t.contains("panicked at")
-            || t.ends_with("... FAILED")
-            || t.starts_with("failures:")
-            || t.starts_with("---- ")
-            || t.starts_with("thread '")
-        {
-            state = DiagState::Error;
-            errors.push(line);
-            continue;
-        }
-        if t.starts_with("error[")
-            || t.starts_with("error:")
-            || t.starts_with("ERROR:")
-            || t.starts_with("npm ERR!")
-            || t.starts_with("FAILED:")
-            || t.contains("BUILD FAILED")
-        {
-            state = DiagState::Error;
-            errors.push(line);
-            continue;
-        }
-
-        if t.starts_with("warning:") || t.starts_with("warning[") || t.starts_with("WARNING:") {
-            warnings_seen += 1;
-            if warnings_seen <= 5 {
-                state = DiagState::Warning;
-                warnings.push(line);
-            } else {
-                state = DiagState::SkipWarning;
-            }
-            continue;
-        }
-
-        let is_ctx = t.starts_with("-->")
-            || t.starts_with('|')
-            || t.starts_with("= ")
-            || is_numbered_pipe_line(t);
-
-        if is_ctx {
-            match state {
-                DiagState::Error | DiagState::None => errors.push(line),
-                DiagState::Warning => warnings.push(line),
-                DiagState::SkipWarning => {}
-            }
-        } else if t.is_empty() {
-            if state == DiagState::Error && errors.last().is_some_and(|l| !l.trim().is_empty()) {
-                errors.push(line);
-            }
-            state = DiagState::None;
-        } else if state == DiagState::Error {
-            errors.push(line);
-        } else if state == DiagState::Warning {
-            warnings.push(line);
-        }
+        kept.push(line);
     }
-
-    let mut out: Vec<String> = Vec::new();
+    let at = count_at?;
+    let mut counts: Vec<String> = Vec::new();
     if compiled > 0 {
-        out.push(format!("Compiled {compiled} packages"));
+        counts.push(format!("Compiled {compiled} packages"));
     }
     if downloaded > 0 {
-        out.push(format!("Downloaded {downloaded} packages"));
+        counts.push(format!("Downloaded {downloaded} packages"));
     }
-    out.extend(warnings.into_iter().map(str::to_string));
-    if warnings_seen > 5 {
-        out.push(format!("... (+{} warnings omitted)", warnings_seen - 5));
-    }
-    out.extend(errors.into_iter().map(str::to_string));
-    out.extend(summaries.into_iter().map(str::to_string));
-
-    if out.is_empty() {
-        None
-    } else {
-        Some(out.join("\n"))
-    }
+    let mut out: Vec<String> = kept[..at].iter().map(|l| l.to_string()).collect();
+    out.extend(counts);
+    out.extend(kept[at..].iter().map(|l| l.to_string()));
+    Some(out.join("\n"))
 }
 
 // --- grep -------------------------------------------------------------------
@@ -1197,15 +1027,27 @@ mod fidelity_tests {
     }
 
     #[test]
-    fn exit_code_and_spill_note_survive_filters() {
+    fn a_failing_command_passes_whole() {
         let mut s = String::from("exit 101\n--- stdout\n");
+        for i in 0..200 {
+            s += &format!("   Compiling crate{i} v0.1.0\n");
+        }
+        s += "error[E0308]: mismatched types\n";
+        let out = c("shell", &s);
+        assert_eq!(out.filter, None);
+        assert_eq!(out.text, s);
+    }
+
+    #[test]
+    fn exit_code_and_spill_note_survive_filters() {
+        let mut s = String::from("exit 0\n--- stdout\n");
         for i in 0..200 {
             s += &format!("   Compiling crate{i} v0.1.0\n");
         }
         s += "\n\n[saída completa: /spill/s/call_0-1-0.txt (900 linhas); use read_file com offset/limit ou grep]";
         let out = c("shell", &s);
         assert!(out.filter.is_some());
-        assert!(out.text.starts_with("exit 101\n"), "{}", out.text);
+        assert!(out.text.starts_with("exit 0\n"), "{}", out.text);
         assert!(
             out.text
                 .contains("[saída completa: /spill/s/call_0-1-0.txt"),
@@ -1292,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn build_output_preserves_errors_and_caps_warnings() {
+    fn build_output_drops_progress_noise_and_keeps_every_diagnostic() {
         let mut s = String::new();
         for i in 0..25 {
             s.push_str(&format!("   Compiling pkg-{i:02} v0.1.0\n"));
@@ -1321,17 +1163,23 @@ mod tests {
         assert_eq!(out.saved_tokens, (out.saved_bytes / 4) as u64);
         assert!(out.text.contains("Compiled 25 packages"), "{}", out.text);
         assert!(out.text.contains("Downloaded 5 packages"), "{}", out.text);
-        assert!(out.text.contains("(+3 warnings omitted)"), "{}", out.text);
+        assert!(!out.text.contains("omitted"), "{}", out.text);
         assert!(out.text.contains("error[E0308]: mismatched types"));
         assert!(out.text.contains("--> src/main.rs:10:5"));
         assert!(out.text.contains("= note: cannot coerce"));
         assert!(out.text.contains("error: could not compile"));
         assert!(!out.text.contains("Compiling pkg-12"));
-        assert!(!out.text.contains("unused variable `v8`"));
+        // every warning stays, and the error keeps its place after them
+        assert!(out.text.contains("unused variable `v8`"));
+        let (w8, e) = (
+            out.text.find("unused variable `v8`").unwrap(),
+            out.text.find("error[E0308]").unwrap(),
+        );
+        assert!(w8 < e, "{}", out.text);
     }
 
     #[test]
-    fn git_diff_summarizes_counts_and_caps_hunk_lines() {
+    fn a_diff_passes_whole() {
         let mut s = String::from("diff --git a/src/lib.rs b/src/lib.rs\nindex 1234..5678 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,140 +1,140 @@\n");
         for i in 0..130 {
             s.push_str(&format!("+added line {i:03}\n"));
@@ -1339,17 +1187,16 @@ mod tests {
         for i in 0..10 {
             s.push_str(&format!("-removed line {i:03}\n"));
         }
-
         let out = compress_tool_output("shell", &s);
-        assert_eq!(out.filter, Some("git-diff"));
-        assert!(out.saved_bytes > 0);
-        assert!(out.text.contains("(+130 -10)"), "{}", out.text);
-        assert!(
-            out.text.contains("(+41 hunk lines omitted)"),
-            "{}",
-            out.text
-        );
-        assert!(!out.text.contains("index 1234..5678"));
+        assert_eq!(out.filter, None);
+        assert_eq!(out.text, s);
+
+        // `git show`: a log header, then the diff the model asked to see
+        let show =
+            format!("commit 0123456789abcdef\nAuthor: a <a@b>\nDate: Mon\n\n    fix: x\n\n{s}");
+        let out = compress_tool_output("shell", &show);
+        assert_eq!(out.filter, None);
+        assert!(out.text.contains("+added line 129"));
     }
 
     #[test]
@@ -1466,20 +1313,19 @@ mod tests {
 
     #[test]
     fn git_log_find_tree_and_dedup_filters_work() {
-        // git-log omits diff bodies
-        let mut log = String::from(
-            "commit 0123456789abcdef\nAuthor: Dev <dev@example.com>\nDate: Mon Jan 1\n\n    feat: fast path\n\n 1 file changed, 2 insertions(+)\n",
-        );
-        log.push_str("diff --git a/a.rs b/a.rs\n");
-        for i in 0..40 {
-            log.push_str(&format!("+long diff payload line {i:03}\n"));
+        // git-log keeps each commit's header and subject, not the body
+        let mut log = String::new();
+        for n in 0..6 {
+            log.push_str(&format!(
+                "commit {n}123456789abcdef\nAuthor: Dev <dev@example.com>\nDate: Mon Jan 1\n\n    feat: fast path {n}\n\n    long body line that explains the change\n\n 1 file changed, 2 insertions(+)\n\n"
+            ));
         }
         let out = compress_tool_output("shell", &log);
         assert_eq!(out.filter, Some("git-log"));
         assert!(out.text.contains("commit 0123456789abcdef"));
-        assert!(out.text.contains("    feat: fast path"));
+        assert!(out.text.contains("    feat: fast path 5"));
         assert!(out.text.contains("1 file changed"));
-        assert!(!out.text.contains("long diff payload"));
+        assert!(!out.text.contains("long body line"));
 
         // find groups by directory
         let mut paths = String::new();

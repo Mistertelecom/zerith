@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 pub const LB_HOST: &str = "hatch.metaaivm.com";
 pub const NOISE_PATH: &str = "/v1/noise";
 pub const APP_ID: &str = "hatch-web";
+/// Body bytes kept per stream while waiting for its end (history answers
+/// are tens of KB).
+const MAX_PENDING_BODY: usize = 8 << 20;
 
 /// What one poll of the connection produced.
 #[derive(Debug, Clone, PartialEq)]
@@ -239,11 +242,16 @@ impl<S: Socket> HatchConn<S> {
                             return Some(Inbound::Event { sid, obj });
                         }
                     }
-                    self.pending
-                        .entry(sid)
-                        .or_default()
-                        .body
-                        .extend_from_slice(&c.data);
+                    let body = &mut self.pending.entry(sid).or_default().body;
+                    // A subscription never ends, so what is not an event
+                    // would pile up for the whole connection: past the cap,
+                    // the oldest bytes go (no answer we read is that large).
+                    if body.len() + c.data.len() > MAX_PENDING_BODY {
+                        let keep = MAX_PENDING_BODY.saturating_sub(c.data.len());
+                        let drop = body.len().saturating_sub(keep);
+                        body.drain(..drop);
+                    }
+                    body.extend_from_slice(&c.data);
                 }
                 if c.end_body {
                     let p = self.pending.remove(&sid).unwrap_or_default();

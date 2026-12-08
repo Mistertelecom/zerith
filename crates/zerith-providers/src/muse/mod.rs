@@ -38,7 +38,7 @@ use crate::{
 use bootstrap::BootError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -247,7 +247,9 @@ fn mask_pairs(out: &mut String) {
                 if end > start && &out[start..end] != "***" {
                     out.replace_range(start..end, "***");
                 }
-                i = start + 3;
+                // past the mask; an empty value leaves `start` on whatever
+                // character follows, which may be wider than one byte
+                i = if end > start { start + 3 } else { start };
                 continue;
             }
             i += name_len.max(1);
@@ -269,14 +271,61 @@ fn mask_cookie_headers(out: &mut String) {
         let end = out[start..]
             .find(['\n', '\r', '"'])
             .map_or(out.len(), |e| start + e);
-        if out[start..end].trim() != "***" && !out[start..end].trim().is_empty() {
+        let value = out[start..end].trim();
+        if value != "***" && !value.is_empty() {
             out.replace_range(start..end, " ***");
+            from = start + 4;
+        } else {
+            // nothing replaced: resume where the value ended, a char boundary
+            from = end;
         }
-        from = (start + 4).min(out.len());
     }
 }
 
 // --- paths and ids -------------------------------------------------------------------
+
+/// A map every Zerith process on this machine shares (the CLI and the
+/// desktop at once): merges in what another process wrote since we loaded,
+/// `newer(theirs, ours)` deciding which copy of a key wins.
+pub(crate) fn merge_shared_map<V: serde::de::DeserializeOwned>(
+    path: &Path,
+    map: &mut HashMap<String, V>,
+    newer: impl Fn(&V, &V) -> bool,
+) {
+    let Some(on_disk) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, V>>(&s).ok())
+    else {
+        return;
+    };
+    for (k, theirs) in on_disk {
+        match map.get(&k) {
+            Some(ours) if !newer(&theirs, ours) => {}
+            _ => {
+                map.insert(k, theirs);
+            }
+        }
+    }
+}
+
+/// Replaces a shared map's file by a rename, so a reader in another process
+/// never sees half of it.
+pub(crate) fn write_shared_map<V: serde::Serialize>(path: &Path, map: &HashMap<String, V>) {
+    let Ok(text) = serde_json::to_string(map) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        hex(&noise::random::<4>())
+    ));
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 static STATE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -462,7 +511,15 @@ pub fn refresh_tokens(
 /// cookies.
 pub fn renew(cred: &OAuthCredential) -> std::result::Result<OAuthCredential, OAuthError> {
     let mut secret = MuseSecret::from_credential(cred).map_err(OAuthError::Parse)?;
-    refresh_tokens(&mut secret, Duration::from_secs(30)).map_err(|e| match e {
+    let before = secret.cookies.clone();
+    let renewed = refresh_tokens(&mut secret, Duration::from_secs(30));
+    if renewed.is_err() && secret.cookies != before {
+        // rotated before the failure: this process keeps the live copy
+        secret.updated_at = now_secs();
+        remember(&secret);
+        cache_session(&secret);
+    }
+    renewed.map_err(|e| match e {
         BootError::LoginLost(_) => OAuthError::LoginLost,
         BootError::Refused { status, body } => OAuthError::Http(status, body),
         BootError::Transport(m) => OAuthError::Io(m),
@@ -559,8 +616,18 @@ fn connect(secret: &MuseSecret, timeout: Duration) -> Result<Conn> {
 fn open(secret: &mut MuseSecret, account: Option<&str>, timeout: Duration) -> Result<Conn> {
     for attempt in 0..2 {
         if attempt == 1 || !secret.tokens_fresh(now_secs()) {
-            refresh_tokens(secret, timeout).map_err(boot_to_provider)?;
-            persist(account, secret);
+            let before = secret.cookies.clone();
+            let renewed = refresh_tokens(secret, timeout);
+            // `/api/session` rotates the cookies first: keep them even when a
+            // later step failed, or the vault holds values muse.ai retired
+            if renewed.is_err() && secret.cookies != before {
+                secret.updated_at = now_secs();
+                remember(secret);
+            }
+            if renewed.is_ok() || secret.cookies != before {
+                persist(account, secret);
+            }
+            renewed.map_err(boot_to_provider)?;
         }
         match connect(secret, timeout) {
             Ok(c) => return Ok(c),
@@ -811,6 +878,23 @@ mod tests {
         // missing the device cookie
         let err = parse_pasted("hatch_sess=only-this-one").unwrap_err();
         assert!(err.contains("hatch_native_auth_device"));
+    }
+
+    #[test]
+    fn masking_never_panics_on_empty_values_beside_accents() {
+        for text in [
+            "hatch_x=; é depois",
+            "hatch_x=",
+            "auth_token=&ção",
+            "cookie:\"ção\"",
+            "Cookie:\nSet-Cookie: hatch_sess=abc; ç",
+            "erro: cookie: *** é",
+            "çcookie:ç hatch_a=ã;hatch_b=;é",
+        ] {
+            let out = redact(text);
+            assert!(!out.contains("abc"), "{out}");
+        }
+        assert_eq!(redact("hatch_x=; é depois"), "hatch_x=; é depois");
     }
 
     #[test]

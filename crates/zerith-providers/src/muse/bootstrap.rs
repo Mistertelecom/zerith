@@ -50,12 +50,25 @@ impl std::fmt::Display for BootError {
 }
 
 /// What the Noise WebSocket needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tokens {
     pub vm_id: String,
     pub gateway_url: String,
     pub auth_token: String,
     pub notary_token: String,
+}
+
+/// The tokens open the account's VM: `{:?}` (a test failure, a log line)
+/// shows that they are there, never their value.
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("vm_id", &self.vm_id)
+            .field("gateway_url", &self.gateway_url)
+            .field("auth_token", &"***")
+            .field("notary_token", &"***")
+            .finish()
+    }
 }
 
 /// Default when the login was pasted without a User-Agent: a current Chrome

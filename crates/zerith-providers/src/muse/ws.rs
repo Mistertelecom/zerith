@@ -43,7 +43,6 @@ impl Socket for TlsStream {
     }
 }
 
-#[derive(Debug)]
 pub enum WsError {
     Io(io::Error),
     /// The server answered the upgrade with something other than 101.
@@ -68,6 +67,14 @@ impl std::fmt::Display for WsError {
                 None => write!(f, "websocket fechado pelo servidor"),
             },
         }
+    }
+}
+
+/// A refused upgrade carries the server's body, which may echo a token from
+/// the URL: `{:?}` shows the masked text, never the raw fields.
+impl std::fmt::Debug for WsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WsError({})", super::redact(&self.to_string()))
     }
 }
 
@@ -111,11 +118,27 @@ fn accept_key(key: &str) -> String {
 /// `http/1.1` (the upgrade is HTTP/1.1, like the browser's).
 pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TlsStream> {
     use std::net::ToSocketAddrs;
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{host} sem endereço")))?;
-    let sock = TcpStream::connect_timeout(&addr, timeout)?;
+    // Every address in turn, IPv4 first: an IPv6 address that resolves but
+    // does not route would otherwise cost the whole timeout and then fail.
+    let mut addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let per_try = if addrs.len() > 1 {
+        (timeout / 2).max(Duration::from_secs(3))
+    } else {
+        timeout
+    };
+    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host} sem endereço"));
+    let mut sock = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, per_try) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    let sock = sock.ok_or(last)?;
     sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;

@@ -71,16 +71,19 @@ impl Browser {
             "nenhum Chrome ou Edge encontrado (defina ZERITH_BROWSER, ou cole o cabeçalho Cookie)"
                 .to_string()
         })?;
-        let profile = super::state_dir().join("muse-browser").join(format!(
+        let runs = super::state_dir().join("muse-browser");
+        sweep_stale_profiles(&runs);
+        let profile = runs.join(format!(
             "run-{}-{}",
             std::process::id(),
             super::hex(&super::noise::random::<6>())
         ));
         std::fs::create_dir_all(&profile).map_err(err)?;
         let mut cmd = Command::new(&exe);
+        // No --remote-allow-origins: our client sends no Origin header, and
+        // the flag would let any local page drive the logged-in browser.
         cmd.arg(format!("--user-data-dir={}", profile.display()))
             .arg("--remote-debugging-port=0")
-            .arg("--remote-allow-origins=*")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-sync")
@@ -372,13 +375,96 @@ impl Browser {
         let _ = self.child.kill();
         let _ = self.child.wait();
         // the profile held the session cookies: it must not stay behind
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
+        remove_profile(&self.profile);
     }
+}
+
+/// Deletes a profile folder, retrying while the browser lets go of its files.
+/// A folder that stays is reported: it holds the account's cookies, and the
+/// next launch sweeps it.
+fn remove_profile(profile: &Path) -> bool {
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(profile).is_ok() || !profile.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    eprintln!(
+        "zerith: muse: não consegui apagar o perfil temporário {} (o próximo uso tenta de novo)",
+        profile.display()
+    );
+    false
+}
+
+/// Whether process `pid` still runs. Unknown counts as running, so a folder
+/// in use by another Zerith is never touched.
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    #[cfg(not(windows))]
+    let out = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        #[cfg(windows)]
+        Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
+        #[cfg(not(windows))]
+        Ok(o) => o.status.success(),
+        Err(_) => true,
+    }
+}
+
+/// Profiles left by runs whose Zerith process is gone (killed mid-login, a
+/// panic, a delete Windows refused): each one holds live muse.ai and Meta
+/// cookies. A browser still open on one is closed first.
+fn sweep_stale_profiles(runs: &Path) {
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("run-")
+            .and_then(|r| r.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me || pid_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some((port, ws_path)) = active_port(&path) {
+            close_orphan(port, &ws_path);
+        }
+        remove_profile(&path);
+    }
+}
+
+/// `Browser.close` to a browser whose owner died; nothing if it is gone.
+fn close_orphan(port: u16, ws_path: &str) {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(tcp) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return;
+    };
+    let Ok(mut ws) = WebSocket::connect(
+        tcp,
+        &format!("127.0.0.1:{port}"),
+        ws_path,
+        &[],
+        Duration::from_secs(3),
+    ) else {
+        return;
+    };
+    let _ = ws.send_text(&json!({"id": 1, "method": "Browser.close", "params": {}}).to_string());
+    let _ = ws.poll(Duration::from_secs(2));
 }
 
 impl Drop for Browser {

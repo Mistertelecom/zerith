@@ -99,6 +99,9 @@ pub fn load_thread(key: &str) -> Option<ThreadState> {
 pub fn save_thread(key: &str, state: ThreadState) {
     with_threads(|m| {
         m.insert(key.to_string(), state);
+        // pick up side chats another Zerith process started meanwhile
+        let path = threads_file();
+        super::merge_shared_map(&path, m, |a, b| a.updated_at > b.updated_at);
         if m.len() > MAX_THREADS {
             let mut by_age: Vec<(String, i64)> =
                 m.iter().map(|(k, v)| (k.clone(), v.updated_at)).collect();
@@ -107,13 +110,7 @@ pub fn save_thread(key: &str, state: ThreadState) {
                 m.remove(&k);
             }
         }
-        if let Ok(s) = serde_json::to_string(&*m) {
-            let path = threads_file();
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(path, s);
-        }
+        super::write_shared_map(&path, m);
     });
 }
 
@@ -492,6 +489,10 @@ impl Default for Limits {
     }
 }
 
+/// How long the subscription must stay quiet before the replay of the side
+/// chat counts as over and our message goes out.
+const REPLAY_QUIET: Duration = Duration::from_millis(400);
+
 fn http_failure(path: &str, status: i32, body: &Value) -> ProviderError {
     let text = super::redact(&body.to_string().chars().take(400).collect::<String>());
     if status == 429 || mentions_quota(&text) {
@@ -559,7 +560,14 @@ pub fn converse<S: Socket>(
     let mut last_life = Instant::now();
     let mut send_sid: Option<i64> = None;
     let mut send_start_ms = now_ms();
-    let mut subscribed = false;
+    let mut subscribed_at: Option<Instant> = None;
+    let mut last_sub_event: Option<Instant> = None;
+    // `subscribe` replays the whole side chat (after_chat_event_seq 0): the
+    // previous turn's reply, ended a second ago, sits inside the 5 s ts_ms
+    // slack. Its events all carry a `seq` no higher than the last one seen
+    // before our message went out.
+    let mut max_seq: Option<i64> = None;
+    let mut seq_floor: Option<i64> = None;
     let mut sub_dead = false;
     let mut ack: Option<String> = None;
     let mut streamed = String::new();
@@ -601,10 +609,14 @@ pub fn converse<S: Socket>(
                 "muse: tempo esgotado esperando a resposta".into(),
             ));
         }
-        // send once the subscription is live, or after 3 s regardless
+        // send once the subscription is live and its replay of the side chat
+        // has gone quiet, or after 3 s regardless
+        let replay_over = subscribed_at
+            .is_some_and(|at| last_sub_event.map_or(at, |e| e.max(at)).elapsed() > REPLAY_QUIET);
         if send_sid.is_none()
-            && (subscribed || sub_dead || started.elapsed() > Duration::from_secs(3))
+            && (replay_over || sub_dead || started.elapsed() > Duration::from_secs(3))
         {
+            seq_floor = max_seq;
             send_start_ms = now_ms();
             send_sid = Some(conn.request(
                 "POST",
@@ -638,8 +650,22 @@ pub fn converse<S: Socket>(
             continue;
         };
         match ev {
-            Inbound::Responded { sid, .. } if sid == sub => subscribed = true,
+            Inbound::Responded { sid, .. } if sid == sub => {
+                subscribed_at.get_or_insert_with(Instant::now);
+            }
             Inbound::Event { sid, obj } if sid == sub => {
+                last_sub_event = Some(Instant::now());
+                let seq = obj["seq"].as_i64();
+                if let Some(s) = seq {
+                    max_seq = Some(max_seq.map_or(s, |m| m.max(s)));
+                }
+                // before our message went out, everything is history
+                if send_sid.is_none() {
+                    continue;
+                }
+                if seq.zip(seq_floor).is_some_and(|(s, floor)| s <= floor) {
+                    continue;
+                }
                 match fold_event(&obj, send_start_ms, turn.session_id) {
                     Fold::Skip => {}
                     Fold::Activity => last_life = Instant::now(),
@@ -651,7 +677,10 @@ pub fn converse<S: Socket>(
                         }
                     }
                     Fold::Done(full) => {
-                        if send_sid.is_none() {
+                        // A reply ends only after muse.ai took our message: an
+                        // end that comes first is a late replay. If it was ours
+                        // after all, the history poll below still reads it.
+                        if ack.is_none() {
                             continue;
                         }
                         let text = match full {
@@ -1057,6 +1086,60 @@ mod tests {
         assert_eq!(reply.message_id.as_deref(), Some("m-9"));
         assert!(!reply.via_history);
         assert_eq!(chunks, ["Olá", " mundo", "!"]);
+        conn.close();
+        h.join().unwrap();
+    }
+
+    /// A tool loop: the previous reply ended 2 s ago, and `subscribe` replays
+    /// it (inside the 5 s ts_ms slack). Neither that replay nor a late replayed
+    /// end before muse.ai acknowledged our message may become this reply.
+    #[test]
+    fn a_reply_replayed_from_the_last_turn_is_never_taken_for_the_new_one() {
+        let (port, h) = fake::spawn(|srv| {
+            let mut sub = 0;
+            while let Some((sid, r)) = srv.next_request() {
+                let recent = now_ms() - 2_000;
+                match r.path.as_str() {
+                    "/chat/subscribe" => {
+                        sub = sid;
+                        srv.open_stream(sid);
+                        srv.event(sid, &json!({"event": "message.user", "payload": {"text": "antes"}, "ts_ms": recent, "seq": 7}));
+                        srv.event(sid, &json!({"event": "delta.text_append", "payload": {"text": "RESPOSTA ANTERIOR"}, "ts_ms": recent, "seq": 8}));
+                        srv.event(sid, &json!({"event": "delta.message_done", "ts_ms": recent, "seq": 9, "payload": {"transcript": {"messages": [
+                            {"role": "assistant", "content": [{"type": "text", "text": "RESPOSTA ANTERIOR"}]}]}}}));
+                    }
+                    "/chat/stream" => {
+                        // a replayed end that slips in before the ack
+                        srv.event(sub, &json!({"event": "delta.message_done", "ts_ms": recent, "payload": {"transcript": {"messages": [
+                            {"role": "assistant", "content": [{"type": "text", "text": "ATRASADA"}]}]}}}));
+                        srv.complete(sid, 200, &json!({"message_id": "m-2"}));
+                        let now = now_ms();
+                        srv.event(sub, &json!({"event": "delta.text_append", "payload": {"text": "nova"}, "ts_ms": now, "seq": 11}));
+                        srv.event(sub, &json!({"event": "delta.message_done", "ts_ms": now, "seq": 12, "payload": {"transcript": {"messages": [
+                            {"role": "assistant", "content": [{"type": "text", "text": "nova resposta"}]}]}}}));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut conn = fake::connect(port);
+        let mut shown = String::new();
+        let reply = converse(
+            &mut conn,
+            &Turn {
+                message: "resultado da ferramenta",
+                session_id: "side-3",
+                node_id: "n",
+                timezone: "UTC",
+            },
+            &Cancel::default(),
+            &fast(),
+            &mut |t| shown.push_str(t),
+        )
+        .unwrap();
+        assert_eq!(reply.text, "nova resposta");
+        assert_eq!(shown, "nova resposta");
+        assert_eq!(reply.message_id.as_deref(), Some("m-2"));
         conn.close();
         h.join().unwrap();
     }

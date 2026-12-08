@@ -294,7 +294,12 @@ fn month_day(text: &str) -> Option<(u32, u32, Option<i64>)> {
         .trim_end_matches(|c: char| c.is_ascii_alphabetic())
         .parse()
         .ok()?;
-    let y = words.next().and_then(|w| w.parse().ok());
+    // Only a plausible year: a long digit run from the page would overflow
+    // the day arithmetic below.
+    let y = words
+        .next()
+        .and_then(|w| w.parse::<i64>().ok())
+        .filter(|y| (2000..=2200).contains(y));
     (1..=31).contains(&d).then_some((m, d, y))
 }
 
@@ -430,13 +435,9 @@ pub fn store(key: &str, usage: &MuseUsage, now: i64) {
                 usage: usage.clone(),
             },
         );
-        if let Ok(s) = serde_json::to_string_pretty(&*m) {
-            let path = cache_file();
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(path, s);
-        }
+        let path = cache_file();
+        super::merge_shared_map(&path, m, |a, b| a.fetched_at > b.fetched_at);
+        super::write_shared_map(&path, m);
     });
 }
 

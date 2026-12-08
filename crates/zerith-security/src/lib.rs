@@ -1382,10 +1382,38 @@ fn mask_known(text: &str) -> std::borrow::Cow<'_, str> {
     if known.is_empty() {
         return text.into();
     }
+    mask_values(text, &known)
+}
+
+/// The ways a secret shows up in stored text: as typed, in base64 (`Basic`
+/// auth), URL-encoded, and escaped inside a JSON string (a tool call or a
+/// raw row). Forms under 6 characters are left out: they match ordinary text.
+pub fn value_forms(v: &str) -> Vec<String> {
+    let json = serde_json::to_string(v).unwrap_or_default();
+    let json = json
+        .strip_prefix('"')
+        .and_then(|j| j.strip_suffix('"'))
+        .unwrap_or(v)
+        .to_string();
+    let mut out = Vec::new();
+    for f in [v.to_string(), json, base64(v.as_bytes()), url_encode(v)] {
+        if f.chars().count() >= 6 && !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// Replaces every form ([`value_forms`]) of each of `values` with
+/// `[redacted]`. Longer values go first, so one that contains another is
+/// masked whole.
+pub fn mask_values<'a>(text: &'a str, values: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut sorted: Vec<&String> = values.iter().collect();
+    sorted.sort_by_key(|v| std::cmp::Reverse(v.len()));
     let mut out = std::borrow::Cow::Borrowed(text);
-    for v in &known {
-        for form in [v.clone(), base64(v.as_bytes()), url_encode(v)] {
-            if form.chars().count() >= 6 && out.contains(form.as_str()) {
+    for v in sorted {
+        for form in value_forms(v) {
+            if out.contains(form.as_str()) {
                 out = out.replace(form.as_str(), "[redacted]").into();
             }
         }
@@ -1760,6 +1788,19 @@ fn plausible_password(tok: &str) -> Option<&str> {
         return None;
     }
     if c.iter().all(|&x| x == c[0]) {
+        return None;
+    }
+    // A `key=value` pair of its own (`port=22`, `StrictHost=no`) is config
+    // near the word "senha", not the password: the `=` made it look like one.
+    if let Some(eq) = v.find('=') {
+        let key = &v[..eq];
+        if key.chars().count() >= 2 && key.chars().all(|x| x.is_alphanumeric() || x == '_') {
+            return None;
+        }
+    }
+    // A count or an ordinal glued to a word (`2fatores`, `1ªvez`, `3dias`).
+    let after_digits = v.trim_start_matches(|x: char| x.is_ascii_digit());
+    if after_digits.len() < v.len() && after_digits.chars().all(char::is_alphabetic) {
         return None;
     }
     let symbol = c.iter().any(|x| "!@#$%^&*+=?~".contains(*x));
@@ -2553,6 +2594,11 @@ mod tests {
             "password must be at least 8 chars",
             "token budget 200000",
             "senha trocada em 2024-01-15",
+            // Config pairs and counts near the word were taken for values
+            // (`zerith session scrub --all` found them in 900+ messages).
+            "a senha do ssh usa port=22",
+            "password e BatchMode=yes",
+            "senha com 2fatores ativado",
         ] {
             assert!(learn_secret_values(plain).is_empty(), "{plain}");
             assert!(!mentions_secret(plain), "{plain}");

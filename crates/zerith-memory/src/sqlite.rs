@@ -12,6 +12,43 @@ use zerith_sessions::migrations::now_ms;
 
 const PAUSED_KEY: &str = "memory.paused";
 const EXCLUDE_PREFIX: &str = "memory.exclude:";
+/// The Zerith version whose facts about itself were last checked.
+const ZERITH_VERSION_KEY: &str = "memory.zerith_version";
+const ZERITH_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A fact that describes a limitation of Zerith itself ("o mascaramento do
+/// Zerith reescreve...", "o preenchimento do Zerith não acha..."). Such a
+/// fact taught the workaround long after the bug was fixed. Preferences and
+/// instructions about Zerith are not this: only facts are.
+pub(crate) fn about_zerith_limitation(text: &str) -> bool {
+    let t = text.to_lowercase();
+    let names_zerith = ["zerith", "[redacted]", "fill_secret", "mascaramento"]
+        .iter()
+        .any(|w| t.contains(w));
+    let limitation = [
+        "não ",
+        "nao ",
+        "nunca ",
+        "bug",
+        "quebra",
+        "falha",
+        "recusa",
+        "bloqueia",
+        "contorn",
+        "workaround",
+        "reescreve",
+        "em vez de",
+        "doesn't",
+        "does not",
+        "cannot",
+        "can't",
+        "broken",
+        "fails",
+    ]
+    .iter()
+    .any(|w| t.contains(w));
+    names_zerith && limitation
+}
 
 pub struct SqliteMemory {
     pub(crate) conn: Connection,
@@ -25,10 +62,14 @@ impl SqliteMemory {
         Self { conn }
     }
 
-    /// Opens or creates the database, running the shared migrations.
+    /// Opens or creates the database, running the shared migrations. After
+    /// a Zerith update, facts about Zerith's own limitations are archived
+    /// ([`Self::archive_stale_zerith_facts`]).
     pub fn open(path: impl AsRef<std::path::Path>) -> std::result::Result<Self, MemoryError> {
         let store = zerith_sessions::Store::open(path)?;
-        Ok(Self::new(store.into_conn()))
+        let mem = Self::new(store.into_conn());
+        let _ = mem.archive_stale_zerith_facts();
+        Ok(mem)
     }
 
     pub fn open_in_memory() -> std::result::Result<Self, MemoryError> {
@@ -80,6 +121,40 @@ impl SqliteMemory {
                 .execute("DELETE FROM settings WHERE key = ?1", params![key])?,
         };
         Ok(())
+    }
+
+    /// Once per Zerith version: archives the facts that describe a
+    /// limitation of Zerith itself, so a fixed bug stops teaching its
+    /// workaround (a saved "the masking rewrites the password" kept the
+    /// model building keys by concatenation after the fix). Archived, not
+    /// deleted: `zerith memory unarchive <id>` brings one back, and a
+    /// limitation that still holds is learned again. Returns the ids.
+    pub fn archive_stale_zerith_facts(&self) -> Result<Vec<i64>> {
+        if self.setting(ZERITH_VERSION_KEY)?.as_deref() == Some(ZERITH_VERSION) {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(i64, String)> = {
+            let mut st = self.conn.prepare(
+                "SELECT id, text FROM memory_facts
+                 WHERE kind IN ('fact', 'project', 'entity') AND deleted = 0
+                   AND superseded_by IS NULL AND archived_at IS NULL",
+            )?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let ts = now_ms();
+        let mut archived = Vec::new();
+        for (id, text) in rows {
+            if about_zerith_limitation(&text) {
+                self.conn.execute(
+                    "UPDATE memory_facts SET archived_at = ?1 WHERE id = ?2",
+                    params![ts, id],
+                )?;
+                archived.push(id);
+            }
+        }
+        self.set_setting(ZERITH_VERSION_KEY, Some(ZERITH_VERSION))?;
+        Ok(archived)
     }
 
     /// Pauses automatic extraction everywhere. Persisted; explicit
@@ -411,6 +486,72 @@ fn fts_query(q: &str) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" OR "),
         )
+    }
+}
+
+#[cfg(test)]
+mod stale_zerith_tests {
+    use super::*;
+
+    /// A fact about a limitation of Zerith itself is archived at the next
+    /// version, instead of teaching its workaround forever; the rest stays,
+    /// and the archived one can be brought back.
+    #[test]
+    fn facts_about_zerith_limitations_are_archived_once_per_version() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let scope = Scope::user("local");
+        let save = |kind, text: &str| {
+            mem.remember(&scope, kind, text, Confidence::Confirmed, Some("auto"))
+                .unwrap()
+        };
+        let bug = save(
+            FactKind::Fact,
+            "O preenchimento automático do Zerith não acha os itens gravados pela CLI do cofre.",
+        );
+        let pref = save(
+            FactKind::Preference,
+            "O usuário não quer que o Zerith peça confirmação em projetos de teste.",
+        );
+        let device = save(
+            FactKind::Entity,
+            "O pve-acme é Proxmox 7.0 e não aceita boot order e disco no mesmo qm set.",
+        );
+        let live = |m: &SqliteMemory| -> Vec<i64> {
+            m.list(&scope, 100)
+                .unwrap()
+                .into_iter()
+                .map(|f| f.id)
+                .collect()
+        };
+
+        // First check of this version: stamps it and archives the bug fact.
+        assert_eq!(mem.archive_stale_zerith_facts().unwrap(), vec![bug]);
+        let now = live(&mem);
+        assert!(!now.contains(&bug) && now.contains(&pref) && now.contains(&device));
+        // Same version again: nothing.
+        assert!(mem.unarchive(bug).unwrap());
+        assert!(mem.archive_stale_zerith_facts().unwrap().is_empty());
+        assert!(live(&mem).contains(&bug), "brought back stays back");
+
+        // A newer version checks again.
+        mem.set_setting(ZERITH_VERSION_KEY, Some("0.0.1")).unwrap();
+        assert_eq!(mem.archive_stale_zerith_facts().unwrap(), vec![bug]);
+    }
+
+    #[test]
+    fn only_a_limitation_of_zerith_counts() {
+        assert!(about_zerith_limitation(
+            "O mascaramento do Zerith reescreve a senha como [redacted] no script."
+        ));
+        assert!(about_zerith_limitation(
+            "fill_secret does not find vault items"
+        ));
+        assert!(!about_zerith_limitation(
+            "O Zerith roda no notebook do escritório."
+        ));
+        assert!(!about_zerith_limitation(
+            "O roteador da filial não responde a ping."
+        ));
     }
 }
 

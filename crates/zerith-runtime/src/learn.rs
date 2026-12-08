@@ -331,7 +331,7 @@ What to keep in memory (one short, self-contained sentence per item, written in 
 - project: where a project lives and what it is (folder, stack, how to run it).
 - fact: another durable fact the user stated about themselves or their setup.
 
-Never keep: passwords, tokens, API keys, private keys or any secret value (say "credential in the vault" instead); the progress or step-by-step of this task; the agent's answer text; a value that will not hold next week (a temporary file, a PID, today's counter).
+Never keep: passwords, tokens, API keys, private keys or any secret value (say "credential in the vault" instead); the progress or step-by-step of this task; the agent's answer text; a value that will not hold next week (a temporary file, a PID, today's counter); a bug or limitation of Zerith itself (its masking, its tools, its vault) or the workaround for it: Zerith is updated and fixes them, and the old workaround then misleads.
 
 No duplicates: if an item under "Existing memory" (#id) already says it, do not repeat it. If this turn corrected or extended one, use "update" with its id and the full new text.
 

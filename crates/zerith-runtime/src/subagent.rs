@@ -88,6 +88,16 @@ const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long `agent_manage action=list` waits for a background child to
 /// finish before answering with the running ones.
 const LIST_WAIT: Duration = Duration::from_secs(30);
+/// How long `agent_manage action=result` waits before it answers with the
+/// child's progress instead of its result. One wait of 27 minutes left a
+/// parent idle while its child edited blind for its last 25 steps; a
+/// check-in every few minutes lets the parent look at the files and steer.
+const RESULT_WAIT: Duration = Duration::from_secs(4 * 60);
+/// Files a child is handed whole from what its parent read, and their
+/// budget: enough for the few files a task names, not a repository.
+const HANDOFF_FILES: usize = 6;
+const HANDOFF_FILE_BYTES: u64 = 48 * 1024;
+const HANDOFF_CHARS: usize = 60_000;
 /// A child that emits no event for this long is reported as stalled while it
 /// keeps running: the person sees the silence instead of a frozen spinner.
 const STALL_NOTICE: Duration = Duration::from_secs(2 * 60);
@@ -417,6 +427,9 @@ pub struct ChildSpec {
     /// The child's entry in the live registry: its step counter, its inbox
     /// (`agent_send`) and its stop token (`agent_stop`). `None`: not listed.
     pub control: Option<Arc<Control>>,
+    /// Files the parent already read that the task names: handed to the
+    /// child whole (see [`handoff_files`]) instead of read again.
+    pub handoff: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,6 +821,16 @@ pub(crate) fn run_child_with(
             prompt = format!("{prompt}\n\n{}", out.additional_context.join("\n"));
         }
     }
+    // Read now, when the child starts: the text and the "already read" mark
+    // describe the same version of each file. Not in a worktree, whose
+    // copies live under other paths.
+    if !isolated && !spec.handoff.is_empty() {
+        let (block, given) = handoff_block(&spec.handoff);
+        if !given.is_empty() {
+            prompt = format!("{prompt}\n\n{block}");
+            zerith_tools::seed_reads(&session.id, &given);
+        }
+    }
     let mut step = 0usize;
     let turn_model = if spec.settings.is_some() {
         spec.raw_model
@@ -823,7 +846,13 @@ pub(crate) fn run_child_with(
         let id = id.clone();
         let approvals = spec.approvals.clone();
         let parent_sink = sink.clone();
+        let ctl = control.clone();
         spec.registry.host().on_file_change(move |change| {
+            if let Some(Ok(mut v)) = ctl.as_ref().map(|c| c.changed.lock()) {
+                if !v.contains(&change.path) {
+                    v.push(change.path.clone());
+                }
+            }
             let id = id.clone();
             if let Some(gate) = &approvals {
                 gate.relay(RunEvent::SubagentChange { id, change });
@@ -888,9 +917,12 @@ pub(crate) fn run_child_with(
                                 m.insert(id.clone(), name.clone());
                             }
                         }
-                        RunEvent::ToolResult { id, .. } => {
+                        RunEvent::ToolResult { id, ok, .. } => {
                             if let Ok(mut m) = inflight.lock() {
                                 m.remove(id);
+                            }
+                            if let (false, Some(c)) = (*ok, &control) {
+                                c.failed.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         _ => {}
@@ -963,6 +995,11 @@ pub(crate) fn run_child_with(
                         }
                         _ => None,
                     };
+                    if let (Some(p), Some(c)) = (&progress, &control) {
+                        if let Ok(mut a) = c.activity.lock() {
+                            a.clone_from(p);
+                        }
+                    }
                     if let (Some(summary), Some((id, name))) = (progress, &spec.announce) {
                         let ev = RunEvent::Subagent {
                             id: id.clone(),
@@ -1287,6 +1324,205 @@ fn design_skills_for(lib: Option<&zerith_skills::Library>, prompt: &str) -> Vec<
         .collect()
 }
 
+/// A path as people write it: without the `\\?\` that `canonicalize` puts in
+/// front on Windows.
+fn plain(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s)),
+    }
+}
+
+/// Whether `hay` (lowercase, `/` separators) names `needle` as a whole:
+/// `x.ts` matches "edite x.ts," but not "edite xx.ts" nor "x.tsx".
+fn names(hay: &str, needle: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    hay.match_indices(needle).any(|(i, _)| {
+        let before = hay[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !word(c) && c != '.');
+        let mut rest = hay[i + needle.len()..].chars();
+        let after = match rest.next() {
+            None => true,
+            // A sentence's full stop, not a longer name (`x.ts.bak`).
+            Some('.') => rest.next().is_none_or(|c| !word(c)),
+            Some(c) => !word(c),
+        };
+        before && after
+    })
+}
+
+/// The files `read` (what the parent read) that the delegation `prompt`
+/// names, by path or by a file name no other read file shares, in the order
+/// the prompt names them. A redesign child reached 160k tokens reading again
+/// the files its parent had just read and named in the task.
+fn handoff_files(read: &[PathBuf], prompt: &str, workspace: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 5] = [
+        "package-lock.json",
+        "cargo.lock",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "go.sum",
+    ];
+    let hay = prompt.to_lowercase().replace('\\', "/");
+    let ws = plain(&std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()));
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('\\', "/");
+    let name_of = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let mut hits: Vec<(usize, PathBuf)> = Vec::new();
+    for p in read.iter().map(|p| plain(p)) {
+        let name = name_of(&p);
+        let small =
+            std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= HANDOFF_FILE_BYTES);
+        if !small || SKIP.contains(&name.as_str()) {
+            continue;
+        }
+        let abs = lower(&p);
+        let rel = p
+            .strip_prefix(&ws)
+            .ok()
+            .map(lower)
+            .filter(|r| r.contains('/'));
+        let unique = name.contains('.')
+            && name.len() >= 6
+            && read.iter().filter(|o| name_of(o) == name).count() == 1;
+        let at = [Some(abs), rel, unique.then(|| name.clone())]
+            .into_iter()
+            .flatten()
+            .filter(|n| names(&hay, n))
+            .filter_map(|n| hay.find(&n))
+            .min();
+        if let Some(at) = at {
+            hits.push((at, p));
+        }
+    }
+    hits.sort_by_key(|(at, _)| *at);
+    hits.into_iter()
+        .map(|(_, p)| p)
+        .take(HANDOFF_FILES)
+        .collect()
+}
+
+/// The text a child gets for its handed-over files, and the files that went
+/// in: UTF-8 ones within the budget, and none with a secret in it (the
+/// child reads those itself, through the usual masking).
+fn handoff_block(files: &[PathBuf]) -> (String, Vec<PathBuf>) {
+    let mut block = String::from(
+        "[Arquivos que quem delegou já leu, como estão no disco agora. Não precisa relê-los antes de editar; releia só o que mudar depois.]",
+    );
+    let mut given = Vec::new();
+    let mut used = 0usize;
+    for p in files {
+        let Ok(text) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        if used + text.len() > HANDOFF_CHARS || zerith_security::redact_exact(&text) != text {
+            continue;
+        }
+        used += text.len();
+        block.push_str(&format!(
+            "\n\n--- {} ({} linhas) ---\n{}{}--- fim ---",
+            p.display(),
+            text.lines().count(),
+            text,
+            if text.ends_with('\n') { "" } else { "\n" }
+        ));
+        given.push(p.clone());
+    }
+    (block, given)
+}
+
+/// The child's model with the parent's after it, as the last failover
+/// (an ad hoc combo in the child's settings). A subagent account out of
+/// credit (HTTP 402) or without a key failed 9 children in one week while
+/// the parent's own model was right there.
+fn with_parent_fallback(settings: &mut zerith_core::Settings, child: &str, parent: &str) -> String {
+    let (child, parent) = (child.trim(), parent.trim());
+    if child.is_empty() || parent.is_empty() || child == parent {
+        return child.to_string();
+    }
+    let targets = |s: &zerith_core::Settings, m: &str| -> Vec<String> {
+        s.routing
+            .combo(m)
+            .filter(|c| !c.models.is_empty())
+            .map_or_else(|| vec![m.to_string()], |c| c.models.clone())
+    };
+    let mut models = targets(settings, child);
+    let own = models.len();
+    for m in targets(settings, parent) {
+        if !models.contains(&m) {
+            models.push(m);
+        }
+    }
+    if models.len() == own {
+        return child.to_string();
+    }
+    let name = format!("{child} + reserva {parent}");
+    settings.routing.combos.push(zerith_core::ComboEntry {
+        name: name.clone(),
+        models,
+        subagent_model: None,
+    });
+    name
+}
+
+/// Whether a delegation changes how a screen looks (a redesign, colors,
+/// layout), not only its code: interface work and a word about its look.
+fn is_visual_work(prompt: &str) -> bool {
+    use zerith_skills::search::{is_desktop_ui_request, is_network_map_request, is_ui_request};
+    const LOOK: &[&str] = &[
+        "redesign",
+        "redesenhe",
+        "redesenhar",
+        "redesenho",
+        "visual",
+        "layout",
+        "design",
+        "cores",
+        "aparência",
+        "aparencia",
+        "estilo",
+        "estilos",
+        "tema",
+        "css",
+        "tipografia",
+        "contraste",
+        "espaçamento",
+        "espacamento",
+        "colors",
+        "theme",
+        "styling",
+    ];
+    let lower = prompt.to_lowercase();
+    let look = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| LOOK.contains(&w));
+    look && (is_ui_request(prompt)
+        || is_desktop_ui_request(prompt)
+        || is_network_map_request(prompt))
+}
+
+/// True the first time this conversation delegates this visual task: the
+/// call is turned back once, and the same delegation sent again goes.
+fn first_visual_refusal(session: &str, prompt: &str) -> bool {
+    use std::hash::{Hash, Hasher};
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<(String, u64)>>> = OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prompt.trim().hash(&mut h);
+    SEEN.get_or_init(Default::default)
+        .lock()
+        .map(|mut s| s.insert((session.to_string(), h.finish())))
+        .unwrap_or(false)
+}
+
+/// Why a visual task came back to the parent (see [`is_visual_work`]).
+const VISUAL_STAYS: &str = "trabalho visual não delegado: redesign, layout, cores e ajuste de tela ficam com você, que viu o pedido inteiro e a tela atual. O subagente não vê esta conversa, e um redesign delegado já voltou com o arranjo da pessoa desfeito e texto ilegível. Faça você: print antes, mudança em camadas com print depois de cada uma, e compare com o antes. Delegue o que não muda a aparência (testes, build, lógica) ou uma revisão com agent=review. Se esta tarefa não muda a aparência, chame agent de novo com o mesmo prompt.";
+
 /// A final text shorter than this, after at least `THIN_SUMMARY_MIN_STEPS`
 /// steps, is not a report ("OK — C:\Users\x" was a real one): the child is
 /// asked once for the full summary. A one-step answer may be short.
@@ -1517,6 +1753,12 @@ pub struct Control {
     cancel: Cancel,
     tx: InboxSender,
     rx: Mutex<Option<InboxReceiver>>,
+    /// Its last progress line ("passo 12 de 120 · read_file x.ts · ok").
+    activity: Mutex<String>,
+    /// Files it changed so far, in order, without repeats.
+    changed: Mutex<Vec<String>>,
+    /// Tool calls of it that failed so far.
+    failed: AtomicUsize,
 }
 
 impl Control {
@@ -1544,7 +1786,46 @@ impl Control {
             cancel: Cancel::default(),
             tx,
             rx: Mutex::new(Some(rx)),
+            activity: Mutex::default(),
+            changed: Mutex::default(),
+            failed: AtomicUsize::new(0),
         })
+    }
+
+    /// What a parent waiting on `result` gets back while the child still
+    /// runs: where it is, what it changed, and what to do meanwhile.
+    fn progress(&self, id: &str) -> String {
+        let steps = self.steps.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        let activity = self.activity.lock().map(|a| a.clone()).unwrap_or_default();
+        let changed = self.changed.lock().map(|c| c.clone()).unwrap_or_default();
+        let mut out = format!(
+            "{id} ainda rodando: passo {steps} de {}",
+            self.max_steps.max(steps)
+        );
+        if failed > 0 {
+            out.push_str(&format!(", {failed} chamada(s) de ferramenta falharam"));
+        }
+        if !activity.is_empty() {
+            out.push_str(&format!(".\nAgora: {activity}"));
+        }
+        if changed.is_empty() {
+            out.push_str(".\nNenhum arquivo alterado até aqui.");
+        } else {
+            let shown: Vec<&str> = changed.iter().take(8).map(String::as_str).collect();
+            out.push_str(&format!(
+                ".\nArquivos alterados até aqui: {}",
+                shown.join(", ")
+            ));
+            if changed.len() > shown.len() {
+                out.push_str(&format!(" e mais {}", changed.len() - shown.len()));
+            }
+            out.push('.');
+        }
+        out.push_str(
+            "\nEnquanto ele roda, faça a sua parte ou confira o andamento (leia um arquivo alterado, tire um print) e corrija o rumo com agent_manage action=send. Chame result de novo quando não tiver outro trabalho.",
+        );
+        out
     }
 
     /// Queued for the child's next step. False once its turn has ended.
@@ -1645,6 +1926,8 @@ struct Runtime {
     middleware: Vec<SharedMiddleware>,
     saved: SavedTotals,
     parent_checkpoint: Option<Arc<zerith_sessions::checkpoints::Checkpoint>>,
+    /// A strict orchestrator root: it cannot edit, so it delegates all work.
+    orchestrator: bool,
 }
 
 /// Binds the turn's session to its registry so the session tools work. Called
@@ -1665,6 +1948,7 @@ pub(crate) fn bind(
     approvals: Option<&ApprovalGate>,
     middleware: &[SharedMiddleware],
     parent_checkpoint: Option<Arc<zerith_sessions::checkpoints::Checkpoint>>,
+    orchestrator: bool,
 ) -> SavedTotals {
     let db = store
         .conn()
@@ -1696,6 +1980,7 @@ pub(crate) fn bind(
         middleware: middleware.to_vec(),
         saved: SavedTotals::default(),
         parent_checkpoint,
+        orchestrator,
     };
     let saved = rt.saved.clone();
     tools.host().bind(session_id, Arc::new(rt));
@@ -2012,10 +2297,21 @@ impl Services for Runtime {
             ));
         }
         let resolved = resolve_agent(&self.policy.workspace, req.agent.as_deref())?;
+        // The look of a screen stays with a root that can edit it. A strict
+        // orchestrator cannot, so its children do it, with the screenshots
+        // its block asks for.
+        if self.depth == 0
+            && !self.orchestrator
+            && resolved.allow != Allow::ReadOnly
+            && is_visual_work(&req.prompt)
+            && first_visual_refusal(session, &req.prompt)
+        {
+            return Err(VISUAL_STAYS.into());
+        }
         let registry = child_registry(&self.base, &resolved, depth);
         let policy = child_policy(&self.policy, resolved.def.permission_mode.as_deref());
         let id = format!("sub-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        let settings = self.settings.clone().unwrap_or_else(|| {
+        let mut settings = self.settings.clone().unwrap_or_else(|| {
             zerith_core::Settings::load(
                 &zerith_core::Paths::resolve(),
                 Some(&self.policy.workspace),
@@ -2036,6 +2332,7 @@ impl Services for Runtime {
                     &self.model,
                 )
             });
+        let raw_model = with_parent_fallback(&mut settings, &raw_model, &self.model);
         let (cfg, model) = resolve_child_route(&db, &settings, &raw_model, &self.cfg);
         // A level the model wrote that no provider knows is dropped, not sent.
         let asked = req
@@ -2126,6 +2423,11 @@ impl Services for Runtime {
                 req.background,
                 steps,
             )),
+            handoff: handoff_files(
+                &zerith_tools::session_reads(session),
+                &req.prompt,
+                &self.policy.workspace,
+            ),
         };
         let totals = self.saved.clone();
         let middleware = self.middleware.clone();
@@ -2274,18 +2576,25 @@ impl Services for Runtime {
             .ok_or_else(|| format!("subagente desconhecido: {id}"))?;
         // Wait for the child instead of answering "running" at once: an
         // instant answer is what sent orchestrators into list/result loops.
+        // But not for all of it: after a few minutes the parent gets the
+        // child's progress, to check on it and to go on with its own part.
         // The pipeline pumps the child's approvals and progress meanwhile.
+        let until = deadline.min(Instant::now() + RESULT_WAIT);
         let done = loop {
             if let Some(r) = slot.result() {
                 break Some(r);
             }
-            if cancel.is_cancelled() || Instant::now() >= deadline {
+            if cancel.is_cancelled() || Instant::now() >= until {
                 break None;
             }
             std::thread::sleep(Duration::from_millis(100));
         };
         let Some(r) = done else {
-            let running = format!("{id}: running");
+            let running = live()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(id).cloned())
+                .map_or_else(|| format!("{id}: running"), |c| c.progress(id));
             return Ok(
                 match agent_poll_note(&format!("{session}:result:{id}"), &running) {
                     Some(note) => format!("{running}{note}"),
@@ -2935,6 +3244,7 @@ mod worktree_tests {
             middleware: Vec::new(),
             saved: SavedTotals::default(),
             parent_checkpoint: None,
+            orchestrator: false,
         };
 
         let sink = rt.base.host().sink();
@@ -3063,5 +3373,189 @@ mod poll_tests {
         // A step moving is progress: the next wait starts a fresh count.
         assert!(agent_poll_note(key, "sub-1 · passo 3").is_none());
         assert!(agent_poll_note(key, "sub-1 · passo 3").is_some());
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+
+    fn scratch() -> tempfile::TempDir {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::Builder::new().tempdir_in(base).unwrap()
+    }
+
+    #[test]
+    fn a_name_is_matched_whole() {
+        assert!(names("edite src/map.tsx, depois rode", "map.tsx"));
+        assert!(names("edite map.tsx.", "map.tsx"));
+        assert!(names("map.tsx", "map.tsx"));
+        assert!(!names("edite minimap.tsx", "map.tsx"));
+        assert!(!names("edite map.tsx.bak", "map.tsx"));
+        assert!(!names("edite map.tsxx", "map.tsx"));
+    }
+
+    #[test]
+    fn the_child_gets_the_read_files_its_task_names_in_order() {
+        let ws = scratch();
+        let src = ws.path().join("src");
+        std::fs::create_dir_all(src.join("a")).unwrap();
+        std::fs::create_dir_all(src.join("b")).unwrap();
+        for (p, body) in [
+            ("src/MapView.tsx", "export const MapView = 1;\n"),
+            ("src/theme.css", ":root { --bg: #000; }\n"),
+            ("src/a/index.ts", "export * from './a';\n"),
+            ("src/b/index.ts", "export * from './b';\n"),
+            ("src/unrelated.ts", "export {};\n"),
+            ("package-lock.json", "{}\n"),
+        ] {
+            std::fs::write(ws.path().join(p), body).unwrap();
+        }
+        std::fs::write(
+            src.join("big.ts"),
+            "x".repeat(HANDOFF_FILE_BYTES as usize + 1),
+        )
+        .unwrap();
+        let read: Vec<PathBuf> = [
+            "src/MapView.tsx",
+            "src/theme.css",
+            "src/a/index.ts",
+            "src/b/index.ts",
+            "src/unrelated.ts",
+            "package-lock.json",
+            "src/big.ts",
+        ]
+        .iter()
+        .map(|p| std::fs::canonicalize(ws.path().join(p)).unwrap())
+        .collect();
+        let prompt = "Ajuste theme.css e depois src/MapView.tsx; veja index.ts, src/b/index.ts, \
+                      package-lock.json e big.ts.";
+        let got: Vec<String> = handoff_files(&read, prompt, ws.path())
+            .iter()
+            .map(|p| {
+                p.strip_prefix(plain(&std::fs::canonicalize(ws.path()).unwrap()))
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        // In the prompt's order; `index.ts` alone is two files, so only the
+        // one named by its path goes; no lockfile, nothing past the size cap.
+        assert_eq!(got, ["src/theme.css", "src/MapView.tsx", "src/b/index.ts"]);
+        assert!(!handoff_files(&read, "Corrija o build.", ws.path())
+            .iter()
+            .any(|p| p.ends_with("unrelated.ts")));
+    }
+
+    #[test]
+    fn a_file_with_a_secret_is_left_for_the_child_to_read() {
+        let ws = scratch();
+        let ok = ws.path().join("ok.ts");
+        let key = ws.path().join("cfg.ts");
+        std::fs::write(&ok, "export const A = 1;").unwrap();
+        std::fs::write(
+            &key,
+            format!(
+                "export const T = 'ghp_{}';\n",
+                "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+            ),
+        )
+        .unwrap();
+        let (block, given) = handoff_block(&[ok.clone(), key]);
+        assert_eq!(given, [ok]);
+        assert!(
+            block.contains("export const A = 1;\n--- fim ---"),
+            "{block}"
+        );
+        assert!(block.contains("(1 linhas)"), "{block}");
+        assert!(!block.contains("ghp_"), "{block}");
+    }
+
+    #[test]
+    fn the_parents_model_is_the_childs_last_failover() {
+        let mut s = zerith_core::Settings::default();
+        let m = with_parent_fallback(&mut s, "deepseek-v4.1-flash", "claude-opus-5-5");
+        assert_ne!(m, "deepseek-v4.1-flash");
+        let combo = s.routing.combo(&m).expect("combo for the child");
+        assert_eq!(combo.models, ["deepseek-v4.1-flash", "claude-opus-5-5"]);
+        let cfg = ProviderConfig::new(zerith_providers::ProviderKind::Custom);
+        let (gw, display) = crate::resolve_gateway(&s, &m, &cfg);
+        assert_eq!(display, "deepseek-v4.1-flash");
+        let models: Vec<&str> = gw.candidates.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(models, ["deepseek-v4.1-flash", "claude-opus-5-5"]);
+
+        // Same model, or a child combo that already holds the parent's: as is.
+        let mut s = zerith_core::Settings::default();
+        assert_eq!(with_parent_fallback(&mut s, "m", "m"), "m");
+        s.routing.combos.push(zerith_core::ComboEntry {
+            name: "par".into(),
+            models: vec!["a".into(), "b".into()],
+            subagent_model: None,
+        });
+        assert_eq!(with_parent_fallback(&mut s, "par", "b"), "par");
+        assert_eq!(s.routing.combos.len(), 1);
+    }
+
+    #[test]
+    fn a_redesign_is_visual_work_and_a_test_run_is_not() {
+        for p in [
+            "Redesenhe o visual do mapa de rede: cores e ícones legíveis.",
+            "Melhore o layout da tela de login do app React.",
+            "Ajuste o CSS e as cores do dashboard (frontend).",
+        ] {
+            assert!(is_visual_work(p), "{p}");
+        }
+        for p in [
+            "Rode npm test e corrija os testes do frontend que falham.",
+            "Implemente o endpoint /api/devices no servidor Go.",
+            "Revise o código do backend em busca de bugs.",
+        ] {
+            assert!(!is_visual_work(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_visual_delegation_is_turned_back_once() {
+        let p = "Redesenhe o mapa";
+        assert!(first_visual_refusal("s-vis-1", p));
+        assert!(!first_visual_refusal("s-vis-1", p));
+        assert!(!first_visual_refusal("s-vis-1", &format!("  {p} ")));
+        assert!(first_visual_refusal("s-vis-2", p));
+    }
+
+    #[test]
+    fn a_running_child_reports_where_it_is_and_what_it_changed() {
+        let c = Control::new(
+            "s",
+            "general: x".into(),
+            "general".into(),
+            "p".into(),
+            vec![],
+            true,
+            120,
+        );
+        assert!(c.progress("sub-9").contains("Nenhum arquivo alterado"));
+        c.steps.store(37, Ordering::Relaxed);
+        c.failed.store(2, Ordering::Relaxed);
+        *c.activity.lock().unwrap() = "passo 37 de 120 · edit_file Map.tsx · ok".into();
+        c.changed
+            .lock()
+            .unwrap()
+            .extend((0..10).map(|i| format!("f{i}.ts")));
+        let p = c.progress("sub-9");
+        assert!(
+            p.starts_with("sub-9 ainda rodando: passo 37 de 120, 2 chamada(s)"),
+            "{p}"
+        );
+        assert!(
+            p.contains("Agora: passo 37 de 120 · edit_file Map.tsx · ok"),
+            "{p}"
+        );
+        assert!(
+            p.contains("f0.ts, f1.ts") && p.contains(" e mais 2."),
+            "{p}"
+        );
+        assert!(p.contains("agent_manage action=send"), "{p}");
     }
 }

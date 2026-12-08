@@ -3355,3 +3355,179 @@ fn a_child_out_of_time_after_work_hands_back_where_it_stopped() {
     assert!(err.starts_with("[tempo esgotado no passo "), "{err}");
     assert!(err.contains("última ferramenta list_dir"), "{err}");
 }
+
+#[test]
+fn a_visual_task_comes_back_to_the_parent_once_and_goes_when_sent_again() {
+    const VISUAL: &str = "Redesenhe o visual do mapa de rede: cores e layout legíveis.";
+    let first: Arc<Mutex<String>> = Default::default();
+    let second: Arc<Mutex<String>> = Default::default();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (f, s, r) = (first.clone(), second.clone(), ran.clone());
+    let url = serve(move |b| {
+        if prompt_of(b) == "PAI" {
+            let tools = tool_msgs(b);
+            let delegate = |id: &str| {
+                calls(&[(
+                    id,
+                    "agent",
+                    json!({"description": "visual", "prompt": VISUAL, "agent": "general"}),
+                )])
+            };
+            return match tools.len() {
+                0 => delegate("c1"),
+                1 => {
+                    *f.lock().unwrap() = tools[0]["content"].as_str().unwrap_or("").into();
+                    delegate("c2")
+                }
+                _ => {
+                    *s.lock().unwrap() = tools[1]["content"].as_str().unwrap_or("").into();
+                    text("ok")
+                }
+            };
+        }
+        r.fetch_add(1, Ordering::SeqCst);
+        text("feito pelo filho")
+    });
+    let e = env(Mode::Bypass);
+    let reg = Registry::new();
+    turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let first = first.lock().unwrap();
+    assert!(first.contains("trabalho visual não delegado"), "{first}");
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "only the repeated call ran");
+    let second = second.lock().unwrap();
+    assert!(second.contains("feito pelo filho"), "{second}");
+}
+
+/// The subagent's account (its own server) is out of credit; the parent's
+/// account (another server) answers. The child must end there, not fail.
+#[test]
+fn a_child_whose_account_has_no_credit_finishes_on_the_parents_model() {
+    use zerith_core::settings::{AccountEntry, WireProtocol};
+    let broke_hits: Arc<Mutex<Vec<String>>> = Default::default();
+    let bh = broke_hits.clone();
+    let broke = serve(move |b| {
+        bh.lock()
+            .unwrap()
+            .push(b["model"].as_str().unwrap_or("").into());
+        let body = r#"{"error":{"message":"This request would exceed your available credits"}}"#;
+        Reply::Whole(format!(
+            "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    });
+    let fallback_child: Arc<Mutex<Option<String>>> = Default::default();
+    let parent_saw: Arc<Mutex<String>> = Default::default();
+    let (fc, ps) = (fallback_child.clone(), parent_saw.clone());
+    let url = serve(move |b| {
+        if prompt_of(b) == "PAI" {
+            let tools = tool_msgs(b);
+            return if tools.is_empty() {
+                calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "conta sem crédito", "prompt": "FILHO-402", "agent": "explore", "model": "conta-filho:m-filho"}),
+                )])
+            } else {
+                *ps.lock().unwrap() = tools[0]["content"].as_str().unwrap_or("").into();
+                text("ok")
+            };
+        }
+        *fc.lock().unwrap() = b["model"].as_str().map(str::to_string);
+        text("feito no modelo principal")
+    });
+    let mut settings = zerith_core::Settings::default();
+    for (id, base) in [("conta-filho", &broke), ("conta-pai", &url)] {
+        settings.accounts.push(AccountEntry {
+            id: id.into(),
+            provider: "custom".into(),
+            base_url: Some(base.clone()),
+            protocol: Some(WireProtocol::OpenAi),
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    run_agent_turn(
+        &e.store,
+        &client(&url),
+        TurnContext {
+            settings: Some(&settings),
+            ..TurnContext::default()
+        },
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&e.policy),
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        &e.sid,
+        "conta-pai:m",
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        broke_hits.lock().unwrap().first().map(String::as_str),
+        Some("m-filho")
+    );
+    assert_eq!(fallback_child.lock().unwrap().as_deref(), Some("m"));
+    let saw = parent_saw.lock().unwrap();
+    assert!(saw.contains("feito no modelo principal"), "{saw}");
+}
+
+#[test]
+fn the_files_the_parent_read_and_names_go_to_the_child_whole() {
+    let child_prompt: Arc<Mutex<String>> = Default::default();
+    let cp = child_prompt.clone();
+    let url = serve(move |b| {
+        if prompt_of(b) == "PAI" {
+            return match tool_msgs(b).len() {
+                0 => calls(&[("r1", "read_file", json!({"path": "nota.txt"}))]),
+                1 => calls(&[(
+                    "c1",
+                    "agent",
+                    json!({"description": "resumo", "prompt": "Resuma nota.txt em uma linha.", "agent": "explore"}),
+                )]),
+                _ => text("ok"),
+            };
+        }
+        *cp.lock().unwrap() = prompt_of(b);
+        text("resumido")
+    });
+    let e = env(Mode::Default);
+    std::fs::write(e.dir.path().join("nota.txt"), "CONTEUDO-DA-NOTA-42\n").unwrap();
+    let reg = Registry::new();
+    turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(1),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let got = child_prompt.lock().unwrap();
+    assert!(got.starts_with("Resuma nota.txt em uma linha."), "{got}");
+    assert!(got.contains("já leu"), "{got}");
+    assert!(got.contains("CONTEUDO-DA-NOTA-42"), "{got}");
+}

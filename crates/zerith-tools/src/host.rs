@@ -316,6 +316,40 @@ static READS: Mutex<Option<HashMap<String, Reads>>> = Mutex::new(None);
 type FullReads = HashMap<PathBuf, SystemTime>;
 static FULL_READS: Mutex<Option<HashMap<String, FullReads>>> = Mutex::new(None);
 
+/// Files `session` has read or written (canonical paths): what a parent
+/// already knows when it delegates.
+pub fn session_reads(session: &str) -> Vec<PathBuf> {
+    READS
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .and_then(|m| m.get(session))
+                .map(|r| r.keys().cloned().collect())
+        })
+        .unwrap_or_default()
+}
+
+/// Records `paths`, as they are on disk now, as read in full by `session`:
+/// a child handed a file's whole text by its parent may edit it without
+/// reading it again.
+pub fn seed_reads(session: &str, paths: &[PathBuf]) {
+    for p in paths {
+        let Ok(mtime) = std::fs::metadata(p).and_then(|m| m.modified()) else {
+            continue;
+        };
+        let key = Host::key(p);
+        for table in [&READS, &FULL_READS] {
+            if let Ok(mut g) = table.lock() {
+                g.get_or_insert_with(HashMap::new)
+                    .entry(session.to_string())
+                    .or_default()
+                    .insert(key.clone(), mtime);
+            }
+        }
+    }
+}
+
 /// Files being edited right now (see [`Host::lock_path`]).
 static EDITING: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
 static EDIT_FREED: std::sync::Condvar = std::sync::Condvar::new();

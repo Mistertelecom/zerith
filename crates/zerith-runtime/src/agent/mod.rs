@@ -402,6 +402,7 @@ fn turn_body(
             agent.approvals,
             inherited,
             turn_checkpoint.clone(),
+            agent.orchestrator && agent.subagents.depth == 0,
         ))
     } else {
         None

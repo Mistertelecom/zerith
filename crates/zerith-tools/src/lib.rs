@@ -59,7 +59,8 @@ pub use browser::close_if_launched as close_browser_if_launched;
 pub use browser::{prefetch_obscura, stop_obscura};
 pub use builtin::{inventory_ssh_hint, shell_command, GUI_ROUTED_MARK, IMAGE_MARKER};
 pub use host::{
-    AgentFileChange, AgentRequest, EventSink, Host, HostEvent, LiveHook, Services, SkillLoad,
+    seed_reads, session_reads, AgentFileChange, AgentRequest, EventSink, Host, HostEvent, LiveHook,
+    Services, SkillLoad,
 };
 pub use jobs::{
     background_job_tail, background_jobs, kill_all_jobs, sessions_with_monitor_news,

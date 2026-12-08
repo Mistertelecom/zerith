@@ -527,6 +527,8 @@ fn run_one(
         isolation: None,
         parent_checkpoint: None,
         control: None,
+        // A plan task has no parent turn that read anything.
+        handoff: Vec::new(),
     })
     .map_err(|e| e.to_string())?;
     Ok(TaskOutcome {

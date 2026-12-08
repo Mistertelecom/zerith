@@ -246,6 +246,42 @@ impl Store {
         Ok(id)
     }
 
+    /// Replaces each of `values` in the text of message `message_id` with
+    /// `[redacted]` (the search index follows through its update trigger).
+    /// For a password the person typed in a prompt once it is in the vault
+    /// or used for a device: the prompt had kept it in clear text at rest
+    /// and in search. True when the row changed.
+    pub fn mask_in_message(
+        &self,
+        session_id: &str,
+        message_id: i64,
+        values: &[String],
+    ) -> Result<bool> {
+        let content: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT content FROM messages WHERE session_id = ?1 AND id = ?2",
+                params![session_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(content) = content else {
+            return Ok(false);
+        };
+        let masked = values
+            .iter()
+            .filter(|v| !v.trim().is_empty())
+            .fold(content.clone(), |t, v| t.replace(v.as_str(), "[redacted]"));
+        if masked == content {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "UPDATE messages SET content = ?1 WHERE session_id = ?2 AND id = ?3",
+            params![masked, session_id, message_id],
+        )?;
+        Ok(true)
+    }
+
     /// Persist the desktop's delegation cards without adding anything to the
     /// model's messages or replacing other metadata on the answer.
     pub fn set_subagent_activity(

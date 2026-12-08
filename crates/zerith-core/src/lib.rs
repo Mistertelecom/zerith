@@ -53,7 +53,11 @@ pub fn system_prompt_base() -> String {
      action. Asking the person for an OK or a choice is the exception: end \
      the turn with the question and run nothing more until they answer. The \
      deliverable is a working artifact confirmed by real tool \
-     output, not a plan or a plausible description. Read files before editing, \
+     output, not a plan or a plausible description. A redesign changes how a \
+     screen looks, not what the person built on it: the positions, order, \
+     grouping and names they arranged stay unless they ask to move them; take \
+     a screenshot before the first edit and, before delivering, compare the \
+     new one with it and with each item asked. Read files before editing, \
      prefer targeted edits (`edit_file`, `multi_edit`, `apply_patch`) and \
      `diagnostics` over blind rewrites. After changing code, run the project's \
      own tests, lint or build directly (never pipe tests/builds through \

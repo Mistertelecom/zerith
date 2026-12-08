@@ -506,8 +506,17 @@ impl RoutingSettings {
             "plan" => self.plan_model.as_deref(),
             _ => None,
         };
+        // The reviewer the person picked for `/review` also reviews for the
+        // orchestrator, ahead of the executors' combo model: a review by the
+        // same cheap model that wrote the code is no independent check.
+        let reviewer = if agent_name == "review" {
+            self.review_model.as_deref()
+        } else {
+            None
+        };
         non_empty(explicit)
             .or_else(|| non_empty(def_model))
+            .or_else(|| non_empty(reviewer))
             .or_else(|| {
                 non_empty(
                     self.combo(parent_model.trim())
@@ -2036,6 +2045,17 @@ output_dir = \"C:/Windows/Temp/evil\"
             r.resolve_subagent_model("general", None, Some("def"), parent),
             "def"
         );
+        // the reviewer picked for /review reviews here too, ahead of the combo
+        r.review_model = Some("claude:claude-sonnet-5-5".into());
+        assert_eq!(
+            r.resolve_subagent_model("review", None, None, parent),
+            "claude:claude-sonnet-5-5"
+        );
+        assert_eq!(
+            r.resolve_subagent_model("general", None, None, parent),
+            "openrouter:deepseek/deepseek-v4.1-flash-1017"
+        );
+        r.review_model = None;
         // any other chat model keeps the global setting
         assert_eq!(
             r.resolve_subagent_model("general", None, None, "gpt-5"),

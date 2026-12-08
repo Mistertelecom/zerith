@@ -754,8 +754,14 @@ fn turn_body(
         .reasoning_effort
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+        .filter(|s| !s.is_empty())
     {
+        Some(off) if off.eq_ignore_ascii_case("off") => None,
+        // Nothing asked (CLI, headless, scripts): Claude used to run with no
+        // effort and so no thinking at all. Claude Code and the DeepSeek
+        // harness both default to high; other providers keep their own
+        // default, since some reject a reasoning field.
+        None if is_claude_route(model) => Some("high".to_string()),
         Some(raw) if raw.eq_ignore_ascii_case("auto") => {
             let recent_summary = recent_turn_summary(&rows);
             let chosen = decision
@@ -1512,7 +1518,7 @@ fn turn_body(
                     name: c.name.clone(),
                     args: c.arguments.clone(),
                 });
-                record(store, session_id, c, CUT_CALL, &mut hist)?;
+                record(store, session_id, c, CUT_CALL, false, &mut hist)?;
                 log.emit(
                     "tool/result",
                     json!({"id": c.id, "name": c.name, "ok": false, "cut": true}),
@@ -1661,7 +1667,7 @@ fn turn_body(
             // Commit in the model's order, whatever order they finished in.
             for ((call, p), ran) in group[..prepared_len].iter().zip(prepared).zip(ran) {
                 if p.settled.is_none() && ran.is_none() && cancel.is_cancelled() {
-                    record(store, session_id, call, "[cancelado]", &mut hist)?;
+                    record(store, session_id, call, "[cancelado]", false, &mut hist)?;
                     log.emit(
                         "tool/result",
                         json!({"id": call.id, "name": call.name, "ok": false, "cancelled": true}),
@@ -1773,7 +1779,14 @@ fn turn_body(
                         }
                     }
                 }
-                record(store, session_id, call, &outcome.output, &mut hist)?;
+                record(
+                    store,
+                    session_id,
+                    call,
+                    &outcome.output,
+                    outcome.ok,
+                    &mut hist,
+                )?;
                 if outcome.ok || call.name == "shell" {
                     track_verification(
                         &call.name,
@@ -2891,22 +2904,44 @@ fn background_report(joined: &[subagent::Joined]) -> String {
     s
 }
 
+/// Whether `model` (a route, a bare id or a combo name) runs a Claude model.
+fn is_claude_route(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    ["claude", "opus", "sonnet", "haiku", "fable"]
+        .iter()
+        .any(|k| m.contains(k))
+}
+
+/// Stores one tool result and adds it to the turn's history. `ok: false` is
+/// kept on the row too, so a later turn replays the same `is_error` and the
+/// cached prefix still matches.
 fn record(
     store: &Store,
     session_id: &str,
     call: &ToolCall,
     output: &str,
+    ok: bool,
     hist: &mut History,
 ) -> Result<()> {
+    let meta = if ok {
+        json!({"tool_call_id": call.id})
+    } else {
+        json!({"tool_call_id": call.id, "is_error": true})
+    };
     let id = store.append(
         session_id,
         &NewMessage {
             tool_name: Some(call.name.clone()),
-            tool_calls: Some(json!({"tool_call_id": call.id})),
+            tool_calls: Some(meta),
             ..NewMessage::new(Role::Tool, output)
         },
     )?;
-    hist.push(ChatMessage::tool(call.id.clone(), output), id);
+    let msg = if ok {
+        ChatMessage::tool(call.id.clone(), output)
+    } else {
+        ChatMessage::tool_error(call.id.clone(), output)
+    };
+    hist.push(msg, id);
     Ok(())
 }
 
@@ -2955,7 +2990,7 @@ fn close_cancelled(
     log: &TurnLog<'_>,
 ) -> Result<()> {
     for c in calls {
-        record(store, session_id, c, "[cancelado]", hist)?;
+        record(store, session_id, c, "[cancelado]", false, hist)?;
         log.emit(
             "tool/result",
             json!({"id": c.id, "name": c.name, "ok": false, "cancelled": true}),

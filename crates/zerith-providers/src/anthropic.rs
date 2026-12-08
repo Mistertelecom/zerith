@@ -112,14 +112,17 @@ pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
                 }
                 ("assistant", b)
             }
-            Role::Tool => (
-                "user",
-                vec![json!({
+            Role::Tool => {
+                let mut r = json!({
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
                     "content": m.content
-                })],
-            ),
+                });
+                if m.is_error {
+                    r["is_error"] = json!(true);
+                }
+                ("user", vec![r])
+            }
         };
         if blocks.is_empty() {
             continue;
@@ -1036,6 +1039,35 @@ mod tests {
             json!(0.4_f32),
             "temperature stays intact when thinking is omitted"
         );
+    }
+
+    #[test]
+    fn a_failed_tool_result_carries_is_error() {
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"x"}"#.into(),
+        };
+        let req = ChatRequest::new(
+            "claude-opus-5-5",
+            vec![
+                ChatMessage::user("oi"),
+                ChatMessage::assistant("", vec![call("ok1"), call("bad1")]),
+                ChatMessage::tool("ok1", "feito"),
+                ChatMessage::tool_error("bad1", "erro: exit 1"),
+            ],
+        );
+        let b = body(&req, true);
+        let blocks = b["messages"][2]["content"].as_array().unwrap();
+        let by_id = |id: &str| {
+            blocks
+                .iter()
+                .find(|r| r["tool_use_id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert!(by_id("ok1").get("is_error").is_none(), "{b}");
+        assert_eq!(by_id("bad1")["is_error"], json!(true), "{b}");
     }
 
     #[test]

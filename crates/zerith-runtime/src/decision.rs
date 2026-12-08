@@ -420,6 +420,27 @@ pub fn is_analysis_only(prompt: &str) -> bool {
         "subir",
         "commit",
         "push",
+        // "revise e melhore a tela" asks for a change: without these the
+        // turn was told not to edit.
+        "melhore",
+        "melhora",
+        "improve",
+        "ajust",
+        "adjust",
+        "refaç",
+        "refaz",
+        "arrum",
+        "troqu",
+        "coloq",
+        "redesenh",
+        "otimiz",
+        "optimiz",
+        "correç",
+        "correc",
+        "substitu",
+        "renome",
+        "rename",
+        "deix",
     ];
     let lower = prompt.to_lowercase();
     LOOK.iter().any(|w| contains_word_prefix(&lower, w))
@@ -686,6 +707,12 @@ mod tests {
         assert!(!is_analysis_only("crie um site de reservas"));
         assert!(!is_analysis_only("revise e rode os testes"));
         assert!(is_analysis_only("faça uma análise do projeto"));
+        assert!(!is_analysis_only("revise e melhore a tela"));
+        assert!(!is_analysis_only("analise e ajuste o layout do mapa"));
+        assert!(!is_analysis_only("revise o código e aplique as correções"));
+        assert!(!is_analysis_only(
+            "review the screen and improve the spacing"
+        ));
         assert!(is_analysis_only("o teste está falhando, explique por quê"));
     }
 

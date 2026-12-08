@@ -1069,6 +1069,57 @@ fn a_repeated_multi_edit_is_reported_as_already_applied() {
 }
 
 #[test]
+fn a_new_string_found_elsewhere_is_a_miss_not_already_applied() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-edit-false-done", std::sync::Arc::new(NoServices));
+    std::fs::write(
+        dir.path().join("a.py"),
+        "def f():\n    return None\n\ndef g():\n    x = 2\n    return x\n",
+    )
+    .unwrap();
+    reg.call("read_file", &json!({"path": "a.py"}), &ctx(&p))
+        .unwrap();
+    // A wrong old_string whose new text happens to exist in g(): this used
+    // to come back "já aplicado" while nothing was edited.
+    let err = reg
+        .call(
+            "edit_file",
+            &json!({"path": "a.py", "old_string": "    y = 1\n", "new_string": "    x = 2\n"}),
+            &ctx(&p),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("já aparece em"), "{err}");
+    assert!(!err.contains("já aplicado"), "{err}");
+    // multi_edit no longer skips it silently either.
+    let err = reg
+        .call(
+            "multi_edit",
+            &json!({"path": "a.py", "edits": [{"old_string": "    y = 1\n", "new_string": "    x = 2\n"}]}),
+            &ctx(&p),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("edits[0]"), "{err}");
+
+    // An append re-sent in the same session does not duplicate the new line.
+    std::fs::write(dir.path().join("b.py"), "a = 1\n").unwrap();
+    reg.call("read_file", &json!({"path": "b.py"}), &ctx(&p))
+        .unwrap();
+    let append = json!({"path": "b.py", "old_string": "a = 1\n", "new_string": "a = 1\nb = 2\n"});
+    reg.call("edit_file", &append, &ctx(&p)).unwrap();
+    let again = reg.call("edit_file", &append, &ctx(&p)).unwrap();
+    assert!(again.contains("já aplicado"), "{again}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.py")).unwrap(),
+        "a = 1\nb = 2\n"
+    );
+}
+
+#[test]
 fn a_no_op_edit_in_a_multi_edit_is_skipped_and_the_rest_lands() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);

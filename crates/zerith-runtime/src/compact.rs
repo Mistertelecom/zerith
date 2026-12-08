@@ -1598,7 +1598,15 @@ fn row_to_chat(m: &Message, strict: &HashSet<String>) -> Option<ChatMessage> {
                 } else {
                     zerith_security::redact_exact(&m.content)
                 };
-                ChatMessage::tool(id, text)
+                let failed = m
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|v| v["is_error"].as_bool() == Some(true));
+                if failed {
+                    ChatMessage::tool_error(id, text)
+                } else {
+                    ChatMessage::tool(id, text)
+                }
             }),
     }
 }

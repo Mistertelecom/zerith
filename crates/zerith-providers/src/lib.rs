@@ -140,6 +140,10 @@ pub struct ChatMessage {
     /// `redacted_thinking`), kept so multi-step tool loops replay them verbatim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thinking_blocks: Vec<serde_json::Value>,
+    /// Tool only: the call failed. Anthropic sends it as `is_error`, the
+    /// signal Claude is trained on; other providers read the text alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 impl ChatMessage {
@@ -151,6 +155,15 @@ impl ChatMessage {
             tool_call_id: None,
             synthetic: false,
             thinking_blocks: Vec::new(),
+            is_error: false,
+        }
+    }
+
+    /// A failed call's result.
+    pub fn tool_error(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            ..Self::tool(call_id, content)
         }
     }
 

@@ -359,6 +359,21 @@ static EDIT_FREED: std::sync::Condvar = std::sync::Condvar::new();
 /// burning turns on near misses (Hermes does the same per path).
 static EDIT_FAILS: Mutex<Option<HashMap<String, HashMap<PathBuf, u32>>>> = Mutex::new(None);
 
+/// The `new_string`s each session wrote, per file (hashes, newest 64). A miss
+/// whose `new_string` is one of them is the same edit sent twice; a text that
+/// merely also appears elsewhere in the file is not.
+static APPLIED: Mutex<Option<HashMap<String, AppliedByFile>>> = Mutex::new(None);
+
+/// One session's written `new_string` hashes, per file.
+type AppliedByFile = HashMap<PathBuf, Vec<u64>>;
+
+fn edit_text_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.replace("\r\n", "\n").trim().hash(&mut h);
+    h.finish()
+}
+
 /// Releases a file held by [`Host::lock_path`] when the edit ends.
 pub struct PathGuard(PathBuf);
 
@@ -706,6 +721,41 @@ impl Host {
                 map.remove(&key);
             }
         }
+    }
+
+    /// Records that this session wrote `new` into `path`.
+    pub fn note_applied(&self, path: &Path, new: &str) {
+        let Some(sid) = self.session() else {
+            return;
+        };
+        let key = Self::key(path);
+        if let Ok(mut g) = APPLIED.lock() {
+            let seen = g
+                .get_or_insert_with(HashMap::new)
+                .entry(sid)
+                .or_default()
+                .entry(key)
+                .or_default();
+            seen.push(edit_text_hash(new));
+            if seen.len() > 64 {
+                seen.remove(0);
+            }
+        }
+    }
+
+    /// Whether this session already wrote `new` into `path`.
+    pub fn applied_before(&self, path: &Path, new: &str) -> bool {
+        let Some(sid) = self.session() else {
+            return false;
+        };
+        let key = Self::key(path);
+        let h = edit_text_hash(new);
+        APPLIED.lock().ok().is_some_and(|g| {
+            g.as_ref()
+                .and_then(|m| m.get(&sid))
+                .and_then(|m| m.get(&key))
+                .is_some_and(|v| v.contains(&h))
+        })
     }
 
     /// Registers the hook run before `write_file` / `edit_file` mutate a

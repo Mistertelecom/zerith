@@ -89,16 +89,9 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
             }
             EscapeDrift::None => {}
         }
-        // The caller re-sent an edit that already landed: no-op instead of a
-        // miss, so a duplicate call does not cost another turn.
-        if already_applied(&text, raw_new) {
-            exec.host.clear_edit_failures(&path);
-            return Ok(format!(
-                "já aplicado em {}: new_string já está no arquivo; nenhuma alteração feita",
-                path.display()
-            ));
-        }
-        // Same tolerance as multi_edit: indentation or typographic Unicode drift is not a miss.
+        // Same tolerance as multi_edit: indentation or typographic Unicode
+        // drift is not a miss. Tried before the duplicate check, so a real
+        // match always wins over "it is already there".
         return match find_unique_whitespace_span(&text, raw_old) {
             WhitespaceFallback::Applied(start, end) => {
                 let reindented = reindent_replacement(&text[start..end], raw_old, raw_new);
@@ -113,25 +106,52 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
                     "1 ocorrência substituída em {} (casada ignorando espaços)",
                     path.display()
                 );
-                commit(&path, Some(&text), buf.as_bytes(), msg, ctx, exec)
+                let out = commit(&path, Some(&text), buf.as_bytes(), msg, ctx, exec);
+                if out.is_ok() {
+                    exec.host.note_applied(&path, raw_new);
+                }
+                out
             }
             WhitespaceFallback::Ambiguous(k) => Err(ToolError::Failed(format!(
                 "old_string não encontrado exato; {k} trechos casam ignorando espaços em {}: inclua mais contexto",
                 path.display()
             ))),
-            WhitespaceFallback::None => Err(ToolError::Failed(missed(&path, &text, old, exec))),
+            // The caller re-sent an edit that already landed: no-op instead
+            // of a miss, so a duplicate call does not cost another turn.
+            WhitespaceFallback::None if already_applied(&text, &path, raw_new, exec) => {
+                exec.host.clear_edit_failures(&path);
+                Ok(format!(
+                    "já aplicado em {}: new_string já está no arquivo; nenhuma alteração feita",
+                    path.display()
+                ))
+            }
+            WhitespaceFallback::None => {
+                Err(ToolError::Failed(missed(&path, &text, old, raw_new, exec)))
+            }
         };
     }
     match (n, all) {
-        (0, _) => Err(ToolError::Failed(missed(&path, &text, old, exec))),
+        (0, _) => Err(ToolError::Failed(missed(&path, &text, old, new, exec))),
         (n, false) if n > 1 => Err(ToolError::Failed(format!(
             "old_string aparece {n} vezes em {}; inclua mais contexto ou use replace_all",
             path.display()
         ))),
+        // An append (new_string contains old_string) this session already
+        // made: applying it again would duplicate the added text.
+        _ if new.contains(old) && text.contains(new) && exec.host.applied_before(&path, new) => {
+            Ok(format!(
+                "já aplicado em {}: new_string já está no arquivo; nenhuma alteração feita",
+                path.display()
+            ))
+        }
         _ => {
             let out = text.replace(old, new);
             let msg = format!("{n} ocorrência(s) substituída(s) em {}", path.display());
-            commit(&path, Some(&text), out.as_bytes(), msg, ctx, exec)
+            let out = commit(&path, Some(&text), out.as_bytes(), msg, ctx, exec);
+            if out.is_ok() {
+                exec.host.note_applied(&path, new);
+            }
+            out
         }
     }
 }
@@ -246,9 +266,23 @@ fn commit(
 
 /// The miss, with the running per-file count: after three failures the model
 /// is told to stop varying the same `old_string` (Hermes' escalation).
-fn missed(path: &std::path::Path, buf: &str, old: &str, exec: &Exec<'_>) -> String {
+fn missed(path: &std::path::Path, buf: &str, old: &str, new: &str, exec: &Exec<'_>) -> String {
     let n = exec.host.note_edit_failure(path);
     let mut msg = not_found(buf, old, path);
+    // new_string is in the file but not provably this edit (a common line, or
+    // written by someone else): say where, and let the model decide.
+    let norm = buf.replace("\r\n", "\n");
+    let want = new.replace("\r\n", "\n");
+    let want = want.trim();
+    if want.chars().count() >= 4 {
+        if let Some(at) = norm.find(want) {
+            let line = norm[..at].matches('\n').count() + 1;
+            msg.push_str(&format!(
+                "\nO new_string já aparece em {}:{line}. Se esta edição já foi feita, não há nada a mudar; senão releia o trecho com read_file e envie o old_string atual.",
+                path.display()
+            ));
+        }
+    }
     if n >= 3 {
         msg.push_str(&format!(
             "\n\nEsta é a falha #{n} de edição em {}. Pare de variar o mesmo old_string: releia o arquivo inteiro com read_file e reescreva com write_file, ou use um old_string maior e único com as linhas em volta.",
@@ -262,11 +296,24 @@ fn missed(path: &std::path::Path, buf: &str, old: &str, exec: &Exec<'_>) -> Stri
     msg
 }
 
-/// `new_string` is already in the file: the edit was applied (by an earlier
-/// turn or a duplicate call), so retrying it is a no-op.
-fn already_applied(buf: &str, new: &str) -> bool {
-    let trimmed = new.trim();
-    trimmed.chars().count() >= 4 && (buf.contains(new) || buf.contains(trimmed))
+/// Whether a miss is an edit that already landed, so retrying it is a no-op.
+/// `new_string` has to be in the file and be either one this session wrote
+/// to this file, or distinctive enough that finding it is no coincidence
+/// (several lines, or 40+ characters, found exactly once). A short line such
+/// as `return None` that also exists elsewhere proves nothing: it used to be
+/// answered "already applied" while the edit never happened.
+fn already_applied(buf: &str, path: &std::path::Path, new: &str, exec: &Exec<'_>) -> bool {
+    let norm = buf.replace("\r\n", "\n");
+    let want = new.replace("\r\n", "\n");
+    let want = want.trim();
+    if want.chars().count() < 4 || !norm.contains(want) {
+        return false;
+    }
+    if exec.host.applied_before(path, new) {
+        return true;
+    }
+    let lines = want.lines().filter(|l| !l.trim().is_empty()).count();
+    norm.matches(want).count() == 1 && (lines >= 2 || want.chars().count() >= 40)
 }
 
 /// The miss, plus a short snippet around the file line closest to `old`'s
@@ -528,6 +575,10 @@ pub(super) fn replace_files(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) ->
     let mut writes = Vec::new();
     let mut summary = Vec::new();
     let mut diffs = Vec::new();
+    // Edits skipped because they had already landed, and the texts written:
+    // both are reported, so a skip is never silent.
+    let mut landed: Vec<String> = Vec::new();
+    let mut written: Vec<(std::path::PathBuf, String)> = Vec::new();
     for p in &order {
         exec.host.check_editable(p)?;
         let raw = std::fs::read(p)?;
@@ -562,6 +613,7 @@ pub(super) fn replace_files(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) ->
                     buf.replacen(&old_s, &new_s, 1)
                 };
                 changed = true;
+                written.push((p.clone(), raw_new.to_string()));
             } else if n > 1 {
                 return Err(ToolError::Failed(format!(
                     "{}: old_string aparece {n} vezes (use replace_all=true ou dê mais contexto)",
@@ -578,6 +630,7 @@ pub(super) fn replace_files(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) ->
                         };
                         buf.replace_range(start..end, &rep);
                         changed = true;
+                        written.push((p.clone(), raw_new.to_string()));
                     }
                     WhitespaceFallback::Ambiguous(k) => {
                         return Err(ToolError::Failed(format!(
@@ -586,16 +639,18 @@ pub(super) fn replace_files(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) ->
                         )));
                     }
                     WhitespaceFallback::None => {
-                        if already_applied(&buf, raw_new) {
+                        if already_applied(&buf, p, raw_new, exec) {
+                            landed.push(format!("{} edits[{idx}]", p.display()));
                             continue;
                         }
-                        return Err(ToolError::Failed(missed(p, &buf, raw_old, exec)));
+                        return Err(ToolError::Failed(missed(p, &buf, raw_old, raw_new, exec)));
                     }
                 }
-            } else if already_applied(&buf, raw_new) {
+            } else if already_applied(&buf, p, raw_new, exec) {
+                landed.push(format!("{} edits[{idx}]", p.display()));
                 continue;
             } else {
-                return Err(ToolError::Failed(missed(p, &buf, raw_old, exec)));
+                return Err(ToolError::Failed(missed(p, &buf, raw_old, raw_new, exec)));
             }
         }
         if changed {
@@ -630,8 +685,21 @@ pub(super) fn replace_files(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) ->
         ctx,
         exec,
     )?;
+    for (p, new) in &written {
+        exec.host.note_applied(p, new);
+    }
+    msg.push_str(&landed_note(&landed));
     msg.push_str(&super::verify_note(args, ctx, exec));
     Ok(msg)
+}
+
+/// Names the edits skipped because their text was already in the file.
+fn landed_note(landed: &[String]) -> String {
+    if landed.is_empty() {
+        String::new()
+    } else {
+        format!("\n[já estavam no arquivo, puladas: {}]", landed.join(", "))
+    }
 }
 
 pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
@@ -659,6 +727,8 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
     // skipped instead of refusing the batch. A refused batch left the real
     // edits out and the model ran its tests against the unchanged file.
     let mut unchanged: Vec<usize> = Vec::new();
+    let mut landed: Vec<String> = Vec::new();
+    let mut written: Vec<&str> = Vec::new();
     for (idx, item) in edits.iter().enumerate() {
         let raw_old = item["old_string"].as_str().ok_or_else(|| {
             ToolError::BadArguments(format!("edits[{idx}].old_string precisa ser string"))
@@ -690,6 +760,7 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
             };
             applied_count += n;
             changed = true;
+            written.push(raw_new);
         } else if n > 1 {
             return Err(ToolError::Failed(format!(
                 "edits[{idx}] aparece {n} vezes (use replace_all=true ou dê mais contexto)"
@@ -706,6 +777,7 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
                     buf.replace_range(start..end, &rep);
                     applied_count += 1;
                     changed = true;
+                    written.push(raw_new);
                 }
                 WhitespaceFallback::Ambiguous(k) => {
                     return Err(ToolError::Failed(format!(
@@ -714,21 +786,23 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
                 }
                 WhitespaceFallback::None => {
                     // This edit already landed: skip it, keep the batch going.
-                    if already_applied(&buf, raw_new) {
+                    if already_applied(&buf, &path, raw_new, exec) {
+                        landed.push(format!("edits[{idx}]"));
                         continue;
                     }
                     return Err(ToolError::Failed(format!(
                         "edits[{idx}]: {}",
-                        missed(&path, &buf, raw_old, exec)
+                        missed(&path, &buf, raw_old, raw_new, exec)
                     )));
                 }
             }
-        } else if already_applied(&buf, raw_new) {
+        } else if already_applied(&buf, &path, raw_new, exec) {
+            landed.push(format!("edits[{idx}]"));
             continue;
         } else {
             return Err(ToolError::Failed(format!(
                 "edits[{idx}]: {}",
-                missed(&path, &buf, raw_old, exec)
+                missed(&path, &buf, raw_old, raw_new, exec)
             )));
         }
     }
@@ -771,7 +845,11 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
         path.display()
     );
     let mut msg = commit(&path, Some(&before), &out_bytes, msg, ctx, exec)?;
+    for new in &written {
+        exec.host.note_applied(&path, new);
+    }
     msg.push_str(&skipped_note);
+    msg.push_str(&landed_note(&landed));
     msg.push_str(&super::verify_note(args, ctx, exec));
     Ok(msg)
 }

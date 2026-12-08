@@ -610,18 +610,24 @@ fn turn_body(
     // model (e.g. DeepSeek), analyze them via the configured fallback vision model.
     if !active_supports_vision && crate::vision::has_local_image_ref(prompt) {
         let note = match vision.as_ref() {
-            Some(v) => match v.describe_images(prompt, prompt, cancel) {
-                Some(desc) => {
+            Some(v) => match v.describe_images(prompt, None, prompt, cancel) {
+                Ok(desc) => {
                     log.emit(
                         "turn/vision",
                         json!({"source": "user_prompt", "vision_model": v.model()}),
                     );
                     format!("[Análise visual via {}]\n{desc}", v.model())
                 }
-                None => format!(
-                    "[aviso: o modelo de visão ({}) não conseguiu analisar a imagem anexada]",
-                    v.model()
-                ),
+                Err(error) => {
+                    log.emit(
+                        "turn/vision",
+                        json!({"source": "user_prompt", "vision_model": v.model(), "error": error}),
+                    );
+                    format!(
+                        "[aviso: o modelo de visão ({}) não conseguiu analisar a imagem anexada]",
+                        v.model()
+                    )
+                }
             },
             None => "[aviso: o modelo principal atual não suporta visão nativa; configure um Modelo de visão (fallback) em Ajustes › Delegação para analisar imagens/prints automaticamente]".to_string(),
         };
@@ -1499,7 +1505,7 @@ fn turn_body(
         context.extend(pace_note);
         // Images `view_image` checked this step: sent as a real (non-synthetic)
         // message so the provider attaches them; only this exact text is.
-        let mut images: Vec<String> = Vec::new();
+        let mut images: Vec<(String, Option<String>)> = Vec::new();
         let mut i = 0;
         if cut_calls {
             for c in &out.calls {
@@ -1764,9 +1770,14 @@ fn turn_body(
                         &mut unverified,
                     );
                 }
+                // What the model wants to check in the capture: a model that
+                // cannot see gets an answer to it, not a generic description.
+                let question = p_args(&call.arguments)["question"]
+                    .as_str()
+                    .map(str::to_string);
                 if outcome.ok && call.name == "view_image" {
                     if let Some(msg) = image_message(&outcome.output) {
-                        images.push(msg);
+                        images.push((msg, question));
                     }
                 } else if outcome.ok
                     && ((matches!(call.name.as_str(), "browser" | "desktop_inspect")
@@ -1778,7 +1789,7 @@ fn turn_body(
                             )))
                 {
                     if let Some(msg) = outcome.output.lines().next().and_then(image_message) {
-                        images.push(msg);
+                        images.push((msg, question));
                     }
                 }
                 // "Read TASK.md and do it": the request names no subject, so
@@ -1898,7 +1909,7 @@ fn turn_body(
             );
             hist.push(ChatMessage::synthetic_user(text), id);
         }
-        for text in images {
+        for (text, question) in images {
             if active_supports_vision {
                 let id = store.append(
                     session_id,
@@ -1915,22 +1926,30 @@ fn turn_body(
                 // not what to do instead.
                 const BLIND: &str = "[aviso: captura gerada, mas este modelo não vê imagens e nenhum Modelo de visão (fallback) está configurado em Ajustes › Delegação. Não tire mais capturas: confira a tela por texto, com `desktop_inspect` action `read` para janelas (Tauri/WebView2 inclusive) ou o texto da página no `browser`.]";
                 let (note, warning) = match vision.as_ref() {
-                    Some(v) => match v.describe_images(prompt, &text, cancel) {
-                        Some(desc) => {
-                            log.emit(
+                    Some(v) => {
+                        match v.describe_images(prompt, question.as_deref(), &text, cancel) {
+                            Ok(desc) => {
+                                log.emit(
                                 "tool/vision",
                                 json!({"vision_model": v.model(), "chars": desc.chars().count()}),
                             );
-                            (format!("[Análise visual via {}]\n{desc}", v.model()), false)
+                                (format!("[Análise visual via {}]\n{desc}", v.model()), false)
+                            }
+                            Err(error) => {
+                                log.emit(
+                                    "tool/vision",
+                                    json!({"vision_model": v.model(), "error": error}),
+                                );
+                                (
+                                format!(
+                                    "[aviso: o modelo de visão ({}) não conseguiu analisar a captura anexada; confira a tela por texto com `desktop_inspect` action `read`]",
+                                    v.model()
+                                ),
+                                true,
+                            )
+                            }
                         }
-                        None => (
-                            format!(
-                                "[aviso: o modelo de visão ({}) não conseguiu analisar a captura anexada; confira a tela por texto com `desktop_inspect` action `read`]",
-                                v.model()
-                            ),
-                            true,
-                        ),
-                    },
+                    }
                     None => (BLIND.to_string(), true),
                 };
                 // A description is content and stays; a warning speaks to
@@ -2695,7 +2714,7 @@ fn track_verification(
                         let project = crate::verify::project_root(cwd)
                             .map(|r| crate::verify::project_commands(&r))
                             .unwrap_or_default();
-                        if crate::verify::is_verification(cmd, exit, &project, unverified) {
+                        if crate::verify::is_verification(cmd, exit, "", &project, unverified) {
                             unverified.clear();
                         }
                     }
@@ -2732,7 +2751,7 @@ fn track_verification(
             let project = crate::verify::project_root(cwd)
                 .map(|r| crate::verify::project_commands(&r))
                 .unwrap_or_default();
-            if crate::verify::is_verification(line, exit, &project, unverified) {
+            if crate::verify::is_verification(line, exit, output, &project, unverified) {
                 unverified.clear();
             } else {
                 let done = crate::verify::checked_files(line, exit, unverified);

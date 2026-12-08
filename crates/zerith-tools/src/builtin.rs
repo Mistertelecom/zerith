@@ -139,7 +139,8 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
             "view_image",
             "Mostra para você uma imagem do disco (png, jpeg, gif ou webp, até 20 MB): print de tela, foto de equipamento, diagrama de topologia, gráfico. A imagem chega anexada logo depois do resultado.",
             json!({"type": "object", "properties": {
-                "path": {"type": "string", "description": "caminho da imagem"}
+                "path": {"type": "string", "description": "caminho da imagem"},
+                "question": {"type": "string", "description": QUESTION_DOC}
             }, "required": ["path"]}),
             "confirmação; a imagem vem anexada na mensagem seguinte",
             Permission::Read,
@@ -448,6 +449,11 @@ fn oem(bytes: &[u8]) -> String {
 /// Marker that starts a `view_image` result: the turn loop attaches the image
 /// named after it to the next request.
 pub const IMAGE_MARKER: &str = "[imagem anexada para você ver]";
+
+/// The `question` argument of every tool that produces an image. A model
+/// without vision gets a description from another model; asked nothing, it
+/// described the screen in general and missed the one detail being checked.
+pub const QUESTION_DOC: &str = "opcional: o que você quer conferir na imagem (ex.: \"os rótulos do eixo X encostam na legenda?\"). Se o seu modelo não vê imagens, outro modelo a descreve e responde essa pergunta primeiro.";
 
 /// `view_image`: checks the file is a real image the model may read and says
 /// where it is; the turn loop attaches it (images cannot ride inside a tool

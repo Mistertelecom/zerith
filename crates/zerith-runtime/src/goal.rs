@@ -293,6 +293,7 @@ impl Evidence {
                                 && crate::verify::is_verification(
                                     line,
                                     e,
+                                    output_preview,
                                     &self.project,
                                     &self.unverified,
                                 )

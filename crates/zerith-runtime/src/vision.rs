@@ -14,6 +14,11 @@ use zerith_providers::{
 };
 
 const VISION_TIMEOUT_MS: u64 = 45_000;
+/// Room for a whole screen, top to bottom. At 1024 every full-window
+/// description stopped mid-screen (the chart and legend at the bottom never
+/// described), and on busy screens Sonnet 5.5's hidden thinking used all of
+/// it: half the captures of a benchmark run came back empty.
+const VISION_MAX_TOKENS: u32 = 4096;
 const VISION_CACHE_MAX: usize = 64;
 
 static VISION_CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
@@ -22,13 +27,15 @@ fn vision_cache() -> &'static Mutex<Vec<(String, String)>> {
     VISION_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn cache_key(model: &str, markdown_with_images: &str) -> Option<String> {
+fn cache_key(model: &str, question: &str, markdown_with_images: &str) -> Option<String> {
     let paths = zerith_providers::images::local_image_paths(markdown_with_images);
     if paths.is_empty() {
         return None;
     }
     let mut payload = Vec::new();
     payload.extend_from_slice(model.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(question.as_bytes());
     for p in paths {
         let bytes = std::fs::read(&p).ok()?;
         payload.push(0);
@@ -59,6 +66,8 @@ Você é o módulo auxiliar de visão do Zerith. Analise a(s) imagem(ns) anexada
 de forma objetiva, fiel e técnica para o modelo principal que não possui visão nativa:\n\
 - Transcreva integralmente textos visíveis relevantes: mensagens de erro, stack traces, títulos de janelas/caixas de diálogo, badges e campos.\n\
 - Descreva o estado visual da interface (botões, cortes, sobreposições, contraste, caixas modais abertas).\n\
+- Percorra a imagem inteira, de cima a baixo, até o fim: o que fica embaixo (gráficos, legendas, rodapés) importa tanto quanto o topo.\n\
+- Havendo uma pergunta de quem tirou a captura, responda-a primeiro e com precisão (posições, o que encosta ou se sobrepõe, texto cortado); diga quando a imagem não permite saber.\n\
 - Nunca invente texto que não esteja claramente legível na imagem.";
 
 /// Returns `false` for known text-only models/providers (e.g. DeepSeek text,
@@ -209,51 +218,84 @@ impl VisionClient {
 
     /// Calls `vision_model` with a non-synthetic user message containing the
     /// markdown image reference(s) so `zerith-providers` attaches the actual
-    /// image bytes automatically.
+    /// image bytes automatically. `question` is what the model that took the
+    /// capture wants to know; the error says why nothing came back.
     pub fn describe_images(
         &self,
         context_hint: &str,
+        question: Option<&str>,
         markdown_with_images: &str,
         cancel: &Cancel,
-    ) -> Option<String> {
-        if cancel.is_cancelled() || !has_local_image_ref(markdown_with_images) {
-            return None;
+    ) -> Result<String, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelado".into());
         }
-        let ckey = cache_key(&self.model, markdown_with_images);
+        if !has_local_image_ref(markdown_with_images) {
+            return Err("nenhuma imagem local na mensagem".into());
+        }
+        let question = question.map(str::trim).filter(|q| !q.is_empty());
+        let ckey = cache_key(&self.model, question.unwrap_or(""), markdown_with_images);
         if let Some(ref k) = ckey {
             if let Some(hit) = cache_get(k) {
-                return Some(hit);
+                return Ok(hit);
             }
         }
-        let hint: String = context_hint.trim().chars().take(600).collect();
-        let user_text = if hint.is_empty() || hint == markdown_with_images.trim() {
-            format!(
-                "Analise a(s) imagem(ns) abaixo e extraia todos os textos, erros e detalhes visuais:\n\n{markdown_with_images}"
-            )
-        } else {
-            format!(
-                "Contexto do pedido: {hint}\n\nAnalise a(s) imagem(ns) abaixo e extraia todos os textos, erros e detalhes visuais:\n\n{markdown_with_images}"
-            )
-        };
-        let req = ChatRequest::new(
-            &self.model,
-            vec![
-                ChatMessage::system(VISION_SYSTEM_PROMPT),
-                ChatMessage::user(user_text),
-            ],
-        )
-        .max_tokens(1024)
-        .temperature(0.1);
-        let comp = self.client.complete(&req, cancel).ok()?;
+        let req = vision_request(&self.model, context_hint, question, markdown_with_images);
+        let comp = self
+            .client
+            .complete(&req, cancel)
+            .map_err(|e| e.to_string())?;
         let out = comp.text.trim();
         if out.is_empty() {
-            return None;
+            return Err(format!(
+                "resposta vazia (fim: {})",
+                comp.finish_reason.as_deref().unwrap_or("?")
+            ));
         }
         let result = out.to_string();
         if let Some(k) = ckey {
             cache_put(k, result.clone());
         }
-        Some(result)
+        Ok(result)
+    }
+}
+
+/// The describer's request. A question from the model that took the capture
+/// leads; without one, the start of the task gives context. Claude models
+/// think by default with hidden reasoning that spends the answer's budget:
+/// describing a screen needs little of it, so effort goes low.
+fn vision_request(
+    model: &str,
+    context_hint: &str,
+    question: Option<&str>,
+    markdown_with_images: &str,
+) -> ChatRequest {
+    let hint: String = context_hint.trim().chars().take(600).collect();
+    let user_text = match question {
+        Some(q) => format!(
+            "Pergunta de quem tirou a captura: {q}\n\nResponda essa pergunta primeiro, com o que a imagem mostra; depois descreva o resto da imagem, extraindo textos, erros e detalhes visuais:\n\n{markdown_with_images}"
+        ),
+        None if hint.is_empty() || hint == markdown_with_images.trim() => format!(
+            "Analise a(s) imagem(ns) abaixo e extraia todos os textos, erros e detalhes visuais:\n\n{markdown_with_images}"
+        ),
+        None => format!(
+            "Contexto do pedido: {hint}\n\nAnalise a(s) imagem(ns) abaixo e extraia todos os textos, erros e detalhes visuais:\n\n{markdown_with_images}"
+        ),
+    };
+    let req = ChatRequest::new(
+        model,
+        vec![
+            ChatMessage::system(VISION_SYSTEM_PROMPT),
+            ChatMessage::user(user_text),
+        ],
+    )
+    .max_tokens(VISION_MAX_TOKENS)
+    .temperature(0.1);
+    let base = model.rsplit(['/', ':']).next().unwrap_or(model);
+    if base.starts_with("claude") {
+        req.reasoning_effort("low")
+    } else {
+        req
     }
 }
 
@@ -301,6 +343,39 @@ mod tests {
             "qwen/qwen2.5-vl-72b-instruct"
         ));
         assert!(model_supports_vision(ProviderKind::OpenAi, "gpt-4o"));
+    }
+
+    #[test]
+    fn the_describer_has_room_for_a_whole_screen_and_answers_the_question_first() {
+        let img = "[imagem anexada para você ver] ![imagem](<C:/shots/a.png>)";
+        let q = "os rótulos do eixo X encostam na legenda?";
+        let req = vision_request("claude-sonnet-5-5", "Corrija o gráfico", Some(q), img);
+        // 1024 cut every full window short.
+        assert!(req.max_tokens.is_some_and(|n| n >= 4096));
+        // Hidden thinking spent the whole budget: describing needs little.
+        assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
+        let user = &req.messages[1].content;
+        assert!(user.starts_with(&format!("Pergunta de quem tirou a captura: {q}")));
+        assert!(
+            user.ends_with(img),
+            "the image ref rides in the user message"
+        );
+        assert!(
+            !req.messages[1].synthetic,
+            "a synthetic message carries no image"
+        );
+
+        // No question: the start of the task is the context, as before.
+        let req = vision_request("claude:claude-sonnet-5-5", "Corrija o gráfico", None, img);
+        assert!(req.messages[1]
+            .content
+            .starts_with("Contexto do pedido: Corrija o gráfico"));
+        assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
+
+        // Other providers get no effort field they may not accept.
+        let req = vision_request("google/gemini-2.5-flash", "", None, img);
+        assert!(req.reasoning_effort.is_none());
+        assert_eq!(req.max_tokens, Some(VISION_MAX_TOKENS));
     }
 
     #[test]

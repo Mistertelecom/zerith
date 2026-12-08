@@ -91,6 +91,10 @@ Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt
                         "type": "string",
                         "description": "case-insensitive substring of the window title"
                     },
+                    "question": {
+                        "type": "string",
+                        "description": format!("screenshot: {}", crate::builtin::QUESTION_DOC)
+                    },
                     "pid": {
                         "type": "integer",
                         "description": "process id; its child processes count too (a PyInstaller exe runs the app as a child)"

@@ -84,6 +84,7 @@ replay reenvia a requisição N de dentro da página (mesmos cookies e cabeçalh
             "key": {"type": "string", "description": "press: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, PageUp, PageDown, Home, End, Space ou um caractere"},
             "expression": {"type": "string", "description": "eval: expressão JavaScript; o valor volta como JSON (promises são aguardadas)"},
             "full_page": {"type": "boolean", "description": "screenshot: captura a página inteira além da área visível"},
+            "question": {"type": "string", "description": format!("screenshot: {}", crate::builtin::QUESTION_DOC)},
             "width": {"type": "integer", "description": "viewport: largura em pixels (160–4096, ex.: 390 mobile, 768 tablet, 1440 desktop)"},
             "height": {"type": "integer", "description": "viewport: altura em pixels (160–4096, ex.: 844 mobile, 1024 tablet, 900 desktop)"},
             "mobile": {"type": "boolean", "description": "viewport: emula dispositivo móvel (padrão: true quando width <= 640)"},

@@ -7,8 +7,12 @@
 //!    its files (`cargo test`, `npm run test`, `pytest`, `make check`...), or,
 //!    when the project declares none, it runs a file the turn just edited or a
 //!    test file;
-//! 2. its exit status is that command's own (last of a `;` list, an `&&`
-//!    chain that succeeded; never behind `|`, `||` or `&`);
+//! 2. its exit status is known: the shell's, when it is that command's own
+//!    (last of a `;` list, an `&&` chain that succeeded; never behind `|`,
+//!    `||` or `&`); one the line prints itself (`cargo test; echo
+//!    "EXIT=$?"`, `npm test | tail; echo "${PIPESTATUS[0]}"`, `T=$?` echoed
+//!    later); or, behind an output filter (`cargo test | tail -30`), the
+//!    runner's own summary in the output with no failure in it;
 //! 3. it passed (exit 0).
 //!
 //! Idea and rules from Hermes (`verification_evidence.py`,
@@ -350,6 +354,8 @@ pub(crate) fn project_root(workspace: &Path) -> Option<PathBuf> {
 struct Segment {
     tokens: Vec<String>,
     next: Option<&'static str>,
+    /// The command as written, quotes kept: status echoes are read from it.
+    raw: String,
 }
 
 /// Splits `line` on `;`, `&&`, `||`, `|`, `&` and newlines outside quotes.
@@ -369,8 +375,16 @@ fn segments_in(line: &str, cmd: bool) -> Vec<Segment> {
     let mut i = 0;
     let push = |cur: &mut String, next: Option<&'static str>, out: &mut Vec<Segment>| {
         let t = tokens(cur);
-        if !t.is_empty() {
-            out.push(Segment { tokens: t, next });
+        let raw = cur.trim().to_string();
+        // `T=$?` has no words left once the assignment is skipped, but it
+        // is a command of its own: it saves the status the line echoes later,
+        // and the shell's status after it is its own 0, not the test's.
+        if !t.is_empty() || status_assignment(&raw).is_some() {
+            out.push(Segment {
+                tokens: t,
+                next,
+                raw,
+            });
         } else if let (Some(n), Some(last)) = (next, out.last_mut()) {
             last.next = Some(n);
         }
@@ -552,19 +566,23 @@ fn is_target(arg: &str, edited: &[String], allow_edited: bool) -> bool {
 pub(crate) fn is_verification(
     line: &str,
     exit: i64,
+    output: &str,
     project: &[Vec<String>],
     edited: &[String],
 ) -> bool {
-    if exit != 0 {
-        return false;
-    }
     let allow_edited = project.is_empty();
     let native_cmd =
         zerith_core::shellparse::Dialect::NATIVE() == zerith_core::shellparse::Dialect::Cmd;
     let (line, cmd) = unwrap_shell(line, native_cmd);
     let segs = segments_in(&line, cmd);
+    let echoed = echoed_statuses(&segs, output);
+    let filtered = filtered_passes(&segs, output, &echoed);
     segs.iter().enumerate().any(|(i, s)| {
-        if !attributable(&segs, i, exit) {
+        let passed = match echoed.get(&i) {
+            Some(code) => *code == 0,
+            None => (exit == 0 && attributable(&segs, i, exit)) || filtered.contains(&i),
+        };
+        if !passed {
             return false;
         }
         let t = &s.tokens;
@@ -594,6 +612,303 @@ pub(crate) fn is_verification(
         }
         false
     })
+}
+
+/// What a status reference reads: `$?` (the status of the pipeline before
+/// it) or `${PIPESTATUS[j]}` (the j-th command of that pipeline).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StatusRef {
+    Last,
+    Pipe(usize),
+}
+
+/// A status reference at the start of `s`, and its length.
+fn status_ref(s: &str) -> Option<(StatusRef, usize)> {
+    if s.starts_with("$?") {
+        return Some((StatusRef::Last, 2));
+    }
+    const PIPE: &str = "${PIPESTATUS[";
+    let rest = s.strip_prefix(PIPE)?;
+    let close = rest.find("]}")?;
+    let j = rest[..close].parse().ok()?;
+    Some((StatusRef::Pipe(j), PIPE.len() + close + 2))
+}
+
+/// `T=$?` or `T=${PIPESTATUS[0]}`: the variable and what it saved.
+fn status_assignment(raw: &str) -> Option<(String, StatusRef)> {
+    let (name, value) = raw.split_once('=')?;
+    let valid = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    if !valid {
+        return None;
+    }
+    let value = value.trim().trim_matches('"');
+    match status_ref(value) {
+        Some((r, len)) if len == value.len() => Some((name.to_string(), r)),
+        _ => None,
+    }
+}
+
+/// Exit statuses the line prints itself, by segment index: `cargo test;
+/// echo "EXIT=$?"`, `npm test | tail; echo "X=${PIPESTATUS[0]}"`, or
+/// `npm test > log; T=$?; ...; echo "TEST=$T"`, the value read back from
+/// the output after the text the echo puts before it. Models wrap their
+/// test runs this way all the time, and a wrapped run used to count as
+/// nothing: every subagent of a benchmark run was told it had run nothing.
+fn echoed_statuses(segs: &[Segment], output: &str) -> HashMap<usize, i64> {
+    let mut out = HashMap::new();
+    if output.is_empty() || segs.iter().any(|s| s.next == Some("&")) {
+        return out;
+    }
+    // A variable that saved a status, and the last command before it.
+    let mut saved: HashMap<String, (usize, StatusRef)> = HashMap::new();
+    for k in 1..segs.len() {
+        if segs[k - 1].next != Some(";") {
+            continue;
+        }
+        if let Some((name, r)) = status_assignment(&segs[k].raw) {
+            saved.insert(name, (k - 1, r));
+            continue;
+        }
+        if segs[k].tokens.first().map(String::as_str) != Some("echo") {
+            continue;
+        }
+        let text: String = segs[k]
+            .raw
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, args)| args)
+            .chars()
+            .filter(|c| *c != '"')
+            .collect();
+        let mut prefix_start = 0;
+        let mut at = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            let found = status_ref(rest)
+                .map(|(r, len)| (k - 1, r, len))
+                .or_else(|| saved_ref(rest, &saved));
+            let Some((end, r, len)) = found else {
+                at += rest.chars().next().map_or(1, char::len_utf8);
+                continue;
+            };
+            if let Some(code) = printed_value(output, &text[prefix_start..at]) {
+                for (i, c) in resolve_status(segs, end, r, code) {
+                    out.insert(i, c);
+                }
+            }
+            at += len;
+            prefix_start = at;
+        }
+    }
+    out
+}
+
+/// `$T` or `${T}` at the start of `s`, for a variable that saved a status.
+fn saved_ref(
+    s: &str,
+    saved: &HashMap<String, (usize, StatusRef)>,
+) -> Option<(usize, StatusRef, usize)> {
+    let rest = s.strip_prefix('$')?;
+    let (name, len) = match rest.strip_prefix('{') {
+        Some(inner) => {
+            let close = inner.find('}')?;
+            (&inner[..close], close + 3)
+        }
+        None => {
+            let n = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            (&rest[..n], n + 1)
+        }
+    };
+    let (end, r) = saved.get(name)?;
+    Some((*end, *r, len))
+}
+
+/// The number the output shows right after `prefix` (`EXIT=` -> `EXIT=0`),
+/// its last occurrence. A prefix without a letter (`echo $?`, `= $?`) could
+/// match anything and reads nothing.
+fn printed_value(output: &str, prefix: &str) -> Option<i64> {
+    let prefix = prefix.trim_start();
+    let word = prefix.rsplit(char::is_whitespace).next().unwrap_or(prefix);
+    let prefix = if word.chars().any(char::is_alphabetic) {
+        word
+    } else {
+        prefix
+    };
+    if !prefix.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    output.rmatch_indices(prefix).find_map(|(i, _)| {
+        let after = output[i + prefix.len()..].trim_start_matches(' ');
+        let n = after
+            .char_indices()
+            .take_while(|(j, c)| c.is_ascii_digit() || (*j == 0 && *c == '-'))
+            .count();
+        after[..n].parse().ok()
+    })
+}
+
+/// The commands a status speaks for. `$?` after `cd app && cargo test` is
+/// 0 only when both passed; after a pipe it is the filter's, so it says
+/// nothing about the test. `${PIPESTATUS[j]}` names one command.
+fn resolve_status(segs: &[Segment], end: usize, r: StatusRef, code: i64) -> Vec<(usize, i64)> {
+    let mut start = end;
+    while start > 0 && segs[start - 1].next != Some(";") {
+        start -= 1;
+    }
+    match r {
+        StatusRef::Last => {
+            let ops: Vec<&str> = segs[start..end].iter().filter_map(|s| s.next).collect();
+            if ops.iter().all(|o| *o == "&&") {
+                if code == 0 {
+                    (start..=end).map(|i| (i, 0)).collect()
+                } else if ops.is_empty() {
+                    vec![(end, code)]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        StatusRef::Pipe(j) => {
+            let mut pipe = end;
+            while pipe > start && segs[pipe - 1].next == Some("|") {
+                pipe -= 1;
+            }
+            if pipe + j <= end {
+                vec![(pipe + j, code)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Programs that only reshape what comes through a pipe.
+const FILTERS: &[&str] = &[
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "tail",
+    "head",
+    "sed",
+    "awk",
+    "cut",
+    "sort",
+    "uniq",
+    "tee",
+    "cat",
+    "findstr",
+    "select-string",
+    "select-object",
+    "out-string",
+    "more",
+    "less",
+];
+
+/// Commands behind an output filter (`cargo test 2>&1 | tail -30`) whose
+/// runner printed its own passing summary, with no failure anywhere in the
+/// output. The pipe hides the exit status, but the summary is the evidence
+/// the model read; a filter that cut the summary away proves nothing.
+fn filtered_passes(segs: &[Segment], output: &str, echoed: &HashMap<usize, i64>) -> Vec<usize> {
+    let mut out = Vec::new();
+    if output.is_empty() || segs.iter().any(|s| s.next == Some("&")) {
+        return out;
+    }
+    let clean = strip_ansi(output);
+    for i in 0..segs.len() {
+        let starts_pipe = segs[i].next == Some("|") && (i == 0 || segs[i - 1].next != Some("|"));
+        if !starts_pipe || echoed.contains_key(&i) {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut only_filters = true;
+        while j < segs.len() {
+            let first = segs[j].tokens.first().map(String::as_str).unwrap_or("");
+            only_filters &= FILTERS.contains(&first);
+            if segs[j].next != Some("|") {
+                break;
+            }
+            j += 1;
+        }
+        let runs_tests = segs[i].tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "test" | "tests" | "pytest" | "vitest" | "jest" | "nextest"
+            )
+        });
+        if only_filters && runner_summary(&clean, runs_tests) == Some(true) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// What a test runner or build tool says about the run: `Some(false)` on a
+/// failure line, `Some(true)` on its passing summary, `None` without either.
+/// A test run needs a test summary: a build's "Finished" line comes before
+/// the tests, so a `| head` that cut them proves nothing.
+fn runner_summary(output: &str, tests: bool) -> Option<bool> {
+    let mut pass = false;
+    for line in output.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if t.starts_with("test result: FAILED")
+            || t.starts_with("error[")
+            || t.starts_with("error:")
+            || t.starts_with("FAIL")
+            || lower.starts_with("npm err")
+            || failed_count(&lower)
+        {
+            return Some(false);
+        }
+        let test_pass = t.starts_with("test result: ok.")
+            || ((lower.starts_with("tests") || lower.starts_with("test files"))
+                && lower.contains(" passed"))
+            || (t.starts_with('=') && lower.contains(" passed"))
+            || t.starts_with("ok  ")
+            || t.starts_with("ok\t")
+            || t == "PASS";
+        let build_pass = t.starts_with("Finished ") || t.starts_with("✓ built in");
+        if test_pass || (!tests && build_pass) {
+            pass = true;
+        }
+    }
+    pass.then_some(true)
+}
+
+/// "2 failed", "1 failed" (pytest, vitest, jest), but not "0 failed".
+fn failed_count(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '(' | ';'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .any(|w| w[1].starts_with("failed") && w[0].parse::<u64>().is_ok_and(|n| n > 0))
+}
+
+/// The output without terminal color codes (`ESC[...m`).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Programs that run or check a file named in their arguments: `sh -n x.sh`,
@@ -818,6 +1133,7 @@ mod tests {
         assert!(is_verification(
             "cmd /c \"cd app & npm test\"",
             0,
+            "",
             &project,
             &[]
         ));
@@ -885,7 +1201,7 @@ mod tests {
     #[test]
     fn project_commands_count_and_lookalikes_do_not() {
         let p = cmds(&["cargo test", "npm run test", "pytest"]);
-        let ok = |l: &str| is_verification(l, 0, &p, &[]);
+        let ok = |l: &str| is_verification(l, 0, "", &p, &[]);
         assert!(ok("cargo test -q -p x"));
         assert!(ok("cd crates/x && cargo test"));
         assert!(ok("RUST_LOG=1 timeout 300 cargo test"));
@@ -898,14 +1214,14 @@ mod tests {
         assert!(!ok("cargo test || true"));
         assert!(!ok("cargo test & echo"));
         assert!(!ok("cargo test; echo feito"), "the status is echo's");
-        assert!(!is_verification("cargo test", 101, &p, &[]), "failed");
+        assert!(!is_verification("cargo test", 101, "", &p, &[]), "failed");
         assert!(!ok("echo 'cargo test'"));
     }
 
     #[test]
     fn without_project_commands_only_tests_or_edited_scripts_count() {
         let edited = vec!["app/calc.py".to_string()];
-        let ok = |l: &str| is_verification(l, 0, &[], &edited);
+        let ok = |l: &str| is_verification(l, 0, "", &[], &edited);
         assert!(ok("python app/calc.py"));
         assert!(ok("python3 -u tests/test_calc.py"));
         assert!(ok("node calc.test.js"));
@@ -944,7 +1260,97 @@ mod tests {
     #[test]
     fn a_bare_script_name_matches_the_bare_edited_path() {
         let edited = vec!["calc.py".to_string()];
-        assert!(is_verification("python calc.py", 0, &[], &edited));
+        assert!(is_verification("python calc.py", 0, "", &[], &edited));
+    }
+
+    /// The wrappers every subagent of the 2026-12-08 benchmark used; each
+    /// one was told at the end that it had run nothing.
+    #[test]
+    fn a_status_the_line_prints_itself_counts() {
+        let p = cmds(&["cargo test", "npm test", "npm run build", "cargo clippy"]);
+        let ok = |line: &str, out: &str| is_verification(line, 0, out, &p, &[]);
+
+        // `cmd; echo "X=$?"`: the echo's own exit is the shell's.
+        let line = r#"cd "D:/app/src-tauri" && cargo test 2>&1; echo "CARGO_TEST_EXIT=$?""#;
+        assert!(ok(
+            line,
+            "exit 0\ntest result: ok. 42 passed\nCARGO_TEST_EXIT=0"
+        ));
+        assert!(!ok(
+            line,
+            "exit 0\ntest result: FAILED\nCARGO_TEST_EXIT=101"
+        ));
+        assert!(
+            !ok(line, "exit 0\nsem o status impresso"),
+            "no value, no proof"
+        );
+
+        // `$?` after a pipe is the filter's: only PIPESTATUS names the test.
+        let line = r#"cargo test 2>&1 | grep -E "^(running|test result)"; echo "TEST_EXIT=${PIPESTATUS[0]}""#;
+        assert!(ok(line, "exit 0\ntest result: ok. 42 passed\nTEST_EXIT=0"));
+        assert!(!ok(line, "exit 0\nTEST_EXIT=101"));
+        let line = r#"cargo test 2>&1 | grep "^test result"; echo "EXIT=$?""#;
+        assert!(!ok(line, "exit 0\nEXIT=0"), "grep's status says nothing");
+
+        // A status saved in a variable and echoed later.
+        let line = r#"npm test > .shots/test.log 2>&1; T=$?; npm run build > .shots/build.log 2>&1; B=$?; echo "TEST_EXIT=$T BUILD_EXIT=$B"; tail -6 .shots/test.log"#;
+        assert!(ok(
+            line,
+            "exit 0\nTEST_EXIT=0 BUILD_EXIT=0\n Tests 30 passed"
+        ));
+        assert!(
+            ok(line, "exit 0\nTEST_EXIT=1 BUILD_EXIT=0"),
+            "the build passed on its own"
+        );
+        assert!(!ok(line, "exit 0\nTEST_EXIT=1 BUILD_EXIT=2"));
+        // `cmd; T=$?` alone: the shell's 0 is the assignment's, not the test's.
+        assert!(!ok("npm test; T=$?", "exit 0\nFAIL src/a.test.ts"));
+
+        // A bare `echo $?` could match any number in the output.
+        assert!(!ok("cargo test; echo $?", "exit 0\n0"));
+        // An `&&` chain: 0 only when every command passed.
+        assert!(ok("cd app && npm test; echo \"rc=$?\"", "exit 0\nrc=0"));
+        // A background job's status is not the line's.
+        assert!(!ok("cargo test & echo \"EXIT=$?\"", "exit 0\nEXIT=0"));
+    }
+
+    #[test]
+    fn a_filtered_run_counts_on_the_runners_own_summary() {
+        let p = cmds(&["cargo test", "npm test", "cargo build", "npm run build"]);
+        let ok = |line: &str, out: &str| is_verification(line, 0, out, &p, &[]);
+
+        let line = "cd app && cargo test 2>&1 | tail -45";
+        assert!(ok(line, "exit 0\ntest result: ok. 42 passed; 0 failed"));
+        assert!(!ok(
+            line,
+            "exit 0\ntest result: ok. 3 passed\ntest result: FAILED. 1 failed"
+        ));
+        assert!(!ok(line, "exit 0\nerror[E0425]: cannot find value `x`"));
+        // `| head` that cut the tests away: compiling is not testing.
+        assert!(!ok(
+            "cargo test 2>&1 | head -3",
+            "exit 0\n    Finished `test` profile"
+        ));
+        // vitest, colored, behind a filter.
+        assert!(ok(
+            "npm test 2>&1 | tail -5",
+            "exit 0\n\u{1b}[2m Test Files \u{1b}[22m 5 passed (5)\n      Tests  30 passed (30)"
+        ));
+        assert!(!ok(
+            "npm test 2>&1 | tail -5",
+            "exit 0\n      Tests  2 failed | 28 passed (30)"
+        ));
+        // A build behind a filter: its own finish line.
+        assert!(ok(
+            "cargo build 2>&1 | tail -3",
+            "exit 0\n    Finished `dev` profile [unoptimized]"
+        ));
+        assert!(ok("npm run build | tail -2", "exit 0\n✓ built in 2.31s"));
+        // Not a filter: the summary may be someone else's.
+        assert!(!ok(
+            "cargo test | python judge.py",
+            "exit 0\ntest result: ok."
+        ));
     }
 
     #[test]
@@ -998,16 +1404,18 @@ mod tests {
         std::fs::write(fe.join("tsconfig.json"), "{}").unwrap();
 
         let p = project_commands(d.path());
-        assert!(is_verification("cargo test -p zerith-core", 0, &p, &[]));
+        assert!(is_verification("cargo test -p zerith-core", 0, "", &p, &[]));
         assert!(is_verification(
             "cd crates/app/frontend && npm run build",
             0,
+            "",
             &p,
             &[]
         ));
         assert!(is_verification(
             "cd crates/app/frontend && tsc --noEmit",
             0,
+            "",
             &p,
             &[]
         ));
@@ -1015,12 +1423,14 @@ mod tests {
         assert!(is_verification(
             "node --experimental-strip-types src/lib/accountModels.check.ts",
             0,
+            "",
             &p,
             &[]
         ));
         assert!(is_verification(
             "python tests/test_parks_gui.py",
             0,
+            "",
             &p,
             &[]
         ));
@@ -1028,6 +1438,7 @@ mod tests {
         assert!(!is_verification(
             "python tests/test_parks_gui.py | tail -25",
             0,
+            "",
             &p,
             &[]
         ));

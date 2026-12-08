@@ -975,6 +975,31 @@ fn a_repeated_multi_edit_is_reported_as_already_applied() {
 }
 
 #[test]
+fn a_no_op_edit_in_a_multi_edit_is_skipped_and_the_rest_lands() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-multi-noop", std::sync::Arc::new(NoServices));
+    std::fs::write(dir.path().join("a.go"), "a := 1\nb := 2\n").unwrap();
+    reg.call("read_file", &json!({"path": "a.go"}), &ctx(&p))
+        .unwrap();
+    let args = json!({
+        "path": "a.go",
+        "edits": [
+            {"old_string": "a := 1\n", "new_string": "a := 10\n"},
+            {"old_string": "b := 2\n", "new_string": "b := 2\n"}
+        ]
+    });
+    let out = reg.call("multi_edit", &args, &ctx(&p)).unwrap();
+    assert!(out.contains("edits[1] ignorada"), "{out}");
+    let text = std::fs::read_to_string(dir.path().join("a.go")).unwrap();
+    assert_eq!(text, "a := 10\nb := 2\n");
+    let only_noop = json!({"path": "a.go", "edits": [{"old_string": "b", "new_string": "b"}]});
+    assert!(reg.call("multi_edit", &only_noop, &ctx(&p)).is_err());
+}
+
+#[test]
 fn a_negative_offset_reads_the_tail_and_outline_lists_symbols() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);
@@ -1010,6 +1035,54 @@ fn a_negative_offset_reads_the_tail_and_outline_lists_symbols() {
         !outline.contains("return 1"),
         "outline must not include bodies: {outline}"
     );
+}
+
+#[test]
+fn a_powershell_script_with_accents_gets_a_bom() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let reg = Registry::new();
+    reg.host()
+        .bind("s-ps1-bom", std::sync::Arc::new(NoServices));
+    let out = reg
+        .call(
+            "write_file",
+            &json!({"path": "coleta.ps1", "content": "Write-Output 'Usuário'\n"}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(out.contains("BOM UTF-8"), "{out}");
+    let bytes = std::fs::read(dir.path().join("coleta.ps1")).unwrap();
+    assert!(bytes.starts_with(b"\xEF\xBB\xBF"));
+    assert!(bytes.ends_with("Usuário'\n".as_bytes()));
+    // An edit keeps it a single BOM.
+    reg.call(
+        "edit_file",
+        &json!({"path": "coleta.ps1", "old_string": "Usuário", "new_string": "Usuário ok"}),
+        &ctx(&p),
+    )
+    .unwrap();
+    let bytes = std::fs::read(dir.path().join("coleta.ps1")).unwrap();
+    assert!(bytes.starts_with(b"\xEF\xBB\xBF") && !bytes[3..].starts_with(b"\xEF\xBB\xBF"));
+    // Plain ASCII, or another kind of file: written as given.
+    reg.call(
+        "write_file",
+        &json!({"path": "a.ps1", "content": "Write-Output 'ok'\n"}),
+        &ctx(&p),
+    )
+    .unwrap();
+    assert!(!std::fs::read(dir.path().join("a.ps1"))
+        .unwrap()
+        .starts_with(b"\xEF\xBB\xBF"));
+    reg.call(
+        "write_file",
+        &json!({"path": "nota.txt", "content": "Usuário\n"}),
+        &ctx(&p),
+    )
+    .unwrap();
+    assert!(!std::fs::read(dir.path().join("nota.txt"))
+        .unwrap()
+        .starts_with(b"\xEF\xBB\xBF"));
 }
 
 #[test]

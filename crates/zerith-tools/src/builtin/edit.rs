@@ -215,7 +215,11 @@ fn commit(
     let pc = crate::postcheck::before(ctx.workspace, path);
     exec.host.before_write(path)?;
     let tracked = exec.host.track_file_edit(path);
-    super::write_atomic(path, out)?;
+    let bom = super::ps1_with_bom(path, out);
+    super::write_atomic(path, bom.as_deref().unwrap_or(out))?;
+    if bom.is_some() {
+        msg.push_str(super::PS1_BOM_NOTE);
+    }
     exec.host.clear_edit_failures(path);
     let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, path);
     if let Some(edit) = tracked {
@@ -651,6 +655,10 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
     let before = buf.clone();
     let mut applied_count = 0usize;
     let mut changed = false;
+    // Edits whose new text equals the old one: nothing to do, so they are
+    // skipped instead of refusing the batch. A refused batch left the real
+    // edits out and the model ran its tests against the unchanged file.
+    let mut unchanged: Vec<usize> = Vec::new();
     for (idx, item) in edits.iter().enumerate() {
         let raw_old = item["old_string"].as_str().ok_or_else(|| {
             ToolError::BadArguments(format!("edits[{idx}].old_string precisa ser string"))
@@ -665,9 +673,8 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
             )));
         }
         if raw_old == raw_new {
-            return Err(ToolError::BadArguments(format!(
-                "edits[{idx}]: old_string e new_string são iguais"
-            )));
+            unchanged.push(idx);
+            continue;
         }
         let (old_s, new_s) = match (buf.matches(raw_old).count(), has_crlf) {
             (0, true) => (crlf(raw_old), crlf(raw_new)),
@@ -725,10 +732,24 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
             )));
         }
     }
+    let skipped_note = if unchanged.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = unchanged.iter().map(|i| format!("edits[{i}]")).collect();
+        format!(
+            "\n[{} ignorada(s): old_string e new_string iguais, nada a mudar]",
+            list.join(", ")
+        )
+    };
     if !changed {
         exec.host.clear_edit_failures(&path);
+        if unchanged.len() == edits.len() {
+            return Err(ToolError::BadArguments(
+                "todas as edições têm old_string e new_string iguais: nada a mudar".into(),
+            ));
+        }
         return Ok(format!(
-            "já aplicado em {}: todas as edições já estavam no arquivo; nenhuma alteração feita",
+            "já aplicado em {}: todas as edições já estavam no arquivo; nenhuma alteração feita{skipped_note}",
             path.display()
         ));
     }
@@ -750,6 +771,7 @@ pub(super) fn multi_edit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
         path.display()
     );
     let mut msg = commit(&path, Some(&before), &out_bytes, msg, ctx, exec)?;
+    msg.push_str(&skipped_note);
     msg.push_str(&super::verify_note(args, ctx, exec));
     Ok(msg)
 }

@@ -471,7 +471,7 @@ impl Host {
     /// New output of this host's `monitor` jobs, one notice per monitor, and
     /// their final notices. The turn loop calls it at each step boundary.
     pub fn monitor_notices(&self) -> Vec<String> {
-        self.jobs.monitor_notices()
+        self.jobs.session_notices(self.session().as_deref())
     }
 
     /// Stops this host's monitors without a final notice (the turn was

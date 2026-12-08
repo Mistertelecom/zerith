@@ -732,6 +732,32 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     result
 }
 
+/// A PowerShell script with accents and no BOM, with the BOM added:
+/// Windows PowerShell 5.1 reads a BOM-less `.ps1` as the ANSI code page, so
+/// "Usuário" became "UsuÃ¡rio" and a device name with an accent was never
+/// found. pwsh 7 reads either. `None`: nothing to change.
+pub(crate) fn ps1_with_bom(path: &std::path::Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("ps1" | "psm1" | "psd1"))
+        || bytes.starts_with(b"\xEF\xBB\xBF")
+        || bytes.is_ascii()
+        || std::str::from_utf8(bytes).is_err()
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 3);
+    out.extend_from_slice(b"\xEF\xBB\xBF");
+    out.extend_from_slice(bytes);
+    Some(out)
+}
+
+/// Said when [`ps1_with_bom`] changed a write.
+pub(crate) const PS1_BOM_NOTE: &str =
+    "\n[BOM UTF-8 adicionado: o PowerShell 5.1 lê .ps1 sem BOM como ANSI e quebra os acentos]";
+
 fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
     let content = str_arg(args, "content")?;
@@ -749,7 +775,8 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    write_atomic(&path, content.as_bytes())?;
+    let bom = ps1_with_bom(&path, content.as_bytes());
+    write_atomic(&path, bom.as_deref().unwrap_or(content.as_bytes()))?;
     let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
     if let Some(edit) = tracked {
         edit.finish();
@@ -758,6 +785,9 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     exec.host.note_read(&path);
     exec.host.note_full_read(&path);
     let mut msg = format!("{} bytes escritos em {}", content.len(), path.display());
+    if bom.is_some() {
+        msg.push_str(PS1_BOM_NOTE);
+    }
     if let Some(n) = fmt_note {
         msg.push_str(&n);
     }

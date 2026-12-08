@@ -107,6 +107,10 @@ Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt
                         "type": "string",
                         "description": "wait: text that must appear in the window (case-insensitive); type: the text to put in the control (replaces what it holds)"
                     },
+                    "secret": {
+                        "type": "string",
+                        "description": "type: name of a Zerith vault item to type instead of `text` (a password field); the value never passes through the conversation"
+                    },
                     "gone": {
                         "type": "boolean",
                         "description": "wait: wait for the window or text to disappear instead"
@@ -238,8 +242,22 @@ mod imp {
             None => None,
         };
         let index = args["index"].as_u64().and_then(|i| usize::try_from(i).ok());
+        // A password field: typed from the vault, so the value is neither
+        // written in the call nor shown in the answer (the session had to
+        // paste a production password through `text`).
+        let from_vault: String;
         let what = if typing {
-            win::Act::Type(str_arg(args, "text")?)
+            match opt_str(args, "secret").filter(|s| !s.trim().is_empty()) {
+                Some(name) => {
+                    from_vault = zerith_core::secrets::get_secret(name.trim()).map_err(|e| {
+                        ToolError::Failed(format!(
+                            "vault item `{name}` unavailable ({e}): ask the user to store it (Ajustes › Cofre); do not ask for the value in the chat"
+                        ))
+                    })?;
+                    win::Act::Type(&from_vault)
+                }
+                None => win::Act::Type(str_arg(args, "text")?),
+            }
         } else {
             win::Act::Click
         };

@@ -84,6 +84,11 @@ struct Job {
     /// A plain job's end needs no notice: already told, read through
     /// `process output`, or stopped on purpose.
     notified: bool,
+    /// The person stopped the turn that started it: its end must not start a
+    /// turn on its own, but the next turn of the conversation is still told.
+    /// Marking it `notified` lost a build's result: the next turn called it
+    /// "job desconhecido" and built again.
+    quiet: bool,
     /// Last blocking modal dialog banner already surfaced via `monitor_notices`,
     /// so we alert the turn once per modal without spamming.
     modal_notified: Option<String>,
@@ -399,6 +404,7 @@ impl Jobs {
                     started: Instant::now(),
                     watch,
                     notified: false,
+                    quiet: false,
                     modal_notified: None,
                     empty_polls: 0,
                 },
@@ -473,6 +479,100 @@ impl Jobs {
         kill_in(&self.jobs, id)
     }
 
+    /// The table of an earlier turn of `session` that holds job `id`, when
+    /// this registry does not: jobs outlive their turn, and a build started
+    /// before the person pressed stop was "job desconhecido" to the next one.
+    fn earlier_table(&self, id: &str, session: Option<&str>) -> Option<Arc<Table>> {
+        if self
+            .jobs
+            .lock()
+            .is_ok_and(|jobs| jobs.iter().any(|(i, _)| i == id))
+        {
+            return None;
+        }
+        let session = session?;
+        tables().into_iter().find(|t| {
+            !Arc::ptr_eq(t, &self.jobs)
+                && t.lock().is_ok_and(|jobs| {
+                    jobs.iter()
+                        .any(|(i, j)| i == id && j.session.as_deref() == Some(session))
+                })
+        })
+    }
+
+    /// [`Jobs::read`], also for a job an earlier turn of `session` started.
+    pub fn read_for(&self, id: &str, session: Option<&str>) -> Result<String> {
+        match self.earlier_table(id, session) {
+            Some(t) => Jobs { jobs: t }.read(id),
+            None => self.read(id),
+        }
+    }
+
+    /// [`Jobs::kill`], also for a job an earlier turn of `session` started.
+    pub fn kill_for(&self, id: &str, session: Option<&str>) -> Result<String> {
+        match self.earlier_table(id, session) {
+            Some(t) => kill_in(&t, id),
+            None => self.kill(id),
+        }
+    }
+
+    /// [`Jobs::list`] plus the jobs earlier turns of `session` left running
+    /// or not yet collected.
+    pub fn list_for(&self, session: Option<&str>) -> Result<String> {
+        let own = self.list()?;
+        let Some(session) = session else {
+            return Ok(own);
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for t in tables() {
+            if Arc::ptr_eq(&t, &self.jobs) {
+                continue;
+            }
+            let Ok(mut jobs) = t.lock() else { continue };
+            for (id, j) in jobs.iter_mut() {
+                if j.session.as_deref() != Some(session) {
+                    continue;
+                }
+                let _ = refresh(j);
+                let collected = j.exit.is_some() && j.notified;
+                if !collected {
+                    lines.push(job_line(id, j));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return Ok(own);
+        }
+        let mut text = if own == "nenhum job em segundo plano" {
+            String::new()
+        } else {
+            format!("{own}\n")
+        };
+        text.push_str(&lines.join("\n"));
+        Ok(text)
+    }
+
+    /// [`Jobs::monitor_notices`] of this registry and of the earlier turns of
+    /// `session`: a job a stopped turn left running reports its end to the
+    /// next turn instead of to nobody.
+    pub fn session_notices(&self, session: Option<&str>) -> Vec<String> {
+        let mut out = self.monitor_notices();
+        let Some(session) = session else { return out };
+        for t in tables() {
+            if Arc::ptr_eq(&t, &self.jobs) {
+                continue;
+            }
+            let owns = t.lock().is_ok_and(|jobs| {
+                jobs.iter()
+                    .any(|(_, j)| j.session.as_deref() == Some(session))
+            });
+            if owns {
+                out.extend(Jobs { jobs: t }.monitor_notices());
+            }
+        }
+        out
+    }
+
     /// Every process of job `id` still alive, the ones it detached included
     /// (they stay in its Job Object); empty once it is over.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -502,15 +602,7 @@ impl Jobs {
             let mut lines = Vec::new();
             for (id, j) in jobs.iter_mut() {
                 to_join.extend(refresh(j));
-                let state = match &j.exit {
-                    Some(code) => format!("terminou ({code})"),
-                    None => format!("em execução há {}s", j.started.elapsed().as_secs()),
-                };
-                let kind = if j.watch.is_some() { " [monitor]" } else { "" };
-                let modal = modal_banner(j)
-                    .map(|b| format!(" [{b}]"))
-                    .unwrap_or_default();
-                lines.push(format!("{id}: {state}{kind}{modal} — {}", j.command));
+                lines.push(job_line(id, j));
             }
             if lines.is_empty() {
                 "nenhum job em segundo plano".to_string()
@@ -554,8 +646,9 @@ impl Jobs {
                     w.closed = true;
                 }
                 // A plain job keeps running (a window, a server), but its
-                // end must not start a turn in a conversation just stopped.
-                j.notified = true;
+                // end must not start a turn in a conversation just stopped;
+                // the next turn the person starts still hears of it.
+                j.quiet = true;
             }
         }
     }
@@ -673,6 +766,19 @@ impl Jobs {
     }
 }
 
+/// One line of `process list`.
+fn job_line(id: &str, j: &Job) -> String {
+    let state = match &j.exit {
+        Some(code) => format!("terminou ({code})"),
+        None => format!("em execução há {}s", j.started.elapsed().as_secs()),
+    };
+    let kind = if j.watch.is_some() { " [monitor]" } else { "" };
+    let modal = modal_banner(j)
+        .map(|b| format!(" [{b}]"))
+        .unwrap_or_default();
+    format!("{id}: {state}{kind}{modal} — {}", j.command)
+}
+
 fn kill_in(table: &Table, id: &str) -> Result<String> {
     let (msg, to_join) = {
         let mut jobs = table.lock().map_err(|_| poisoned())?;
@@ -725,7 +831,7 @@ fn has_news(j: &mut Job) -> bool {
     let exited = j.exit.is_some() || matches!(j.jailed.child.try_wait(), Ok(Some(_)));
     match j.watch.as_ref() {
         None => {
-            if j.notified {
+            if j.notified || j.quiet {
                 return false;
             }
             if exited {
@@ -856,10 +962,12 @@ impl Tool for ProcessTool {
     }
 
     fn run(&self, a: &Value, _ctx: &crate::CallCtx<'_>, e: &crate::Exec<'_>) -> Result<String> {
+        let session = e.host.session();
+        let session = session.as_deref();
         match a["action"].as_str().unwrap_or("") {
-            "output" => e.host.jobs().read(str_arg(a, "id")?),
-            "kill" => e.host.jobs().kill(str_arg(a, "id")?),
-            "list" => e.host.jobs().list(),
+            "output" => e.host.jobs().read_for(str_arg(a, "id")?, session),
+            "kill" => e.host.jobs().kill_for(str_arg(a, "id")?, session),
+            "list" => e.host.jobs().list_for(session),
             other => Err(ToolError::BadArguments(format!(
                 "action precisa ser output, kill ou list, não {other:?}"
             ))),
@@ -1140,6 +1248,48 @@ mod tests {
             "nothing twice"
         );
         assert!(take_monitor_notices(&session).is_empty());
+    }
+
+    /// The person stopped the turn while a build ran in the background: the
+    /// build's end starts no turn by itself, but the next turn of that
+    /// conversation reads it, lists it, and is told it ended.
+    #[test]
+    fn a_job_of_a_stopped_turn_reaches_the_next_turn() {
+        let _serial = serial();
+        let (dir, policy) = scratch_policy();
+        let session = "s-stopped-build".to_string();
+        let id = {
+            let turn1 = Jobs::default();
+            let id = turn1
+                .start("echo build ok", dir.path(), &policy, Some(session.clone()))
+                .unwrap();
+            turn1.stop_monitors(); // what a stop does
+            id
+        }; // turn 1's registry is gone; KEEP holds its table
+        let turn2 = Jobs::default();
+        let mut text = String::new();
+        for _ in 0..200 {
+            assert!(
+                !sessions_with_monitor_news().contains(&session),
+                "a stopped conversation is not woken up"
+            );
+            text.push_str(&turn2.session_notices(Some(&session)).join("\n"));
+            if text.contains("terminou") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(text.contains(&format!("[Job {id}")), "{text}");
+        assert!(text.contains("build ok"), "{text}");
+        assert!(turn2.list_for(Some(&session)).is_ok());
+        let read = turn2.read_for(&id, Some(&session)).unwrap();
+        assert!(read.contains("terminou"), "{read}");
+        // Another conversation's job stays unknown here.
+        assert!(turn2.read_for(&id, Some("outra")).is_err());
+        assert!(
+            turn2.session_notices(Some(&session)).is_empty(),
+            "only once"
+        );
     }
 
     #[test]

@@ -1,4 +1,6 @@
 use super::*;
+use std::path::PathBuf;
+use std::time::Instant;
 
 pub fn discover_local_serial_ports() -> Vec<(String, String)> {
     let mut found = Vec::new();
@@ -139,6 +141,16 @@ pub(super) fn run_command_cancellable(
     cmd: &mut std::process::Command,
     exec: &Exec<'_>,
 ) -> std::result::Result<std::process::Output, ToolError> {
+    run_command_watched(cmd, exec, &mut || {})
+}
+
+/// [`run_command_cancellable`], calling `tick` while the command runs (every
+/// 25 ms: the caller paces its own reports).
+pub(super) fn run_command_watched(
+    cmd: &mut std::process::Command,
+    exec: &Exec<'_>,
+    tick: &mut dyn FnMut(),
+) -> std::result::Result<std::process::Output, ToolError> {
     use std::io::Read;
     use std::process::Stdio;
     exec.check()?;
@@ -180,7 +192,10 @@ pub(super) fn run_command_cancellable(
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                tick();
+                std::thread::sleep(Duration::from_millis(25))
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -311,16 +326,200 @@ pub(super) fn run_scp_once(
     scp_args: &[String],
     askpass: Option<(&AskPassScript, &str)>,
     exec: &Exec<'_>,
+    meter: &mut TransferMeter,
 ) -> Result<std::process::Output> {
     let mut cmd = std::process::Command::new("scp");
     cmd.args(scp_args);
     if let Some((script, pw)) = askpass {
         script.apply_env(&mut cmd, pw);
     }
-    run_command_cancellable(&mut cmd, exec).map_err(|e| match e {
-        ToolError::Cancelled | ToolError::Timeout(_) => e,
+    run_command_watched(&mut cmd, exec, &mut || meter.tick(exec)).map_err(|e| match e {
+        ToolError::Cancelled => e,
+        // Where it stopped, so a slow link reads differently from a hang.
+        ToolError::Timeout(d) => ToolError::Failed(format!(
+            "scp não terminou em {} s: {}",
+            d.as_secs(),
+            meter.status()
+        )),
         other => ToolError::Failed(format!("falha ao executar `scp`: {other}")),
     })
+}
+
+/// How far a copy got: the phase it is in and, for a download, the bytes on
+/// disk and the rate. Reported live every few seconds (`ToolProgress`) and
+/// in the error of a copy that fails or runs out of time, so the cause of a
+/// slow transfer stays in the record.
+pub(super) struct TransferMeter {
+    local: PathBuf,
+    download: bool,
+    /// An upload's size, known before it starts.
+    total: Option<u64>,
+    started: Instant,
+    phase: &'static str,
+    phase_started: Instant,
+    last: (Instant, u64),
+    /// The rate over the last report period, bytes per second.
+    recent: Option<f64>,
+    /// Finished phases and how long each took.
+    done: Vec<(&'static str, Duration)>,
+}
+
+/// Seconds between live reports.
+const METER_EVERY: Duration = Duration::from_secs(5);
+
+impl TransferMeter {
+    pub(super) fn new(local: PathBuf, download: bool) -> Self {
+        let now = Instant::now();
+        let total = (!download).then(|| local_bytes(&local));
+        Self {
+            local,
+            download,
+            total,
+            started: now,
+            phase: "preparo",
+            phase_started: now,
+            last: (now, 0),
+            recent: None,
+            done: Vec::new(),
+        }
+    }
+
+    pub(super) fn phase(&mut self, name: &'static str) {
+        self.done.push((self.phase, self.phase_started.elapsed()));
+        self.phase = name;
+        self.phase_started = Instant::now();
+        self.last = (self.phase_started, self.bytes().unwrap_or(0));
+        self.recent = None;
+    }
+
+    /// The bytes on disk so far (a download), else `None`.
+    fn bytes(&self) -> Option<u64> {
+        self.download.then(|| local_bytes(&self.local))
+    }
+
+    fn tick(&mut self, exec: &Exec<'_>) {
+        let now = Instant::now();
+        if now.duration_since(self.last.0) < METER_EVERY {
+            return;
+        }
+        if let Some(b) = self.bytes() {
+            let secs = now.duration_since(self.last.0).as_secs_f64().max(0.001);
+            self.recent = Some(b.saturating_sub(self.last.1) as f64 / secs);
+            self.last = (now, b);
+        } else {
+            self.last.0 = now;
+        }
+        exec.host.sink().push(crate::HostEvent::ToolProgress {
+            tool: "net_transfer".into(),
+            chunk: format!("[{}] {}\n", self.phase, self.progress()),
+        });
+    }
+
+    /// The bytes and rates of the current phase.
+    fn progress(&self) -> String {
+        let secs = self.phase_started.elapsed().as_secs();
+        match (self.bytes(), self.total) {
+            (Some(b), _) => {
+                let avg = b as f64 / self.phase_started.elapsed().as_secs_f64().max(0.001);
+                let recent = self
+                    .recent
+                    .map(|r| {
+                        format!(
+                            ", últimos {} s: {}/s",
+                            METER_EVERY.as_secs(),
+                            human_bytes(r as u64)
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "{} recebidos em {secs} s (média {}/s{recent})",
+                    human_bytes(b),
+                    human_bytes(avg as u64)
+                )
+            }
+            (None, Some(t)) => format!("enviando {} há {secs} s", human_bytes(t)),
+            (None, None) => format!("{secs} s"),
+        }
+    }
+
+    /// The whole story: the phase it is in, its progress, the phases before.
+    pub(super) fn status(&self) -> String {
+        let mut s = format!("parou na fase `{}`, {}", self.phase, self.progress());
+        if let (false, Some(t)) = (self.download, self.total) {
+            let secs = self.phase_started.elapsed().as_secs_f64().max(1.0);
+            s.push_str(&format!(
+                "; o envio não dá progresso parcial, e para caber neste tempo precisaria de mais de {}/s",
+                human_bytes((t as f64 / secs) as u64)
+            ));
+        }
+        let before: Vec<String> = self
+            .done
+            .iter()
+            .filter(|(_, d)| d.as_millis() >= 500)
+            .map(|(p, d)| format!("{p} {:.1} s", d.as_secs_f64()))
+            .collect();
+        if !before.is_empty() {
+            s.push_str(&format!(" (antes: {})", before.join(", ")));
+        }
+        s
+    }
+
+    /// The average rate of a finished copy of `bytes`, from the start of
+    /// the last copy attempt.
+    pub(super) fn rate(&self, bytes: u64) -> String {
+        let secs = self.phase_started.elapsed().as_secs_f64().max(0.001);
+        format!("{}/s", human_bytes((bytes as f64 / secs) as u64))
+    }
+
+    pub(super) fn total_ms(&self) -> u128 {
+        self.started.elapsed().as_millis()
+    }
+}
+
+/// A file's size, or the sum of the files under a folder (bounded walk).
+fn local_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                return total;
+            }
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// `1,5 MB`-style sizes (powers of 1024), for people reading a report.
+pub(super) fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u]).replace('.', ",")
+    }
 }
 
 pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
@@ -365,11 +564,13 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let auto_vpn = args["auto_vpn"].as_bool().unwrap_or(true);
     let mut vpn_note = String::new();
+    let mut meter = TransferMeter::new(local_path.clone(), is_download);
     if auto_vpn {
         if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
             let profiles = super::list_wireguard_profiles(ctx.workspace, Some(&root));
             let tunnels = super::system_wireguard_tunnels();
             if super::endpoint_needs_vpn(&dev, &profiles, &tunnels).0 {
+                meter.phase("vpn");
                 let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root)
                     .map_err(ToolError::Failed)?;
                 vpn_note = format!("[VPN: {msg}]\n");
@@ -415,8 +616,8 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
 
     let scp_args = build_scp_args_with(&dev, direction, &local_path, remote_raw, batch_mode, false)
         .map_err(ToolError::BadArguments)?;
-    let started = std::time::Instant::now();
-    let mut out = run_scp_once(&scp_args, ask_ref, exec)?;
+    meter.phase("scp");
+    let mut out = run_scp_once(&scp_args, ask_ref, exec, &mut meter)?;
     let mut used_legacy_scp = false;
     if !out.status.success() {
         let first_stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -424,7 +625,8 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
             let legacy_args =
                 build_scp_args_with(&dev, direction, &local_path, remote_raw, batch_mode, true)
                     .map_err(ToolError::BadArguments)?;
-            let retry_out = run_scp_once(&legacy_args, ask_ref, exec)?;
+            meter.phase("scp legado (-O)");
+            let retry_out = run_scp_once(&legacy_args, ask_ref, exec, &mut meter)?;
             if retry_out.status.success() {
                 out = retry_out;
                 used_legacy_scp = true;
@@ -438,27 +640,29 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
             }
         }
     }
-    let elapsed_ms = started.elapsed().as_millis();
+    let elapsed_ms = meter.total_ms();
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(ToolError::Failed(format!(
-            "scp falhou ({}): {}",
+            "scp falhou ({}): {} [{}]",
             out.status,
             if stderr.is_empty() {
                 "verifique chave SSH ou permissão no destino".into()
             } else {
                 stderr
-            }
+            },
+            meter.status()
         )));
     }
-    let size_bytes = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+    let size_bytes = local_bytes(&local_path);
+    let rate = meter.rate(size_bytes);
     let legacy_note = if used_legacy_scp {
         "\n- **Protocolo:** SCP legado (`-O`, fallback após erro SFTP)"
     } else {
         ""
     };
     Ok(format!(
-        "{vpn_note}## Net Transfer ({})\n- **Dispositivo:** `{}` ({})\n- **Local:** `{}` ({} bytes)\n- **Remoto:** `{}`{legacy_note}\n- **Tempo:** {} ms",
+        "{vpn_note}## Net Transfer ({})\n- **Dispositivo:** `{}` ({})\n- **Local:** `{}` ({} bytes)\n- **Remoto:** `{}`{legacy_note}\n- **Tempo:** {} ms ({rate})",
         direction.to_ascii_uppercase(),
         dev.display_qualified_name(),
         dev.host,

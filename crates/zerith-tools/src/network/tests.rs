@@ -3625,3 +3625,46 @@ fn infer_vendor_from_metadata_identifies_brands_and_net_inventory_applies_it() {
     let inv = load_inventory(ws, None).unwrap();
     assert_eq!(inv[0].vendor, Vendor::HuaweiVrp);
 }
+
+#[test]
+fn transfer_sizes_read_like_a_person_writes_them() {
+    assert_eq!(human_bytes(0), "0 B");
+    assert_eq!(human_bytes(1023), "1023 B");
+    assert_eq!(human_bytes(1536), "1,5 KB");
+    assert_eq!(human_bytes(5 * 1024 * 1024), "5,0 MB");
+}
+
+/// A copy that fails or runs out of time says where it stopped: a download
+/// how much reached the disk, an upload its size and the rate it needed.
+#[test]
+fn a_stopped_transfer_reports_its_phase_and_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let got = dir.path().join("backup.rsc");
+    std::fs::write(&got, vec![0u8; 2048]).unwrap();
+    let mut down = TransferMeter::new(got.clone(), true);
+    down.phase("scp");
+    let s = down.status();
+    assert!(s.contains("parou na fase `scp`"), "{s}");
+    assert!(s.contains("2,0 KB recebidos"), "{s}");
+
+    let file = dir.path().join("firmware.npk");
+    std::fs::write(&file, vec![0u8; 1024 * 1024]).unwrap();
+    let mut up = TransferMeter::new(file, false);
+    up.phase("vpn");
+    up.phase("scp");
+    let s = up.status();
+    assert!(s.contains("enviando 1,0 MB"), "{s}");
+    assert!(s.contains("precisaria de mais de"), "{s}");
+    // A folder counts every file under it.
+    let sub = dir.path().join("pasta");
+    std::fs::create_dir_all(sub.join("a")).unwrap();
+    std::fs::write(sub.join("a/x"), [0u8; 100]).unwrap();
+    std::fs::write(sub.join("y"), [0u8; 50]).unwrap();
+    let mut folder = TransferMeter::new(sub, true);
+    folder.phase("scp");
+    assert!(
+        folder.status().contains("150 B recebidos"),
+        "{}",
+        folder.status()
+    );
+}

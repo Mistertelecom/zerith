@@ -168,6 +168,16 @@ impl Item {
 #[cfg(test)]
 use zerith_providers::IMAGE_TOKENS;
 
+/// A message the person wrote. Not a synthetic note, and not the screenshot a
+/// tool attached: that one goes as a real user message so the provider loads
+/// the image, but it is the agent's own step. Counted as the person's, the
+/// last screenshot of a long turn became "the latest prompt", and the drop
+/// phase threw away the 161 steps before it with no summary (SAMPLE-APP: the
+/// VM's key and user, found at 01:06, were gone at 01:18).
+pub(crate) fn is_person(m: &ChatMessage) -> bool {
+    m.role == PRole::User && !m.synthetic && !m.content.starts_with(zerith_tools::IMAGE_MARKER)
+}
+
 /// One message's estimate. The formula lives in `zerith_providers`, so a
 /// provider without usage numbers (Muse) reports the same estimate.
 fn cost(m: &ChatMessage) -> usize {
@@ -280,7 +290,7 @@ impl History {
         let last_user = self
             .items
             .iter()
-            .rposition(|i| i.msg.role == PRole::User && !i.msg.synthetic)
+            .rposition(|i| is_person(&i.msg))
             .unwrap_or(self.items.len());
         let mut tail = 0;
         let mut start = self.items.len();
@@ -376,9 +386,7 @@ impl History {
 
     /// Index of the latest message the person typed (not a synthetic note).
     fn last_real_user(&self) -> Option<usize> {
-        self.items
-            .iter()
-            .rposition(|i| i.msg.role == PRole::User && !i.msg.synthetic)
+        self.items.iter().rposition(|i| is_person(&i.msg))
     }
 
     /// Phase 3: whole oldest turns go until `budget` fits. Everything from the
@@ -560,8 +568,8 @@ fn transcript(items: &[Item]) -> String {
         }
         let who = match m.role {
             PRole::System => "system",
-            PRole::User if m.synthetic => "note",
-            PRole::User => "person",
+            PRole::User if is_person(m) => "person",
+            PRole::User => "note",
             PRole::Assistant => "agent",
             PRole::Tool => "tool result",
         };
@@ -593,7 +601,7 @@ fn user_quotes(items: &[Item], budget: usize) -> String {
                         .collect()
                 })
                 .unwrap_or_default()
-        } else if m.role == PRole::User && !m.synthetic && !m.content.trim().is_empty() {
+        } else if is_person(m) && !m.content.trim().is_empty() {
             vec![m.content.split_whitespace().collect::<Vec<_>>().join(" ")]
         } else {
             continue;
@@ -1927,6 +1935,49 @@ mod tests {
         assert_eq!(h.items.len(), 2);
         assert!(h.items[0].msg.content.starts_with(SUMMARY_HEADER));
         assert_eq!(h.items[1].msg.content, "PERGUNTA FINAL");
+    }
+
+    /// A screenshot a tool attached mid-turn is a user message the provider
+    /// must load, but not the person's: the drop phase keeps the whole turn
+    /// from the person's prompt on, the summary does not quote the image
+    /// line as their words, and the transcript calls it a note.
+    #[test]
+    fn a_tool_screenshot_is_not_the_persons_latest_message() {
+        let big = "x".repeat(4000);
+        let shot = format!(
+            "{} png, 80 KB: ![imagem](<C:/shots/1.png>)",
+            zerith_tools::IMAGE_MARKER
+        );
+        let mut h = History::new(
+            Vec::new(),
+            vec![
+                Item {
+                    msg: ChatMessage::synthetic_user(format!("{SUMMARY_HEADER}\nresumo")),
+                    lo: 1,
+                    hi: 5,
+                    summary_row: Some(9),
+                },
+                Item::plain(ChatMessage::user("faça o deploy na VM")),
+                Item::plain(ChatMessage::assistant(
+                    format!("chave e usuário {big}"),
+                    vec![],
+                )),
+                Item::plain(ChatMessage::synthetic_user("[orçamento: passo 150 de 300]")),
+                Item::plain(ChatMessage::assistant(big.clone(), vec![])),
+                Item::plain(ChatMessage::user(shot.clone())),
+                Item::plain(ChatMessage::assistant(big.clone(), vec![])),
+            ],
+        );
+        assert_eq!(h.last_real_user(), Some(1));
+        assert_eq!(h.drop_oldest(1), 0, "the turn's own steps stay");
+        assert_eq!(h.items.len(), 7);
+
+        let quotes = user_quotes(&h.items, 6_000);
+        assert!(quotes.contains("faça o deploy na VM"));
+        assert!(!quotes.contains("imagem"), "{quotes}");
+        let t = transcript(&h.items);
+        assert!(t.contains(&format!("[note] {shot}")), "{t}");
+        assert!(t.contains("[person] faça o deploy na VM"), "{t}");
     }
 
     /// The same `show running-config` twice: the older copy becomes the

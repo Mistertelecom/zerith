@@ -71,7 +71,7 @@ fn messages(
     let last_prompt = items
         .iter()
         .rev()
-        .find(|i| i.msg.role == zerith_providers::Role::User && !i.msg.synthetic)
+        .find(|i| crate::compact::is_person(&i.msg))
         .map_or("", |i| i.msg.content.as_str());
     let ctx = TurnContext {
         memory: None,

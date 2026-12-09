@@ -411,7 +411,9 @@ fn turn_body(
     // The model has the skill tool exactly when the registry offers it.
     let skill_tool = agent.tools.is_some_and(|r| r.get("skill").is_some());
     // Pull recent user messages so short follow-ups ("continue", "travou") keep
-    // matching the conversation's relevant skills.
+    // matching the conversation's relevant skills. Only the person's words: a
+    // summary or an attached screenshot is a user row too, and "serve
+    // continue" was matched against them.
     let prior_user_msgs: Vec<String> = store
         .history_rows(session_id, 16)
         .unwrap_or_default()
@@ -419,9 +421,16 @@ fn turn_body(
         .filter(|m| m.role == Role::User && m.id != prompt_row_id)
         .filter(|m| {
             m.raw.as_ref().is_none_or(|r| {
-                r.get("dynamic_reminder").is_none()
-                    && r.get("tool_context").is_none()
-                    && r.get("hook_context").is_none()
+                [
+                    "dynamic_reminder",
+                    "tool_context",
+                    "hook_context",
+                    "summary",
+                    "view_image",
+                    "nudge",
+                ]
+                .iter()
+                .all(|k| r.get(k).is_none())
             })
         })
         .map(|m| m.content)

@@ -74,6 +74,84 @@ pub fn about_zerith_limitation(text: &str) -> bool {
     names_zerith && limitation
 }
 
+/// A fact that is the state of a task, not something durable: the order of
+/// the next phases, the next steps, a numbered list of stages. "Ordem
+/// aprovada das próximas fases do Orion: 1) menus, 2) coleta, 3) …" went
+/// into the memory every conversation reads, and was stale as soon as the
+/// phases were done. The memory tool already said "nunca progresso de
+/// tarefa"; this holds it. The plan belongs in the task list.
+pub fn about_task_progress(text: &str) -> bool {
+    let t: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' | 'õ' => 'o',
+            'ú' => 'u',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect();
+    let markers = [
+        "proximas fases",
+        "proxima fase",
+        "proximas etapas",
+        "proxima etapa",
+        "proximos passos",
+        "proximo passo",
+        "ordem aprovada",
+        "ordem das fases",
+        "fases seguintes",
+        "fase atual",
+        "etapa atual",
+        "next steps",
+        "next step",
+        "next phase",
+        "in progress",
+        "remaining tasks",
+    ];
+    if markers.iter().any(|m| t.contains(m)) {
+        return true;
+    }
+    // "1) …, 2) …, 3) …": a plan written out as stages.
+    let b = t.as_bytes();
+    let stages = (1..b.len())
+        .filter(|&i| {
+            b[i] == b')'
+                && b[i - 1].is_ascii_digit()
+                && (i < 2 || !b[i - 2].is_ascii_alphanumeric())
+        })
+        .count();
+    stages >= 3
+}
+
+/// `text` with every occurrence of the folder `old` (either slash, any
+/// case: a Windows path) replaced by `new`, written with the same slash.
+fn replace_folder(text: &str, old: &str, new: &str) -> String {
+    let mut out = text.to_string();
+    for (o, n) in [
+        (old.replace('/', "\\"), new.replace('/', "\\")),
+        (old.replace('\\', "/"), new.replace('\\', "/")),
+    ] {
+        if o.is_empty() {
+            continue;
+        }
+        let needle = o.to_ascii_lowercase();
+        let mut done = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.to_ascii_lowercase().find(&needle) {
+            done.push_str(&rest[..at]);
+            done.push_str(&n);
+            rest = &rest[at + o.len()..];
+        }
+        done.push_str(rest);
+        out = done;
+    }
+    out
+}
+
 /// What a line of a profile file (another agent's `USER.md`) is: a rule the
 /// person gave, how they want to be served, or a plain fact about them. The
 /// Hermes import filed every non-rule line as a confirmed preference, the
@@ -265,26 +343,32 @@ impl SqliteMemory {
     /// Once per Zerith version: archives the facts that describe a
     /// limitation of Zerith itself, so a fixed bug stops teaching its
     /// workaround (a saved "the masking rewrites the password" kept the
-    /// model building keys by concatenation after the fix). Archived, not
-    /// deleted: `zerith memory unarchive <id>` brings one back, and a
-    /// limitation that still holds is learned again. Returns the ids.
+    /// model building keys by concatenation after the fix), and the task
+    /// progress the model saved as memory ([`about_task_progress`]; only
+    /// its own, inferred ones). Archived, not deleted: `zerith memory
+    /// unarchive <id>` brings one back, and a limitation that still holds
+    /// is learned again. Returns the ids.
     pub fn archive_stale_zerith_facts(&self) -> Result<Vec<i64>> {
         if self.setting(ZERITH_VERSION_KEY)?.as_deref() == Some(ZERITH_VERSION) {
             return Ok(Vec::new());
         }
-        let rows: Vec<(i64, String)> = {
+        let rows: Vec<(i64, String, String, String)> = {
             let mut st = self.conn.prepare(
-                "SELECT id, text FROM memory_facts
-                 WHERE kind IN ('fact', 'project', 'entity') AND deleted = 0
+                "SELECT id, text, kind, confidence FROM memory_facts
+                 WHERE kind IN ('fact', 'project', 'entity', 'decision') AND deleted = 0
                    AND superseded_by IS NULL AND archived_at IS NULL",
             )?;
-            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             it.collect::<rusqlite::Result<_>>()?
         };
         let ts = now_ms();
         let mut archived = Vec::new();
-        for (id, text) in rows {
-            if about_zerith_limitation(&text) {
+        for (id, text, kind, confidence) in rows {
+            let limitation = kind != "decision" && about_zerith_limitation(&text);
+            let progress = kind != "entity"
+                && confidence == Confidence::Inferred.as_str()
+                && about_task_progress(&text);
+            if limitation || progress {
                 self.conn.execute(
                     "UPDATE memory_facts SET archived_at = ?1 WHERE id = ?2",
                     params![ts, id],
@@ -294,6 +378,58 @@ impl SqliteMemory {
         }
         self.set_setting(ZERITH_VERSION_KEY, Some(ZERITH_VERSION))?;
         Ok(archived)
+    }
+
+    /// The project facts of a folder found again elsewhere (`F:\x` is now
+    /// `D:\x`): moved to the new folder's scope, with the old path in their
+    /// text rewritten. Keyed by the old path, they stopped reaching the
+    /// project's chats the moment the chat moved to the new drive. A
+    /// sentence the new scope already holds is dropped instead of doubled.
+    /// Returns how many moved.
+    pub fn move_project(&self, old: &std::path::Path, new: &std::path::Path) -> Result<usize> {
+        let from = Scope::workspace(old);
+        let to = Scope::workspace(new);
+        let (from, to) = (
+            from.write_for(FactKind::Project).to_string(),
+            to.write_for(FactKind::Project).to_string(),
+        );
+        if from == to {
+            return Ok(0);
+        }
+        let rows: Vec<(i64, String)> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT id, text FROM memory_facts WHERE scope = ?1 AND deleted = 0")?;
+            let it = st.query_map(params![from], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let (old_s, new_s) = (old.to_string_lossy(), new.to_string_lossy());
+        let ts = now_ms();
+        let mut moved = 0;
+        for (id, text) in rows {
+            let text = replace_folder(&text, &old_s, &new_s);
+            let clash: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM memory_facts WHERE scope = ?1 AND text = ?2 AND deleted = 0",
+                    params![to, text],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                self.conn.execute(
+                    "UPDATE memory_facts SET deleted = 1, updated_at = ?1 WHERE id = ?2",
+                    params![ts, id],
+                )?;
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE memory_facts SET scope = ?1, text = ?2, updated_at = ?3 WHERE id = ?4",
+                params![to, text, ts, id],
+            )?;
+            moved += 1;
+        }
+        Ok(moved)
     }
 
     /// Pauses automatic extraction everywhere. Persisted; explicit
@@ -651,6 +787,81 @@ mod consolidation_tests {
         ));
     }
 
+    /// Texts from SAMPLE-APP chat on 2026-12-09: the order of the next
+    /// phases is task state; the decision about where diagnostics run, a
+    /// preference and a device are not.
+    #[test]
+    fn the_order_of_the_next_phases_is_task_progress() {
+        assert!(about_task_progress(
+            "Ordem aprovada das próximas fases do Orion: 1) base de menus de clique direito e painéis, 2) coleta de tráfego do link com seletor de interface SNMP (ifAlias), 3) dispositivo (editar IP, probes, disponibilidade), 4) ferramentas no servidor"
+        ));
+        assert!(about_task_progress("Próximo passo: deploy na VM 110."));
+        assert!(about_task_progress(
+            "Plano do redesign: 1) mapa 2) login 3) painel"
+        ));
+        assert!(!about_task_progress(
+            "No Orion, ferramentas de diagnóstico (ping, traceroute etc.), testes de IP, probes e coleta SNMP rodam sempre no servidor do Orion que está na rede do cliente e devolvem o resultado ao app desktop; nunca a partir do computador do usuário."
+        ));
+        assert!(!about_task_progress("O usuário prefere respostas curtas."));
+        assert!(!about_task_progress(
+            "Enlace Norte na NE20: VLAN 1058, GigabitEthernet0/3/9 (porta 1) e gateway 1.2.4.149/30."
+        ));
+    }
+
+    /// The chat's folder moved from F: to D:: its project facts follow it,
+    /// the old path in their text becomes the new one, a sentence the new
+    /// scope already holds is not doubled, and user facts stay put.
+    #[test]
+    fn a_moved_folder_takes_its_project_facts_along() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let old = std::path::Path::new(r"F:\PROJETOS TESTE\SAMPLE-APP");
+        let new_dir = tempfile::tempdir().unwrap();
+        let new = new_dir.path();
+        let (from, to) = (Scope::workspace(old), Scope::workspace(new));
+        let c = Confidence::Inferred;
+        let stack = mem
+            .remember(
+                &from,
+                FactKind::Project,
+                r"O usuário desenvolve em F:\PROJETOS TESTE\SAMPLE-APP uma plataforma de monitoramento (f:/projetos teste/sample-app/apps).",
+                c,
+                None,
+            )
+            .unwrap();
+        let both = "Stack decidida: servidor Go + cliente Tauri v2.";
+        let dup = mem
+            .remember(&from, FactKind::Project, both, c, None)
+            .unwrap();
+        let kept = mem.remember(&to, FactKind::Project, both, c, None).unwrap();
+        let user = mem
+            .remember(&from, FactKind::Preference, "Prefere tema escuro.", c, None)
+            .unwrap();
+
+        assert_eq!(mem.move_project(old, new).unwrap(), 1);
+        let moved = mem.get(stack).unwrap();
+        assert_eq!(moved.scope, to.write_for(FactKind::Project));
+        let n = new.to_string_lossy();
+        assert!(
+            moved.text.contains(&format!("desenvolve em {n} uma")),
+            "{}",
+            moved.text
+        );
+        assert!(
+            moved
+                .text
+                .contains(&format!("({}/apps)", n.replace('\\', "/"))),
+            "{}",
+            moved.text
+        );
+        assert!(
+            mem.list(&to, 100).unwrap().iter().all(|f| f.id != dup),
+            "a sentence already there is not doubled"
+        );
+        assert_eq!(mem.get(kept).unwrap().text, both);
+        assert_eq!(mem.get(user).unwrap().scope, "user:local");
+        assert_eq!(mem.move_project(new, new).unwrap(), 0);
+    }
+
     #[test]
     fn profile_lines_get_their_real_kind() {
         let k = profile_kind;
@@ -844,10 +1055,36 @@ mod stale_zerith_tests {
                 .collect()
         };
 
+        // Task progress the model saved goes too; the person's own does not.
+        let phases =
+            "Ordem aprovada das próximas fases do Orion: 1) menus, 2) coleta, 3) ferramentas";
+        let progress = mem
+            .remember(
+                &scope,
+                FactKind::Decision,
+                phases,
+                Confidence::Inferred,
+                None,
+            )
+            .unwrap();
+        let theirs = mem
+            .remember(
+                &scope,
+                FactKind::Decision,
+                "Próximo passo do usuário: migrar o NE20.",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+
         // First check of this version: stamps it and archives the bug fact.
-        assert_eq!(mem.archive_stale_zerith_facts().unwrap(), vec![bug]);
+        assert_eq!(
+            mem.archive_stale_zerith_facts().unwrap(),
+            vec![bug, progress]
+        );
         let now = live(&mem);
         assert!(!now.contains(&bug) && now.contains(&pref) && now.contains(&device));
+        assert!(!now.contains(&progress) && now.contains(&theirs));
         // Same version again: nothing.
         assert!(mem.unarchive(bug).unwrap());
         assert!(mem.archive_stale_zerith_facts().unwrap().is_empty());

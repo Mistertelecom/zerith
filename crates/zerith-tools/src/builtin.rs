@@ -1943,6 +1943,20 @@ fn memory_save(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Strin
             "não salvo: uma limitação do próprio Zerith (suas ferramentas, o harness) não vira memória do usuário; ela é corrigida nas atualizações e o contorno salvo passaria a enganar".into(),
         ));
     }
+    // The order of the next phases is the task's state: every later
+    // conversation would read it, stale once the phases are done.
+    if zerith_memory::about_task_progress(text)
+        && !matches!(
+            kind,
+            zerith_memory::FactKind::Instruction
+                | zerith_memory::FactKind::Preference
+                | zerith_memory::FactKind::Entity
+        )
+    {
+        return Err(ToolError::BadArguments(
+            "não salvo: ordem de fases, próximos passos e etapas são o estado da tarefa e vão no plano (task_plan, task_update), não na memória que toda conversa lê: depois de feitos, passariam a enganar. Uma decisão durável (como o sistema deve funcionar) pode ser salva sem a lista de etapas".into(),
+        ));
+    }
     // Facts on the same subject: the new one may update one of them (a
     // project moved from F: to D:, a device changed address). Saved side by
     // side, both rode on later turns and contradicted each other.

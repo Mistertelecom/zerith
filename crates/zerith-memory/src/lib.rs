@@ -14,4 +14,6 @@ pub use backend::{
     default_scope, Confidence, Fact, FactKind, MemoryBackend, MemoryError, RecallHit, Scope, SEP,
 };
 pub use extract::{extract, extract_allowed, Extracted};
-pub use sqlite::{about_zerith_limitation, profile_kind, same_subject, SqliteMemory};
+pub use sqlite::{
+    about_task_progress, about_zerith_limitation, profile_kind, same_subject, SqliteMemory,
+};

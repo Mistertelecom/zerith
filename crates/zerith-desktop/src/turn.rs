@@ -797,6 +797,10 @@ pub fn session_workspace(db: &Path, session: &str) -> PathBuf {
         Some(p) => match relocated(&p, |c| c.is_dir()) {
             Some(found) => {
                 let _ = st.set_workspace(session, &found.to_string_lossy());
+                // The project's memory is keyed by its folder: it moves too.
+                if let Ok(mem) = SqliteMemory::open(db) {
+                    let _ = mem.move_project(&p, &found);
+                }
                 found
             }
             None => last_workspace(db),

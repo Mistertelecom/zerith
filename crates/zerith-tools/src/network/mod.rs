@@ -622,7 +622,7 @@ impl AccessEndpoint {
 
 /// Parses a human-friendly alternate access line such as:
 /// `1.2.3.253:9090`, `10.50.40.1`, `telnet://10.43.43.2:23`,
-/// `ssh://joao@1.2.3.253:9090`, or `172.25.254.1:22 via 198.18.251.1 # backup`.
+/// `ssh://admin@1.2.3.253:9090`, or `172.25.254.1:22 via 198.18.10.1 # backup`.
 pub fn parse_access_endpoint_str(raw: &str) -> Option<AccessEndpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

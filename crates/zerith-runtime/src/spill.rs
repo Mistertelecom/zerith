@@ -295,7 +295,7 @@ pub(crate) mod tests {
         s += "\n### /ip route print terse\n";
         for i in 0..4000 {
             s += &format!(
-                "{i:>4} D b  dst-address=10.{}.{}.0/24 routing-table=main gateway=1.2.6.{} immediate-gw=1.2.6.{}%sfp-sfpplus1 distance=20 scope=40 target-scope=10\n",
+                "{i:>4} D b  dst-address=10.{}.{}.0/24 routing-table=main gateway=203.0.113.{} immediate-gw=203.0.113.{}%sfp-sfpplus1 distance=20 scope=40 target-scope=10\n",
                 i / 256,
                 i % 256,
                 1 + i % 4,

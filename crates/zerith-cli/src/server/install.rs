@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn plano_do_dry_run_na_ordem_e_pula_o_que_ja_existe() {
-        let o = parse(&a("server install --bind 198.18.251.1:7979 --dry-run")).unwrap();
+        let o = parse(&a("server install --bind 198.18.10.1:7979 --dry-run")).unwrap();
         assert!(o.dry_run);
         validate(&o).unwrap();
         let steps = plan(&o, &Facts::default(), "/tmp/zerith");
@@ -428,7 +428,7 @@ mod tests {
                 "install -m 0755 /tmp/zerith /usr/local/bin/zerith",
                 "gravar /etc/systemd/system/zerith-daemon.service (modo 644)",
                 "runuser -u zerith -- env ZERITH_HOME=/var/lib/zerith ZERITH_SECRETS_BACKEND=file \
-                 /usr/local/bin/zerith server init --bind 198.18.251.1:7979",
+                 /usr/local/bin/zerith server init --bind 198.18.10.1:7979",
                 "systemctl daemon-reload",
                 "systemctl enable --now zerith-daemon",
             ]

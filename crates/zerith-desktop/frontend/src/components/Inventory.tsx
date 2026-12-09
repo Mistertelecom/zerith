@@ -557,12 +557,12 @@ function DeviceEditor(props: {
         </div>
         <label className="field inv-fallback-field">
           <span className="field-label">
-            Acessos alternativos / Fallback (um por linha — ex.: 1.2.3.253:9090, telnet://10.0.0.1:23, 172.25.254.1 via 198.18.251.1)
+            Acessos alternativos / Fallback (um por linha — ex.: 203.0.113.253:9090, telnet://10.0.0.1:23, 172.25.254.1 via 198.18.10.1)
           </span>
           <textarea
             className="input inv-fallback-area"
             value={fallbackText}
-            placeholder={"1.2.3.253:9090 # IP público backup\n10.200.10.2:22 via user@jump # loopback OSPF"}
+            placeholder={"203.0.113.253:9090 # IP público backup\n10.200.10.2:22 via user@jump # loopback OSPF"}
             onChange={(e) => setFallbackText(e.target.value)}
           />
         </label>

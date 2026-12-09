@@ -1233,7 +1233,7 @@ mod tests {
 
     #[test]
     fn checking_an_edited_script_counts_for_it_even_in_a_project() {
-        // SAMPLE-APP: a Go repository, deploy scripts edited and checked
+        // A Go repository, deploy scripts edited and checked
         // with `sh -n`, `python` and shellcheck, and the nudge still fired.
         let root = "D:\\PROJETOS TESTE\\SAMPLE-APP";
         let edited: Vec<String> = [

@@ -325,7 +325,7 @@ mod tests {
             "100.64.0.1",
             "100.127.1.1",
             "198.18.0.1",
-            "198.18.251.1",
+            "198.18.10.1",
             "198.19.255.254",
             "fd7a:115c:a1e0::1",
         ] {
@@ -351,8 +351,8 @@ mod tests {
         assert!(check_bind("100.101.102.103:7878", false).is_ok());
         // WireGuard na faixa 198.18.0.0/15 (RFC 2544), porta escolhida.
         assert_eq!(
-            check_bind("198.18.251.1:7979", false).unwrap().to_string(),
-            "198.18.251.1:7979"
+            check_bind("198.18.10.1:7979", false).unwrap().to_string(),
+            "198.18.10.1:7979"
         );
         let e = check_bind("0.0.0.0:7878", false).unwrap_err().to_string();
         assert!(e.contains("--allow-public"));

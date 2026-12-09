@@ -42,7 +42,7 @@ pub(crate) fn all(parallel: bool) -> Vec<Box<dyn Tool>> {
                     effort: opt_str(a, "effort").map(str::to_string),
                     // In the background unless asked to wait, as Claude Code
                     // and opencode do: a foreground child held the parent
-                    // idle (31 minutes over four delegations in SAMPLE-APP).
+                    // idle (31 minutes over four delegations in one long chat).
                     background: a["run_in_background"].as_bool().unwrap_or(true),
                     isolation: opt_str(a, "isolation").map(str::to_string),
                     skills: a["skills"]

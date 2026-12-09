@@ -172,7 +172,7 @@ use zerith_providers::IMAGE_TOKENS;
 /// tool attached: that one goes as a real user message so the provider loads
 /// the image, but it is the agent's own step. Counted as the person's, the
 /// last screenshot of a long turn became "the latest prompt", and the drop
-/// phase threw away the 161 steps before it with no summary (SAMPLE-APP: the
+/// phase threw away the 161 steps before it with no summary (one long chat: the
 /// VM's key and user, found at 01:06, were gone at 01:18).
 pub(crate) fn is_person(m: &ChatMessage) -> bool {
     m.role == PRole::User && !m.synthetic && !m.content.starts_with(zerith_tools::IMAGE_MARKER)
@@ -675,7 +675,7 @@ const REPORT_CHARS: usize = 6_000;
 
 /// What the loop hands over when background children finish (one `## id
 /// (name)` section each). A summary used to fold these into a line or two
-/// while the parent still worked from them: SAMPLE-APP lost a ten-bug review
+/// while the parent still worked from them: one long chat lost a ten-bug review
 /// and ran it again.
 fn is_children_report(content: &str) -> bool {
     content.starts_with("[Subagente em segundo plano terminou")
@@ -1505,7 +1505,7 @@ pub fn is_imported(store: &Store, session_id: &str) -> bool {
 /// yet) as soon as it passes a quarter of the cap. The newest
 /// `imported_cap / 4` tokens stay verbatim.
 ///
-/// Measured on 2026-11-25: a 326-row Hermes chat (SVCCHAT) replayed ~25k
+/// Measured on 2026-11-25: a 326-row Hermes chat replayed ~25k
 /// tokens of history on every step of a MikroTik turn, a 34 KB Hermes
 /// compaction note and 155 assistant messages among them, with 75% of 1M
 /// never in sight. Hermes itself summarizes at 50% of the window
@@ -2225,7 +2225,7 @@ mod tests {
         );
     }
 
-    /// SAMPLE-APP: a summary folded a delivered ten-bug review into a line
+    /// One long chat: a summary folded a delivered ten-bug review into a line
     /// while the parent still worked from it. The reports ride under the
     /// summary word for word (their own `## ` headings intact), a later
     /// summary carries them, and what does not fit is named.
@@ -2490,7 +2490,7 @@ mod tests {
             .is_none());
     }
 
-    /// A Hermes chat shaped like the 2026-11-25 one (SVCCHAT: 20 prompts,
+    /// A Hermes chat shaped like the 2026-11-25 one (20 prompts,
     /// a 34 KB compaction note, ~150 tool rounds): on a 1M window the 75%
     /// line never fires; as an imported session it is summarized on the
     /// first turn here, keeping the newest 10k tokens verbatim, and then only

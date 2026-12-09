@@ -1165,7 +1165,7 @@ fn gui_thread_hint(output: &str) -> Option<&'static str> {
 /// steer meanwhile, and most stopped turns stopped on one of these.
 /// A shell driving a browser by hand: `chrome.exe --headless`, a
 /// `--remote-debugging-port`, a Python/Node CDP or Playwright script. In THE
-/// SAMPLE-APP children did this 86 times (15 min of their time, two timed out)
+/// One chat's children did this 86 times (15 min of their time, two timed out)
 /// while the `browser` tool does the same in one call.
 fn hand_browser_hint(cmd: &str) -> Option<&'static str> {
     let low = cmd.to_ascii_lowercase();
@@ -2096,14 +2096,14 @@ client = "AcmeNet"
 host = "172.25.254.1"
 user = "admin"
 vendor = "cisco_iosxe"
-jump_host = "198.18.251.1"
+jump_host = "198.18.10.1"
 "#,
         )
         .unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let hit = inventory_ssh_hint_at(
-            "ssh -J joao@198.18.251.1 -o BatchMode=yes admin@172.25.254.1 'show clock'",
+            "ssh -J joao@198.18.10.1 -o BatchMode=yes admin@172.25.254.1 'show clock'",
             &ws,
             &root,
         )

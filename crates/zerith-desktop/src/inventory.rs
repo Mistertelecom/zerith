@@ -2956,10 +2956,7 @@ mod tests {
         );
         vault.set("globenet_default", "client-pass").unwrap();
         let names: Vec<_> = groups.iter().map(|g| g.client.clone()).collect();
-        assert_eq!(
-            names,
-            [Some("Acme".into()), Some("Globenet".into()), None]
-        );
+        assert_eq!(names, [Some("Acme".into()), Some("Globenet".into()), None]);
         // borda and core-01, A-Z, under one Acme.
         let acme = &groups[0].devices;
         let order: Vec<_> = acme.iter().map(|d| d.name.as_str()).collect();
@@ -3051,7 +3048,7 @@ Host edge-*
             vendor: "cisco_iosxe".into(),
             role: "core".into(),
             transport: "ssh".into(),
-            jump_host: Some("198.18.251.1".into()),
+            jump_host: Some("198.18.10.1".into()),
             legacy_ssh: true,
             fallback_access: Vec::new(),
             tags: vec!["bng".into(), " ".into()],
@@ -3066,7 +3063,7 @@ Host edge-*
         assert_eq!(e.port, 22);
         assert_eq!(e.site, None);
         assert_eq!(e.tags, ["bng"]);
-        assert_eq!(e.jump_host.as_deref(), Some("198.18.251.1"));
+        assert_eq!(e.jump_host.as_deref(), Some("198.18.10.1"));
         // A vault entry of its own when none is set.
         assert!(
             e.secret_ref.as_deref().is_some_and(|r| r.contains("cisco")),

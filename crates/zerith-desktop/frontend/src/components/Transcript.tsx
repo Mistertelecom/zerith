@@ -385,7 +385,7 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
       ? block.state
       : "done";
   // A finished child said nothing on its card: no label, no time, no result,
-  // only a stopped spinner (reported in SAMPLE-APP).
+  // only a stopped spinner (reported in a long project chat).
   const took =
     st !== "running" && block.updatedAt > block.startedAt
       ? childDuration(block.updatedAt - block.startedAt)

@@ -533,13 +533,13 @@ pub(crate) mod tests {
         assert!(!auth::config_path(dir.path()).exists());
         cmd(
             &paths,
-            &a("server init --name casa --bind 198.18.251.1:7979"),
+            &a("server init --name casa --bind 198.18.10.1:7979"),
         )
         .unwrap();
         let cfg = auth::load_config(dir.path()).unwrap();
         assert_eq!(
             (cfg.name.as_str(), cfg.url.as_str()),
-            ("casa", "http://198.18.251.1:7979")
+            ("casa", "http://198.18.10.1:7979")
         );
         assert_eq!(auth::load_tokens(dir.path())[0].device, "desktop");
         assert!(cmd(&paths, &a("server init")).is_err(), "não sobrescreve");

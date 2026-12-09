@@ -164,8 +164,8 @@ assert.deepEqual(
   ["text", "tool", "text", "tool", "text"],
 );
 assert.equal((textTimeline[4] as { text: string }).text, "Pronto.");
-// The answer stays below what came in during its turn (SAMPLE-APP, ALEX
-// REDE): a child's card, a summary note or a steer opens a continuation, and
+// The answer stays below what came in during its turn (seen live in two long
+// chats): a child's card, a summary note or a steer opens a continuation, and
 // the final answer is the last block on screen.
 const kinds = (b: Block[]) => b.map((x) => x.kind);
 const withCard = run({ ...emptyTurn, busy: true }, [

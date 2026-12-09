@@ -702,7 +702,7 @@ const wfMock = {
 // Servidores: "vps" online (daemon recente, um workflow falhando) e "casa" fora do ar.
 const nowMs = now * 1000;
 const servers = [
-  { id: "srv-vps", name: "vps", url: "http://198.18.251.1:7878", created_at_ms: nowMs - 9 * 86400e3, last_contact_ms: nowMs - 20e3 },
+  { id: "srv-vps", name: "vps", url: "http://198.18.10.1:7878", created_at_ms: nowMs - 9 * 86400e3, last_contact_ms: nowMs - 20e3 },
   { id: "srv-casa", name: "casa", url: "http://100.101.102.103:7878", created_at_ms: nowMs - 30 * 86400e3, last_contact_ms: nowMs - 5 * 3600e3 },
 ];
 const serverStatus = [

@@ -2025,7 +2025,7 @@ mod tests {
         mem.remember(
             &s,
             FactKind::Entity,
-            "VPS 1.2.7.234: servidor Minecraft",
+            "VPS 192.0.2.234: servidor Minecraft",
             c,
             None,
         )
@@ -2058,7 +2058,7 @@ mod tests {
             recall_block(&mem, &s, "fatiar no orcaslicer para a impressora 3d").contains("Elegoo")
         );
         assert!(recall_block(&mem, &s, "gato").contains("Rex"));
-        assert!(recall_block(&mem, &s, "reinicie o minecraft na vps").contains("1.2.7.234"));
+        assert!(recall_block(&mem, &s, "reinicie o minecraft na vps").contains("192.0.2.234"));
     }
 
     #[test]
@@ -3070,7 +3070,7 @@ mod skills_tests {
         lib
     }
 
-    /// Requests like SAMPLE-APP's find the skills written for them, not the
+    /// Requests like a monitoring project's find the skills written for them, not the
     /// Postgres ones a Go server on SQLite got four times, nor a UPS skill
     /// for "golang go server sqlite monitoring icmp snmp".
     #[test]
@@ -3108,7 +3108,7 @@ mod skills_tests {
     fn the_shipped_linux_skill_rides_whole_on_a_linux_connect() {
         let tmp = tempfile::tempdir_in(scratch()).unwrap();
         let lib = shipped_library(tmp.path());
-        let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\nfarol:~$";
+        let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\norion:~$";
         let note = device_skills_note(&lib, out, &mut std::collections::HashSet::new()).unwrap();
         assert!(
             note.contains("[corpo da skill do equipamento: linux-server-admin]"),
@@ -3634,7 +3634,7 @@ CORPO-{name}
             "minecraft-server-admin",
             "Run a Minecraft server on Linux with systemd and backups.",
         );
-        let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\nfarol:~$";
+        let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\norion:~$";
         let mut seen = std::collections::HashSet::new();
         assert!(device_skills_note(&lib, out, &mut seen).is_none());
 
@@ -3695,7 +3695,7 @@ CORPO-{name}
         ("netflow-syslog-telemetry", "devops", "Análise de tráfego NetFlow v9, IPFIX, sFlow (Akvorado, Elastiflow, nfdump), detecção de ataques DDoS volumétricos, mitigação BGP FlowSpec/RTBH e consultas PromQL/LogQL."),
         ("linux-vps-remote-admin", "devops", "Use when configuring a remote Linux VPS via SSH/su/ufw."),
         ("netdesk-rdp-and-tasks", "devops", "Use when changing, deploying or testing the NetDesk panel."),
-        ("noc-ai-filter", "devops", "Use when touching NOC's AI false-positive filter."),
+        ("noc-ai-filter", "devops", "Use when touching the NOC's AI false-positive filter."),
         ("windows-pc-troubleshooting", "devops", "Windows PC: console flashes, low FPS, CPU turbo stuck."),
         ("netdesk-panel-dev", "", "Use when changing, deploying or testing the NetDesk panel."),
         ("network-consulting", "", "Workflows profissionais de consultoria em redes (BGP, OSPF, MPLS, VRF, VLAN, firewall) usando inventário, SSH via cofre e lotes seguros."),

@@ -1509,7 +1509,7 @@ mod tests {
             .remember(
                 &scope,
                 FactKind::Entity,
-                "Acesso de contorno à Parks Centro pela borda 1.2.4.142 quando o VPS noc cai",
+                "Acesso de contorno à Parks Centro pela borda 198.51.100.142 quando o VPS noc cai",
                 i,
                 None,
             )
@@ -1739,7 +1739,7 @@ mod tests {
     fn an_environment_fact_is_kept_and_a_secret_value_is_not() {
         // Device facts carry IPs, ports and versions: that is the point.
         assert!(!names_a_secret_value(
-            "MikroTik RB3011 da Acme em 1.2.6.251, ssh 2222, RouterOS 6.49"
+            "MikroTik RB3011 da Acme em 203.0.113.251, ssh 2222, RouterOS 6.49"
         ));
         assert!(!names_a_secret_value(
             "Proxmox pve: login root, senha no cofre (zerith secret)"

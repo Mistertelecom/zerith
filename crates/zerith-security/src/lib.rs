@@ -1197,7 +1197,7 @@ pub fn redact(text: &str) -> String {
             // `pw = 'x'`, `senha : x`: the `=` or `:` alone is not the
             // password, the next word is. A quote or a command break ends
             // it: in `printf 'senha: '; stty -echo` the word was a prompt in
-            // quotes and `stty` is code (NET-CHAT: the stored command read
+            // quotes and `stty` is code (seen live: the stored command read
             // `[redacted] -echo`, the model copied it and was refused).
             out.push_str(body);
             if body.contains(['\'', '"', ';', '|', '&', ')']) {

@@ -1952,7 +1952,7 @@ fn turn_body(
         // Background children that finished meanwhile: their results come in
         // now, while the parent works, as Claude Code's completion notice
         // does. Asking with `agent_manage result` held the parent up to 4
-        // minutes a time (three times in a row in SAMPLE-APP, the chat still
+        // minutes a time (three times in a row in one long chat, the chat still
         // on screen). Stored like the end-of-turn hand-over, not as a note
         // that later replays drop: it is the child's work.
         let finished = subagent::collect_finished(session_id);

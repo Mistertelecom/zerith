@@ -159,16 +159,16 @@ O Zerith entra ao lado do que já roda, sem tocar em nada existente:
 2. **`ZERITH_HOME` próprio** (`/var/lib/zerith`): banco, tokens e config ficam
    lá; nada em `/etc`, nada em home de outro usuário.
 3. **Escute só no IP do WireGuard**, nunca em `0.0.0.0`. Ex.: interface `wg0`
-   com `198.18.251.1/24`:
+   com `198.18.10.1/24`:
 
    ```bash
    ip -4 addr show wg0                     # confirme o IP do túnel
    ss -ltnp | grep ':7878 '                # porta livre? (sem saída = livre)
    sudo -u zerith env ZERITH_HOME=/var/lib/zerith \
-     zerith server init --name vps --bind 198.18.251.1:7878
+     zerith server init --name vps --bind 198.18.10.1:7878
    ```
 
-   Porta ocupada por outro serviço? Escolha outra: `--bind 198.18.251.1:7979`
+   Porta ocupada por outro serviço? Escolha outra: `--bind 198.18.10.1:7979`
    (o código de pareamento já sai com a URL certa).
 4. **Firewall e serviços existentes ficam como estão.** Como o servidor só
    escuta no IP do túnel, ele não aparece na interface pública e não precisa

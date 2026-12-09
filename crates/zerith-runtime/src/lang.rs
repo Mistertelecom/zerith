@@ -2,9 +2,9 @@
 //! Portuguese or English, from their most common short words.
 //!
 //! The system prompt already asks for the person's language in the short
-//! lines between tool calls, and long tool runs still drifted: in NET-CHAT
-//! every line between tools was English for an hour ("The cause is in the
-//! log…"), and SAMPLE-APP had "The teste pega o plano antigo". English tool
+//! lines between tool calls, and long tool runs still drifted: in one network
+//! chat every line between tools was English for an hour ("The cause is in
+//! the log…"), and another had "The teste pega o plano antigo". English tool
 //! output and notes pull the model along; a note right after the drift pulls
 //! it back.
 

@@ -743,10 +743,8 @@ fn fake_routeros() -> u16 {
                     let _ = s.write_all(b"\r\x1b[K");
                 }
                 let _ = s.write_all(
-                    format!(
-                        "{i:>4}   dst-address=10.0.{i}.0/24 gateway=1.2.6.1 distance=1\r\n"
-                    )
-                    .as_bytes(),
+                    format!("{i:>4}   dst-address=10.0.{i}.0/24 gateway=1.2.6.1 distance=1\r\n")
+                        .as_bytes(),
                 );
             }
             let _ = s.write_all(format!("fim: {cmd}\r\n").as_bytes());
@@ -986,8 +984,7 @@ fn routeros_login_asks_for_a_dumb_wide_console() {
         let id = out.split_whitespace().next().unwrap().to_string();
         assert_eq!(*seen.lock().unwrap(), "joao+cet511w4098h", "{out}");
         assert!(!out.contains("senha-teste"), "{out}");
-        let cmd =
-            "/ip firewall address-list print without-paging terse where address=1.2.3.250";
+        let cmd = "/ip firewall address-list print without-paging terse where address=1.2.3.250";
         let res = terminal_batch(&json!({"id": id, "commands": [cmd]}), ctx, exec).unwrap();
         let _ = terminal::close_terminal(&id);
         assert!(res.contains(&format!("ok: {cmd}")), "{res}");
@@ -2950,17 +2947,17 @@ fn master_vendors_parse_serialize_paging_risk_and_detection() {
 /// host and broadcast rows are not networks.
 #[test]
 fn system_tunnels_parse_and_the_most_specific_route_wins() {
-    let raw = "DESK-SVC|198.18.251.2|198.18.251.255/32,198.18.251.2/32,198.18.251.0/24\n\
+    let raw = "DESK-SVC|198.18.10.2|198.18.10.255/32,198.18.10.2/32,198.18.10.0/24\n\
                    NETLAB|10.200.200.3|172.18.0.0/16,10.200.200.0/24,172.31.0.0/16,100.64.0.0/13,224.0.0.0/4\n\
                    |\n";
     let t = parse_system_tunnels(raw);
     assert_eq!(t.len(), 2);
-    assert_eq!(t[0].routes, ["198.18.251.0/24"]);
+    assert_eq!(t[0].routes, ["198.18.10.0/24"]);
     assert_eq!(t[1].address.as_deref(), Some("10.200.200.3"));
     assert!(!t[1].routes.iter().any(|r| r.starts_with("224.")));
     assert_eq!(
-        tunnel_for(&t, "198.18.251.1"),
-        Some(("DESK-SVC".into(), "198.18.251.0/24".into()))
+        tunnel_for(&t, "198.18.10.1"),
+        Some(("DESK-SVC".into(), "198.18.10.0/24".into()))
     );
     assert_eq!(
         tunnel_for(&t, "100.70.1.2").map(|x| x.0).as_deref(),
@@ -3243,7 +3240,7 @@ jump_host = "198.18.2.2"
 fn public_ip_classification_and_smart_vpn_gating() {
     // Public IPv4 & IPv6
     assert!(host_is_public_ip("1.2.3.253"));
-    assert!(host_is_public_ip("joao@1.2.3.253:9090"));
+    assert!(host_is_public_ip("admin@1.2.3.253:9090"));
     assert!(host_is_public_ip("8.8.8.8"));
     assert!(host_is_public_ip("1.2.6.6:22"));
     assert!(host_is_public_ip("[2804:4ad8::1]:22"));
@@ -3254,7 +3251,7 @@ fn public_ip_classification_and_smart_vpn_gating() {
     assert!(!host_is_public_ip("172.25.254.1"));
     assert!(!host_is_public_ip("192.168.88.1"));
     assert!(!host_is_public_ip("100.64.0.10:9090"));
-    assert!(!host_is_public_ip("netops@198.18.251.1"));
+    assert!(!host_is_public_ip("netops@198.18.10.1"));
     assert!(!host_is_public_ip("169.254.10.1"));
     assert!(!host_is_public_ip("127.0.0.1"));
     assert!(!host_is_public_ip("fc00::1"));
@@ -3316,7 +3313,7 @@ fn apply_client_defaults_skips_vpn_and_jump_for_public_ips_only() {
 [[clients]]
 name = "Globenet"
 user = "netops"
-jump_host = "198.18.251.1"
+jump_host = "198.18.10.1"
 vpn = "wg-globenet"
 
 [[devices]]
@@ -3342,7 +3339,7 @@ port = 9090
     assert_eq!(devs[0].vpn, None);
     // Private router inherits both user and client jump/VPN
     assert_eq!(devs[1].user, "netops");
-    assert_eq!(devs[1].jump_host.as_deref(), Some("198.18.251.1"));
+    assert_eq!(devs[1].jump_host.as_deref(), Some("198.18.10.1"));
     assert_eq!(devs[1].vpn.as_deref(), Some("wg-globenet"));
 }
 
@@ -3375,7 +3372,7 @@ host = "10.50.40.1"
 port = 9090
 user = "netops"
 vendor = "huawei_vrp"
-jump_host = "198.18.251.1"
+jump_host = "198.18.10.1"
 vpn = "wg-globenet"
 "#,
     )
@@ -3432,13 +3429,13 @@ vpn = "wg-globenet"
 #[test]
 fn fallback_access_round_trips_parses_deduplicates_and_preserves_primary_on_upsert() {
     let ep =
-        parse_access_endpoint_str("telnet://noc@10.43.43.2:23 via joao@198.18.251.1 # out-of-band")
+        parse_access_endpoint_str("telnet://noc@10.43.43.2:23 via joao@198.18.10.1 # out-of-band")
             .expect("should parse endpoint string");
     assert_eq!(ep.host, "10.43.43.2");
     assert_eq!(ep.port, Some(23));
     assert_eq!(ep.transport, Some(DeviceTransport::Telnet));
     assert_eq!(ep.user.as_deref(), Some("noc"));
-    assert_eq!(ep.jump_host.as_deref(), Some("joao@198.18.251.1"));
+    assert_eq!(ep.jump_host.as_deref(), Some("joao@198.18.10.1"));
     assert_eq!(ep.label.as_deref(), Some("out-of-band"));
 
     let mut dev = DeviceEntry {
@@ -3448,7 +3445,7 @@ fn fallback_access_round_trips_parses_deduplicates_and_preserves_primary_on_upse
         port: 9090,
         user: "netops".into(),
         vpn: Some("wg-globenet".into()),
-        jump_host: Some("198.18.251.1".into()),
+        jump_host: Some("198.18.10.1".into()),
         ..Default::default()
     };
     let ep_pub = parse_access_endpoint_str("1.2.3.253:9090 # wan-publica").unwrap();
@@ -3457,7 +3454,7 @@ fn fallback_access_round_trips_parses_deduplicates_and_preserves_primary_on_upse
     assert!(!dev.add_fallback_endpoint(ep_pub));
     // Primary duplicate is ignored
     assert!(!dev.add_fallback_endpoint(
-        parse_access_endpoint_str("10.50.40.254:9090 via 198.18.251.1").unwrap()
+        parse_access_endpoint_str("10.50.40.254:9090 via 198.18.10.1").unwrap()
     ));
 
     let candidates = dev.access_candidates();

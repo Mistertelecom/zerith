@@ -89,7 +89,7 @@ pub(crate) fn is_orchestrator_root_tool(name: &str) -> bool {
 
 /// Gated tools a child always gets: the task prompt its parent wrote rarely
 /// says "browser", and without the tool a child checking a screen wrote its
-/// own CDP scripts against Chrome (SAMPLE-APP: 86 such shell calls, two
+/// own CDP scripts against Chrome (one long chat: 86 such shell calls, two
 /// children out of time at 15 min). They are how a child verifies.
 pub(crate) fn child_always_tool(name: &str) -> bool {
     matches!(name, "browser" | "desktop_inspect")

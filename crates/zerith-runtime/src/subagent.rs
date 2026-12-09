@@ -286,7 +286,7 @@ fn spawn_wrap_up(c: Arc<Control>, at: Instant) -> mpsc::Sender<()> {
 
 /// What a child reads when its time is nearly up. Cut at the deadline with no
 /// warning, a child that had worked 30 minutes left no report, its routes
-/// unregistered and three of its own tests failing (SAMPLE-APP, phase 3).
+/// unregistered and three of its own tests failing (seen in a long project chat, phase 3).
 const WRAP_UP: &str = "[aviso automático do Zerith] Seu tempo está acabando. Não comece trabalho novo: termine a edição em curso, rode a verificação e entregue agora o relatório final, começando por `Estado: parcial` se não concluiu, com o que fez, o que falta e a saída da verificação.";
 
 // --- agents and their tools ---------------------------------------------------
@@ -3870,7 +3870,7 @@ mod wrap_up_tests {
         m.remove("cf-3");
     }
 
-    /// SAMPLE-APP: a compaction summarized a review away while the parent
+    /// One long chat: a compaction summarized a review away while the parent
     /// still worked from it, and asking again answered "subagente
     /// desconhecido", so it ran the review a second time.
     #[test]

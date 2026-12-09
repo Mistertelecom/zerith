@@ -788,7 +788,7 @@ mod consolidation_tests {
         ));
     }
 
-    /// Texts from SAMPLE-APP chat on 2026-12-09: the order of the next
+    /// Texts from a project chat on 2026-12-09: the order of the next
     /// phases is task state; the decision about where diagnostics run, a
     /// preference and a device are not.
     #[test]
@@ -805,7 +805,7 @@ mod consolidation_tests {
         ));
         assert!(!about_task_progress("O usuário prefere respostas curtas."));
         assert!(!about_task_progress(
-            "Enlace Norte na NE20: VLAN 1058, GigabitEthernet0/3/9 (porta 1) e gateway 1.2.4.149/30."
+            "Enlace Norte na NE20: VLAN 1058, GigabitEthernet0/3/9 (porta 1) e gateway 198.51.100.149/30."
         ));
     }
 

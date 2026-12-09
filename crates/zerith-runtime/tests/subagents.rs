@@ -3247,7 +3247,7 @@ fn a_message_from_the_person_reaches_the_running_child() {
 }
 
 /// A child checking its work gets `browser` and `desktop_inspect` even when
-/// the task never names them (SAMPLE-APP: children without `browser` wrote
+/// the task never names them (seen live: children without `browser` wrote
 /// their own Chrome CDP scripts and two ran out of time). The root turn still
 /// gets them only on keywords.
 #[test]
@@ -3507,7 +3507,7 @@ fn the_files_the_parent_read_and_names_go_to_the_child_whole() {
 /// The parent launches a child (in the background by default), keeps working,
 /// and the child's result comes in on its own, as a message, at the step the
 /// child finished: no `agent_manage result` to ask for it (each one held the
-/// parent up to 4 minutes in SAMPLE-APP).
+/// parent up to 4 minutes in one long chat).
 #[test]
 fn a_background_childs_result_reaches_the_parent_without_asking() {
     let url = serve(|b| match prompt_of(b).as_str() {

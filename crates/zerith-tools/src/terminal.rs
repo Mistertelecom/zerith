@@ -687,7 +687,7 @@ pub fn close_other_vpn_terminals(active_vpn: &str) -> Vec<String> {
 }
 
 /// The terminals `owner` may use, by id and command. Another conversation's
-/// are only counted: NET-CHAT was shown SAMPLE-APP's tunnel (host, user,
+/// are only counted: one chat was shown another chat's tunnel (host, user,
 /// forwarded port) in a "terminal no longer exists" error.
 fn open_list(t: &HashMap<String, Term>, owner: Option<&str>) -> String {
     let mut v: Vec<String> = t
@@ -3108,10 +3108,13 @@ mod tests {
     #[test]
     fn a_broken_echo_is_dropped_from_the_top_of_a_batch_section() {
         let cut = |text: &str, cmd: &str| without_echo(text, Some(cmd));
-        let c = r#"/ip firewall connection print count-only where dst-address~"1.2.6.6""#;
+        let c = r#"/ip firewall connection print count-only where dst-address~"203.0.113.6""#;
         assert_eq!(
             cut(
-                &format!("{}[netops@Edgelink] > /ip firewall connection print count-only where dst-a\n1", &c[..60]),
+                &format!(
+                    "{}[netops@Edgelink] > /ip firewall connection print count-only where dst-a\n1",
+                    &c[..60]
+                ),
                 c
             ),
             "1"
@@ -3128,7 +3131,7 @@ mod tests {
         // CCR1036 output).
         assert_eq!(
             cut(
-                "no such item (4)\n\n[netops@Edgelink] >/ip firewall connection print count-only where dst-address~\"1.2.6.6[netops@Edgelink] > /ip firewall connection print count-only where dst-address~\"1.2.6.6\"\n1",
+                "no such item (4)\n\n[netops@Edgelink] >/ip firewall connection print count-only where dst-address~\"203.0.113.6[netops@Edgelink] > /ip firewall connection print count-only where dst-address~\"203.0.113.6\"\n1",
                 c
             ),
             "1"

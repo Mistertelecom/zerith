@@ -1232,7 +1232,10 @@ pub fn redact(text: &str) -> String {
             } else {
                 redact_token(body)
             });
-            hide_next = is_password_key(&lower, &prev);
+            // `read -r PW;`: a keyword that ends its command (or its quoted
+            // prompt) has no value after it.
+            hide_next =
+                is_password_key(&lower, &prev) && !body.ends_with([';', '|', '&', ')', '\'', '"']);
         }
         if !body.is_empty() {
             if prev == "/snmp" && lower == "community" {

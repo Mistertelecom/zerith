@@ -550,6 +550,14 @@ const READ_TOTAL_CHARS: usize = 100_000;
 fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     const BINARY_SNIFF_BYTES: usize = 8 * 1024;
     let path = ctx.resolve(str_arg(args, "path")?);
+    // Windows answers a folder with "Acesso negado (os error 5)", which reads
+    // as a permission problem and gets retried; say what it is instead.
+    if path.is_dir() {
+        return Err(ToolError::Failed(format!(
+            "{} é uma pasta, não um arquivo: use list_dir para ver o que tem nela, ou glob para achar arquivos",
+            path.display()
+        )));
+    }
     let raw = std::fs::read(&path)?;
     if raw.starts_with(b"%PDF-") {
         exec.host.note_read(&path);
@@ -2401,6 +2409,17 @@ mod path_tests {
         assert!(err.contains("binário"), "{err}");
         assert!(err.contains("20 bytes"), "{err}");
         assert!(!err.contains("binary-noise"), "{err}");
+
+        // A folder is named as one, not reported as "access denied".
+        std::fs::create_dir_all(dir.path().join("metrics")).unwrap();
+        let err = Registry::new()
+            .call("read_file", &json!({"path": "metrics"}), &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("é uma pasta") && err.contains("list_dir"),
+            "{err}"
+        );
     }
 }
 

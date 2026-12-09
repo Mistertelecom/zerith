@@ -187,6 +187,9 @@ fn is_hidden_transcript_row(raw: Option<&serde_json::Value>) -> bool {
         || obj.contains_key("hook_stop")
         || obj.contains_key("tool_context")
         || obj.contains_key("subagents_joined")
+        // The picture a tool attached for the model: its tool row shows it,
+        // so the copy the model reads is not drawn as the person's message.
+        || obj.contains_key("view_image")
 }
 
 /// The newest `limit` messages of a conversation, oldest first: a long chat
@@ -451,6 +454,7 @@ mod tests {
             "hook_stop",
             "tool_context",
             "subagents_joined",
+            "view_image",
         ] {
             assert!(
                 is_hidden_transcript_row(Some(&json!({ key: true }))),

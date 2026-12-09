@@ -616,6 +616,8 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
 
 const isWeb = (src: string) => /^(https?:|data:)/i.test(src);
 const USER_IMG = /^!\[([^\]\n]*)\]\(<([^>\n]+)>\)\s*$/gm;
+/** The picture a tool attached for the model (first `![…](<path>)`). */
+const TOOL_IMG = /!\[[^\]\n]*\]\(<([^>\n]+)>\)/;
 
 /** Full-window view of one image; Esc or a click outside closes it. Rendered
  * on `document.body`: each message has `content-visibility: auto` (paint
@@ -1717,16 +1719,21 @@ function ToolBody(props: {
     );
   }
 
-  if (row.name === "view_image" && props.path) {
-    const fileBase = props.path.split(/[\\/]/).pop() ?? props.path;
+  // A tool that attached a picture for the model (view_image, a desktop or
+  // browser screenshot) says so with a `![imagem](<path>)` line: show it here,
+  // where it was taken, not as a message of the person.
+  const shot = out ? TOOL_IMG.exec(out)?.[1] : undefined;
+  const imagePath = row.name === "view_image" && props.path ? props.path : shot;
+  if (imagePath) {
+    const fileBase = imagePath.split(/[\\/]/).pop() ?? imagePath;
     return (
       <div className="tool-detail">
         <div className="tool-image-preview">
-          <MdImage src={props.path} alt={fileBase} />
+          <MdImage src={imagePath} alt={fileBase} />
         </div>
         {out ? <ToolOutput text={out} lang="" exitTag={false} streaming={streaming} /> : null}
         <div className="tool-detail-actions">
-          <CopyButton text={out ?? props.path} label={tr(lang, "Copiar", "Copy")} />
+          <CopyButton text={out ?? imagePath} label={tr(lang, "Copiar", "Copy")} />
         </div>
       </div>
     );
@@ -3227,9 +3234,11 @@ const AssistantBlock = memo(function AssistantBlock(props: {
   const thinking = b.streaming && !finalText && b.tools.length === 0;
   const hasActivity = b.tools.length > 0 || (props.tasks?.length ?? 0) > 0;
   return (
-    <div className="msg-assistant">
-      <span className="msg-avatar">
-        <ZerithMark size={24} />
+    // A continuation (a note or a child's card came in between) is the same
+    // answer: no second avatar, and the copy row waits for the last piece.
+    <div className={"msg-assistant" + (b.cont ? " cont" : "")}>
+      <span className="msg-avatar" aria-hidden={b.cont ? true : undefined}>
+        {b.cont ? null : <ZerithMark size={24} />}
       </span>
       <div className="msg-body">
         {b.reasoning && b.tools.length === 0 ? (
@@ -3292,7 +3301,7 @@ const AssistantBlock = memo(function AssistantBlock(props: {
             onCommentLine={props.onCommentDiffLine}
           />
         ) : null}
-        {finalText && !b.streaming ? (
+        {finalText && !b.streaming && !b.split ? (
           <div className="msg-actions">
             <CopyButton text={finalText} label={tr(lang, "Copiar", "Copy")} />
             {props.onBranch && b.stored ? (

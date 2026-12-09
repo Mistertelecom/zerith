@@ -1,7 +1,7 @@
 // node scripts/turn.check.ts — the turn reducer, the stored-chat rebuild and
 // the prompt id borrow.
 import assert from "node:assert";
-import { applyEvent, borrowIds, emptyTurn, finishTurn, toBlocks, toolFailed, type Block, type TurnState } from "../src/lib/turn.ts";
+import { applyEvent, borrowIds, emptyTurn, finishTurn, queueSteer, toBlocks, toolFailed, type Block, type TurnState } from "../src/lib/turn.ts";
 import type { ChatMessage } from "../src/lib/api.ts";
 
 const run = (s: TurnState, evs: unknown[]) => evs.reduce<TurnState>((acc, ev) => applyEvent(acc, ev as never), s);
@@ -164,4 +164,81 @@ assert.deepEqual(
   ["text", "tool", "text", "tool", "text"],
 );
 assert.equal((textTimeline[4] as { text: string }).text, "Pronto.");
+// The answer stays below what came in during its turn (SAMPLE-APP, ALEX
+// REDE): a child's card, a summary note or a steer opens a continuation, and
+// the final answer is the last block on screen.
+const kinds = (b: Block[]) => b.map((x) => x.kind);
+const withCard = run({ ...emptyTurn, busy: true }, [
+  { type: "delta", text: "Delego a revisão." },
+  { type: "toolCall", id: "ag", name: "agent", args: "{}" },
+  { type: "subagent", id: "sub-1", name: "review: mapa", model: "m", state: "running", summary: "" },
+  { type: "toolResult", id: "ag", name: "agent", ok: true, preview: "sub-1 iniciado em segundo plano." },
+  { type: "toolCall", id: "r", name: "read_file", args: "{}" },
+  { type: "toolResult", id: "r", name: "read_file", ok: true, preview: "x" },
+  { type: "delta", text: "Pronto." },
+  { type: "done", stored: 5, text: "Pronto.", promptTokens: 0, completionTokens: 0, savedTokens: 0, modelUsed: null },
+]);
+assert.deepEqual(kinds(withCard.blocks), ["assistant", "subagent", "assistant"]);
+assert.equal(asst(withCard.blocks[0]).tools[0].preview, "sub-1 iniciado em segundo plano.", "the result finds its call above the card");
+assert.equal(asst(withCard.blocks[0]).split, true);
+assert.equal(asst(withCard.blocks[0]).streaming, false);
+assert.equal(asst(withCard.blocks[2]).cont, true);
+assert.equal(asst(withCard.blocks[2]).text, "Pronto.");
+assert.equal(asst(withCard.blocks[2]).stored, 5);
+assert.equal(asst(withCard.blocks[2]).tools[0].name, "read_file");
+assert.equal(finishTurn(withCard).blocks.length, 3, "a finished turn adds no error block");
+
+const withSummary = run({ ...emptyTurn, busy: true }, [
+  { type: "toolCall", id: "a", name: "shell", args: "{}" },
+  { type: "autoCompacted", before: 100, after: 10 },
+  { type: "toolResult", id: "a", name: "shell", ok: true, preview: "" },
+  { type: "delta", text: "Feito." },
+]);
+assert.deepEqual(kinds(withSummary.blocks), ["assistant", "note", "assistant"]);
+assert.equal(asst(withSummary.blocks[0]).tools[0].ok, true);
+
+const steeredTurn = run({ ...emptyTurn, busy: true }, [
+  { type: "delta", text: "Reinicio a VM." },
+  { type: "steered", text: "e coloque onboot" },
+  { type: "delta", text: "Feito, com onboot." },
+]);
+assert.deepEqual(kinds(steeredTurn.blocks), ["assistant", "note", "assistant"]);
+assert.equal(asst(steeredTurn.blocks[2]).text, "Feito, com onboot.");
+
+// A bubble typed and not read yet does not close the answer, and stays last.
+let queuedTurn = run({ ...emptyTurn, busy: true }, [{ type: "delta", text: "Leio." }]);
+queuedTurn = queueSteer(queuedTurn, "outra coisa");
+queuedTurn = run(queuedTurn, [{ type: "delta", text: " Mais." }]);
+assert.deepEqual(kinds(queuedTurn.blocks), ["assistant", "note"]);
+assert.equal(asst(queuedTurn.blocks[0]).text, "Leio. Mais.");
+
+// An answer that never streamed lands below the card too.
+const unstreamed = run({ ...emptyTurn, busy: true }, [
+  { type: "toolCall", id: "ag", name: "agent", args: "{}" },
+  { type: "subagent", id: "sub-1", name: "explore", model: "m", state: "done", summary: "ok" },
+  { type: "done", stored: 7, text: "Resposta.", promptTokens: 0, completionTokens: 0, savedTokens: 0, modelUsed: null },
+]);
+assert.deepEqual(kinds(unstreamed.blocks), ["assistant", "subagent", "assistant"]);
+assert.equal(asst(unstreamed.blocks[2]).text, "Resposta.");
+
+// A reopened chat: the same order, commentary in the activity, the card where
+// its `agent` call started it, and the answer after a mid-turn summary goes on.
+const reopenedTurn = toBlocks([
+  { id: 1, role: "user", content: "Revise o mapa", reasoning: null, tool_name: null },
+  { id: 2, role: "assistant", content: "Delego a revisão.", reasoning: null, tool_name: null, tool_calls: [{ id: "g", name: "agent", arguments: "{}" }] },
+  { id: 3, role: "tool", content: "sub-2 iniciado em segundo plano. Siga.", reasoning: null, tool_name: "agent", tool_calls: { tool_call_id: "g" } },
+  { id: 4, role: "assistant", content: "Enquanto isso, leio.", reasoning: null, tool_name: null, tool_calls: [{ id: "r", name: "read_file", arguments: "{}" }] },
+  { id: 5, role: "tool", content: "conteúdo", reasoning: null, tool_name: "read_file", tool_calls: { tool_call_id: "r" } },
+  { id: 6, role: "user", content: "[summary of the earlier conversation, written automatically]\n## Objetivo", reasoning: null, tool_name: null, summary: true },
+  { id: 7, role: "assistant", content: "Pronto: 10 bugs corrigidos.", reasoning: null, tool_name: null, subagent_activity: [{ id: "sub-2", name: "review: mapa", state: "done", summary: "10 bugs", changes: [] }] },
+] as ChatMessage[]);
+assert.deepEqual(kinds(reopenedTurn), ["user", "assistant", "subagent", "assistant", "note", "assistant"]);
+assert.deepEqual(asst(reopenedTurn[1]).timeline?.map((it) => it.kind), ["text", "tool"]);
+assert.equal(asst(reopenedTurn[1]).split, true);
+assert.equal(asst(reopenedTurn[3]).cont, true);
+assert.deepEqual(asst(reopenedTurn[3]).timeline?.map((it) => it.kind), ["text", "tool"]);
+assert.equal(asst(reopenedTurn[3]).split, true);
+assert.equal(asst(reopenedTurn[5]).cont, true);
+assert.equal(asst(reopenedTurn[5]).text, "Pronto: 10 bugs corrigidos.");
+assert.equal(asst(reopenedTurn[5]).stored, 7);
 console.log("turn ok");

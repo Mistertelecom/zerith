@@ -408,12 +408,13 @@ pub(crate) fn rename_terminal(from: &str, to: &str) {
     notify_changed();
 }
 
-/// The open terminals, and what the model should do about a dead `id`.
-pub(crate) fn missing_terminal(id: &str) -> String {
+/// This conversation's open terminals, and what the model should do about a
+/// dead `id`.
+pub(crate) fn missing_terminal(id: &str, owner: Option<&str>) -> String {
     format!(
         "terminal {id} não existe mais (abertos: {}); a sessão caiu ou foi fechada: chame \
          net_connect de novo para abrir outra e use o id novo",
-        open_list(&lock())
+        open_list(&lock(), owner)
     )
 }
 
@@ -685,16 +686,26 @@ pub fn close_other_vpn_terminals(active_vpn: &str) -> Vec<String> {
     closed
 }
 
-fn open_list(t: &HashMap<String, Term>) -> String {
-    let v: Vec<String> = t
+/// The terminals `owner` may use, by id and command. Another conversation's
+/// are only counted: NET-CHAT was shown SAMPLE-APP's tunnel (host, user,
+/// forwarded port) in a "terminal no longer exists" error.
+fn open_list(t: &HashMap<String, Term>, owner: Option<&str>) -> String {
+    let mut v: Vec<String> = t
         .iter()
+        .filter(|(_, s)| s.owner.is_none() || s.owner.as_deref() == owner)
         .map(|(id, s)| format!("{id} ({})", s.meta.command))
         .collect();
-    if v.is_empty() {
-        "nenhum".into()
+    v.sort();
+    let others = t.len() - v.len();
+    let mut out = if v.is_empty() {
+        "nenhum".to_string()
     } else {
         v.join(", ")
+    };
+    if others > 0 {
+        out.push_str(&format!("; mais {others} de outras conversas"));
     }
+    out
 }
 
 pub(crate) fn all() -> Vec<Box<dyn Tool>> {
@@ -1053,7 +1064,7 @@ pub(crate) fn open_with_meta(
         if t.len() >= MAX_OPEN {
             return Err(ToolError::Failed(format!(
                 "já há {MAX_OPEN} terminais abertos; feche um com terminal_close ({})",
-                open_list(&t)
+                open_list(&t, exec.host.session().as_deref())
             )));
         }
     }
@@ -1257,7 +1268,10 @@ pub(crate) fn send_session_command_with(
         let mut table = lock();
         let Some(t) = table.remove(id) else {
             drop(table);
-            return Err(ToolError::Failed(missing_terminal(id)));
+            return Err(ToolError::Failed(missing_terminal(
+                id,
+                exec.host.session().as_deref(),
+            )));
         };
         if t.owner.is_some() && t.owner != exec.host.session() {
             let err = format!("terminal {id} é de outra conversa");

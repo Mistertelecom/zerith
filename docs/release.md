@@ -9,13 +9,20 @@ dito.
 
 | Plataforma | Arquivo | Conteúdo |
 | --- | --- | --- |
-| Windows (CLI) | `zerith-<tag>-windows-x86_64.zip` + `.sha256` | `zerith.exe` |
+| Windows (CLI) | `zerith-<tag>-windows-x86_64.zip` + `.sha256` + `.sig` | `zerith.exe`, `bundled-skills/`, `bundled-plugins/` |
 | Windows (Desktop) | `Zerith_<ver>_x64-setup.exe` + `.sha256` + `.sig` | Instalador NSIS do `zerith-desktop` (Tauri 2) assinado com Ed25519 |
-| Linux (CLI) | `zerith-<tag>-linux-x86_64.tar.gz` + `.sha256` + `.sig` | `zerith` |
-| macOS (CLI) | `zerith-<tag>-macos-<arch>.tar.gz` + `.sha256` + `.sig` | `zerith` |
+| Linux (CLI) | `zerith-<tag>-linux-x86_64.tar.gz` + `.sha256` + `.sig` | `zerith`, `bundled-skills/`, `bundled-plugins/` |
+| macOS (CLI) | `zerith-<tag>-macos-<arch>.tar.gz` + `.sha256` + `.sig` | `zerith`, `bundled-skills/`, `bundled-plugins/` |
 
 Cada arquivo portátil traz também README, LICENSE, avisos de terceiros e estes
-docs. O instalador desktop NSIS no Windows e os pacotes do CLI são usados pelo
+docs. As pastas `bundled-skills` e `bundled-plugins` são as skills e os plugins
+oficiais que vêm com o Zerith: a cada início, o CLI (como a janela do desktop)
+instala as skills novas desativadas, instala e ativa os plugins oficiais e
+atualiza no lugar os que mudaram de versão, sem recolocar o que você removeu.
+O CLI que vem com o instalador (`bundled-tools\zerith.exe`) usa as pastas do
+app, ao lado de `bundled-tools`.
+
+O instalador desktop NSIS no Windows e os pacotes do CLI são usados pelo
 atualizador (`crates/zerith-update`: o botão da janela e `zerith update`), que
 verifica obrigatoriamente tanto o `.sha256` quanto a assinatura Ed25519
 (`.sig`) contra a chave pública embutida no binário.
@@ -31,7 +38,8 @@ arquivos e as limitações conhecidas; uma execução manual só gera artefatos.
 
 - **Windows (desktop):** execute `Zerith_<ver>_x64-setup.exe` (instalador NSIS
   com atalho, desinstalador e atualização automática assinada).
-- **Portátil (CLI):** copie `zerith` (ou `zerith.exe`) e rode:
+- **Portátil (CLI):** descompacte a pasta inteira (o executável com
+  `bundled-skills` e `bundled-plugins` ao lado dele) e rode:
 
 ```bash
 ./zerith doctor        # cria o banco, roda integrity_check
@@ -55,7 +63,9 @@ release e, se for mais nova, instala. O CLI que veio com o instalador do Windows
 (`%LOCALAPPDATA%\Zerith\bundled-tools\zerith.exe`) roda o instalador assinado,
 que troca o app e o CLI juntos; um CLI de pacote portátil baixa o pacote da sua
 plataforma e troca o próprio executável (no Windows o antigo fica como
-`zerith.exe.old` até a próxima atualização). Nada é trocado sem conferir o
+`zerith.exe.old` até a próxima atualização) e as pastas `bundled-skills` e
+`bundled-plugins` ao lado dele; o início seguinte atualiza os plugins oficiais
+na raiz de dados. Nada é trocado sem conferir o
 `.sha256` e a assinatura Ed25519. `zerith update --check` só informa.
 
 À mão: substituir os binários. O banco é migrado na abertura: as migrações são

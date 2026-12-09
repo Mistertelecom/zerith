@@ -6,7 +6,8 @@
 //!   same the window's update button runs, which replaces the app and this
 //!   CLI together.
 //! - Installed from a portable archive (zip or tar.gz): downloads the archive
-//!   for this platform and swaps the executable in place.
+//!   for this platform and swaps the executable in place, and the skills and
+//!   plugins folders beside it, which the next start seeds from.
 //!
 //! Either way the download comes from the release GitHub names as the latest,
 //! never from a URL given here, and is checked against its `.sha256` and its
@@ -89,8 +90,21 @@ pub fn update_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::err
                 &pubkey,
                 zerith_update::loopback(),
             )?;
-            let new_bin = extract_binary(&archive, &root.join("updates"))?;
+            let unpacked = root
+                .join("updates")
+                .join(format!("extract-{}", std::process::id()));
+            let new_bin = extract_binary(&archive, &unpacked)?;
             replace_exe(&exe, &new_bin)?;
+            // The skills and plugins of the new version: the next start seeds
+            // them into the data folder (refreshing the official plugins).
+            if let (Some(pkg), Some(exe_dir)) = (new_bin.parent(), exe.parent()) {
+                for folder in BUNDLES {
+                    if let Err(e) = replace_bundle(exe_dir, pkg, folder) {
+                        eprintln!("aviso: o executável foi atualizado, mas {folder} não: {e}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&unpacked);
             let _ = std::fs::remove_file(&archive);
             println!("Zerith atualizado de {current} para {version}.");
         }
@@ -115,14 +129,17 @@ fn install_kind(exe: &Path) -> Install {
     }
 }
 
-/// Unpacks a verified archive into a fresh folder under `dir` and returns the
+/// The folders a portable archive carries beside the executable, which
+/// [`zerith_core::Paths`] reads as the shipped skills and plugins.
+const BUNDLES: [&str; 2] = ["bundled-skills", "bundled-plugins"];
+
+/// Unpacks a verified archive into the fresh folder `out` and returns the
 /// `zerith` executable inside it. The archive's signature was checked: its
 /// contents are the release's own. Windows' `tar` (bsdtar) reads zip too;
 /// the one in System32 is used, not a GNU tar that may come first on PATH.
-fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let out = dir.join(format!("extract-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+fn extract_binary(archive: &Path, out: &Path) -> Result<PathBuf, String> {
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let tar = if cfg!(windows) {
         std::env::var_os("SystemRoot")
             .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
@@ -135,35 +152,89 @@ fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
         .arg("-xf")
         .arg(archive)
         .arg("-C")
-        .arg(&out)
+        .arg(out)
         .status()
         .map_err(|e| format!("não consegui rodar o tar para abrir o pacote: {e}"))?;
     if !status.success() {
         return Err(format!("o tar não conseguiu abrir {}", archive.display()));
     }
-    find_binary(&out).ok_or_else(|| "o pacote não traz o executável do zerith".to_string())
+    find_binary(out).ok_or_else(|| "o pacote não traz o executável do zerith".to_string())
 }
 
-/// The `zerith` (or `zerith.exe`) at most two folders deep.
+/// The shallowest `zerith` (or `zerith.exe`) at most two folders deep: the
+/// package's own, never a file of that name inside its skill folders.
 fn find_binary(dir: &Path) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "zerith.exe"
     } else {
         "zerith"
     };
-    let mut stack = vec![(dir.to_path_buf(), 0)];
-    while let Some((d, depth)) = stack.pop() {
+    let mut queue = std::collections::VecDeque::from([(dir.to_path_buf(), 0)]);
+    while let Some((d, depth)) = queue.pop_front() {
+        let mut subdirs = Vec::new();
         for e in std::fs::read_dir(&d).ok()?.flatten() {
             let p = e.path();
             if p.is_file() && p.file_name().is_some_and(|n| n == name) {
                 return Some(p);
             }
             if p.is_dir() && depth < 2 {
-                stack.push((p, depth + 1));
+                subdirs.push((p, depth + 1));
             }
         }
+        queue.extend(subdirs);
     }
     None
+}
+
+/// Puts the package's `folder` in place of the one beside the executable.
+/// The old folder steps aside to `<folder>.old` and comes back if the swap
+/// fails. A package without the folder (archives up to v0.4.71 carried only
+/// the binary) leaves the current one alone.
+fn replace_bundle(exe_dir: &Path, pkg: &Path, folder: &str) -> Result<(), String> {
+    let src = pkg.join(folder);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let dst = exe_dir.join(folder);
+    let staged = exe_dir.join(format!("{folder}.new"));
+    let old = exe_dir.join(format!("{folder}.old"));
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let _ = std::fs::remove_dir_all(&staged);
+    let _ = std::fs::remove_dir_all(&old);
+    if let Err(e) = copy_dir(&src, &staged) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(at(&staged, e));
+    }
+    let had = dst.exists();
+    if had {
+        if let Err(e) = std::fs::rename(&dst, &old) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(at(&dst, e));
+        }
+    }
+    if let Err(e) = std::fs::rename(&staged, &dst) {
+        if had {
+            let _ = std::fs::rename(&old, &dst);
+        }
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(at(&dst, e));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let to = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Puts `new` in place of the running `exe`. Unix: a rename over it (the
@@ -281,5 +352,57 @@ mod tests {
             assert!(!t.path().join(format!("{name}.old")).exists());
         }
         assert!(find_binary(&t.path().join("nada")).is_none());
+    }
+
+    #[test]
+    fn the_packages_skills_and_plugins_replace_the_old_ones() {
+        let t = scratch();
+        let (dir, pkg) = (t.path().join("bin"), t.path().join("pkg"));
+        std::fs::create_dir_all(dir.join("bundled-plugins").join("zerith-dev")).unwrap();
+        std::fs::write(
+            dir.join("bundled-plugins").join("zerith-dev").join("v"),
+            b"1",
+        )
+        .unwrap();
+        let skill = pkg
+            .join("bundled-plugins")
+            .join("zerith-dev")
+            .join("skills");
+        std::fs::create_dir_all(skill.join("chart-design")).unwrap();
+        std::fs::write(
+            pkg.join("bundled-plugins").join("zerith-dev").join("v"),
+            b"2",
+        )
+        .unwrap();
+        std::fs::write(skill.join("chart-design").join("SKILL.md"), b"s").unwrap();
+
+        replace_bundle(&dir, &pkg, "bundled-plugins").unwrap();
+        let dev = dir.join("bundled-plugins").join("zerith-dev");
+        assert_eq!(std::fs::read(dev.join("v")).unwrap(), b"2");
+        assert!(dev.join("skills/chart-design/SKILL.md").is_file());
+        assert!(!dir.join("bundled-plugins.old").exists());
+        assert!(!dir.join("bundled-plugins.new").exists());
+
+        // A package without the folder leaves the current one alone.
+        replace_bundle(&dir, &pkg, "bundled-skills").unwrap();
+        assert!(!dir.join("bundled-skills").exists());
+        assert!(dev.join("v").is_file());
+    }
+
+    #[test]
+    fn the_packages_own_binary_wins_over_a_deeper_file() {
+        let t = scratch();
+        let name = if cfg!(windows) {
+            "zerith.exe"
+        } else {
+            "zerith"
+        };
+        let pkg = t.path().join("zerith-v9-linux");
+        let deep = pkg.join("bundled-skills");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(name), b"not me").unwrap();
+        std::fs::write(pkg.join(name), b"me").unwrap();
+        let found = find_binary(t.path()).unwrap();
+        assert_eq!(std::fs::read(found).unwrap(), b"me");
     }
 }

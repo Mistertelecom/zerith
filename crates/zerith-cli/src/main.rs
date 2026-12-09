@@ -146,6 +146,22 @@ fn home_dir() -> std::path::PathBuf {
         .unwrap_or_default()
 }
 
+/// The skills and official plugins that ship beside this executable (for the
+/// installer's copy in `bundled-tools`, the app's), prepared as the window
+/// does when it opens: a machine that only runs the CLI gets them too, and
+/// gets them refreshed after `zerith update`.
+fn seed_bundled(paths: &Paths) {
+    let (skills, plugins) = (paths.bundled_skills(), paths.bundled_plugins());
+    if skills.is_none() && plugins.is_none() {
+        return;
+    }
+    for problem in
+        zerith_runtime::bundled::seed(paths.root(), skills.as_deref(), plugins.as_deref())
+    {
+        eprintln!("zerith: {problem}");
+    }
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(res) = cmds::maybe_serve_askpass() {
         return res;
@@ -155,6 +171,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let paths = Paths::resolve();
+    seed_bundled(&paths);
     if args::is_headless(args) {
         let r = headless::run(&paths, args);
         zerith_tools::close_browser_if_launched();

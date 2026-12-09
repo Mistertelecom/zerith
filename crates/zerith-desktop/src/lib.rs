@@ -59,68 +59,31 @@ fn boot_log(msg: &str) {
     }
 }
 
-/// The skills that ship with the app arrive installed (disabled until the user
-/// turns them on). Installed builds carry them as a bundle resource beside the
-/// exe; a dev build reads the checkout's folder.
-fn seed_bundled_skills(root: &std::path::Path) {
-    let bundle = zerith_core::Paths::with_root(root)
-        .bundled_skills()
-        .or_else(|| {
-            let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundled-skills");
-            dev.is_dir().then_some(dev)
-        });
-    let Some(bundle) = bundle else { return };
-    match zerith_skills::Library::open(root.join("skills")).and_then(|l| l.seed_disabled(&bundle)) {
-        Ok((_, failed)) => failed
-            .iter()
-            .for_each(|f| eprintln!("zerith-desktop: skill embutida ignorada: {f}")),
-        Err(e) => {
-            eprintln!("zerith-desktop: não consegui preparar as skills embutidas: {e}");
-            boot_log(&format!("skills: {e}"));
-        }
-    }
-}
-
-/// Official Zerith plugins (`zerith-infra`, `zerith-dev`, `zerith-workflows`, `zerith-finance`)
-/// arrive installed and enabled by default so their skills and agents are immediately active
-/// without manual setup.
-fn seed_bundled_plugins(root: &std::path::Path) {
-    let bundle = zerith_core::Paths::with_root(root)
-        .bundled_plugins()
-        .or_else(|| {
-            let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-            dev.is_dir().then_some(dev)
-        });
-    let Some(bundle) = bundle else { return };
-    let lib = zerith_plugins::Library::open(&root.join("plugins"));
-    // Merged into `zerith-infra` in 0.3.7; left installed they would duplicate its skills.
-    if let Ok(l) = &lib {
-        for old in [
-            "zerith-netops",
-            "zerith-proxmox",
-            "zerith-noc-observability",
-            "zerith-ftth-olt",
-            "zerith-linux-devops",
-        ] {
-            let _ = l.remove(old);
-        }
-    }
-    match lib.and_then(|l| l.seed_enabled(&bundle)) {
-        Ok((_, failed)) => failed
-            .iter()
-            .for_each(|f| eprintln!("zerith-desktop: plugin embutido ignorado: {f}")),
-        Err(e) => {
-            eprintln!("zerith-desktop: não consegui preparar os plugins embutidos: {e}");
-            boot_log(&format!("plugins: {e}"));
-        }
+/// The skills (installed, disabled) and the official plugins (installed,
+/// enabled, refreshed after an update) that ship with the app
+/// ([`zerith_runtime::bundled::seed`], which the CLI runs too). Installed
+/// builds carry them as bundle resources beside the exe; a dev build reads
+/// the checkout's folders.
+fn seed_bundled(root: &std::path::Path) {
+    let paths = zerith_core::Paths::with_root(root);
+    let dev = |folder: &str| {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(folder);
+        dir.is_dir().then_some(dir)
+    };
+    let skills = paths.bundled_skills().or_else(|| dev("bundled-skills"));
+    let plugins = paths.bundled_plugins().or_else(|| dev("plugins"));
+    for problem in zerith_runtime::bundled::seed(root, skills.as_deref(), plugins.as_deref()) {
+        eprintln!("zerith-desktop: {problem}");
+        boot_log(&problem);
     }
 }
 
 /// Builds and runs the window.
 pub fn run() {
     let root = data_root();
-    seed_bundled_skills(&root);
-    seed_bundled_plugins(&root);
+    seed_bundled(&root);
     // billion-context comes up while the window loads; the first turn waits
     // for it only if it is still starting.
     {

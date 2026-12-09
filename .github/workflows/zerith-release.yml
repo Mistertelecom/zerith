@@ -117,6 +117,10 @@ jobs:
           cp "target/release/zerith${ext}" "dist/${name}/"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md DEPENDENCY_LICENSES.md "dist/${name}/"
           cp docs/release.md docs/build.md docs/aceite.md "dist/${name}/"
+          # Shipped skills and official plugins, where the CLI looks for them
+          # (beside the executable): it seeds them on start, as the desktop does.
+          cp -R bundled-skills "dist/${name}/bundled-skills"
+          cp -R plugins "dist/${name}/bundled-plugins"
           cd dist
           if [ "$os" = windows ]; then
             # Git Bash's tar is GNU tar and cannot write zip; PowerShell can.

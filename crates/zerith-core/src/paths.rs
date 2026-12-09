@@ -68,35 +68,24 @@ impl Paths {
     }
 
     /// The ready-made skills that ship with the app: a `bundled-skills` folder
-    /// next to the executable, or `ZERITH_BUNDLED_SKILLS` to point elsewhere
-    /// (a dev checkout). `None` when there is no such folder.
+    /// next to the executable (see [`shipped`]), or `ZERITH_BUNDLED_SKILLS` to
+    /// point elsewhere (a dev checkout). `None` when there is no such folder.
     pub fn bundled_skills(&self) -> Option<PathBuf> {
-        let explicit = std::env::var_os("ZERITH_BUNDLED_SKILLS").map(PathBuf::from);
-        let beside_exe = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("bundled-skills")));
-        explicit.into_iter().chain(beside_exe).find(|p| p.is_dir())
+        shipped("ZERITH_BUNDLED_SKILLS", "bundled-skills")
     }
 
     /// Official plugins that ship with the app: a `bundled-plugins` folder next
-    /// to the executable, or `ZERITH_BUNDLED_PLUGINS` to point elsewhere.
+    /// to the executable (see [`shipped`]), or `ZERITH_BUNDLED_PLUGINS` to
+    /// point elsewhere.
     pub fn bundled_plugins(&self) -> Option<PathBuf> {
-        let explicit = std::env::var_os("ZERITH_BUNDLED_PLUGINS").map(PathBuf::from);
-        let beside_exe = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("bundled-plugins")));
-        explicit.into_iter().chain(beside_exe).find(|p| p.is_dir())
+        shipped("ZERITH_BUNDLED_PLUGINS", "bundled-plugins")
     }
 
     /// Programs that ship with the app and that skills rely on (for example
-    /// `agent-desktop`): a `bundled-tools` folder next to the executable, or
-    /// `ZERITH_BUNDLED_TOOLS`. `None` when there is none.
+    /// `agent-desktop`): a `bundled-tools` folder next to the executable (see
+    /// [`shipped`]), or `ZERITH_BUNDLED_TOOLS`. `None` when there is none.
     pub fn bundled_tools(&self) -> Option<PathBuf> {
-        let explicit = std::env::var_os("ZERITH_BUNDLED_TOOLS").map(PathBuf::from);
-        let beside_exe = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("bundled-tools")));
-        explicit.into_iter().chain(beside_exe).find(|p| p.is_dir())
+        shipped("ZERITH_BUNDLED_TOOLS", "bundled-tools")
     }
 
     pub fn backups(&self) -> PathBuf {
@@ -173,9 +162,53 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// A folder that ships with the app: the one `var` names, else the one
+/// beside the executable ([`beside`]).
+fn shipped(var: &str, folder: &str) -> Option<PathBuf> {
+    let explicit = std::env::var_os(var).map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    explicit
+        .into_iter()
+        .chain(exe_dir.into_iter().flat_map(|d| beside(d, folder)))
+        .find(|p| p.is_dir())
+}
+
+/// Where `folder` may sit for an executable in `exe_dir`: beside it, and, for
+/// the CLI the installer puts in `<app>/bundled-tools`, beside that folder
+/// (the app's `bundled-skills` and `bundled-plugins`; `bundled-tools` is then
+/// the CLI's own folder).
+fn beside(exe_dir: &Path, folder: &str) -> Vec<PathBuf> {
+    let mut out = vec![exe_dir.join(folder)];
+    let in_tools = exe_dir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bundled-tools"));
+    if let (true, Some(app)) = (in_tools, exe_dir.parent()) {
+        out.push(app.join(folder));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installed_cli_finds_the_apps_bundles() {
+        let app = Path::new("/apps/Zerith");
+        let tools = app.join("bundled-tools");
+        assert_eq!(
+            beside(&tools, "bundled-plugins"),
+            vec![tools.join("bundled-plugins"), app.join("bundled-plugins")]
+        );
+        assert_eq!(beside(&tools, "bundled-tools")[1], tools);
+        // Anywhere else only the folder beside the executable counts.
+        let portable = Path::new("/opt/zerith");
+        assert_eq!(
+            beside(portable, "bundled-skills"),
+            vec![portable.join("bundled-skills")]
+        );
+    }
 
     #[test]
     fn db_sits_under_root_and_inside_check_holds() {

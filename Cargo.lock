@@ -5671,6 +5671,7 @@ dependencies = [
  "zerith-core",
  "zerith-mcp",
  "zerith-memory",
+ "zerith-plugins",
  "zerith-providers",
  "zerith-security",
  "zerith-sessions",

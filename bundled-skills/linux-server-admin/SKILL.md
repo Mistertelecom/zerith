@@ -1,6 +1,14 @@
 ---
 name: linux-server-admin
-description: "Operar servidor Linux por SSH (VPS, VM no Proxmox, servidor de cliente): reconhecimento só leitura, serviços systemd e OpenRC (Alpine), pacotes apt/dnf/apk, logs, disco, deploy de binário com backup e volta automática, firewall e sshd sem se trancar para fora. Carregue antes do primeiro comando em qualquer servidor Linux."
+description: >
+  Use when operating a Linux server over SSH (VPS, Proxmox VM, customer server): read-only
+  recon, systemd and OpenRC (Alpine) services, apt/dnf/apk packages, logs, disk, binary deploy
+  with backup and automatic rollback, firewall and sshd changes without locking yourself out.
+  Use ao operar servidor Linux por SSH (VPS, VM no Proxmox, servidor de cliente): reconhecimento
+  só leitura, serviços, pacotes, logs, disco, deploy com backup e volta automática, firewall e
+  sshd sem se trancar para fora. Carregue antes do primeiro comando em qualquer servidor Linux.
+  Triggers: linux, servidor, server, vps, vm, ssh, systemd, systemctl, openrc, rc-service,
+  alpine, debian, ubuntu, deploy, journalctl, apt, apk.
 category: networking
 license: MIT
 ---

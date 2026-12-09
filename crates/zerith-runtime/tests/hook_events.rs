@@ -246,7 +246,7 @@ fn subagent_start_and_stop_fire_and_stop_can_send_the_child_back() {
                 call(
                     "c1",
                     "agent",
-                    json!({"description": "olhar", "prompt": "FILHO", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "olhar", "prompt": "FILHO", "agent": "explore"}),
                 )
             };
         }

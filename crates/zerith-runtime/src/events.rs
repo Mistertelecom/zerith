@@ -25,6 +25,10 @@ pub enum CancelCause {
     Parent,
     /// A hook or middleware decided the turn must stop.
     Hook,
+    /// A subagent ran out of its time budget.
+    TimeLimit,
+    /// A subagent showed no progress for too long.
+    Stalled,
 }
 
 impl CancelCause {
@@ -33,6 +37,8 @@ impl CancelCause {
             CancelCause::User => "user",
             CancelCause::Parent => "parent",
             CancelCause::Hook => "hook",
+            CancelCause::TimeLimit => "time_limit",
+            CancelCause::Stalled => "stalled",
         }
     }
 }
@@ -49,6 +55,8 @@ impl CauseSlot {
             1 => Some(CancelCause::User),
             2 => Some(CancelCause::Parent),
             3 => Some(CancelCause::Hook),
+            4 => Some(CancelCause::TimeLimit),
+            5 => Some(CancelCause::Stalled),
             _ => None,
         }
     }
@@ -60,6 +68,8 @@ pub fn cancel_with(cancel: &Cancel, slot: &CauseSlot, cause: CancelCause) {
         CancelCause::User => 1,
         CancelCause::Parent => 2,
         CancelCause::Hook => 3,
+        CancelCause::TimeLimit => 4,
+        CancelCause::Stalled => 5,
     };
     let _ = slot
         .0

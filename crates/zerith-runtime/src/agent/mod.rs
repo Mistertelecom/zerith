@@ -1946,6 +1946,29 @@ fn turn_body(
             );
             hist.push(ChatMessage::synthetic_user(text), id);
         }
+        // Background children that finished meanwhile: their results come in
+        // now, while the parent works, as Claude Code's completion notice
+        // does. Asking with `agent_manage result` held the parent up to 4
+        // minutes a time (three times in a row in SAMPLE-APP, the chat still
+        // on screen). Stored like the end-of-turn hand-over, not as a note
+        // that later replays drop: it is the child's work.
+        let finished = subagent::collect_finished(session_id);
+        if !finished.is_empty() {
+            subagent::flush(store, session_id, agent.tools, on_event);
+            let text = finished_report(&finished);
+            let id = store.append(
+                session_id,
+                &NewMessage {
+                    raw: Some(json!({"subagents_joined": true})),
+                    ..NewMessage::new(Role::User, text.clone())
+                },
+            )?;
+            log.emit(
+                "subagent/delivered",
+                json!({"n": finished.len(), "message_id": id}),
+            );
+            hist.push(ChatMessage::synthetic_user(text), id);
+        }
         for (text, question) in images {
             if active_supports_vision {
                 let id = store.append(
@@ -2953,6 +2976,21 @@ fn wait_monitor(
 }
 
 /// What the model reads when background children finish after its answer.
+/// Children that finished while the parent kept working: their results, and
+/// that the others are still running.
+fn finished_report(done: &[subagent::Joined]) -> String {
+    let mut s = String::from(
+        "[Subagente em segundo plano terminou (mensagem automática do Zerith). O resumo é auto-relato: confira o essencial antes de dar como feito. Os que ainda rodam seguem; os resultados deles chegam do mesmo jeito.]",
+    );
+    for (id, name, r) in done {
+        match r {
+            Ok(t) => s.push_str(&format!("\n\n## {id} ({name})\n{t}")),
+            Err(e) => s.push_str(&format!("\n\n## {id} ({name}) falhou\n{e}")),
+        }
+    }
+    s
+}
+
 fn background_report(joined: &[subagent::Joined]) -> String {
     let mut s = String::from(
         "[Os subagentes em segundo plano terminaram. Use os resultados abaixo e conclua a resposta.]",
@@ -3455,10 +3493,21 @@ fn request(
 
     let req_started = Instant::now();
     let mut first_token_ms: Option<u64> = None;
+    // A child that finished while the parent waits on the model shows up as
+    // the stream goes, not after the next tool call: the card kept spinning
+    // for the whole of a long answer.
+    let mut last_flush = Instant::now();
+    let mut flush_children = |on_event: &mut dyn FnMut(RunEvent)| {
+        if last_flush.elapsed() >= Duration::from_millis(500) {
+            last_flush = Instant::now();
+            subagent::flush(store, session_id, agent.tools, on_event);
+        }
+    };
     let mut record_ev = |event: StreamEvent,
                          out: &mut StepOut,
                          painted: &mut bool,
                          on_event: &mut dyn FnMut(RunEvent)| {
+        flush_children(on_event);
         if first_token_ms.is_none()
             && matches!(
                 event,
@@ -3487,6 +3536,7 @@ fn request(
                     first_token_ms = Some(req_started.elapsed().as_millis() as u64);
                 }
                 on_event(e);
+                flush_children(&mut *on_event);
             },
             failed,
         )?;

@@ -329,12 +329,12 @@ fn two_agent_calls_run_in_parallel_and_the_parent_sees_only_the_summaries() {
                     (
                         "c1",
                         "agent",
-                        json!({"description": "a", "prompt": "FILHO-A", "agent": "explore"}),
+                        json!({"run_in_background": false, "description": "a", "prompt": "FILHO-A", "agent": "explore"}),
                     ),
                     (
                         "c2",
                         "agent",
-                        json!({"description": "b", "prompt": "FILHO-B", "agent": "explore"}),
+                        json!({"run_in_background": false, "description": "b", "prompt": "FILHO-B", "agent": "explore"}),
                     ),
                 ])
             } else {
@@ -427,17 +427,17 @@ fn the_process_wide_gate_caps_children_at_the_limit() {
                     (
                         "c1",
                         "agent",
-                        json!({"description": "a", "prompt": "K1", "agent": "explore"}),
+                        json!({"run_in_background": false, "description": "a", "prompt": "K1", "agent": "explore"}),
                     ),
                     (
                         "c2",
                         "agent",
-                        json!({"description": "b", "prompt": "K2", "agent": "explore"}),
+                        json!({"run_in_background": false, "description": "b", "prompt": "K2", "agent": "explore"}),
                     ),
                     (
                         "c3",
                         "agent",
-                        json!({"description": "c", "prompt": "K3", "agent": "explore"}),
+                        json!({"run_in_background": false, "description": "c", "prompt": "K3", "agent": "explore"}),
                     ),
                 ])
             } else {
@@ -494,7 +494,7 @@ fn a_child_that_finishes_without_text_reports_where_it_stopped() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "mudo", "prompt": "MUDO", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "mudo", "prompt": "MUDO", "agent": "explore"}),
                 )])
             } else {
                 text(tool_msgs(b)[0]["content"].as_str().unwrap())
@@ -547,7 +547,7 @@ fn the_card_shows_what_each_tool_did_and_how_it_ended() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "lê", "prompt": "LE", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "lê", "prompt": "LE", "agent": "explore"}),
                 )])
             } else {
                 text(tool_msgs(b)[0]["content"].as_str().unwrap())
@@ -657,7 +657,7 @@ fn explore_cannot_write_even_when_the_policy_would_allow_it() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "x", "prompt": "EXPLORA", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "x", "prompt": "EXPLORA", "agent": "explore"}),
                 )])
             } else {
                 text("fim")
@@ -729,7 +729,7 @@ fn the_parents_middleware_denies_inside_the_child() {
         ("PAI", None) => calls(&[(
             "c1",
             "agent",
-            json!({"description": "x", "prompt": "ESCREVE", "agent": "general"}),
+            json!({"run_in_background": false, "description": "x", "prompt": "ESCREVE", "agent": "general"}),
         )]),
         ("ESCREVE", None) => {
             calls(&[("w1", "write_file", json!({"path": "x.txt", "content": "c"}))])
@@ -790,7 +790,7 @@ fn depth_is_capped_at_two_levels() {
                 return calls(&[(
                     "c",
                     "agent",
-                    json!({"description": n, "prompt": n, "agent": "general"}),
+                    json!({"run_in_background": false, "description": n, "prompt": n, "agent": "general"}),
                 )]);
             }
         }
@@ -832,7 +832,11 @@ fn depth_is_capped_at_two_levels() {
 fn a_turn_already_at_the_depth_limit_refuses_the_call() {
     let url = serve(|b| {
         if tool_msgs(b).is_empty() {
-            calls(&[("c", "agent", json!({"description": "d", "prompt": "X"}))])
+            calls(&[(
+                "c",
+                "agent",
+                json!({"run_in_background": false, "description": "d", "prompt": "X"}),
+            )])
         } else {
             text(&format!(
                 "visto: {}",
@@ -873,7 +877,7 @@ fn cancelling_the_parent_cancels_the_child() {
         "PAI" => calls(&[(
             "c1",
             "agent",
-            json!({"description": "lento", "prompt": "LENTO", "agent": "explore"}),
+            json!({"run_in_background": false, "description": "lento", "prompt": "LENTO", "agent": "explore"}),
         )]),
         _ => slow("comecei", Duration::from_millis(1500)),
     });
@@ -925,7 +929,7 @@ fn a_failing_child_is_a_tool_error_and_the_parent_carries_on() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "x", "prompt": "QUEBRA", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "x", "prompt": "QUEBRA", "agent": "explore"}),
                 )])
             } else {
                 text(&format!(
@@ -968,7 +972,7 @@ fn an_unknown_agent_name_lists_what_exists() {
             calls(&[(
                 "c1",
                 "agent",
-                json!({"description": "x", "prompt": "p", "agent": "fantasma"}),
+                json!({"run_in_background": false, "description": "x", "prompt": "p", "agent": "fantasma"}),
             )])
         } else {
             text(tool_msgs(b)[0]["content"].as_str().unwrap())
@@ -1092,7 +1096,7 @@ fn a_child_that_worked_and_answered_ok_is_asked_once_for_its_summary() {
         "PAI" if tool_msgs(b).is_empty() => calls(&[(
             "c1",
             "agent",
-            json!({"description": "faz", "prompt": "FILHO", "agent": "explore"}),
+            json!({"run_in_background": false, "description": "faz", "prompt": "FILHO", "agent": "explore"}),
         )]),
         "PAI" => text(tool_msgs(b)[0]["content"].as_str().unwrap()),
         // The child: three globs, then a bare "OK"; asked again, the report.
@@ -1242,7 +1246,7 @@ fn a_child_that_goes_silent_is_stopped_and_reported_as_stalled() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "ficar preso", "prompt": "PRESO", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "ficar preso", "prompt": "PRESO", "agent": "explore"}),
                 )])
             } else {
                 text("subagente travou, segui sem ele")
@@ -1547,7 +1551,7 @@ fn a_ui_delegation_without_skills_still_gives_the_child_the_design_skill() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({
+                    json!({"run_in_background": false,
                         "description": "visual do mapa",
                         "prompt": "Redesenhe o visual do mapa de rede: cores e ícones legíveis.",
                         "agent": "explore"
@@ -1604,7 +1608,7 @@ fn a_delegation_can_preload_a_skill_for_the_child() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({
+                    json!({"run_in_background": false,
                         "description": "com skill",
                         "prompt": "FILHO",
                         "agent": "explore",
@@ -1939,7 +1943,7 @@ fn multi_model_delegation_routes_subagent_to_deepseek_and_tracks_roles() {
             anthropic_tool_sse(
                 "tu1",
                 "agent",
-                &json!({"description": "check", "prompt": "SUB-DEEPSEEK", "agent": "explore"}),
+                &json!({"description": "check", "prompt": "SUB-DEEPSEEK", "agent": "explore", "run_in_background": false}),
             )
         } else {
             let reply = b["messages"]
@@ -2099,7 +2103,7 @@ fn delegated_write_and_shell(answer: Approval) -> (Env, Vec<RunEvent>, String) {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "escreve", "prompt": "FILHO", "agent": "general"}),
+                    json!({"run_in_background": false, "description": "escreve", "prompt": "FILHO", "agent": "general"}),
                 )])
             } else {
                 text(tool_msgs(b)[0]["content"].as_str().unwrap())
@@ -2184,7 +2188,7 @@ fn a_child_waiting_for_approval_is_not_killed_by_the_stall_watchdog() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "espera", "prompt": "FILHO", "agent": "general"}),
+                    json!({"run_in_background": false, "description": "espera", "prompt": "FILHO", "agent": "general"}),
                 )])
             } else {
                 text("ok")
@@ -2261,7 +2265,7 @@ fn a_child_running_a_quiet_slow_command_is_not_stopped_as_stalled() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "build", "prompt": "FILHO", "agent": "general"}),
+                    json!({"run_in_background": false, "description": "build", "prompt": "FILHO", "agent": "general"}),
                 )])
             } else {
                 text("ok")
@@ -2326,7 +2330,7 @@ fn a_delegating_turn_reports_what_its_children_spent() {
         "PAI" if tool_msgs(b).is_empty() => calls(&[(
             "c1",
             "agent",
-            json!({"description": "x", "prompt": "FILHO", "agent": "explore"}),
+            json!({"run_in_background": false, "description": "x", "prompt": "FILHO", "agent": "explore"}),
         )]),
         "PAI" => text("ok"),
         // Prose with real usage: the child's request has a cost of its own.
@@ -2780,7 +2784,7 @@ fn a_child_stopped_at_its_step_limit_still_counts_in_the_total() {
         "PAI" if tool_msgs(b).is_empty() => calls(&[(
             "c1",
             "agent",
-            json!({"description": "x", "prompt": "FILHO", "agent": "curto"}),
+            json!({"run_in_background": false, "description": "x", "prompt": "FILHO", "agent": "curto"}),
         )]),
         "PAI" => text("ok"),
         // The child keeps calling tools, 50 output tokens a request.
@@ -2839,7 +2843,7 @@ fn a_child_reports_its_file_and_can_finish_on_its_last_step() {
         ("PAI", true) => calls(&[(
             "child",
             "agent",
-            json!({"description": "edita arquivo", "prompt": "FILHO", "agent": "curto", "isolation": "shared"}),
+            json!({"run_in_background": false, "description": "edita arquivo", "prompt": "FILHO", "agent": "curto", "isolation": "shared"}),
         )]),
         ("PAI", false) => text("ok"),
         (_, true) => calls(&[(
@@ -3193,7 +3197,7 @@ fn a_message_from_the_person_reaches_the_running_child() {
         "PAI" if tool_msgs(b).is_empty() => calls(&[(
             "c1",
             "agent",
-            json!({"description": "busca", "prompt": "FILHO", "agent": "explore"}),
+            json!({"run_in_background": false, "description": "busca", "prompt": "FILHO", "agent": "explore"}),
         )]),
         "PAI" => {
             *p_seen.lock().unwrap() = saw(b, "já repassada a sub-");
@@ -3263,7 +3267,7 @@ fn a_child_always_gets_the_browser_and_desktop_tools() {
                 return calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "contagens", "prompt": "Conte os itens do mapa via API.", "agent": "executor"}),
+                    json!({"run_in_background": false, "description": "contagens", "prompt": "Conte os itens do mapa via API.", "agent": "executor"}),
                 )]);
             }
             return text("ok");
@@ -3341,7 +3345,7 @@ fn a_visual_task_is_delegated_with_the_redesign_method_and_a_note_back() {
                 return calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "visual", "prompt": VISUAL, "agent": "general"}),
+                    json!({"run_in_background": false, "description": "visual", "prompt": VISUAL, "agent": "general"}),
                 )]);
             }
             *bk.lock().unwrap() = tools[0]["content"].as_str().unwrap_or("").into();
@@ -3406,7 +3410,7 @@ fn a_child_whose_account_has_no_credit_finishes_on_the_parents_model() {
                 calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "conta sem crédito", "prompt": "FILHO-402", "agent": "explore", "model": "conta-filho:m-filho"}),
+                    json!({"run_in_background": false, "description": "conta sem crédito", "prompt": "FILHO-402", "agent": "explore", "model": "conta-filho:m-filho"}),
                 )])
             } else {
                 *ps.lock().unwrap() = tools[0]["content"].as_str().unwrap_or("").into();
@@ -3469,7 +3473,7 @@ fn the_files_the_parent_read_and_names_go_to_the_child_whole() {
                 1 => calls(&[(
                     "c1",
                     "agent",
-                    json!({"description": "resumo", "prompt": "Resuma nota.txt em uma linha.", "agent": "explore"}),
+                    json!({"run_in_background": false, "description": "resumo", "prompt": "Resuma nota.txt em uma linha.", "agent": "explore"}),
                 )]),
                 _ => text("ok"),
             };
@@ -3498,4 +3502,63 @@ fn the_files_the_parent_read_and_names_go_to_the_child_whole() {
     assert!(got.starts_with("Resuma nota.txt em uma linha."), "{got}");
     assert!(got.contains("já leu"), "{got}");
     assert!(got.contains("CONTEUDO-DA-NOTA-42"), "{got}");
+}
+
+/// The parent launches a child (in the background by default), keeps working,
+/// and the child's result comes in on its own, as a message, at the step the
+/// child finished: no `agent_manage result` to ask for it (each one held the
+/// parent up to 4 minutes in SAMPLE-APP).
+#[test]
+fn a_background_childs_result_reaches_the_parent_without_asking() {
+    let url = serve(|b| match prompt_of(b).as_str() {
+        "PAI" => match tool_msgs(b).len() {
+            0 => calls(&[(
+                "c1",
+                "agent",
+                json!({"description": "bg", "prompt": "BG", "agent": "explore"}),
+            )]),
+            1 => {
+                let first = tool_msgs(b)[0]["content"].as_str().unwrap().to_string();
+                assert!(first.contains("segundo plano"), "{first}");
+                // The parent's own work while the child runs.
+                calls(&[("s1", "sleep", json!({"seconds": 60}))])
+            }
+            _ => {
+                let all = b.to_string();
+                let delivered = all.contains("Subagente em segundo plano terminou")
+                    && all.contains("achado do fundo");
+                text(if delivered {
+                    "recebi sozinho"
+                } else {
+                    "não chegou"
+                })
+            }
+        },
+        _ => slow("achado do fundo", Duration::from_millis(300)),
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let mut asked = false;
+    let r = turn(
+        &e,
+        &url,
+        &reg,
+        AgentOptions {
+            subagents: subs(2),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |ev| {
+            if let RunEvent::ToolCall { name, .. } = &ev {
+                asked |= name == "agent_manage" || name == "agent_result";
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(r.text, "recebi sozinho");
+    assert!(!asked, "the parent never had to ask for the result");
+    let events = e.store.events(&e.sid, 0, 1000).unwrap();
+    assert!(events.iter().any(|ev| ev.kind == "subagent/delivered"));
 }

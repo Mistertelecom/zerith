@@ -109,7 +109,7 @@ const STALL_STOP: Duration = Duration::from_secs(10 * 60);
 /// Read-only tools: what `explore` and `plan` get.
 pub const READ_ONLY_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
 
-const COMMON: &str = "Você roda isolado: quem o chamou só vê a sua mensagem final, então termine com um resumo objetivo e completo do resultado, liderando pelos resultados e sem repetir o passo a passo. Você não pode fazer perguntas ao usuário.";
+const COMMON: &str = "Você roda isolado: quem o chamou só vê a sua mensagem final, então termine com um resumo objetivo e completo do resultado, liderando pelos resultados e sem repetir o passo a passo. Comece esse resumo por uma linha `Estado: concluído`, `Estado: parcial` ou `Estado: bloqueado` (com o motivo), para quem chamou saber na hora se pode seguir. Você não pode fazer perguntas ao usuário.";
 
 // --- the concurrency gate ---------------------------------------------------
 
@@ -208,7 +208,12 @@ pub(crate) struct Watch {
     pub timed_out: Arc<AtomicBool>,
 }
 
-pub(crate) fn watch(parent: Cancel, child: Cancel, deadline: Option<Instant>) -> Watch {
+pub(crate) fn watch(
+    parent: Cancel,
+    child: Cancel,
+    deadline: Option<Instant>,
+    cause: Option<crate::events::CauseSlot>,
+) -> Watch {
     let (tx, rx) = mpsc::channel::<()>();
     let timed_out = Arc::new(AtomicBool::new(false));
     let flag = timed_out.clone();
@@ -225,11 +230,15 @@ pub(crate) fn watch(parent: Cancel, child: Cancel, deadline: Option<Instant>) ->
                 // cancels at that instant too, and that is still a timeout.
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     flag.store(true, Ordering::SeqCst);
-                    child.cancel();
+                    cancel_for(
+                        &child,
+                        cause.as_ref(),
+                        crate::events::CancelCause::TimeLimit,
+                    );
                     return;
                 }
                 if parent.is_cancelled() {
-                    child.cancel();
+                    cancel_for(&child, cause.as_ref(), crate::events::CancelCause::Parent);
                     return;
                 }
             }
@@ -241,6 +250,44 @@ pub(crate) fn watch(parent: Cancel, child: Cancel, deadline: Option<Instant>) ->
         timed_out,
     }
 }
+
+/// Cancels `child`, saying why when there is a slot for it: a child stopped
+/// by its deadline logged "cancelled by the user", and the card said so.
+fn cancel_for(
+    child: &Cancel,
+    slot: Option<&crate::events::CauseSlot>,
+    cause: crate::events::CancelCause,
+) {
+    match slot {
+        Some(s) => crate::events::cancel_with(child, s, cause),
+        None => child.cancel(),
+    }
+}
+
+/// How long before its deadline a child is told to wrap up: two minutes,
+/// or a fifth of a short budget. Under 30 s there is no time to wrap up.
+fn wrap_up_lead(budget: Duration) -> Option<Duration> {
+    (budget >= Duration::from_secs(30)).then(|| (budget / 5).min(Duration::from_secs(120)))
+}
+
+/// Sends [`WRAP_UP`] to the child at `at`, unless the returned handle is
+/// dropped first (the child ended).
+fn spawn_wrap_up(c: Arc<Control>, at: Instant) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(at.saturating_duration_since(Instant::now()))
+        {
+            c.send(WRAP_UP.to_string());
+        }
+    });
+    tx
+}
+
+/// What a child reads when its time is nearly up. Cut at the deadline with no
+/// warning, a child that had worked 30 minutes left no report, its routes
+/// unregistered and three of its own tests failing (SAMPLE-APP, phase 3).
+const WRAP_UP: &str = "[aviso automático do Zerith] Seu tempo está acabando. Não comece trabalho novo: termine a edição em curso, rode a verificação e entregue agora o relatório final, começando por `Estado: parcial` se não concluiu, com o que fez, o que falta e a saída da verificação.";
 
 // --- agents and their tools ---------------------------------------------------
 
@@ -287,6 +334,14 @@ fn executor_effort_cap(
         .then_some(EXECUTOR_INHERITED_EFFORT)
 }
 
+/// The single-model mode's worker: the executor's discipline without its
+/// orchestrator wording. Without it a general child delivered without running
+/// anything, and its parent checked everything after it.
+const GENERAL: &str = concat!(
+    "Você é um subagente de uso geral. Execute a tarefa por completo com as ferramentas disponíveis.\n",
+    "REGRAS:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. Nunca sobrescreva código existente sem preservá-lo (use `edit_file` para ajustes incrementais).\n2. Siga as decisões que vieram no pedido (contrato, nomes, formato, o que não mexer); não redesenhe. Se uma delas não funciona, pare e diga por quê em vez de inventar outra.\n3. Antes de entregar, rode a verificação que o pedido indicou; sem ela, a mais próxima (teste, build, lint ou execução do que você mudou). Nunca diga que passou sem ter rodado.\n4. Se o mesmo comando falhar 2 vezes, pare de repetir: mude a estratégia ou reporte o erro exato.\n5. Se o trabalho não couber no seu tempo, entregue a parte pronta e verificada (`Estado: parcial`) em vez de deixar edições pela metade.\n6. O resumo final traz: o que foi feito, arquivos criados ou alterados, o comando de verificação e a saída dele (com exit code) e o que ficou pendente."
+);
+
 fn builtin(name: &str) -> Option<(&'static str, Allow)> {
     Some(match name {
         "review" => (REVIEW, Allow::ReadOnly),
@@ -303,7 +358,7 @@ fn builtin(name: &str) -> Option<(&'static str, Allow)> {
             Allow::All,
         ),
         "general" | "default" => (
-            "Você é um subagente de uso geral. Execute a tarefa por completo com as ferramentas disponíveis.",
+            GENERAL,
             Allow::All,
         ),
         _ => return None,
@@ -676,7 +731,23 @@ pub(crate) fn run_child_with(
     let deadline = spec
         .deadline
         .unwrap_or_else(|| Instant::now() + BACKGROUND_LIMIT);
-    let watchdog = watch(spec.cancel.clone(), cancel.clone(), Some(deadline));
+    let cause = crate::events::CauseSlot::default();
+    let watchdog = watch(
+        spec.cancel.clone(),
+        cancel.clone(),
+        Some(deadline),
+        Some(cause.clone()),
+    );
+    // Told before the cut, while it can still report (Gemini CLI gives its
+    // children a grace turn to call `complete_task`). Held until this
+    // return: dropping it stops the timer.
+    let _wrap = match (
+        control.clone(),
+        wrap_up_lead(deadline.saturating_duration_since(Instant::now())),
+    ) {
+        (Some(c), Some(lead)) => Some(spawn_wrap_up(c, deadline - lead)),
+        _ => None,
+    };
     let sink = spec.sink.clone();
     // Silence watchdog: a provider stream that stops or a tool that wedges
     // must not leave the parent waiting with nothing to show. Every event
@@ -698,6 +769,7 @@ pub(crate) fn run_child_with(
         let last_activity = last_activity.clone();
         let stalled = stalled.clone();
         let cancel = cancel.clone();
+        let stall_cause = cause.clone();
         let approvals = spec.approvals.clone();
         let inflight = inflight.clone();
         let sink = sink.clone();
@@ -748,7 +820,11 @@ pub(crate) fn run_child_with(
                 let limit = if on_tool { stall_stop * 3 } else { stall_stop };
                 if idle >= limit {
                     stalled.store(true, Ordering::SeqCst);
-                    cancel.cancel();
+                    crate::events::cancel_with(
+                        &cancel,
+                        &stall_cause,
+                        crate::events::CancelCause::Stalled,
+                    );
                     return;
                 }
                 // Once per silence: new activity earns a new warning.
@@ -887,6 +963,7 @@ pub(crate) fn run_child_with(
             max_steps: spec.max_steps.max(1),
             reasoning_effort: spec.effort.clone(),
             inbox: inbox.as_ref(),
+            cancel_cause: Some(&cause),
             subagents: SubagentOptions {
                 depth: spec.depth,
                 gate: spec.gate.clone(),
@@ -1696,6 +1773,31 @@ pub(crate) fn join_background(
         out.push((id, slot.name.clone(), r));
     }
     pump();
+    out
+}
+
+/// The background children of `session` that already finished, taken out of
+/// the registry: the loop hands their results over at the next step, like
+/// Claude Code's completion notice, instead of the parent asking for them
+/// (each `agent_manage result` held it up to 4 minutes).
+pub(crate) fn collect_finished(session: &str) -> Vec<Joined> {
+    let Ok(mut m) = background().lock() else {
+        return Vec::new();
+    };
+    let done: Vec<String> = m
+        .iter()
+        .filter(|(_, s)| s.parent == session && s.result().is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut out: Vec<Joined> = done
+        .into_iter()
+        .filter_map(|id| {
+            let slot = m.remove(&id)?;
+            let r = slot.result()?;
+            Some((id, slot.name.clone(), r))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -2517,7 +2619,9 @@ impl Services for Runtime {
                     if let Ok(mut t) = totals.lock() {
                         t.add(s);
                     }
-                    announce("limited", &text);
+                    // Its own state: the card said "limite atingido", the
+                    // step limit's words, for a child out of time.
+                    announce("timed_out", &text);
                     // What it did is in the files and in its last text: redoing
                     // it from scratch threw away a child's 15 minutes of work.
                     Ok(format!(
@@ -2568,7 +2672,7 @@ impl Services for Runtime {
             }
         });
         Ok(format!(
-            "{id} iniciado em segundo plano; busque com agent_manage action=result"
+            "{id} iniciado em segundo plano. Siga com a sua parte: o resultado chega sozinho, como mensagem, no passo em que ele terminar. Use agent_manage action=result só para esperar quando não houver mais nada a fazer."
         ))
     }
 
@@ -3618,5 +3722,102 @@ mod delegation_tests {
             "{p}"
         );
         assert!(p.contains("agent_manage action=send"), "{p}");
+    }
+}
+
+#[cfg(test)]
+mod wrap_up_tests {
+    use super::*;
+
+    fn child(session: &str) -> (Arc<Control>, InboxReceiver) {
+        let c = Control::new(
+            session,
+            "general: x".into(),
+            "general".into(),
+            "x".into(),
+            Vec::new(),
+            true,
+            10,
+        );
+        let rx = c.rx.lock().unwrap().take().unwrap();
+        (c, rx)
+    }
+
+    /// Two minutes before a 30-minute budget, a fifth of a short one, none
+    /// under 30 s; the warning arrives on time, and never after the child
+    /// ended.
+    #[test]
+    fn a_child_is_told_to_wrap_up_before_its_deadline_and_not_after_it_ended() {
+        assert_eq!(wrap_up_lead(Duration::from_secs(20)), None);
+        assert_eq!(
+            wrap_up_lead(Duration::from_secs(60)),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            wrap_up_lead(BACKGROUND_LIMIT),
+            Some(Duration::from_secs(120))
+        );
+
+        let (c, rx) = child("wrap-a");
+        let _keep = spawn_wrap_up(c, Instant::now() + Duration::from_millis(40));
+        let t0 = Instant::now();
+        while !rx.has_pending() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rx.has_pending(), "the warning reached the child");
+
+        let (c, rx) = child("wrap-b");
+        drop(spawn_wrap_up(c, Instant::now() + Duration::from_millis(80)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!rx.has_pending(), "a child that ended gets no warning");
+    }
+
+    /// A child cut by its deadline says so, not "cancelled by the user"; the
+    /// single-model worker carries the executor's discipline.
+    #[test]
+    fn a_deadline_is_its_own_cause_and_general_verifies_before_delivering() {
+        let slot = crate::events::CauseSlot::default();
+        let c = Cancel::default();
+        cancel_for(&c, Some(&slot), crate::events::CancelCause::TimeLimit);
+        assert!(c.is_cancelled());
+        assert_eq!(slot.get(), Some(crate::events::CancelCause::TimeLimit));
+        assert_eq!(crate::events::CancelCause::TimeLimit.as_str(), "time_limit");
+
+        let (text, allow) = builtin("general").unwrap();
+        assert_eq!(allow, Allow::All);
+        assert!(text.contains("rode a verificação"), "{text}");
+        assert!(text.contains("Estado: parcial"), "{text}");
+        assert!(COMMON.contains("Estado: concluído"));
+    }
+
+    /// Only the finished children of this conversation are handed over and
+    /// taken out; running ones and other conversations' stay.
+    #[test]
+    fn collect_finished_takes_only_this_conversations_finished_children() {
+        let slot = |parent: &str, state: Bg| {
+            Arc::new(BgSlot {
+                parent: parent.into(),
+                name: "explore: x".into(),
+                cancel: Cancel::default(),
+                state: Mutex::new(state),
+            })
+        };
+        {
+            let mut m = background().lock().unwrap();
+            m.insert("cf-1".into(), slot("cf-s", Bg::Done("achado".into())));
+            m.insert("cf-2".into(), slot("cf-s", Bg::Running));
+            m.insert("cf-3".into(), slot("cf-outra", Bg::Done("outro".into())));
+        }
+        let got = collect_finished("cf-s");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "cf-1");
+        assert_eq!(got[0].2, Ok("achado".to_string()));
+        let m = background().lock().unwrap();
+        assert!(!m.contains_key("cf-1"));
+        assert!(m.contains_key("cf-2") && m.contains_key("cf-3"));
+        drop(m);
+        let mut m = background().lock().unwrap();
+        m.remove("cf-2");
+        m.remove("cf-3");
     }
 }

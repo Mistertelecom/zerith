@@ -1195,8 +1195,14 @@ pub fn redact(text: &str) -> String {
             }
         } else if hide_next && !body.chars().any(char::is_alphanumeric) {
             // `pw = 'x'`, `senha : x`: the `=` or `:` alone is not the
-            // password, the next word is.
+            // password, the next word is. A quote or a command break ends
+            // it: in `printf 'senha: '; stty -echo` the word was a prompt in
+            // quotes and `stty` is code (NET-CHAT: the stored command read
+            // `[redacted] -echo`, the model copied it and was refused).
             out.push_str(body);
+            if body.contains(['\'', '"', ';', '|', '&', ')']) {
+                hide_next = false;
+            }
         } else if hide_next && is_prose_word(&lower) {
             // "a senha do OLT", "senha no cofre": the next word is prose,
             // not the password; keep waiting only across a linking word.
@@ -2964,6 +2970,10 @@ mod tests {
             "a senha do OLT foi rotacionada",
             "senha no cofre (acme-pve)",
             "the password is set in the vault",
+            // A prompt in quotes, then code: nothing here is a password.
+            "printf 'senha: '; stty -echo; read -r PW; stty echo; echo",
+            "printf 'senha: '; read -rs PW; echo",
+            r#"echo "Password: " && read -s PW"#,
         ] {
             assert_eq!(redact(line), line);
         }

@@ -3369,6 +3369,20 @@
   font-weight: 600;
   color: var(--danger-text);
 }
+.subagent-item-ok {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--ok-text);
+}
+/* A finished child's result, closed: the report's first line in prose. */
+.subagent-item-result {
+  font-family: inherit;
+  color: var(--label-secondary);
+}
 .subagent-item-muted {
   flex: none;
   font-size: var(--fs-caption);

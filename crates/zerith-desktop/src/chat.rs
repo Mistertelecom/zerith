@@ -247,18 +247,28 @@ fn start_turn(
                 "Zerith tem uma pergunta",
                 "Responda na conversa para ele continuar.",
             ),
-            // A child stopped for going silent: the turn carries on without
-            // it, so the end-of-turn ping would never mention it.
+            // A child that ends while the turn carries on: the end-of-turn
+            // ping would never mention it, and a finished child said nothing
+            // anywhere. Only when the window is behind (`ping`).
             TurnEvent::Subagent {
                 name,
                 state,
                 summary,
                 ..
-            } if state == "stalled" => crate::notify::ping(
-                &emit_app,
-                "Um subagente travou",
-                &format!("{name}: {summary}"),
-            ),
+            } if matches!(state.as_str(), "stalled" | "done" | "timed_out" | "failed") => {
+                let title = match state.as_str() {
+                    "stalled" => "Um subagente travou",
+                    "done" => "Um subagente terminou",
+                    "timed_out" => "Um subagente ficou sem tempo",
+                    _ => "Um subagente falhou",
+                };
+                let line = summary
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.to_lowercase().starts_with("estado"))
+                    .unwrap_or("");
+                crate::notify::ping(&emit_app, title, &format!("{name}: {line}"))
+            }
             _ => {}
         }
         let _ = emit_app.emit("turn:event", (&emit_session, ev));

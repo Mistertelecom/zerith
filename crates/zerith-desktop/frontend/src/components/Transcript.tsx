@@ -349,6 +349,26 @@ function splitSubagentName(raw: string): { role: string; title: string } {
 
 type SubagentBlock = Extract<Block, { kind: "subagent" }>;
 
+/** "45 s", "4 min", "1 h 12 min": how long a finished child took. */
+function childDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** The line a finished child's card shows closed: the first line of its
+ * report after the `Estado:` line (which the label already says). */
+function resultLine(summary: string): string {
+  return (
+    summary
+      .split("\n")
+      .map((l) => l.replace(/^[#>*\s-]+/, "").trim())
+      .find((l) => l && !/^estado\s*:/i.test(l) && !/^\[/.test(l)) ?? ""
+  );
+}
+
 const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: SubagentBlock }) {
   const lang = useLang();
   const [open, setOpen] = useState(false);
@@ -360,9 +380,17 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
     block.state === "failed" ||
     block.state === "limited" ||
     block.state === "cancelled" ||
-    block.state === "stalled"
+    block.state === "stalled" ||
+    block.state === "timed_out"
       ? block.state
       : "done";
+  // A finished child said nothing on its card: no label, no time, no result,
+  // only a stopped spinner (reported in SAMPLE-APP).
+  const took =
+    st !== "running" && block.updatedAt > block.startedAt
+      ? childDuration(block.updatedAt - block.startedAt)
+      : "";
+  const result = st !== "running" ? resultLine(block.summary ?? "") : "";
   const changes = block.changes ?? [];
   const files = new Set(changes.map((change) => change.path)).size;
   const hasDetails = block.steps.length > 0 || Boolean(block.summary) || files > 0;
@@ -393,7 +421,18 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
               {modelLabel}
             </span>
           ) : null}
-          {st === "failed" ? (
+          {st === "done" ? (
+            <span className="subagent-item-ok">
+              <Check size={12} strokeWidth={2.25} aria-hidden />
+              {tr(lang, "concluído", "done")}
+              {took ? ` · ${took}` : ""}
+            </span>
+          ) : st === "timed_out" ? (
+            <span className="subagent-item-err">
+              {tr(lang, "tempo esgotado", "out of time")}
+              {took ? ` · ${took}` : ""}
+            </span>
+          ) : st === "failed" ? (
             <span className="subagent-item-err">{tr(lang, "falhou", "failed")}</span>
           ) : st === "stalled" ? (
             <span className="subagent-item-err">
@@ -433,6 +472,11 @@ const SubagentRowItem = memo(function SubagentRowItem({ block }: { block: Subage
       {st === "running" && block.summary && !open ? (
         <div className="subagent-item-live" title={block.summary}>
           {block.summary}
+        </div>
+      ) : null}
+      {st !== "running" && result && !open ? (
+        <div className="subagent-item-live subagent-item-result" title={result}>
+          {result}
         </div>
       ) : null}
       {open && hasDetails ? (

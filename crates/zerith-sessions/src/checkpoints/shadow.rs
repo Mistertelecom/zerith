@@ -32,6 +32,23 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(120);
 const SLOW_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Heavy folders nobody wants snapshotted; `.gitignore` files apply on top.
 const EXCLUDE: &str = "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.gradle/\ndist/\n";
+/// The same folders by name, for the walk that looks for heavy files.
+const EXCLUDE_DIRS: [&str; 8] = [
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".gradle",
+    "dist",
+    ".git",
+];
+/// A file this big is a backup, a dump or a cache blob, not code to undo.
+const LARGE_FILE: u64 = 16 * 1024 * 1024;
+/// How long the walk for heavy files may take before the snapshot.
+const WALK_BUDGET: Duration = Duration::from_secs(4);
+/// A background first copy whose `index.lock` is older than this died.
+const BASELINE_STALE: Duration = Duration::from_secs(30 * 60);
 
 /// Per-workspace lock so concurrent turns in different workspaces never wait
 /// for each other's shadow git snapshot or restore.
@@ -136,19 +153,100 @@ fn take(data_root: &Path, work: &Path) -> Result<Snap, String> {
             slow.display()
         ));
     }
+    if let Some(why) = repo.baseline_running() {
+        return Err(why);
+    }
+    // Backups, dumps and browser caches stay out (a 1 GB run folder made
+    // every snapshot of one project time out).
+    let heavy = heavy_paths(&repo.work, Instant::now() + WALK_BUDGET);
+    repo.write_exclude(&heavy)?;
     let tree = repo.add_all().and_then(|()| repo.git(&["write-tree"]));
     match tree {
         Ok(t) => Ok(Snap {
             tree: t.trim().to_string(),
             workspace: repo.work,
         }),
-        Err(e) => {
-            if e.starts_with("tempo esgotado") {
-                let _ = std::fs::write(&slow, &e);
+        Err(e) if e.starts_with("tempo esgotado") => {
+            // The first copy of a big workspace hashes every file once; the
+            // ones after it only look at what changed (git's stat cache). It
+            // used to be killed at the deadline and snapshots went off for a
+            // day: now it finishes in the background, once.
+            let started = repo.git_dir.join("baseline");
+            if !started.exists() {
+                let _ = std::fs::write(&started, "");
+                repo.spawn_detached(&["add", "-A", "--ignore-errors"])?;
+                return Err(
+                    "a primeira cópia deste workspace (grande) segue em segundo plano; o desfazer do que o shell mudar volta quando ela terminar"
+                        .into(),
+                );
             }
+            let _ = std::fs::write(&slow, &e);
             Err(e)
         }
+        Err(e) => Err(e),
     }
+}
+
+/// Paths under `work`, relative and with `/`, that the snapshot leaves out
+/// like `.gitignore` entries (a restore neither brings them back nor deletes
+/// them): files over [`LARGE_FILE`], and browser profiles (a folder holding
+/// `Local State`, what a headless browser leaves behind). Skips the folders
+/// [`EXCLUDE`] already leaves out; stops at `deadline` with what it found.
+fn heavy_paths(work: &Path, deadline: Instant) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![work.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let rel = |p: &Path| {
+            p.strip_prefix(work)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        };
+        if dir != work && dir.join("Local State").is_file() {
+            if let Some(r) = rel(&dir) {
+                out.push(format!("{r}/"));
+            }
+            continue;
+        }
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_dir() {
+                let name = e.file_name();
+                if !EXCLUDE_DIRS.iter().any(|x| name == *x) {
+                    stack.push(p);
+                }
+            } else if ft.is_file() && e.metadata().is_ok_and(|m| m.len() > LARGE_FILE) {
+                if let Some(r) = rel(&p) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `path` as an anchored, literal `.gitignore` line.
+fn ignore_line(path: &str) -> String {
+    let mut s = String::from("/");
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\' | '!' | '#') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    // Trailing spaces are dropped by git unless escaped.
+    let body = s.trim_end_matches(' ').len();
+    let spaces = s.len() - body;
+    s.truncate(body);
+    s.push_str(&"\\ ".repeat(spaces));
+    s
 }
 
 /// FNV-1a: a stable folder name per workspace without another crate.
@@ -178,24 +276,25 @@ fn open(data_root: &Path, work: &Path, timeout: Duration) -> Result<Repo, String
         .join("checkpoints")
         .join(".shadow")
         .join(format!("{:016x}", fnv(&key.to_string_lossy())));
+    let mut exclude_base = EXCLUDE.to_string();
+    // A data root inside the workspace (the database!) is never restored.
+    if let Ok(rel) = root.strip_prefix(&work) {
+        exclude_base.push_str(&format!("/{}/\n", rel.to_string_lossy().replace('\\', "/")));
+    }
     let repo = Repo {
         index: git_dir.join("index"),
         git_dir,
         work,
         timeout,
         deadline: Instant::now() + timeout,
+        exclude_base,
     };
     if !repo.git_dir.join("HEAD").exists() {
         std::fs::create_dir_all(&repo.git_dir).map_err(|e| e.to_string())?;
         repo.git(&["init", "-q", "--template="])?;
         let info = repo.git_dir.join("info");
         std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
-        let mut exclude = EXCLUDE.to_string();
-        // A data root inside the workspace (the database!) is never restored.
-        if let Ok(rel) = root.strip_prefix(&repo.work) {
-            exclude.push_str(&format!("/{}/\n", rel.to_string_lossy().replace('\\', "/")));
-        }
-        std::fs::write(info.join("exclude"), exclude).map_err(|e| e.to_string())?;
+        repo.write_exclude(&[])?;
         // Bytes as they are on disk: no eol conversion, no LFS or other filter.
         std::fs::write(
             info.join("attributes"),
@@ -212,12 +311,57 @@ struct Repo {
     index: PathBuf,
     timeout: Duration,
     deadline: Instant,
+    /// [`EXCLUDE`] plus the data root when it sits inside the workspace.
+    exclude_base: String,
 }
 
 impl Repo {
-    /// Runs git on the shadow repository: `(exit code, stdout, stderr)`.
-    /// Killed at the deadline.
-    fn run(&self, args: &[&str]) -> Result<(i32, String, String), String> {
+    /// `info/exclude`: the fixed rules and this snapshot's heavy paths.
+    fn write_exclude(&self, heavy: &[String]) -> Result<(), String> {
+        let mut text = self.exclude_base.clone();
+        for p in heavy {
+            text.push_str(&ignore_line(p));
+            text.push('\n');
+        }
+        std::fs::write(self.git_dir.join("info").join("exclude"), text).map_err(|e| e.to_string())
+    }
+
+    /// Why no snapshot can run now: a background first copy still holds the
+    /// index. A lock older than [`BASELINE_STALE`] is from one that died.
+    fn baseline_running(&self) -> Option<String> {
+        let mut lock = self.index.clone().into_os_string();
+        lock.push(".lock");
+        let age = std::fs::metadata(&lock)
+            .and_then(|m| m.modified())
+            .ok()?
+            .elapsed()
+            .unwrap_or_default();
+        if age > BASELINE_STALE {
+            let _ = std::fs::remove_file(&lock);
+            return None;
+        }
+        Some(
+            "a primeira cópia deste workspace ainda segue em segundo plano; o desfazer do que o shell mudar volta quando ela terminar"
+                .into(),
+        )
+    }
+
+    /// Starts git with no deadline and does not wait for it.
+    fn spawn_detached(&self, args: &[&str]) -> Result<(), String> {
+        let mut c = self.command(args);
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = c.spawn().map_err(|e| format!("git: {e}"))?;
+        // Reaped by a thread, so no zombie while the app lives; the process
+        // keeps running if the app exits first.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    /// git on the shadow repository, with its own index, work tree and
+    /// settings, and nothing of the user's git environment or hooks.
+    fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("git");
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("GIT_") {
@@ -246,14 +390,20 @@ impl Repo {
             ))
             .args(args)
             .current_dir(&self.work)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        c
+    }
+
+    /// Runs git on the shadow repository: `(exit code, stdout, stderr)`.
+    /// Killed at the deadline.
+    fn run(&self, args: &[&str]) -> Result<(i32, String, String), String> {
+        let mut c = self.command(args);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "git não encontrado no PATH".to_string(),
             _ => format!("git: {e}"),
@@ -357,5 +507,77 @@ impl Repo {
                 now.trim()
             )),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> tempfile::TempDir {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    /// A 1 GB run folder (a backup, a syslog, a headless browser's profile)
+    /// made every snapshot of a project time out: those stay out, code stays.
+    #[test]
+    fn backups_dumps_and_browser_profiles_stay_out() {
+        let t = scratch();
+        let w = t.path();
+        std::fs::create_dir_all(w.join("src")).unwrap();
+        std::fs::write(w.join("src").join("main.go"), b"package main").unwrap();
+        let run = w.join(".local-run");
+        std::fs::create_dir_all(run.join("profile-edge").join("Default")).unwrap();
+        std::fs::write(run.join("profile-edge").join("Local State"), b"{}").unwrap();
+        let big = std::fs::File::create(run.join("backup.tgz")).unwrap();
+        big.set_len(LARGE_FILE + 1).unwrap();
+        std::fs::create_dir_all(w.join("node_modules")).unwrap();
+        let nm = std::fs::File::create(w.join("node_modules").join("huge.bin")).unwrap();
+        nm.set_len(LARGE_FILE + 1).unwrap();
+
+        let heavy = heavy_paths(w, Instant::now() + WALK_BUDGET);
+        assert_eq!(
+            heavy,
+            vec![".local-run/backup.tgz", ".local-run/profile-edge/"],
+            "node_modules is already out by name"
+        );
+    }
+
+    #[test]
+    fn heavy_paths_are_literal_anchored_ignore_lines() {
+        assert_eq!(ignore_line("run/a b.tgz"), "/run/a b.tgz");
+        assert_eq!(ignore_line("x/[1]*.log"), r"/x/\[1]\*.log");
+        assert_eq!(ignore_line("#notes.bin"), r"/\#notes.bin");
+        assert_eq!(ignore_line("dump "), r"/dump\ ");
+    }
+
+    /// A background first copy that died leaves `index.lock` behind; past
+    /// [`BASELINE_STALE`] it no longer blocks snapshots.
+    #[test]
+    fn only_a_fresh_lock_means_the_first_copy_is_running() {
+        let t = scratch();
+        let repo = Repo {
+            git_dir: t.path().to_path_buf(),
+            work: t.path().to_path_buf(),
+            index: t.path().join("index"),
+            timeout: SNAPSHOT_TIMEOUT,
+            deadline: Instant::now(),
+            exclude_base: String::new(),
+        };
+        assert!(repo.baseline_running().is_none());
+        let lock = t.path().join("index.lock");
+        std::fs::write(&lock, b"").unwrap();
+        assert!(repo.baseline_running().is_some());
+        let old = std::time::SystemTime::now() - BASELINE_STALE - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(repo.baseline_running().is_none());
+        assert!(!lock.exists(), "the dead lock is removed");
     }
 }

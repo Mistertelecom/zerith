@@ -14,14 +14,14 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-    SRCCOPY,
+    ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
@@ -41,10 +41,11 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    ShowWindow, GA_ROOT, GW_OWNER, SW_RESTORE, WM_CLOSE,
+    BringWindowToTop, ChildWindowFromPointEx, EnumChildWindows, EnumWindows, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, ShowWindow, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GW_OWNER,
+    SW_RESTORE, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 use super::layout::{self, Candidate, Node, Rect, Word};
@@ -711,9 +712,10 @@ pub(crate) enum Acted {
 
 /// Clicks or types into the control of window `hwnd` whose name contains
 /// `want`, through its UI Automation patterns (Invoke, Toggle, Select,
-/// Value, LegacyIAccessible). Nothing goes through the keyboard or the
-/// mouse: the window needs no focus, and keys never land in whatever
-/// window the user has in front.
+/// Value, LegacyIAccessible), or for a click on a control with none of them
+/// a mouse message posted to its window ([`post_click`]). Nothing goes
+/// through the keyboard or the real mouse: the window needs no focus, and
+/// keys never land in whatever window the user has in front.
 pub(crate) fn act(
     hwnd: isize,
     want: &str,
@@ -786,7 +788,9 @@ pub(crate) fn act(
                 return Ok(Acted::Refused(format!("{label} está desabilitado")));
             }
             let done = match what {
-                Act::Click => click(e),
+                Act::Click => {
+                    click(e).or_else(|| (!c.offscreen).then(|| post_click(e, hwnd)).flatten())
+                }
                 Act::Type(text) => set_text(e, text),
             };
             Ok(match done {
@@ -795,7 +799,7 @@ pub(crate) fn act(
                     "{label} não aceita texto por UI Automation (sem ValuePattern editável)"
                 )),
                 None => Acted::Refused(format!(
-                    "{label} não aceita clique por UI Automation (sem Invoke, Toggle, Select ou ação padrão)"
+                    "{label} não aceita clique por UI Automation (sem Invoke, Toggle, Select ou ação padrão) e não tem posição visível na janela"
                 )),
             })
         }
@@ -833,12 +837,82 @@ fn click(e: &IUIAutomationElement) -> Option<String> {
         if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
             UIA_LegacyIAccessiblePatternId,
         ) {
-            if p.DoDefaultAction().is_ok() {
+            // A control with no default action still answers S_OK and does
+            // nothing (a WinForms label with a click handler, seen in a live
+            // test): only a named action counts.
+            let named = p
+                .CurrentDefaultAction()
+                .is_ok_and(|a| !a.to_string().trim().is_empty());
+            if named && p.DoDefaultAction().is_ok() {
                 return Some("acionou".into());
             }
         }
     }
     None
+}
+
+/// Last resort for a control that offers no pattern at all (a node drawn on
+/// a canvas or an SVG map, a label with a click handler): a left click
+/// posted to the window under the control's center. Posted, not sent
+/// through the input queue: the cursor does not move, the window needs no
+/// focus, and nothing reaches the window the user has in front.
+fn post_click(e: &IUIAutomationElement, root: isize) -> Option<String> {
+    // SAFETY: COM calls on a live element owned by this thread; the window
+    // calls take handles that may have died since, which they report.
+    unsafe {
+        if IsIconic(h(root)).as_bool() {
+            return None;
+        }
+        let r = e.CurrentBoundingRectangle().ok()?;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        let at = POINT {
+            x: r.left + (r.right - r.left) / 2,
+            y: r.top + (r.bottom - r.top) / 2,
+        };
+        let target = window_at(h(root), at);
+        let mut p = at;
+        if !ScreenToClient(target, &mut p).as_bool() {
+            return None;
+        }
+        let lp = LPARAM(click_lparam(p.x, p.y));
+        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp).ok()?;
+        PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp).ok()?;
+        PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp).ok()?;
+    }
+    Some("clicou (mensagem de mouse na posição do controle) em".into())
+}
+
+/// `MK_LBUTTON`: the left button is down.
+const MK_LBUTTON: usize = 0x0001;
+
+/// The `lParam` of a mouse message: client x in the low word, y in the high
+/// one, each a signed 16-bit value.
+fn click_lparam(x: i32, y: i32) -> isize {
+    (((y as u16 as u32) << 16) | x as u16 as u32) as isize
+}
+
+/// The deepest visible child of `root` under the screen point `at`, by the
+/// window tree and not by what is on top: another app's window over this
+/// one does not catch the click.
+fn window_at(root: HWND, at: POINT) -> HWND {
+    let mut cur = root;
+    for _ in 0..32 {
+        let mut p = at;
+        // SAFETY: plain window calls on handles of a live window tree.
+        let next = unsafe {
+            if !ScreenToClient(cur, &mut p).as_bool() {
+                break;
+            }
+            ChildWindowFromPointEx(cur, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+        };
+        if next.is_invalid() || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 /// Puts `text` in an edit box (a password box too: Windows lets UIA set a
@@ -949,6 +1023,18 @@ pub(crate) fn wait_for<T>(limit: Duration, mut cond: impl FnMut() -> Option<T>) 
 }
 
 #[cfg(test)]
+mod click_tests {
+    use super::click_lparam;
+
+    #[test]
+    fn the_click_position_packs_x_low_and_y_high() {
+        assert_eq!(click_lparam(10, 20), (20 << 16) | 10);
+        // A negative coordinate keeps its 16-bit two's complement.
+        assert_eq!(click_lparam(-1, 0), 0xFFFF);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1011,6 +1097,128 @@ $f.Controls.Add($t); $f.Controls.Add($b)
         let _ = child.wait();
         let title = result.unwrap();
         assert_eq!(title.as_deref(), Some("zerith-act-test ok:olá 123"));
+    }
+
+    /// A label with a click handler offers no UIA pattern: the click goes as
+    /// a mouse message posted to its window, and the real cursor stays put.
+    #[test]
+    #[ignore = "opens a real window"]
+    fn a_control_without_patterns_is_clicked_by_a_posted_message() {
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'public class NoActivateForm : System.Windows.Forms.Form { protected override bool ShowWithoutActivation { get { return true; } } }'
+$f = New-Object NoActivateForm
+$f.Text = 'zerith-post-test'
+$f.ShowInTaskbar = $false
+$l = New-Object Windows.Forms.Label
+$l.Text = 'No Centro'
+$l.Top = 20; $l.Left = 20; $l.Width = 120
+$l.Add_Click({ $f.Text = 'zerith-post-test ok' })
+$f.Controls.Add($l)
+[Windows.Forms.Application]::Run($f)
+"#;
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .spawn()
+            .unwrap();
+        let hwnd = wait_for(Duration::from_secs(30), || {
+            windows()
+                .into_iter()
+                .find(|w| w.title == "zerith-post-test")
+                .map(|w| w.hwnd)
+        });
+        let mut before = POINT::default();
+        // SAFETY: writes the cursor position into a local.
+        unsafe { GetCursorPos(&mut before).unwrap() };
+        let result = std::panic::catch_unwind(|| {
+            let hwnd = hwnd.expect("the test form opened");
+            let clicked = act(hwnd, "no centro", None, None, &Act::Click).unwrap();
+            let how = match clicked {
+                Acted::Done(s) => s,
+                Acted::Refused(s) => panic!("refused: {s}"),
+                Acted::NoMatch => panic!("no match"),
+            };
+            println!("{how}");
+            wait_for(Duration::from_secs(5), || {
+                windows()
+                    .into_iter()
+                    .find(|w| w.title == "zerith-post-test ok")
+                    .map(|w| w.title)
+            })
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(result.unwrap().is_some(), "the label's click handler ran");
+        let mut after = POINT::default();
+        // SAFETY: as above.
+        unsafe { GetCursorPos(&mut after).unwrap() };
+        assert_eq!((before.x, before.y), (after.x, after.y), "the cursor moved");
+    }
+
+    /// The same on Chromium (the WebView2 engine): an SVG node with a click
+    /// handler, the kind a network map draws.
+    #[test]
+    #[ignore = "opens a real Edge window"]
+    fn an_svg_node_in_chromium_is_clicked_without_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("map.html");
+        std::fs::write(
+            &page,
+            r##"<!doctype html><title>zerith-svg-test</title>
+<body style="margin:0"><svg width="400" height="200">
+<circle cx="200" cy="100" r="40" fill="#8cf"/>
+<text x="170" y="105" onclick="document.title='zerith-svg-test ok'">No Centro</text>
+</svg></body>"##,
+        )
+        .unwrap();
+        let profile = dir.path().join("profile");
+        let mut child = std::process::Command::new(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        )
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args([
+            "--no-first-run",
+            "--window-size=500,320",
+            "--window-position=40,40",
+        ])
+        .arg(format!(
+            "--app=file:///{}",
+            page.display().to_string().replace('\\', "/")
+        ))
+        .spawn()
+        .unwrap();
+        let hwnd = wait_for(Duration::from_secs(30), || {
+            windows()
+                .into_iter()
+                .find(|w| w.title.starts_with("zerith-svg-test"))
+                .map(|w| w.hwnd)
+        });
+        let result = std::panic::catch_unwind(|| {
+            let hwnd = hwnd.expect("the Edge window opened");
+            std::thread::sleep(Duration::from_millis(800));
+            let clicked = act(hwnd, "no centro", None, None, &Act::Click).unwrap();
+            let how = match clicked {
+                Acted::Done(s) => s,
+                Acted::Refused(s) => panic!("refused: {s}"),
+                Acted::NoMatch => panic!("no match"),
+            };
+            println!("{how}");
+            wait_for(Duration::from_secs(5), || {
+                windows()
+                    .into_iter()
+                    .find(|w| w.title.starts_with("zerith-svg-test ok"))
+                    .map(|w| w.title)
+            })
+        });
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .output();
+        let _ = child.wait();
+        assert!(
+            result.unwrap().is_some(),
+            "the SVG node's click handler ran"
+        );
     }
 
     /// The second `desktop_inspect launch` of a run crashed the process

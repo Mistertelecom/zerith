@@ -260,7 +260,13 @@ mod imp {
                     })?;
                     win::Act::Type(&from_vault)
                 }
-                None => win::Act::Type(str_arg(args, "text")?),
+                // `text: ""` clears the field: a search box emptied before
+                // the next search was refused as "not a string".
+                None => win::Act::Type(args["text"].as_str().ok_or_else(|| {
+                    ToolError::BadArguments(
+                        "text precisa ser uma string (\"\" limpa o campo)".into(),
+                    )
+                })?),
             }
         } else {
             win::Act::Click

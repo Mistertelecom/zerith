@@ -2846,9 +2846,9 @@ fn skill_digest(body: &str, max: usize) -> String {
 /// What `net_connect` output gains for a device of known vendor (`vendor=…`
 /// in its first line): the body of the vendor's main CLI skill (the
 /// candidate that names the vendor with the best [`cli_rank`], digest of at
-/// most 8 KB), the first time in the session, like a subfolder `AGENTS.md`
-/// (`zerith_core::subdir_hints`); then the other vendor skills, to load if
-/// needed. Measured on 2026-11-25: with only a list of four names here the
+/// most 8 KB) when its text is not in `seen`, the skills the model can read
+/// right now ([`crate::compact::History::skills_in_context`]); then the
+/// other vendor skills, to load if needed. Measured on 2026-11-25: with only a list of four names here the
 /// model loaded none and got RouterOS commands wrong.
 pub fn device_skills_note(
     lib: &zerith_skills::Library,
@@ -2889,7 +2889,7 @@ pub fn device_skills_note(
             skill_digest(&body, DEVICE_SKILL_BODY_MAX)
         )),
         None => out.push_str(&format!(
-            "\n\n[skill principal deste equipamento: {} (já carregada nesta sessão)]",
+            "\n\n[skill principal deste equipamento: {} (o texto dela já está nesta conversa)]",
             main.name
         )),
     }
@@ -3535,7 +3535,7 @@ CORPO-{name}
         let second = device_skills_note(&lib, out, &mut again).unwrap();
         assert!(!second.contains("CORPO-"), "{second}");
         assert!(
-            second.contains("mikrotik-routeros-cli (já carregada nesta sessão)"),
+            second.contains("mikrotik-routeros-cli (o texto dela já está nesta conversa)"),
             "{second}"
         );
         assert!(device_skills_note(

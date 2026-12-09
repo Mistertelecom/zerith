@@ -384,6 +384,38 @@ impl History {
         last_assistant.min(newest_results)
     }
 
+    /// Skills whose text the model can read right now: a `skill` call whose
+    /// result is still whole, and a device skill body a `net_connect`
+    /// attached. Not a skill loaded turns ago whose text a summary, a prune
+    /// or a demotion took out: counted from every stored row, the Proxmox
+    /// skill read on day 7 was "already loaded" on day 9, so the deploy on a
+    /// production hypervisor ran with no skill in context.
+    pub fn skills_in_context(&self) -> HashSet<String> {
+        let removed = |c: &str| {
+            c == DROPPED
+                || c == DUPLICATE
+                || c == INTERRUPTED
+                || c.starts_with("[old output of ")
+                || c.len() < 300
+        };
+        let calls = self.call_of();
+        let mut out = HashSet::new();
+        for (it, call) in self.items.iter().zip(calls) {
+            crate::device_skills_seen(&it.msg.content, &mut out);
+            if let Some(("skill", args)) = call {
+                if !removed(&it.msg.content) {
+                    if let Some(name) = serde_json::from_str::<serde_json::Value>(args)
+                        .ok()
+                        .and_then(|a| a["name"].as_str().map(str::to_string))
+                    {
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Index of the latest message the person typed (not a synthetic note).
     fn last_real_user(&self) -> Option<usize> {
         self.items.iter().rposition(|i| is_person(&i.msg))
@@ -1935,6 +1967,33 @@ mod tests {
         assert_eq!(h.items.len(), 2);
         assert!(h.items[0].msg.content.starts_with(SUMMARY_HEADER));
         assert_eq!(h.items[1].msg.content, "PERGUNTA FINAL");
+    }
+
+    /// Only skills whose text the model still has count as loaded: a whole
+    /// `skill` result and a device body `net_connect` attached do; a result
+    /// pruned, demoted or summarized away does not.
+    #[test]
+    fn only_skills_still_in_context_count_as_loaded() {
+        let body = format!("# Proxmox\n{}", "passo seguro\n".repeat(40));
+        let h = items(vec![
+            call("a", "skill", r#"{"name":"proxmox-ve-ops"}"#),
+            ChatMessage::tool("a", body.clone()),
+            call("b", "skill", r#"{"name":"mudanca-segura"}"#),
+            ChatMessage::tool("b", DROPPED),
+            call("c", "skill", r#"{"name":"linux-vps-remote-admin"}"#),
+            ChatMessage::tool(
+                "c",
+                "[old output of skill ({\"name\":\"linux-vps-remote-admin\"}) removed, 40 lines: # Linux…]",
+            ),
+            call("d", "net_connect", r#"{"device":"mk1"}"#),
+            ChatMessage::tool(
+                "d",
+                format!("conectado\n[corpo da skill do equipamento: mikrotik-routeros-cli]\n{body}"),
+            ),
+        ]);
+        let mut got: Vec<String> = h.skills_in_context().into_iter().collect();
+        got.sort();
+        assert_eq!(got, ["mikrotik-routeros-cli", "proxmox-ve-ops"]);
     }
 
     /// A screenshot a tool attached mid-turn is a user message the provider

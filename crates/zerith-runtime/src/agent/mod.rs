@@ -865,28 +865,10 @@ fn turn_body(
         }
         h
     });
-    // Skills cujo corpo um `net_connect` já anexou nesta sessão.
-    let mut device_skills = std::collections::HashSet::new();
-    for row in &rows {
-        crate::device_skills_seen(&row.content, &mut device_skills);
-    }
-    // Skills already loaded in the replayed history: a hint never suggests
-    // one of them again ("already loaded" was the model's reply, twice).
-    let mut loaded_skills: HashSet<String> = rows
-        .iter()
-        .filter_map(|r| r.raw.as_ref())
-        .flat_map(|raw| raw["tool_calls"].as_array().cloned().unwrap_or_default())
-        .filter(|tc| tc["name"] == "skill" || tc["function"]["name"] == "skill")
-        .filter_map(|tc| {
-            let args = tc["arguments"]
-                .as_str()
-                .or(tc["function"]["arguments"].as_str())
-                .unwrap_or("{}");
-            serde_json::from_str::<Value>(args).ok()?["name"]
-                .as_str()
-                .map(str::to_string)
-        })
-        .collect();
+    // Skills whose text the model has in context: a hint never suggests one
+    // of them again ("already loaded" was the model's reply, twice). One
+    // whose text a summary took out may be suggested again.
+    let mut loaded_skills: HashSet<String> = hist.skills_in_context();
     // Code files the turn edited since its last check, and whether it was
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
@@ -1743,9 +1725,11 @@ fn turn_body(
                     }
                 }
                 // Equipamento aberto: as skills do vendor dele, da biblioteca.
+                // O corpo vai de novo quando o texto já saiu do contexto.
                 if outcome.ok && call.name == "net_connect" {
+                    let mut in_context = hist.skills_in_context();
                     if let Some(note) = ctx.skills.and_then(|lib| {
-                        crate::device_skills_note(lib, &outcome.output, &mut device_skills)
+                        crate::device_skills_note(lib, &outcome.output, &mut in_context)
                     }) {
                         outcome.output.push_str(&note);
                     }

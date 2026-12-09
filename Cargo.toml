@@ -15,6 +15,7 @@ members = [
     "crates/zerith-tools",
     "crates/zerith-workflows",
     "crates/zerith-desktop",
+    "crates/zerith-update",
 ]
 
 [workspace.package]

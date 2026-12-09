@@ -1,0 +1,17 @@
+[package]
+name = "zerith-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Self-update for Zerith: latest GitHub release, SHA-256 and Ed25519 verified downloads (desktop installer and CLI archives)"
+
+[dependencies]
+zerith-providers = { path = "../zerith-providers" }
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+base64 = "0.22"
+ring = "0.17"
+
+[dev-dependencies]
+tempfile.workspace = true

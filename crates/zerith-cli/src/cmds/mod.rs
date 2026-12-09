@@ -33,12 +33,14 @@ mod accounts;
 mod connect;
 mod routing;
 mod scrub;
+mod update;
 mod usage;
 
 pub use accounts::*;
 pub use connect::*;
 pub use routing::*;
 pub use scrub::scrub_cmd;
+pub use update::update_cmd;
 pub use usage::*;
 
 fn when(ms: i64) -> String {

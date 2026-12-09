@@ -57,6 +57,7 @@ fn usage() -> &'static str {
 
 usage:
   zerith version
+  zerith update [--check]          # baixa e instala a última versão (como `claude update`)
   zerith paths
   zerith doctor
   zerith policy [check <path>]
@@ -181,6 +182,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("backup", _) => backup(&paths, args)?,
         ("restore", _) => restore(&paths, args)?,
         ("doctor", _) => cmds::doctor(&paths, args)?,
+        ("update", _) => cmds::update_cmd(&paths, args)?,
         ("connect", _) => cmds::connect_cmd(&paths, args)?,
         ("session", Some("list")) => {
             let limit = flag_usize(args, "--limit").unwrap_or(50);

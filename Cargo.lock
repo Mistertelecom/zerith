@@ -5528,6 +5528,7 @@ dependencies = [
  "zerith-sessions",
  "zerith-skills",
  "zerith-tools",
+ "zerith-update",
  "zerith-workflows",
 ]
 
@@ -5570,6 +5571,7 @@ dependencies = [
  "zerith-sessions",
  "zerith-skills",
  "zerith-tools",
+ "zerith-update",
  "zerith-workflows",
 ]
 
@@ -5745,6 +5747,19 @@ dependencies = [
  "zerith-security",
  "zerith-skills",
  "zerith-workflows",
+]
+
+[[package]]
+name = "zerith-update"
+version = "0.4.70"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "zerith-providers",
 ]
 
 [[package]]

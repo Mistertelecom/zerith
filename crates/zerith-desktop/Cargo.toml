@@ -29,6 +29,7 @@ zerith-security = { path = "../zerith-security" }
 zerith-mcp = { path = "../zerith-mcp" }
 zerith-importers = { path = "../zerith-importers" }
 zerith-workflows = { path = "../zerith-workflows" }
+zerith-update = { path = "../zerith-update" }
 tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true

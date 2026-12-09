@@ -11,14 +11,14 @@ dito.
 | --- | --- | --- |
 | Windows (CLI) | `zerith-<tag>-windows-x86_64.zip` + `.sha256` | `zerith.exe` |
 | Windows (Desktop) | `Zerith_<ver>_x64-setup.exe` + `.sha256` + `.sig` | Instalador NSIS do `zerith-desktop` (Tauri 2) assinado com Ed25519 |
-| Linux (CLI) | `zerith-<tag>-linux-x86_64.tar.gz` + `.sha256` | `zerith` |
-| macOS (CLI) | `zerith-<tag>-macos-<arch>.tar.gz` + `.sha256` | `zerith` |
+| Linux (CLI) | `zerith-<tag>-linux-x86_64.tar.gz` + `.sha256` + `.sig` | `zerith` |
+| macOS (CLI) | `zerith-<tag>-macos-<arch>.tar.gz` + `.sha256` + `.sig` | `zerith` |
 
 Cada arquivo portátil traz também README, LICENSE, avisos de terceiros e estes
-docs. O instalador desktop NSIS no Windows é usado pelo auto-updater embutido
-(`crates/zerith-desktop/src/update.rs`), que verifica obrigatoriamente tanto o
-`.sha256` quanto a assinatura Ed25519 (`.sig`) contra a chave pública embutida
-no binário.
+docs. O instalador desktop NSIS no Windows e os pacotes do CLI são usados pelo
+atualizador (`crates/zerith-update`: o botão da janela e `zerith update`), que
+verifica obrigatoriamente tanto o `.sha256` quanto a assinatura Ed25519
+(`.sig`) contra a chave pública embutida no binário.
 
 O workflow `.github/workflows/zerith-release.yml` roda, na matriz
 `windows-latest`, `ubuntu-latest`, `macos-latest`: `cargo test --workspace`,
@@ -50,7 +50,15 @@ perder conversas. Para apagar tudo, apague também a raiz de dados:
 
 ## Atualização
 
-Substituir os binários. O banco é migrado na abertura: as migrações são
+`zerith update` faz como o `claude update`: pergunta ao GitHub qual é a última
+release e, se for mais nova, instala. O CLI que veio com o instalador do Windows
+(`%LOCALAPPDATA%\Zerith\bundled-tools\zerith.exe`) roda o instalador assinado,
+que troca o app e o CLI juntos; um CLI de pacote portátil baixa o pacote da sua
+plataforma e troca o próprio executável (no Windows o antigo fica como
+`zerith.exe.old` até a próxima atualização). Nada é trocado sem conferir o
+`.sha256` e a assinatura Ed25519. `zerith update --check` só informa.
+
+À mão: substituir os binários. O banco é migrado na abertura: as migrações são
 versionadas (`schema_migrations`) e aplicadas em ordem, dentro de transação.
 Uma versão mais nova do schema **não** abre em um binário mais antigo — o
 `doctor` diz a versão em vez de falhar em silêncio.

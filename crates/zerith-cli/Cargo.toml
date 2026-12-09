@@ -9,6 +9,7 @@ name = "zerith"
 path = "src/main.rs"
 
 [dependencies]
+zerith-update = { path = "../zerith-update" }
 zerith-core = { path = "../zerith-core" }
 zerith-sessions = { path = "../zerith-sessions" }
 zerith-memory = { path = "../zerith-memory" }

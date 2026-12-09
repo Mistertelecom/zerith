@@ -347,6 +347,17 @@ pub fn run(
         });
         return Ok(TurnOutcome::Done);
     }
+    // The chat's folder is gone: the turn runs in another one (commands,
+    // project memory and the undo snapshot follow it), so say which.
+    if let Some(gone) = missing_workspace(&setup.db, session_id) {
+        on(TurnEvent::Notice {
+            text: format!(
+                "A pasta desta conversa ({}) não existe mais: este turno roda em {}. Se não for essa, escolha a pasta certa para a conversa.",
+                gone.display(),
+                setup.workspace.display()
+            ),
+        });
+    }
     let paths = zerith_core::Paths::with_root(&setup.root);
     let cfg = zerith_core::Settings::load(&paths, Some(&setup.workspace)).settings;
     // Usually already up (started with the app). One that died restarts in the
@@ -772,16 +783,52 @@ pub fn last_workspace(db: &Path) -> PathBuf {
         .unwrap_or_else(default_workspace)
 }
 
-/// The folder a turn of `session` runs in: its own, else [`last_workspace`]
-/// (sessions made before folders existed, or whose folder was deleted).
+/// The folder a turn of `session` runs in: its own; else the same path on
+/// another drive letter (a disk that came back as another letter, a project
+/// copied from F: to D:), which becomes the session's folder; else
+/// [`last_workspace`] (sessions made before folders existed, or whose folder
+/// was deleted), which [`missing_workspace`] lets the turn say out loud.
 pub fn session_workspace(db: &Path, session: &str) -> PathBuf {
-    Store::open(db)
+    let Ok(st) = Store::open(db) else {
+        return last_workspace(db);
+    };
+    match st.workspace(session).ok().flatten().map(PathBuf::from) {
+        Some(p) if p.is_dir() => p,
+        Some(p) => match relocated(&p, |c| c.is_dir()) {
+            Some(found) => {
+                let _ = st.set_workspace(session, &found.to_string_lossy());
+                found
+            }
+            None => last_workspace(db),
+        },
+        None => last_workspace(db),
+    }
+}
+
+/// The session's own folder when it is gone (and was not found on another
+/// drive): the turn then runs elsewhere, and must say so.
+pub fn missing_workspace(db: &Path, session: &str) -> Option<PathBuf> {
+    let saved = Store::open(db)
         .and_then(|st| st.workspace(session))
         .ok()
         .flatten()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| last_workspace(db))
+        .map(PathBuf::from)?;
+    (!saved.is_dir()).then_some(saved)
+}
+
+/// `F:\a\b` as the first `<letter>:\a\b` that `exists` (C: to Z:).
+fn relocated(p: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let s = p.to_str()?;
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if !drive || !matches!(b[2], b'\\' | b'/') {
+        return None;
+    }
+    let own = b[0].to_ascii_uppercase();
+    (b'C'..=b'Z')
+        .filter(|&l| l != own)
+        .map(|l| PathBuf::from(format!("{}{}", l as char, &s[1..])))
+        .find(|c| exists(c))
 }
 
 /// `/goal <objetivo>`: [`run`] uma vez por rodada até o juiz de
@@ -936,6 +983,22 @@ mod tests {
         assert_eq!(session_workspace(&db, &s1.id), a, "cada uma a sua");
         std::fs::remove_dir_all(&b).unwrap();
         assert_eq!(session_workspace(&db, &s2.id), a, "pasta apagada");
+        assert_eq!(missing_workspace(&db, &s2.id), Some(b), "e o turno avisa");
+        assert_eq!(missing_workspace(&db, &s1.id), None);
+    }
+
+    /// A project on F: that is now on D: (same path, another letter) is
+    /// found, not swapped for whatever chat ran last.
+    #[test]
+    fn a_folder_that_changed_drive_is_found() {
+        let gone = Path::new(r"F:\PROJETOS TESTE\SAMPLE-APP");
+        let on_d = |c: &Path| c == Path::new(r"D:\PROJETOS TESTE\SAMPLE-APP");
+        assert_eq!(
+            relocated(gone, on_d),
+            Some(PathBuf::from(r"D:\PROJETOS TESTE\SAMPLE-APP"))
+        );
+        assert_eq!(relocated(gone, |_| false), None);
+        assert_eq!(relocated(Path::new("/home/u/proj"), |_| true), None);
     }
 
     #[test]

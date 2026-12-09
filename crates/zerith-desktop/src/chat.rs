@@ -239,11 +239,15 @@ fn start_turn(
     let mut emit = move |ev: TurnEvent| {
         // Waiting on the person: call them back if the window is behind.
         match &ev {
-            TurnEvent::Approval { tool, .. } => {
-                crate::notify::ping(&emit_app, "Zerith precisa da sua aprovação", tool)
-            }
-            TurnEvent::Question { .. } => crate::notify::ping(
+            TurnEvent::Approval { tool, .. } => crate::notify::ping_for(
                 &emit_app,
+                &emit_session,
+                "Zerith precisa da sua aprovação",
+                tool,
+            ),
+            TurnEvent::Question { .. } => crate::notify::ping_for(
+                &emit_app,
+                &emit_session,
                 "Zerith tem uma pergunta",
                 "Responda na conversa para ele continuar.",
             ),
@@ -397,6 +401,13 @@ pub fn cancel_turn(turns: tauri::State<'_, Turns>, session_id: String) -> Result
     turns
         .with(&session_id, |r| r.cancel.cancel())
         .ok_or_else(|| "Nenhum turno rodando nesta conversa".to_string())
+}
+
+/// The frontend reports which conversation is open, so a prompt waiting in
+/// another one still calls the person (`notify::ping_for`).
+#[tauri::command]
+pub fn chat_viewing(session_id: Option<String>) {
+    crate::notify::set_viewing(session_id);
 }
 
 /// Answers an approval card. False means the turn is already gone.

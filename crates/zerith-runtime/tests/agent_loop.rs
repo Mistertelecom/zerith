@@ -322,7 +322,9 @@ fn two_tool_calls_in_one_step_both_run_and_a_tool_error_does_not_end_the_turn() 
     assert_eq!(r.last().unwrap().1, "pronto");
 }
 
-fn approval_turn(answer: Approval) -> (Vec<RunEvent>, bool) {
+/// The turn's events, whether the file was written, and the logged
+/// `approval/wait` payloads.
+fn approval_turn(answer: Approval) -> (Vec<RunEvent>, bool, Vec<Value>) {
     let dir = workspace();
     let fake = serve(vec![
         calls(&[(
@@ -370,22 +372,38 @@ fn approval_turn(answer: Approval) -> (Vec<RunEvent>, bool) {
         },
     )
     .unwrap();
-    (events, dir.path().join("novo.txt").exists())
+    let waits = store
+        .events(&sid, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "approval/wait")
+        .map(|e| e.payload)
+        .collect();
+    (events, dir.path().join("novo.txt").exists(), waits)
 }
 
 #[test]
 fn an_approved_write_runs() {
-    let (events, written) = approval_turn(Approval::AllowOnce);
+    let (events, written, waits) = approval_turn(Approval::AllowOnce);
     assert!(events
         .iter()
         .any(|e| matches!(e, RunEvent::ApprovalNeeded { tool, .. } if tool == "write_file")));
     assert!(written);
+    // The wait on the person is logged: how long, and what they chose.
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0]["tool"], "write_file");
+    assert_eq!(waits[0]["answer"], "once");
+    assert_eq!(waits[0]["subagent"], false);
+    assert!(waits[0]["waited_ms"].as_u64().unwrap() >= 40, "{waits:?}");
+    assert!(waits[0]["asked_ms"].as_i64().unwrap() > 0);
 }
 
 #[test]
 fn a_denied_write_does_not_touch_the_disk_and_tells_the_model() {
-    let (events, written) = approval_turn(Approval::Deny);
+    let (events, written, waits) = approval_turn(Approval::Deny);
     assert!(!written);
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0]["answer"], "deny");
     assert!(events.iter().any(|e| matches!(e, RunEvent::ToolResult { ok: false, output_preview, .. } if output_preview.contains("negado"))));
 }
 

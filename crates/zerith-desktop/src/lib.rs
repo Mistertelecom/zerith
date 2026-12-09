@@ -219,6 +219,7 @@ pub fn run() {
             chat::btw_ask,
             chat::review_run,
             chat::answer_approval,
+            chat::chat_viewing,
             chat::answer_question,
             commands::boot,
             commands::list_sessions,

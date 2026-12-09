@@ -1651,6 +1651,11 @@ fn turn_body(
                 for e in g.take_relayed() {
                     on_event(e);
                 }
+                // How long each prompt waited on the person: a slow turn may
+                // be a slow answer, not a slow model.
+                for w in g.take_waits() {
+                    log.emit("approval/wait", w);
+                }
             }
             // Commit in the model's order, whatever order they finished in.
             for ((call, p), ran) in group[..prepared_len].iter().zip(prepared).zip(ran) {

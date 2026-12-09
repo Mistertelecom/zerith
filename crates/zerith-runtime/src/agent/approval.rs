@@ -44,6 +44,9 @@ pub struct ApprovalGate {
     /// Someone is blocked on a person, not on the provider: the subagent
     /// stall watchdog must not kill a child that is waiting for an answer.
     waiting: Arc<AtomicUsize>,
+    /// Answered prompts, children's included, for the root turn to write as
+    /// `approval/wait` events (a child cannot reach the root's log).
+    waits: Arc<Mutex<Vec<Value>>>,
 }
 
 /// RAII guard for an interactive approval prompt slot acquired via [`ApprovalGate::acquire_prompt_slot`].
@@ -85,6 +88,7 @@ pub fn approval_channel_with_grants(grants: SharedGrants) -> (ApprovalSender, Ap
             relayed: Arc::default(),
             prompt_busy: Arc::new((Mutex::new(false), Condvar::new())),
             waiting: Arc::default(),
+            waits: Arc::default(),
         },
     )
 }
@@ -260,6 +264,37 @@ impl ApprovalGate {
     pub(crate) fn begin_wait(&self) -> WaitGuard<'_> {
         self.waiting.fetch_add(1, Ordering::Relaxed);
         WaitGuard(self)
+    }
+
+    /// Notes one answered prompt: how long the person took and what they
+    /// chose. `asked_ms` is the Unix time the prompt went out.
+    pub(crate) fn note_wait(
+        &self,
+        id: u64,
+        tool: &str,
+        asked_ms: i64,
+        waited: Duration,
+        answer: &str,
+        subagent: bool,
+    ) {
+        if let Ok(mut w) = self.waits.lock() {
+            w.push(json!({
+                "id": id,
+                "tool": tool,
+                "asked_ms": asked_ms,
+                "waited_ms": waited.as_millis() as u64,
+                "answer": answer,
+                "subagent": subagent,
+            }));
+        }
+    }
+
+    /// The prompts answered since the last call (see [`Self::note_wait`]).
+    pub(crate) fn take_waits(&self) -> Vec<Value> {
+        self.waits
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default()
     }
 
     /// Whether any turn or subagent sharing this gate is waiting on a person.

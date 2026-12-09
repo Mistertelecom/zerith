@@ -1,9 +1,23 @@
 //! Calls the person back when the window is not in front: the answer is
 //! ready, the turn stopped with an error, or it waits for an approval or an
 //! answer. Taskbar flash (Tauri) plus a Windows toast (PowerShell + WinRT, no
-//! crate). Nothing happens while the window has focus.
+//! crate). Nothing happens while the window has focus, except for a
+//! conversation that waits on the person while another one is open
+//! ([`ping_for`]).
+
+use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager, UserAttentionType};
+
+/// The conversation the window shows, as the frontend last reported it.
+static VIEWING: Mutex<Option<String>> = Mutex::new(None);
+
+/// The frontend reports the open conversation (`None`: none open).
+pub fn set_viewing(session: Option<String>) {
+    if let Ok(mut v) = VIEWING.lock() {
+        *v = session;
+    }
+}
 
 pub fn ping(app: &AppHandle, title: &str, body: &str) {
     let Some(w) = app.get_webview_window("main") else {
@@ -14,6 +28,41 @@ pub fn ping(app: &AppHandle, title: &str, body: &str) {
     }
     let _ = w.request_user_attention(Some(UserAttentionType::Informational));
     toast(title, body);
+}
+
+/// Like [`ping`], for a conversation blocked on the person (an approval, a
+/// question). With the window in front it still toasts when another
+/// conversation is open: the card sits where nobody looks while the turn
+/// waits on it.
+pub fn ping_for(app: &AppHandle, session: &str, title: &str, body: &str) {
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let viewing = VIEWING.lock().ok().and_then(|v| v.clone());
+    match alert(in_front(&w), viewing.as_deref(), session) {
+        Alert::None => {}
+        Alert::Toast => toast(title, body),
+        Alert::Full => {
+            let _ = w.request_user_attention(Some(UserAttentionType::Informational));
+            toast(title, body);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Alert {
+    None,
+    /// The window is in front: a taskbar flash would do nothing.
+    Toast,
+    Full,
+}
+
+fn alert(in_front: bool, viewing: Option<&str>, session: &str) -> Alert {
+    match (in_front, viewing == Some(session)) {
+        (false, _) => Alert::Full,
+        (true, true) => Alert::None,
+        (true, false) => Alert::Toast,
+    }
 }
 
 /// Whether our window is the one in front. Tauri's `is_focused` says false
@@ -79,3 +128,17 @@ $x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text
 
 #[cfg(not(windows))]
 fn toast(_: &str, _: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_waiting_conversation_alerts_unless_it_is_the_one_on_screen() {
+        assert_eq!(alert(false, Some("a"), "a"), Alert::Full);
+        assert_eq!(alert(false, None, "a"), Alert::Full);
+        assert_eq!(alert(true, Some("a"), "a"), Alert::None);
+        assert_eq!(alert(true, Some("b"), "a"), Alert::Toast);
+        assert_eq!(alert(true, None, "a"), Alert::Toast);
+    }
+}

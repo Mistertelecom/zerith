@@ -165,6 +165,11 @@ export default function App() {
   sessionsRef.current = sessions;
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selected;
+  // The backend toasts an approval or a question waiting in a conversation
+  // that is not the open one, even with the window in front.
+  useEffect(() => {
+    void api.chatViewing(selected).catch(() => undefined);
+  }, [selected]);
   const sendingSessionsRef = useRef<Set<string>>(new Set());
   const sessionEpochRef = useRef<Record<string, number>>({});
   const bumpSessionEpoch = useCallback((id: string) => {

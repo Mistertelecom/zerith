@@ -1448,6 +1448,8 @@ export const api = {
   ) => invoke<boolean>("answer_approval", { sessionId, id, decision }),
   answerQuestion: (sessionId: string, id: number, answers: string[]) =>
     invoke<boolean>("answer_question", { sessionId, id, answers }),
+  /** Which conversation the window shows (`null`: none). */
+  chatViewing: (sessionId: string | null) => invoke<void>("chat_viewing", { sessionId }),
 };
 
 /** Turn events of every conversation, so a turn running in a chat that is not

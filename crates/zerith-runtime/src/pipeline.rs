@@ -585,6 +585,8 @@ impl Pipeline<'_> {
             return Err("cancelado".into());
         }
         let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
+        let asked_ms = zerith_sessions::migrations::now_ms();
+        let asked = std::time::Instant::now();
         if self.relay {
             on_event(RunEvent::ApprovalNeeded {
                 id,
@@ -606,6 +608,14 @@ impl Pipeline<'_> {
             let _waiting = gate.begin_wait();
             gate.wait(id, self.cancel)
         };
+        let label = match answer {
+            Approval::AllowOnce => "once",
+            Approval::AllowSession => "session",
+            Approval::AllowProject => "project",
+            Approval::Deny if self.cancel.is_cancelled() => "cancelled",
+            Approval::Deny => "deny",
+        };
+        gate.note_wait(id, tool, asked_ms, asked.elapsed(), label, !self.relay);
         match answer {
             Approval::AllowOnce => Ok(()),
             Approval::AllowSession => {

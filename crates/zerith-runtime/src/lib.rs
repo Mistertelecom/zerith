@@ -25,6 +25,7 @@ pub mod decision;
 pub mod events;
 pub mod goal;
 pub mod guards;
+mod lang;
 pub mod learn;
 pub mod memory_request;
 pub mod pipeline;

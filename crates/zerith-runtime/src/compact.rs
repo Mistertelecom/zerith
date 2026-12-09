@@ -421,6 +421,15 @@ impl History {
         self.items.iter().rposition(|i| is_person(&i.msg))
     }
 
+    /// What the person wrote, newest first.
+    pub(crate) fn person_texts(&self) -> impl Iterator<Item = &str> {
+        self.items
+            .iter()
+            .rev()
+            .filter(|i| is_person(&i.msg))
+            .map(|i| i.msg.content.as_str())
+    }
+
     /// Phase 3: whole oldest turns go until `budget` fits. Everything from the
     /// latest user message on is kept.
     /// Returns how many items went.

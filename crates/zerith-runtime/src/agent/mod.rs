@@ -1515,6 +1515,9 @@ fn turn_body(
 
         let mut context: Vec<String> = text_loop.into_iter().collect();
         context.extend(pace_note);
+        // The line before these calls left the person's language (English
+        // tool output pulls long runs along): said right away, not at the end.
+        context.extend(crate::lang::drift_note(&out.text, hist.person_texts()));
         // Images `view_image` checked this step: sent as a real (non-synthetic)
         // message so the provider attaches them; only this exact text is.
         let mut images: Vec<(String, Option<String>)> = Vec::new();
@@ -2931,7 +2934,7 @@ fn sleep_until_woken(
             break "um monitor tem linhas novas";
         }
         if subagent::background_finished(session_id) {
-            break "um subagente em segundo plano terminou; busque com agent_manage action=result";
+            break "um subagente em segundo plano terminou; o resultado chega sozinho, como mensagem, neste passo";
         }
         if Instant::now() >= end {
             break "tempo cumprido";

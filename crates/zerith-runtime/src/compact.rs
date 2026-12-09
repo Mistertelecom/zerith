@@ -419,28 +419,58 @@ impl History {
     }
 
     /// Where phase 2 cuts: `items[..b]` is the span to summarize, the rest is
-    /// kept. The kept tail fits `keep` tokens when possible, starts at a
-    /// message that is not a tool result (a call never loses its answer), and
-    /// never swallows the latest user message. `None`: nothing worth summarizing.
+    /// kept. The kept tail fits `keep` tokens when possible and starts at a
+    /// message that is not a tool result (a call never loses its answer).
+    /// `None`: nothing worth summarizing.
+    ///
+    /// The turns before the latest user message go first, and the current
+    /// turn is kept whole while that is enough. A long turn is most of the
+    /// history, though (a 100-step run after one "continue"): with only a
+    /// summary before it, nothing was summarizable, every shrink fell back to
+    /// cutting old tool results, which bought little, came back sooner each
+    /// time and rewrote the cached prompt on every cut, and the model re-read
+    /// the files it had lost. Then the turn's own older steps are summarized
+    /// too, up to the kept tail; the person's request goes into the span but
+    /// stays verbatim in the summary's quotes ([`user_quotes`]).
     pub fn plan_span(&self, keep: usize) -> Option<usize> {
-        let last_user = self.last_real_user()?;
+        let len = self.items.len();
         let mut tail = 0;
-        let mut b0 = self.items.len();
-        for i in (0..self.items.len()).rev() {
+        let mut b0 = len;
+        for i in (0..len).rev() {
             tail += cost(&self.items[i].msg);
             if tail > keep {
                 break;
             }
             b0 = i;
         }
-        let b = (b0.max(1)..=last_user)
-            .find(|&i| self.items[i].msg.role != PRole::Tool)
-            .unwrap_or(last_user);
         // A lone summary is already as small as it gets.
-        if b == 0 || (b == 1 && self.items[0].summary_row.is_some()) {
-            return None;
+        let worth = |b: usize| b > 1 || (b == 1 && self.items[0].summary_row.is_none());
+        let last_user = self.last_real_user();
+        let before_turn = last_user.map(|lu| {
+            (b0.max(1)..=lu)
+                .find(|&i| self.items[i].msg.role != PRole::Tool)
+                .unwrap_or(lu)
+        });
+        // Where the current turn starts: the person's message, or, once an
+        // earlier mid-turn summary took it in, the newest summary.
+        let turn_start =
+            last_user.or_else(|| self.items.iter().rposition(|i| i.summary_row.is_some()));
+        // Only when the turn alone is over `keep` (the kept tail starts inside it).
+        let in_turn = turn_start.filter(|&t| b0 > t).and_then(|t| {
+            (b0..len)
+                .find(|&i| self.items[i].msg.role == PRole::Assistant)
+                .filter(|&b| worth(b) && b > t)
+        });
+        match (before_turn.filter(|&b| worth(b)), in_turn) {
+            // The earlier turns hold enough to matter: the current one stays whole.
+            (Some(b), _)
+                if self.items[..b].iter().map(|i| cost(&i.msg)).sum::<usize>() >= keep / 2 =>
+            {
+                Some(b)
+            }
+            (_, Some(b)) => Some(b),
+            (b, None) => b,
         }
-        Some(b)
     }
 
     /// `items[..b]` become one summary item.
@@ -1803,6 +1833,63 @@ mod tests {
         );
         h.drop_oldest(1);
         assert!(h.items.iter().any(|i| i.msg.content.starts_with("TAREFA")));
+    }
+
+    /// A 100-step run after one "continue": with only a summary before it,
+    /// nothing was summarizable and every shrink fell back to cutting tool
+    /// results. Now the turn's own older steps are summarized, the request
+    /// quoted verbatim, the newest steps kept, a call never split from its
+    /// result; and the next shrink, with the request inside a summary, can
+    /// still summarize again.
+    #[test]
+    fn a_long_turn_summarizes_its_own_older_steps() {
+        let big = || "x".repeat(4000);
+        let summary = || Item {
+            msg: ChatMessage::synthetic_user(format!("{SUMMARY_HEADER}\nresumo antigo")),
+            lo: 1,
+            hi: 5,
+            summary_row: Some(9),
+        };
+        let mut v = vec![
+            summary(),
+            Item::plain(ChatMessage::user("TAREFA: ligar o tráfego")),
+        ];
+        for n in 0..10 {
+            v.push(Item::plain(call(&format!("c{n}"), "read_file", "{}")));
+            v.push(Item::plain(ChatMessage::tool(format!("c{n}"), big())));
+        }
+        let h = History::new(Vec::new(), v.clone());
+        let b = h.plan_span(3000).unwrap();
+        assert!(b > 2, "the turn's older steps go too, cut at {b}");
+        assert!(b < h.items.len(), "the newest steps stay");
+        assert_eq!(h.items[b].msg.role, PRole::Assistant);
+        assert!(user_quotes(&h.items[..b], 10_000).contains("> TAREFA: ligar o tráfego"));
+
+        // After that summary the request lives in it: the turn can shrink again.
+        let mut again = vec![summary()];
+        again.extend(v[b..].iter().cloned());
+        for n in 10..20 {
+            again.push(Item::plain(call(&format!("c{n}"), "read_file", "{}")));
+            again.push(Item::plain(ChatMessage::tool(format!("c{n}"), big())));
+        }
+        let h = History::new(Vec::new(), again);
+        let b = h.plan_span(3000).unwrap();
+        assert!(
+            b > 1 && h.items[b].msg.role == PRole::Assistant,
+            "cut at {b}"
+        );
+
+        // A turn that fits in `keep` stays whole: nothing to summarize here.
+        let short = History::new(
+            Vec::new(),
+            vec![
+                summary(),
+                Item::plain(ChatMessage::user("TAREFA")),
+                Item::plain(call("c0", "read_file", "{}")),
+                Item::plain(ChatMessage::tool("c0", "ok")),
+            ],
+        );
+        assert_eq!(short.plan_span(3000), None);
     }
 
     /// The newest summary is all that is left of the turns it replaced. With

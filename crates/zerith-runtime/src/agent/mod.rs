@@ -749,6 +749,8 @@ fn turn_body(
         (None, None) => &default_summarizer,
     };
     let mut summary_backoff = SummaryBackoff::default();
+    // Calibrated size below which no shrink runs, after one that gained little.
+    let mut shrink_floor = 0usize;
     let offered: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     if !is_root_orchestrator {
         remember_groups(session_id, &offered);
@@ -920,7 +922,8 @@ fn turn_body(
                 initial_scale
             };
             let calibrated = (hist.tokens() as f64 * real_scale) as usize;
-            if calibrated > shrink_at(window, schema_tokens, b, folded()) {
+            let line = shrink_at(window, schema_tokens, b, folded());
+            if calibrated > line && calibrated >= shrink_floor {
                 let before = hist.tokens();
                 // shrink measures in estimate units: the same cap, in them.
                 // Only when calibrated; the floor keeps a wild ratio from
@@ -958,6 +961,18 @@ fn turn_body(
                         item.msg.thinking_blocks.clear();
                     }
                 }
+                // A cut that bought little (one or two old results, when
+                // nothing could be summarized) still rewrote the whole cached
+                // prompt: a 100-step turn cut on almost every step, ~115k of
+                // cache written each time to save ~1k. The next cut waits
+                // until the history grew by a tenth of the line again; never
+                // past the window's own budget.
+                let gained = (before.saturating_sub(hist.tokens()) as f64 * real_scale) as usize;
+                shrink_floor = if gained < line / 10 {
+                    (calibrated + line / 10).min(window_budget)
+                } else {
+                    0
+                };
             }
         }
 

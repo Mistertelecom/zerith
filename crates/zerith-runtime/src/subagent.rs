@@ -1770,7 +1770,9 @@ pub(crate) fn join_background(
         if let Ok(mut m) = background().lock() {
             m.remove(&id);
         }
-        out.push((id, slot.name.clone(), r));
+        let joined = (id, slot.name.clone(), r);
+        remember_delivered(session, &joined);
+        out.push(joined);
     }
     pump();
     out
@@ -1798,6 +1800,9 @@ pub(crate) fn collect_finished(session: &str) -> Vec<Joined> {
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    for joined in &out {
+        remember_delivered(session, joined);
+    }
     out
 }
 
@@ -2007,6 +2012,39 @@ pub(crate) fn relay_steer(session: &str, inbox: &InboxReceiver, background: bool
 fn background() -> &'static Mutex<HashMap<String, Arc<BgSlot>>> {
     static M: OnceLock<Mutex<HashMap<String, Arc<BgSlot>>>> = OnceLock::new();
     M.get_or_init(Default::default)
+}
+
+/// Results already handed to a conversation, newest last. A compaction can
+/// summarize a long report away while the parent still works from it; asked
+/// again, `agent_manage result` gives the text back instead of "unknown".
+fn delivered() -> &'static Mutex<Vec<(String, Joined)>> {
+    static M: OnceLock<Mutex<Vec<(String, Joined)>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// How many handed-over results are kept, across conversations.
+const DELIVERED_KEEP: usize = 32;
+
+fn remember_delivered(session: &str, joined: &Joined) {
+    if let Ok(mut v) = delivered().lock() {
+        v.retain(|(s, j)| !(s == session && j.0 == joined.0));
+        v.push((session.to_string(), joined.clone()));
+        let extra = v.len().saturating_sub(DELIVERED_KEEP);
+        v.drain(..extra);
+    }
+}
+
+/// A result this conversation already received, worded for a second read.
+fn redeliver(session: &str, id: &str) -> Option<Result<String, String>> {
+    let v = delivered().lock().ok()?;
+    let (_, (_, name, r)) = v.iter().rev().find(|(s, j)| s == session && j.0 == id)?;
+    let head = format!(
+        "[{id} ({name}) já tinha terminado e o resultado foi entregue antes; o mesmo texto de novo:]\n\n"
+    );
+    Some(match r {
+        Ok(t) => Ok(format!("{head}{t}")),
+        Err(e) => Err(format!("{head}{e}")),
+    })
 }
 
 /// What a turn binds into its registry's host.
@@ -2688,8 +2726,11 @@ impl Services for Runtime {
             .map_err(|_| "registro corrompido".to_string())?
             .get(id)
             .cloned()
-            .filter(|s| s.parent == session)
-            .ok_or_else(|| format!("subagente desconhecido: {id}"))?;
+            .filter(|s| s.parent == session);
+        let Some(slot) = slot else {
+            return redeliver(session, id)
+                .unwrap_or_else(|| Err(format!("subagente desconhecido: {id}")));
+        };
         // Wait for the child instead of answering "running" at once: an
         // instant answer is what sent orchestrators into list/result loops.
         // But not for all of it: after a few minutes the parent gets the
@@ -2722,6 +2763,7 @@ impl Services for Runtime {
         if let Ok(mut m) = background().lock() {
             m.remove(id);
         }
+        remember_delivered(session, &(id.to_string(), slot.name.clone(), r.clone()));
         r
     }
 
@@ -2764,13 +2806,20 @@ impl Services for Runtime {
                     .filter(|(_, s)| s.parent == session && s.result().is_some())
                     .map(|(id, s)| {
                         format!(
-                            "{id} · {} · terminou; busque com agent_manage action=result",
+                            "{id} · {} · terminou; o resultado chega sozinho no próximo passo",
                             s.name
                         )
                     })
                     .collect();
                 done.sort();
                 lines.extend(done);
+            }
+            // Already handed over: listed so a compacted parent can read it again.
+            if let Ok(v) = delivered().lock() {
+                lines.extend(v.iter().filter(|(s, _)| s == session).map(|(_, (id, name, r))| {
+                    let how = if r.is_ok() { "terminou" } else { "falhou" };
+                    format!("{id} · {name} · {how}, resultado já entregue (agent_manage action=result id={id} repete o texto)")
+                }));
             }
             let answer = if lines.is_empty() {
                 "nenhum subagente ativo".to_string()
@@ -3819,5 +3868,29 @@ mod wrap_up_tests {
         let mut m = background().lock().unwrap();
         m.remove("cf-2");
         m.remove("cf-3");
+    }
+
+    /// SAMPLE-APP: a compaction summarized a review away while the parent
+    /// still worked from it, and asking again answered "subagente
+    /// desconhecido", so it ran the review a second time.
+    #[test]
+    fn a_handed_over_result_can_be_read_again() {
+        background().lock().unwrap().insert(
+            "rd-1".into(),
+            Arc::new(BgSlot {
+                parent: "rd-s".into(),
+                name: "review: mapa".into(),
+                cancel: Cancel::default(),
+                state: Mutex::new(Bg::Done("10 bugs no mapa".into())),
+            }),
+        );
+        assert_eq!(collect_finished("rd-s").len(), 1);
+        let again = redeliver("rd-s", "rd-1").expect("kept").unwrap();
+        assert!(again.contains("10 bugs no mapa"), "{again}");
+        assert!(again.contains("já tinha terminado"), "{again}");
+        assert!(
+            redeliver("rd-outra", "rd-1").is_none(),
+            "another chat does not see it"
+        );
     }
 }

@@ -602,3 +602,75 @@ fn a_plan_mode_turn_is_told_the_rules_and_delivers_through_exit_plan_mode() {
     let ev = store.events(&sid, 0, 1000).unwrap();
     assert_eq!(ev.iter().filter(|e| e.kind == "plan/nudge").count(), 1);
 }
+
+/// `exit_plan_mode` is offered only where it works: not in the default mode
+/// (a "planeje apenas" there went into it and came back refused), and from
+/// the step after `enter_plan_mode` switches to plan.
+#[test]
+fn exit_plan_mode_is_offered_only_in_plan_mode() {
+    let dir = tmp();
+    let settings = Settings::default();
+    let offered: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+    let seen = offered.clone();
+    let url = serve(move |b| {
+        let names: Vec<String> = b["tools"]
+            .as_array()
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        seen.lock().unwrap().push(names);
+        if has_tool_result(b) {
+            text("Modo plano ativo; vou ler antes de planejar.")
+        } else {
+            call("e1", "enter_plan_mode", json!({}))
+        }
+    });
+    let store = Store::open_in_memory().unwrap();
+    let sid = store.create_session("t", SessionSource::Native).unwrap().id;
+    let mut policy = Policy::from_settings_with_env(&settings, dir.path(), |_| None).unwrap();
+    let guards = Guards::new(settings.clone(), &mut policy, sid.clone());
+    let mut reg = Registry::new();
+    reg.register(guards.enter_plan_mode_tool());
+    reg.register(guards.exit_plan_mode_tool());
+    run_agent_turn(
+        &store,
+        &client(&url, None),
+        TurnContext {
+            settings: Some(&settings),
+            no_project_instructions: true,
+            ..TurnContext::default()
+        },
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&policy),
+            middleware: vec![Box::new(guards)],
+            ..Default::default()
+        },
+        &sid,
+        "m",
+        "vamos planejar a troca do login",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let offered = offered.lock().unwrap();
+    // A third request is the plan-mode nudge: the turn ended with the plan
+    // only in the text.
+    assert!(offered.len() >= 2, "{offered:?}");
+    assert!(
+        offered[0].iter().any(|n| n == "enter_plan_mode"),
+        "{offered:?}"
+    );
+    assert!(
+        !offered[0].iter().any(|n| n == "exit_plan_mode"),
+        "default mode: {offered:?}"
+    );
+    assert!(
+        offered[1].iter().any(|n| n == "exit_plan_mode"),
+        "after enter_plan_mode: {offered:?}"
+    );
+    assert_eq!(policy.mode(), Mode::Plan);
+}

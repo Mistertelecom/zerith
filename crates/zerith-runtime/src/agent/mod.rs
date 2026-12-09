@@ -666,6 +666,13 @@ fn turn_body(
         s
     };
 
+    // `exit_plan_mode` only where it works: offered in every mode, a "vamos
+    // planejar apenas" in the default mode went into it (two minutes of
+    // plan), came back refused, and was written again as the answer. Added
+    // mid-turn when `enter_plan_mode` switches to plan.
+    let starts_in_plan = agent
+        .policy
+        .is_some_and(|p| p.mode() == zerith_security::Mode::Plan);
     let mut defs: Vec<ToolDef> = agent
         .tools
         .map(|r| {
@@ -705,6 +712,7 @@ fn turn_body(
                 .filter(|s| !s.source.starts_with(zerith_tools::DEFERRED_SOURCE))
                 // Old names (`shell_output`) run but are not offered.
                 .filter(|s| !s.source.starts_with(zerith_tools::ALIAS_SOURCE))
+                .filter(|s| starts_in_plan || s.name != crate::guards::EXIT_PLAN_MODE)
                 .filter(|s| {
                     if is_root_orchestrator {
                         is_orchestrator_root_tool(&s.name)
@@ -1756,6 +1764,27 @@ fn turn_body(
                                 names.join(", ")
                             ));
                         }
+                    }
+                }
+                // Plan mode entered mid-turn: its way out, offered from the
+                // next step on.
+                if outcome.ok
+                    && call.name == crate::guards::ENTER_PLAN_MODE
+                    && !defs.iter().any(|d| d.name == crate::guards::EXIT_PLAN_MODE)
+                {
+                    if let Some(s) = agent
+                        .tools
+                        .and_then(|r| r.get(crate::guards::EXIT_PLAN_MODE))
+                    {
+                        defs.push(ToolDef {
+                            name: s.name.clone(),
+                            description: s.description.clone(),
+                            parameters: s.parameters.clone(),
+                        });
+                        log.emit(
+                            "turn/tools_added",
+                            json!({"by": "enter_plan_mode", "tools": [crate::guards::EXIT_PLAN_MODE]}),
+                        );
                     }
                 }
                 record(

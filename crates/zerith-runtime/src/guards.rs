@@ -331,7 +331,12 @@ impl Guards {
 
     fn exit_plan(&self, call: &ToolInvocation) -> Flow {
         if !self.gate.in_plan() {
-            return Flow::Deny("exit_plan_mode só vale no modo plan".into());
+            // Offered only in plan mode now; a call from an old step says
+            // what to do with the plan instead of only refusing it.
+            return Flow::Deny(
+                "fora do modo plano não há aprovação por ferramenta: entregue este plano como a sua resposta, em texto"
+                    .into(),
+            );
         }
         let plan = call.args.get("plan").and_then(Value::as_str).unwrap_or("");
         if plan.trim().is_empty() {

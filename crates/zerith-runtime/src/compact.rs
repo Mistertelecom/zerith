@@ -667,6 +667,91 @@ fn user_quotes(items: &[Item], budget: usize) -> String {
 /// Heads the verbatim quotes under a summary.
 const QUOTES_HEADER: &str = "[the person's own words, verbatim]";
 
+/// Heads the children's reports carried under a summary.
+const REPORTS_HEADER: &str = "[subagent reports already delivered, verbatim]";
+/// Room for those reports under one summary, and for one of them.
+const REPORTS_CHARS: usize = 12_000;
+const REPORT_CHARS: usize = 6_000;
+
+/// What the loop hands over when background children finish (one `## id
+/// (name)` section each). A summary used to fold these into a line or two
+/// while the parent still worked from them: SAMPLE-APP lost a ten-bug review
+/// and ran it again.
+fn is_children_report(content: &str) -> bool {
+    content.starts_with("[Subagente em segundo plano terminou")
+        || content.starts_with("[Os subagentes em segundo plano terminaram")
+}
+
+/// The `## sub-N (...)` sections of a report or of an earlier summary's
+/// carried block. Split on the id, not on `## `: a report has its own
+/// headings.
+fn report_sections(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("## sub-") {
+        let body = &rest[at..];
+        let end = body[3..].find("\n## sub-").map_or(body.len(), |e| e + 3);
+        out.push(body[..end].trim_end().to_string());
+        rest = &body[end..];
+    }
+    out
+}
+
+/// The newest children's reports handed over in `items` (and those an
+/// earlier summary carried), word for word within `budget` characters, in
+/// order. Ids that did not fit are named, with how to read them again.
+fn child_reports(items: &[Item], budget: usize) -> String {
+    let mut picked: Vec<String> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
+    let mut used = 0;
+    for it in items.iter().rev() {
+        let m = &it.msg;
+        let sections = if it.summary_row.is_some() {
+            m.content
+                .split_once(REPORTS_HEADER)
+                .map(|(_, r)| report_sections(r.split(QUOTES_HEADER).next().unwrap_or("")))
+                .unwrap_or_default()
+        } else if m.role == PRole::User && is_children_report(&m.content) {
+            report_sections(&m.content)
+        } else {
+            continue;
+        };
+        for sec in sections.into_iter().rev() {
+            let sec = if sec.chars().count() > REPORT_CHARS {
+                let head: String = sec.chars().take(REPORT_CHARS).collect();
+                format!("{head}… [cortado]")
+            } else {
+                sec
+            };
+            if used + sec.len() > budget {
+                let id = sec
+                    .trim_start_matches("## ")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                left_out.push(id);
+                continue;
+            }
+            used += sec.len();
+            picked.push(sec);
+        }
+    }
+    if picked.is_empty() && left_out.is_empty() {
+        return String::new();
+    }
+    picked.reverse();
+    let mut block = format!("\n\n{REPORTS_HEADER}\n{}", picked.join("\n\n"));
+    if !left_out.is_empty() {
+        left_out.reverse();
+        block.push_str(&format!(
+            "\n\n[sem espaço aqui: {}; `agent_manage action=result id=<id>` traz o texto de novo enquanto o app não reinicia]",
+            left_out.join(", ")
+        ));
+    }
+    block
+}
+
 /// Phase 2 on `hist`: summarize the oldest span, store the summary row, swap
 /// the span for it. Brackets the work with `compaction/start` ..
 /// `compaction/end`; a start without an end is a crash. `Ok(None)`: nothing
@@ -752,12 +837,16 @@ pub(crate) fn summarize_into(
     // the span, so a model that copied or edited them cannot change them.
     let text = text
         .split_once(QUOTES_HEADER)
-        .map_or(text.as_str(), |(t, _)| t)
+        .map_or(text.as_str(), |(t, _)| t);
+    let text = text
+        .split_once(REPORTS_HEADER)
+        .map_or(text, |(t, _)| t)
         .trim_end();
     // At most a quarter of the tail kept (~4 chars a token): a small
     // window must not lose the summary to its own quotes.
     let quotes = user_quotes(span, USER_QUOTES_CHARS.min(keep));
-    let content = format!("{SUMMARY_HEADER}\n{text}{quotes}");
+    let reports = child_reports(span, REPORTS_CHARS.min(keep));
+    let content = format!("{SUMMARY_HEADER}\n{text}{reports}{quotes}");
     let raw_json =
         json!({"summary": {"start_id": lo, "end_id": hi, "supersedes": supersedes}}).to_string();
 
@@ -2134,6 +2223,59 @@ mod tests {
         assert!(
             SUMMARY_PROMPT.contains("## Next move") && SUMMARY_PROMPT.contains("commit confirmed")
         );
+    }
+
+    /// SAMPLE-APP: a summary folded a delivered ten-bug review into a line
+    /// while the parent still worked from it. The reports ride under the
+    /// summary word for word (their own `## ` headings intact), a later
+    /// summary carries them, and what does not fit is named.
+    #[test]
+    fn delivered_subagent_reports_survive_a_summary_verbatim() {
+        let item = |msg: ChatMessage| Item {
+            msg,
+            lo: 1,
+            hi: 1,
+            summary_row: None,
+        };
+        let report = "[Subagente em segundo plano terminou (mensagem automática do Zerith).]\n\n## sub-2 (review: mapa)\nEstado: concluído\n\n## Bugs\n1. clique abre a tela errada\n2. ícone gigante\n\n## sub-3 (general: servidor)\nEstado: parcial";
+        let span = vec![
+            item(ChatMessage::user("revise o mapa")),
+            item(ChatMessage::synthetic_user(report)),
+            item(ChatMessage::assistant("corrijo os 2", vec![])),
+        ];
+        let r = child_reports(&span, 12_000);
+        assert!(r.contains(REPORTS_HEADER), "{r}");
+        assert!(
+            r.contains("## Bugs\n1. clique abre a tela errada\n2. ícone gigante"),
+            "{r}"
+        );
+        assert!(
+            r.find("sub-2").unwrap() < r.find("sub-3").unwrap(),
+            "in order"
+        );
+        assert!(
+            !user_quotes(&span, 6_000).contains("Bugs"),
+            "a report is not the person"
+        );
+
+        let earlier = Item {
+            msg: ChatMessage::synthetic_user(format!("{SUMMARY_HEADER}\nresumo{r}")),
+            lo: 1,
+            hi: 3,
+            summary_row: Some(9),
+        };
+        let carried = child_reports(&[earlier], 12_000);
+        assert!(
+            carried.contains("2. ícone gigante") && carried.contains("sub-3"),
+            "{carried}"
+        );
+
+        let tight = child_reports(&span, 60);
+        assert!(
+            tight.contains("sub-3 (general") && !tight.contains("## Bugs"),
+            "{tight}"
+        );
+        assert!(tight.contains("sem espaço aqui: sub-2"), "{tight}");
     }
 
     /// One long task (a subagent): every step adds results, the older ones

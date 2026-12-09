@@ -1,4 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { api, jobsApi, learnApi, type LearnedItem, type Todo } from "../lib/api";
 import { tr, useLang, type Lang } from "../lib/i18n";
 import { useShowReasoning, useToolsView } from "../lib/uiPrefs";
@@ -572,7 +573,11 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
 const isWeb = (src: string) => /^(https?:|data:)/i.test(src);
 const USER_IMG = /^!\[([^\]\n]*)\]\(<([^>\n]+)>\)\s*$/gm;
 
-/** Full-window view of one image; Esc or a click outside closes it. */
+/** Full-window view of one image; Esc or a click outside closes it. Rendered
+ * on `document.body`: each message has `content-visibility: auto` (paint
+ * containment), which makes it the box a `position: fixed` child is placed
+ * in and clipped to, so the view opened inside the message as an invisible
+ * blurred layer and the image never showed. */
 function Lightbox({ src, url, alt, onClose }: { src: string; url: string; alt: string; onClose: () => void }) {
   const root = useRef<HTMLDivElement>(null);
   const closeBtn = useRef<HTMLButtonElement>(null);
@@ -605,7 +610,7 @@ function Lightbox({ src, url, alt, onClose }: { src: string; url: string; alt: s
   const isHttp = /^https?:/i.test(src);
   const canOpenExternally = isHttp || !isWeb(src);
   const open = () => (isHttp ? void api.openUrl(src) : void api.openImage(src));
-  return (
+  return createPortal(
     <div ref={root} className="lightbox" role="dialog" aria-modal="true" aria-label={alt || "Imagem"} onClick={onClose}>
       <img src={url} alt={alt} onClick={(e) => e.stopPropagation()} />
       <div className="lightbox-bar" onClick={(e) => e.stopPropagation()}>
@@ -620,7 +625,8 @@ function Lightbox({ src, url, alt, onClose }: { src: string; url: string; alt: s
           <X size={16} strokeWidth={2} />
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

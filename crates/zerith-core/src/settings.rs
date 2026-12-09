@@ -290,7 +290,9 @@ pub struct ContextSettings {
     /// step): past it, old tool output is pruned and, if still over, the
     /// oldest part is summarized, so a long chat stays fast without starting
     /// a new one. Below the model window's own line. `0` turns it off (only
-    /// the window line then).
+    /// the window line then). 200k, not 120k: at 120k a long turn (~190
+    /// steps) was summarized 3 or 4 times, each time losing detail it still
+    /// worked from; the tool schemas (~40k) ride on top of it.
     #[serde(default = "default_comfort_tokens")]
     pub comfort_tokens: usize,
 }
@@ -300,7 +302,7 @@ fn default_imported_compact_tokens() -> usize {
 }
 
 fn default_comfort_tokens() -> usize {
-    120_000
+    200_000
 }
 
 impl Default for ContextSettings {
@@ -1135,7 +1137,7 @@ impl Settings {
         Ok(())
     }
 
-    /// A key's built-in default (`context.comfort_tokens` -> `120000`), read
+    /// A key's built-in default (`context.comfort_tokens` -> `200000`), read
     /// off the serialized default Settings. `None`: no such key, or it has no
     /// default value (an optional field left unset).
     pub fn default_value(key: &str) -> Option<String> {
@@ -2440,12 +2442,12 @@ enabled = true
         Settings::set_user_key(&paths, "context.comfort_tokens", None).unwrap();
         assert_eq!(
             Settings::load(&paths, None).settings.context.comfort_tokens,
-            120_000
+            200_000
         );
         // A key at its default still answers; a typo does not.
         assert_eq!(
             Settings::default_value("context.comfort_tokens").as_deref(),
-            Some("120000")
+            Some("200000")
         );
         assert_eq!(Settings::default_value("contex.comfort_tokens"), None);
     }

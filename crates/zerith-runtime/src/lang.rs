@@ -14,7 +14,8 @@ const PT: &[&str] = &[
     "o", "os", "de", "da", "das", "dos", "que", "não", "é", "para", "com", "um", "uma", "na", "em",
     "por", "mais", "agora", "já", "está", "isso", "esse", "essa", "eu", "ele", "vou", "ou", "mas",
     "também", "sem", "ao", "pelo", "pela", "foi", "são", "ficou", "antes", "depois", "confiro",
-    "leio", "rodo", "vejo",
+    "leio", "rodo", "vejo", "e", "veja", "diga", "rode", "coloque", "resolva", "abra", "faça",
+    "quero", "porque", "quando", "onde", "como",
 ];
 const EN: &[&str] = &[
     "the", "is", "are", "and", "of", "to", "i'll", "i'm", "it's", "this", "that", "now", "with",

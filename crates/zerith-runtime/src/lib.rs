@@ -3037,20 +3037,76 @@ mod skills_tests {
         );
     }
 
-    /// The shipped `linux-server-admin`, once enabled, is what `net_connect`
-    /// to a Linux server attaches: whole (it is written to fit the digest),
-    /// with its OpenRC table and its production rule.
-    #[test]
-    fn the_shipped_linux_skill_rides_whole_on_a_linux_connect() {
-        let tmp = tempfile::tempdir_in(scratch()).unwrap();
-        let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
+    /// Every skill the repository's plugins ship, and the shipped
+    /// third-party ones, installed and enabled: a library as the app has it.
+    fn shipped_library(tmp: &std::path::Path) -> zerith_skills::Library {
+        let lib = zerith_skills::Library::open(tmp.join("skills")).unwrap();
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (added, failed) = lib.seed_disabled(&root.join("bundled-skills")).unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        assert!(added.iter().any(|n| n == "linux-server-admin"), "{added:?}");
         for n in &added {
             lib.set_status(n, zerith_skills::Status::Enabled).unwrap();
         }
+        for plugin in std::fs::read_dir(root.join("plugins")).unwrap().flatten() {
+            let Ok(skills) = std::fs::read_dir(plugin.path().join("skills")) else {
+                continue;
+            };
+            for dir in skills
+                .flatten()
+                .filter(|d| d.path().join("SKILL.md").is_file())
+            {
+                // A plugin may ship a skill also in `bundled-skills`
+                // (systematic-debugging): one copy is enough here.
+                match lib.install(&dir.path(), "t") {
+                    Ok(row) => lib
+                        .set_status(&row.name, zerith_skills::Status::Enabled)
+                        .unwrap(),
+                    Err(e) if e.to_string().contains("already installed") => {}
+                    Err(e) => panic!("{}: {e}", dir.path().display()),
+                }
+            }
+        }
+        lib
+    }
+
+    /// Requests like SAMPLE-APP's find the skills written for them, not the
+    /// Postgres ones a Go server on SQLite got four times, nor a UPS skill
+    /// for "golang go server sqlite monitoring icmp snmp".
+    #[test]
+    fn the_dude_go_requests_find_their_skills() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = shipped_library(tmp.path());
+        for (prompt, want) in [
+            (
+                "o rollup do servidor Go dá database is locked no SQLite em produção",
+                "sqlite-server",
+            ),
+            (
+                "a taxa da interface pelo SNMP (ifHCInOctets) dá 0 bps e o ping do coletor marca queda",
+                "noc-snmp-icmp-collector",
+            ),
+            (
+                "servidor em Go com goroutines por coletor e parada limpa no SIGTERM",
+                "go-backend-service",
+            ),
+            (
+                "o gráfico ECharts fica em branco ao trocar o período de 6h para 24h",
+                "chart-design",
+            ),
+        ] {
+            let got = likely_skills(&lib, prompt, &[]);
+            assert!(got.iter().any(|n| n == want), "{prompt}: {got:?}");
+        }
+    }
+
+    /// The `linux-server-admin` the infra plugin ships is what `net_connect`
+    /// to a Linux server attaches: whole (it is written to fit the digest),
+    /// with its OpenRC table, its production rule and the pointer to
+    /// `mudanca-segura`.
+    #[test]
+    fn the_shipped_linux_skill_rides_whole_on_a_linux_connect() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = shipped_library(tmp.path());
         let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\nfarol:~$";
         let note = device_skills_note(&lib, out, &mut std::collections::HashSet::new()).unwrap();
         assert!(
@@ -3059,6 +3115,7 @@ mod skills_tests {
         );
         assert!(note.contains("rc-service <s> status"), "{note}");
         assert!(note.contains("tag `producao`"), "{note}");
+        assert!(note.contains("`mudanca-segura`"), "{note}");
         assert!(note.contains("## Não faça"), "the whole body: {note}");
     }
 

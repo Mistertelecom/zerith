@@ -1,6 +1,6 @@
 ---
 name: chart-design
-description: "Use ao criar ou corrigir gráficos e painéis (gráfico de latência, tráfego, uso de banda, série temporal, histórico, sparkline, indicadores/KPI, dashboard; chart, graph, plot em SVG, React, Recharts, canvas). Eixos com escala redonda e unidade, eixo de tempo sem rótulo repetido, sobreposto ou cortado, vírgula decimal, estados sem dados e de uma amostra, marcas de falha, cor e contraste em tema escuro, e como conferir o gráfico na tela."
+description: "Use ao criar ou corrigir gráficos e painéis (gráfico de latência, tráfego, uso de banda, série temporal, histórico, sparkline, indicadores/KPI, dashboard; chart, graph, plot em SVG, React, Recharts, ECharts, Chart.js, canvas). Eixos com escala redonda e unidade, eixo de tempo sem rótulo repetido, sobreposto ou cortado, vírgula decimal, estados sem dados e de uma amostra, marcas de falha, cor e contraste em tema escuro, e como conferir o gráfico na tela."
 category: software-development
 ---
 
@@ -123,12 +123,24 @@ export function thinLabels(xs: number[], labels: string[], fontPx = 11, gapPx = 
 - Values that update live (a monitor every 10 s) animate at most briefly; the axis must not
   jump on every tick — extend the domain in steps.
 
-## 8. Test the logic, look at the result
+## 8. A chart library inside React
+
+ECharts, Chart.js and uPlot draw into one DOM node. When React replaces that node (switching
+tab, period or panel remounts the container), the old instance keeps drawing into a node that
+is gone and the new one stays blank: the "chart goes blank when I switch 6h to 24h" bug.
+- Create the instance for the node you have now, and replace it when the node changed:
+  `if (!chart || chart.getDom() !== el) { chart?.dispose(); chart = echarts.init(el); }`
+  (Chart.js: `chart.canvas !== canvas`).
+- Dispose on unmount; call `resize()` from a `ResizeObserver` on the container, not only on
+  window resize (a panel that opens changes the size without one).
+- Set the data after the instance exists, in the same effect, so a remount redraws it.
+
+## 9. Test the logic, look at the result
 
 - Unit-test the pure parts: tick generation (including flat data and fractional steps),
   number formatting in the locale, label thinning with two close timestamps, empty and
   one-sample inputs.
 - Then look at the chart on screen in each state: no data, one sample, a full window, a
-  failure in the middle, **and right after an action that adds a sample** (e.g. "Testar
-  agora"), at the narrowest window size. Check that no two labels touch, none is cut, every
+  failure in the middle, **right after an action that adds a sample** (e.g. "Testar
+  agora"), and **after switching the period and the tab twice**, at the narrowest window size. Check that no two labels touch, none is cut, every
   number has its unit and the locale's decimal mark.

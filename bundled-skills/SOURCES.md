@@ -34,12 +34,6 @@ Apple, com regras de desktop (menu, janelas, atalhos). O `scripts/pull-hig.mjs`
 do `apple-design` baixa o HIG do site da Apple para regerar as referências: a
 skill não precisa dele para revisar.
 
-## Escritas pelo Zerith
-
-| Skill | Base consultada | Licença |
-|---|---|---|
-| linux-server-admin | Texto próprio. Estrutura inspirada em `host-linux-ops` (https://github.com/toxicoder/evo-t1-coder-stack, inventário só leitura e risco nomeado), `add-server` (https://github.com/netherportal3/nethersec, regras de mudança e de login) e `linux-administration` (https://github.com/BagelHole/DevOps-Security-Agent-Skills, limites de operação), todas MIT. Nenhuma cobria Alpine/OpenRC nem as ferramentas do Zerith. | MIT |
-
 ## O que ficou de fora e por quê
 
 - `doc-coauthoring` (anthropics/skills): a skill não traz licença e o repositório

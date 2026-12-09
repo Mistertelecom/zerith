@@ -2575,7 +2575,10 @@ pub fn vendor_terms(v: zerith_tools::network::Vendor) -> &'static [&'static str]
         Proxmox => &["proxmox", "pve"],
         JuniperJunos => &["juniper", "junos"],
         FortinetFortiOs => &["fortinet", "fortigate", "fortios"],
-        Linux | Generic => &[],
+        // A Linux server got no skill on connect: the Orion VM's deploy ran
+        // with none. Matched by name only (see `device_skills_note`).
+        Linux => &["linux"],
+        Generic => &[],
     }
 }
 
@@ -2861,14 +2864,23 @@ pub fn device_skills_note(
         .nth(1)?
         .split([',', ')', ' '])
         .next()?;
-    let terms = vendor_terms(zerith_tools::network::Vendor::parse(raw)?);
+    let vendor = zerith_tools::network::Vendor::parse(raw)?;
+    let terms = vendor_terms(vendor);
     if terms.is_empty() {
         return None;
     }
+    // "linux" is in the description of game, media and app servers alike:
+    // for a Linux box only a skill named for it is the procedure.
+    let by_name = vendor == zerith_tools::network::Vendor::Linux;
     let mut hits: Vec<_> = zerith_skills::search::search_boosted(lib, "", terms, 8)
         .into_iter()
         .filter(|h| {
-            zerith_skills::search::tokens(&format!("{} {}", h.name, h.description))
+            let hay = if by_name {
+                h.name.clone()
+            } else {
+                format!("{} {}", h.name, h.description)
+            };
+            zerith_skills::search::tokens(&hay)
                 .iter()
                 .any(|t| terms.contains(&t.as_str()))
         })
@@ -3023,6 +3035,31 @@ mod skills_tests {
             !got.iter().any(|n| DESIGN_SKILLS.contains(&n.as_str())),
             "{got:?}"
         );
+    }
+
+    /// The shipped `linux-server-admin`, once enabled, is what `net_connect`
+    /// to a Linux server attaches: whole (it is written to fit the digest),
+    /// with its OpenRC table and its production rule.
+    #[test]
+    fn the_shipped_linux_skill_rides_whole_on_a_linux_connect() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (added, failed) = lib.seed_disabled(&root.join("bundled-skills")).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(added.iter().any(|n| n == "linux-server-admin"), "{added:?}");
+        for n in &added {
+            lib.set_status(n, zerith_skills::Status::Enabled).unwrap();
+        }
+        let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\nfarol:~$";
+        let note = device_skills_note(&lib, out, &mut std::collections::HashSet::new()).unwrap();
+        assert!(
+            note.contains("[corpo da skill do equipamento: linux-server-admin]"),
+            "{note}"
+        );
+        assert!(note.contains("rc-service <s> status"), "{note}");
+        assert!(note.contains("tag `producao`"), "{note}");
+        assert!(note.contains("## Não faça"), "the whole body: {note}");
     }
 
     /// The shipped `bundled-skills`, all enabled: the skills offered for a
@@ -3516,6 +3553,40 @@ CORPO-{name}
         );
         assert_eq!(device_terms("onu na olt-parks", &inv), ["olt", "parks"]);
         assert!(device_terms("bolo de cenoura", &inv).is_empty());
+    }
+
+    /// A Linux server brings the skill named for Linux, not a game or media
+    /// server skill whose description mentions Linux; with no such skill,
+    /// nothing.
+    #[test]
+    fn net_connect_to_a_linux_server_brings_the_linux_skill() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
+        let add = |name: &str, desc: &str| {
+            let src = tmp.path().join("src").join(name);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(
+                src.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: \"{desc}\"\n---\n\nCORPO-{name}\n"),
+            )
+            .unwrap();
+            lib.install(&src, "t").unwrap();
+        };
+        add(
+            "minecraft-server-admin",
+            "Run a Minecraft server on Linux with systemd and backups.",
+        );
+        let out = "term-3 conectado via ssh a globenet/orion (10.52.40.200, vendor=linux, role=server)\nfarol:~$";
+        let mut seen = std::collections::HashSet::new();
+        assert!(device_skills_note(&lib, out, &mut seen).is_none());
+
+        add(
+            "linux-server-admin",
+            "Operar servidor Linux por SSH: serviços systemd e OpenRC, logs, deploy com volta.",
+        );
+        let note = device_skills_note(&lib, out, &mut seen).unwrap();
+        assert!(note.contains("CORPO-linux-server-admin"), "{note}");
+        assert!(!note.contains("minecraft"), "{note}");
     }
 
     /// `net_connect` to a MikroTik brings the MikroTik skill's body once per

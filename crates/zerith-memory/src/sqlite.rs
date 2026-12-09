@@ -128,11 +128,12 @@ pub fn about_task_progress(text: &str) -> bool {
 }
 
 /// `text` with every occurrence of the folder `old` (either slash, any
-/// case: a Windows path) replaced by `new`, written with the same slash.
+/// case: a Windows path) replaced by `new`: as given where `old` was written
+/// with backslashes, with forward slashes where it was written with them.
 fn replace_folder(text: &str, old: &str, new: &str) -> String {
     let mut out = text.to_string();
     for (o, n) in [
-        (old.replace('/', "\\"), new.replace('/', "\\")),
+        (old.replace('/', "\\"), new.to_string()),
         (old.replace('\\', "/"), new.replace('\\', "/")),
     ] {
         if o.is_empty() {

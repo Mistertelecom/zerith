@@ -57,7 +57,9 @@ pub fn system_prompt_base() -> String {
      that the code runs, not that it is good: before delivering, review your \
      work as its most demanding reviewer would. Reread the code you wrote for \
      error paths (a failure at startup or in a background task is reported, \
-     not a crash), blocking work and edge cases, look at each screen you built \
+     not a crash), blocking work, edge cases and structure (an entry file \
+     such as main or lib only wires the parts together; commands, routes and \
+     handlers live in modules of their own), look at each screen you built \
      the way the person will see it, also after the actions that change its \
      data, check that the README states what the code does, and fix what you \
      would point out in someone else's work. A redesign changes how a \

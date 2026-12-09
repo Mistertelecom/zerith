@@ -4,13 +4,14 @@ name: Zerith release
 # desktop installer when a `zerith-v*` tag is pushed (or on manual dispatch,
 # which builds and uploads artifacts without publishing a release).
 #
-#   Windows  zerith-<tag>-windows-x86_64.zip     + .sha256
-#   Linux    zerith-<tag>-linux-x86_64.tar.gz    + .sha256
-#   macOS    zerith-<tag>-macos-<arch>.tar.gz    + .sha256
+#   Windows  zerith-<tag>-windows-x86_64.zip     + .sha256 + .sig (Ed25519)
+#   Linux    zerith-<tag>-linux-x86_64.tar.gz    + .sha256 + .sig (Ed25519)
+#   macOS    zerith-<tag>-macos-<arch>.tar.gz    + .sha256 + .sig (Ed25519)
 #   Windows  Zerith_<ver>_x64-setup.exe          + .sha256 + .sig (Ed25519)
 #
-# The desktop updater (`crates/zerith-desktop/src/update.rs`) downloads the
-# installer from the published release and verifies BOTH `.sha256` and the
+# The updater (`crates/zerith-update`, used by the desktop window and by
+# `zerith update`) downloads the installer, or the CLI archive for its
+# platform, from the published release and verifies BOTH `.sha256` and the
 # Ed25519 signature (`.sig`) against the public key embedded at build time
 # (`ZERITH_UPDATE_PUBKEY` / `crates/zerith-desktop/update-pubkey.txt`).
 # Note: OS Authenticode / macOS notarization are separate and not configured yet.
@@ -99,6 +100,8 @@ jobs:
       - name: Package portable CLI archive
         id: pack
         shell: bash
+        env:
+          ZERITH_UPDATE_SIGNING_KEY: ${{ secrets.ZERITH_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME:-dev}"
@@ -127,6 +130,15 @@ jobs:
             sha256sum "$archive" > "${archive}.sha256"
           else
             shasum -a 256 "$archive" > "${archive}.sha256"
+          fi
+          # `zerith update` swaps the CLI only after checking the archive's
+          # Ed25519 signature, as the desktop does with its installer.
+          if [ -n "${ZERITH_UPDATE_SIGNING_KEY}" ]; then
+            node ../scripts/sign-update.mjs sign "$archive" "${{ steps.ver.outputs.version }}"
+            cat "${archive}.sig"
+          elif [[ "${GITHUB_REF}" == refs/tags/zerith-v* ]]; then
+            echo "::error::Secret ZERITH_UPDATE_SIGNING_KEY é obrigatório em releases: sem ele o pacote do CLI sai sem .sig e o zerith update o recusa."
+            exit 1
           fi
           cat "${archive}.sha256"
           echo "archive=${archive}" >> "$GITHUB_OUTPUT"

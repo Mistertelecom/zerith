@@ -20,6 +20,8 @@ ureq.workspace = true
 thiserror.workspace = true
 # A crate's name from its Cargo.toml (verify.rs, affected tests).
 toml.workspace = true
+# The local time and UTC offset told to the model (clock.rs).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 tempfile.workspace = true

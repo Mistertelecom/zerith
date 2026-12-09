@@ -577,6 +577,21 @@ fn turn_body(
             hist.push(ChatMessage::synthetic_user(note), id);
         }
     }
+    // The local time and zone, each turn of the person's own conversation:
+    // times in a report ("the link dropped at 14:05") must be theirs, or say
+    // which zone they are in. A host without settings (tests, embedders) gets
+    // none, so its stored rows stay the same from run to run.
+    if agent.subagents.depth == 0 && ctx.settings.is_some() {
+        let note = crate::clock::note_now();
+        let id = store.append(
+            session_id,
+            &NewMessage {
+                raw: Some(json!({"tool_context": true, "clock": true})),
+                ..NewMessage::new(Role::User, note.clone())
+            },
+        )?;
+        hist.push(ChatMessage::synthetic_user(note), id);
+    }
     // Persist non-empty dynamic_reminder as a synthetic context message right
     // after User_N so Turn N+1 replays the exact same prefix without busting
     // the KV/prompt cache at User_N. The same reminder as the last one still

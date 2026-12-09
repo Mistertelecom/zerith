@@ -5663,6 +5663,7 @@ dependencies = [
 name = "zerith-runtime"
 version = "0.4.78"
 dependencies = [
+ "chrono",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

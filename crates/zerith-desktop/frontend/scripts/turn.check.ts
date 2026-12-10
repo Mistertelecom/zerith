@@ -1,7 +1,7 @@
 // node scripts/turn.check.ts — the turn reducer, the stored-chat rebuild and
 // the prompt id borrow.
 import assert from "node:assert";
-import { applyEvent, borrowIds, emptyTurn, finishTurn, queueSteer, toBlocks, toolFailed, type Block, type TurnState } from "../src/lib/turn.ts";
+import { applyEvent, borrowIds, emptyTurn, exitedNonZero, finishTurn, promptHeadline, queueSteer, toBlocks, toolFailed, type Block, type TurnState } from "../src/lib/turn.ts";
 import type { ChatMessage } from "../src/lib/api.ts";
 
 const run = (s: TurnState, evs: unknown[]) => evs.reduce<TurnState>((acc, ev) => applyEvent(acc, ev as never), s);
@@ -82,6 +82,15 @@ const ft = asst(toBlocks(failedRows)[1]).tools;
 assert.deepEqual(ft.map((t) => [t.id, t.args, t.ok]), [["a", '{"command":"cargo test"}', false], ["b", '{"path":"x"}', false]]);
 assert.ok(toolFailed("[cancelado]") && toolFailed("negado: fora do workspace"));
 assert.ok(!toolFailed("exit 0\n--- stdout\nok") && !toolFailed("AGENTS.md"));
+// a reopened chat keeps a failed command failed; a benign exit stays ok
+assert.ok(toolFailed("exit 1\n[o comando FALHOU]\n--- stderr\nerro"));
+assert.ok(!toolFailed("exit 1\n[grep sem resultado: não é falha]\n"));
+// a command that ran and exited non-zero is a warning, not a broken tool
+assert.ok(exitedNonZero("exit 1\n[o comando FALHOU]") && exitedNonZero("exit sinal\n"));
+assert.ok(!exitedNonZero("exit 0\nok") && !exitedNonZero("erro: arquivo não existe") && !exitedNonZero(undefined));
+// the pinned bar shows the prompt's first real line
+assert.equal(promptHeadline("![tela](<C:/x.png>)\n\n  Migre o cliente\nsegunda linha"), "Migre o cliente");
+assert.equal(promptHeadline("leia\n\n<arquivo a.ts>conteudo</arquivo>"), "leia");
 
 // the sent prompt borrows its row id by position, even when the text repeats
 const live: Block[] = [...blocks, { kind: "user", text: "Liste" }];

@@ -44,6 +44,9 @@ import { tr, useLang } from "../lib/i18n";
 import { measurePillPopover } from "./FolderPill";
 import { askConfirm } from "./ConfirmDialog";
 import { Logo } from "./ui";
+import { TurnStrip } from "./TurnStrip";
+import type { Todo } from "../lib/api";
+import type { SubagentRun } from "../lib/turn";
 
 /// An attachment waiting to go with the next message: images, videos, or any
 /// file (configs `.conf`/`.cfg`/`.rsc`, logs, PDFs, `.pcap`, code, archives).
@@ -183,6 +186,11 @@ export const Composer = memo(function Composer(props: {
   lastUserText?: string;
   userHistory?: string[];
   contextGauge?: { used: number; limit: number; cacheHitPct?: number } | null;
+  /** The turn's steps and subagents, drawn in the strip above the field. */
+  tasks?: Todo[];
+  subagents?: SubagentRun[];
+  /** Opens the right panel from the strip. */
+  onDetails?: () => void;
   model: string;
   models: { value: string; label: string }[];
   onModel: (v: string) => void;
@@ -594,6 +602,14 @@ export const Composer = memo(function Composer(props: {
   return (
     <div className="composer">
       <div className="composer-inner">
+        <TurnStrip
+          tasks={props.tasks}
+          subagents={props.subagents}
+          gauge={props.contextGauge}
+          busy={props.busy}
+          onCompact={() => props.onRun("compact")}
+          onDetails={props.onDetails}
+        />
         <div
           className={"draft" + (dropping ? " dropping" : "")}
           onDragOver={(e) => {
@@ -1092,29 +1108,6 @@ export const Composer = memo(function Composer(props: {
             <span className={"hint-text" + (note ? " is-note" : "")}>{note ?? props.hint}</span>
           </div>
           <div className="composer-meta-right">
-            {props.contextGauge && props.contextGauge.used > 0 ? (() => {
-              const pct = Math.min(
-                100,
-                Math.round((100 * props.contextGauge.used) / Math.max(1, props.contextGauge.limit)),
-              );
-              const cls = pct >= 85 ? "danger" : pct >= 70 ? "warn" : "";
-              return (
-                <button
-                  type="button"
-                  className={`ctx-gauge${cls ? " " + cls : ""}`}
-                  disabled={props.busy}
-                  onClick={() => props.onRun("compact")}
-                  title={
-                    `${props.contextGauge.used.toLocaleString("pt-BR")} / ${props.contextGauge.limit.toLocaleString("pt-BR")} tokens` +
-                    tr(lang, " — clique para compactar (/compact)", " — click to compact (/compact)")
-                  }
-                >
-                  <Gauge size={12} strokeWidth={2} />
-                  {pct}% ({Math.round(props.contextGauge.used / 1000)}k/{Math.round(props.contextGauge.limit / 1000)}k)
-                  {props.contextGauge.cacheHitPct ? ` · cache ${props.contextGauge.cacheHitPct}%` : ""}
-                </button>
-              );
-            })() : null}
             <span className="hint-keys">
               <kbd className="kbd">Shift</kbd>
               <kbd className="kbd">Tab</kbd> {tr(lang, "modo", "mode")}

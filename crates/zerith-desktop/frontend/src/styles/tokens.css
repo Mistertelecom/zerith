@@ -28,6 +28,8 @@
   --label-secondary: #b4b4b4;
   --label-tertiary: #8f8f8f;
   --label-caption: #808080;
+  /* the answer's text: bright, a shade off pure white for long reading */
+  --answer-text: #f2f2f4;
 
   /* accent: sapphire. The fill is dark enough for white text (4.5:1). */
   --accent: #ffffff;
@@ -110,6 +112,7 @@
   --fs-small: 12px;
   --fs-ui: 13px;
   --fs-body: 14px;
+  --fs-answer: 15px;
   --fs-title: 15px;
   --fs-h2: 18px;
   --fs-hero: 26px;
@@ -149,6 +152,7 @@
   --label-secondary: #404040;
   --label-tertiary: #5c5c5c;
   --label-caption: #6b6b6b;
+  --answer-text: #0a0a0a;
 
   --accent: #0a0a0a;
   --accent-hover: #262626;

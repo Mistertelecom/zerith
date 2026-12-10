@@ -65,6 +65,12 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 220px;
 }
+/* A one-line marker is cheap to lay out; skipped, it would count as 220px
+   until first drawn, and the view jumped as each one came into sight. */
+.stack > .turn-end {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
 
 .msg-user {
   align-self: flex-end;
@@ -111,14 +117,7 @@
 }
 
 .msg-assistant {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-.msg-avatar {
-  display: grid;
-  height: 24px;
+  min-width: 0;
 }
 .msg-body {
   display: flex;
@@ -126,6 +125,15 @@
   gap: 12px;
   min-width: 0;
   padding-top: 1px;
+}
+
+/* The answer is what the turn is for: a step larger and brighter than the
+   activity line above it, across the whole column. Code and tables keep their
+   thin borders (.md rules). */
+.msg-answer .md {
+  font-size: var(--fs-answer);
+  line-height: 1.7;
+  color: var(--answer-text);
 }
 
 .msg-actions {
@@ -161,23 +169,17 @@
 }
 
 .msg-note {
-  margin-left: 38px;
-  width: calc(100% - 38px);
+  width: 100%;
   align-self: stretch;
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 7px 12px;
-  border-radius: var(--r-md);
-  background: var(--layer-1);
-  border: 1px solid var(--line);
   color: var(--label-tertiary);
   font-size: var(--fs-small);
   line-height: 1.45;
 }
 /* A message typed during the turn, waiting for the next step to read it. */
 .msg-note.queued {
-  border-style: dashed;
   font-style: italic;
 }
 .msg-note svg {
@@ -713,6 +715,9 @@
 .tool.fail .tool-icon {
   color: var(--danger-text);
 }
+.tool.warn .tool-icon {
+  color: var(--warn-text);
+}
 .tool-name {
   flex: none;
   font-size: var(--fs-ui);
@@ -775,6 +780,15 @@
 .tool.fail .tool-state {
   color: var(--danger);
 }
+.tool.warn .tool-state {
+  color: var(--warn);
+}
+.tool-exit-note {
+  flex: none;
+  font-size: var(--fs-small);
+  color: var(--warn-text);
+  white-space: nowrap;
+}
 .tool-state .spinner {
   width: 13px;
   height: 13px;
@@ -826,9 +840,9 @@
   background: var(--diff-add-bg);
   color: var(--diff-add);
 }
-.tool-exit.fail {
-  background: var(--diff-del-bg);
-  color: var(--diff-del);
+.tool-exit.warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 .tool-out {
   justify-self: stretch;
@@ -878,7 +892,6 @@
 .ask {
   display: grid;
   gap: 14px;
-  margin-left: 38px;
   padding: 16px;
   border-radius: var(--r-lg);
   background: var(--layer-1);
@@ -1911,8 +1924,7 @@
 
 /* Learned memory/skill card under an answer, with collapsible details and undo. */
 .learned-card {
-  margin-left: 38px;
-  width: calc(100% - 38px);
+  width: 100%;
   align-self: stretch;
   border-radius: var(--r-md);
   border: 1px solid var(--line);
@@ -2562,8 +2574,7 @@
 /* ---- Antigravity-standard Subagent Card ---- */
 
 .subagent-card {
-  margin-left: 38px;
-  width: calc(100% - 38px);
+  width: 100%;
   align-self: stretch;
   border-radius: var(--r-md);
   border: 1px solid var(--line);
@@ -2951,7 +2962,7 @@
 .activity-wrap {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -3029,72 +3040,59 @@
   animation: breathe 1.3s var(--ease) infinite;
 }
 
-.activity-fail-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  padding: 1px 7px;
-  border-radius: var(--r-full);
-  background: var(--danger-soft);
-  color: var(--danger-text);
-  font-size: var(--fs-caption);
-  font-weight: 600;
-  line-height: 1.5;
-}
-
-.activity-live-chip {
+/* The running command's last output line, under the summary while closed. */
+.activity-live-line {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   align-self: flex-start;
   max-width: 100%;
-  padding: 4px 10px;
+  margin-left: -8px;
+  padding: 2px 8px;
   border-radius: var(--r-sm);
-  border: 1px solid var(--line);
-  background: var(--layer-1);
   color: var(--label-tertiary);
   font-family: var(--mono);
   font-size: var(--fs-caption);
   line-height: 1.4;
   text-align: left;
-  transition:
-    background var(--t-base) var(--ease),
-    border-color var(--t-base) var(--ease),
-    color var(--t-base) var(--ease);
+  transition: background var(--t-base) var(--ease), color var(--t-base) var(--ease);
 }
-.activity-live-chip:hover {
-  background: var(--layer-2);
-  border-color: var(--line-strong);
+.activity-live-line:hover {
+  background: var(--hover);
   color: var(--label-secondary);
 }
-.activity-live-chip svg {
+.activity-live-line svg {
   flex: none;
   color: var(--chat-accent);
 }
-.activity-live-chip span {
+.activity-live-line span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.activity-fail-strip {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
-  margin-left: -8px;
-  padding: 4px 4px 4px 6px;
-  border-radius: var(--r-sm);
-  border-left: 2px solid var(--danger);
-  background: var(--danger-soft);
+/* A failure on the summary line: red when a tool broke, amber when a command
+   ran and exited non-zero. Text only, no badge. */
+.activity-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-size: var(--fs-small);
+  font-weight: 550;
+}
+.activity-flag.fail {
+  color: var(--danger-text);
+}
+.activity-flag.warn {
+  color: var(--warn-text);
 }
 
 .activity-drawer-body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 8px 6px 12px;
-  border-left: 1px solid var(--line);
+  padding: 2px 0 4px;
   min-width: 0;
 }
 .activity-drawer-body .tools {
@@ -3104,37 +3102,7 @@
   margin-bottom: 2px;
 }
 
-/* ---- Steps Toggle Pill & Collapsible Steps Card ---- */
-
-.steps-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--r-sm);
-  color: var(--label-secondary);
-  font-size: var(--fs-small);
-  font-weight: 550;
-  font-variant-numeric: tabular-nums;
-  transition:
-    background var(--t-base) var(--ease),
-    color var(--t-base) var(--ease);
-}
-.steps-toggle:hover {
-  background: var(--hover);
-  color: var(--label-primary);
-}
-.steps-toggle.done {
-  color: var(--label-tertiary);
-}
-.steps-toggle.done:hover {
-  color: var(--label-secondary);
-}
-.steps-toggle.open .chev {
-  transform: rotate(90deg);
-}
+/* ---- step ring (TurnStrip) ---- */
 
 .steps-ring {
   flex: none;
@@ -3144,88 +3112,10 @@
   transition: stroke-dashoffset var(--t-slow) var(--ease);
 }
 
-.steps-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 14px;
-  border-radius: var(--r-md);
-  background: var(--layer-1);
-  border: 1px solid var(--line);
-  min-width: 0;
-}
-
-.steps-standalone {
-  margin-left: 38px;
-  width: calc(100% - 38px);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.step-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  min-width: 0;
-  font-size: var(--fs-ui);
-  line-height: 1.45;
-}
-.step-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 16px;
-  height: 20px;
-}
-.step-title {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.step-row.in_progress .step-icon {
-  color: var(--accent-text);
-}
-.step-row.in_progress .step-title {
-  color: var(--label-primary);
-  font-weight: 550;
-}
-.step-row.pending .step-icon {
-  color: var(--label-caption);
-}
-.step-row.pending .step-title {
-  color: var(--label-secondary);
-}
-.step-row.completed .step-icon {
-  color: var(--ok-text);
-}
-.step-row.completed .step-title {
-  color: var(--label-tertiary);
-}
-.step-row.failed .step-icon {
-  color: var(--danger-text);
-}
-.step-row.failed .step-title {
-  color: var(--danger-text);
-}
-.step-row.skipped .step-icon {
-  color: var(--label-caption);
-}
-.step-row.skipped .step-title {
-  color: var(--label-tertiary);
-  text-decoration: line-through;
-}
-
-.step-spin {
-  animation: spin 1.1s linear infinite;
-}
-
 /* ---- Antigravity-style Collapsible Subagent Group ---- */
 
 .subagent-group {
-  margin-left: 38px;
-  width: calc(100% - 38px);
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -3272,10 +3162,7 @@
   border-radius: var(--r-sm);
   min-width: 0;
 }
-.subagent-item.open {
-  background: var(--layer-1);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
+
 
 .subagent-item-row {
   display: flex;
@@ -3326,10 +3213,6 @@
 
 .subagent-item-role {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--r-xs);
-  background: var(--layer-2);
-  border: 1px solid var(--line);
   color: var(--label-tertiary);
   font-size: var(--fs-caption);
   font-weight: 550;
@@ -3400,8 +3283,7 @@
 }
 
 .subagent-item-body {
-  padding: 8px 12px 10px 32px;
-  border-top: 1px solid var(--line-faint);
+  padding: 4px 12px 8px 32px;
   font-size: var(--fs-small);
   color: var(--label-secondary);
 }
@@ -3427,7 +3309,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .activity-live-dot,
-  .step-spin,
   .subagent-item-icon.running {
     animation: none;
   }
@@ -3436,10 +3317,123 @@
   }
 }
 [data-motion="reduced"] .activity-live-dot,
-[data-motion="reduced"] .step-spin,
 [data-motion="reduced"] .subagent-item-icon.running {
   animation: none;
 }
 [data-motion="reduced"] .steps-ring-progress {
   transition: none;
+}
+
+/* ---- turn end, pinned prompt, turn strip ---- */
+
+/* Closes a turn with its time and length: the next prompt reads as a new start. */
+.turn-end {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: -6px 0 -4px;
+  color: var(--label-caption);
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.turn-end::before,
+.turn-end::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line-faint);
+}
+
+/* The prompt whose answer is in view, once its bubble scrolled away. */
+.pinned-prompt-wrap {
+  position: absolute;
+  top: 6px;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  width: min(744px, 100% - 48px);
+  margin: 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+.pinned-prompt {
+  max-width: min(82%, 64ch);
+  padding: 6px 12px;
+  border-radius: var(--r-lg) var(--r-lg) var(--r-xs) var(--r-lg);
+  background: var(--layer-2);
+  box-shadow: var(--shadow-2);
+  color: var(--label-secondary);
+  font-size: var(--fs-ui);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: auto;
+  transition: color var(--t-base) var(--ease);
+}
+.pinned-prompt:hover {
+  color: var(--label-primary);
+}
+
+/* Steps, context and subagents in one line above the field. */
+.turn-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 4px 6px;
+  color: var(--label-tertiary);
+  font-size: var(--fs-small);
+}
+.turn-strip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--r-xs);
+  color: var(--label-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: background var(--t-base) var(--ease), color var(--t-base) var(--ease);
+}
+.turn-strip-item:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--label-primary);
+}
+.turn-strip-item:disabled {
+  cursor: default;
+}
+.turn-strip-item.done,
+.turn-strip-item.ctx {
+  color: var(--label-tertiary);
+}
+.turn-strip-item.ctx.warn {
+  color: var(--warn-text);
+}
+.turn-strip-item.ctx.danger {
+  color: var(--danger-text);
+}
+.turn-strip-item.live .turn-strip-label {
+  color: var(--label-primary);
+}
+.turn-strip-label {
+  flex: none;
+}
+.turn-strip-now {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--label-tertiary);
+}
+.turn-strip-now::before {
+  content: "· ";
+}
+.turn-strip-sep {
+  flex: none;
+  color: var(--label-caption);
+  user-select: none;
 }

@@ -1,6 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { api, jobsApi, learnApi, type LearnedItem, type Todo } from "../lib/api";
+import { api, jobsApi, learnApi, type LearnedItem } from "../lib/api";
 import { tr, useLang, type Lang } from "../lib/i18n";
 import { useShowReasoning, useToolsView } from "../lib/uiPrefs";
 import {
@@ -11,9 +11,7 @@ import {
   Bot,
   Brain,
   Check,
-  CheckCircle2,
   ChevronRight,
-  Circle,
   Clock,
   Code2,
   Copy,
@@ -29,10 +27,8 @@ import {
   Info,
   LayoutGrid,
   ListTodo,
-  Loader2,
   MessageCircleQuestionMark,
   Minimize2,
-  MinusCircle,
   Network,
   Pencil,
   Search,
@@ -42,10 +38,9 @@ import {
   Webhook,
   Wrench,
   X,
-  XCircle,
   type LucideIcon,
 } from "lucide-react";
-import type { Block, ToolRow } from "../lib/turn";
+import { exitedNonZero, promptHeadline, type Block, type ToolRow } from "../lib/turn";
 import { ZerithMark } from "./ui";
 import { FileLangBadge } from "./FileLangIcon";
 import { DiffLines, TurnChanges, rows as diffRows, type Row as DiffRow } from "./Changes";
@@ -582,7 +577,7 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
           <span className="subagent-item-muted">{tr(lang, `${cancelledCount} cancelados`, `${cancelledCount} cancelled`)}</span>
         ) : null}
         {failedCount > 0 ? (
-          <span className="activity-fail-pill">
+          <span className="activity-flag fail">
             <AlertTriangle size={12} strokeWidth={2} aria-hidden />
             <span>
               {failedCount === 1
@@ -592,7 +587,7 @@ const SubagentGroup = memo(function SubagentGroup({ blocks }: { blocks: Subagent
           </span>
         ) : null}
         {stalledCount > 0 ? (
-          <span className="activity-fail-pill">
+          <span className="activity-flag fail">
             <AlertTriangle size={12} strokeWidth={2} aria-hidden />
             <span>
               {stalledCount === 1
@@ -1260,7 +1255,7 @@ function Markdown({ text, streaming, className }: { text: string; streaming: boo
   );
 }
 
-const STATE_LABEL = { run: "executando", ok: "concluída", fail: "falhou" } as const;
+const STATE_LABEL = { run: "executando", ok: "concluída", warn: "saiu com erro", fail: "falhou" } as const;
 
 const SHELL_TOOLS = new Set([
   "shell",
@@ -1503,7 +1498,7 @@ function ToolOutput({
 
   return (
     <div className="tool-out-wrap">
-      {m ? <span className={"tool-exit " + (m[1] === "0" ? "ok" : "fail")}>exit {m[1]}</span> : null}
+      {m ? <span className={"tool-exit " + (m[1] === "0" ? "ok" : "warn")}>exit {m[1]}</span> : null}
       {rest.trim() ? (
         <pre ref={preRef} className="tool-out">
           <HighlightedCode lang={lang} text={rest} />
@@ -2248,7 +2243,8 @@ const ToolLine = memo(function ToolLine({
     () => row.preview ?? row.progress ?? (parsed ? JSON.stringify(parsed, null, 2) : row.args),
     [row.preview, row.progress, parsed, row.args],
   );
-  const state = row.ok === undefined ? "run" : row.ok ? "ok" : "fail";
+  const state = row.ok === undefined ? "run" : row.ok ? "ok" : exitedNonZero(row.preview) ? "warn" : "fail";
+  const exitCode = state === "warn" ? /^exit (\S+)/.exec(row.preview ?? "")?.[1] : undefined;
   const liveTail =
     state === "run" && row.progress
       ? row.progress.split(/\r?\n/).slice(-8).join("\n")
@@ -2295,6 +2291,13 @@ const ToolLine = memo(function ToolLine({
             {diffStats.removed > 0 ? <span className="tool-stat-del">−{diffStats.removed}</span> : null}
           </span>
         ) : null}
+        {exitCode ? (
+          <span className="tool-exit-note">
+            {exitCode === "sinal"
+              ? tr(lang, "interrompido por sinal", "killed by a signal")
+              : tr(lang, `saiu com código ${exitCode}`, `exited with code ${exitCode}`)}
+          </span>
+        ) : null}
         {duration != null && duration >= 1000 ? (
           <span className="tool-duration">{formatElapsed(duration)}</span>
         ) : null}
@@ -2304,6 +2307,8 @@ const ToolLine = memo(function ToolLine({
             <span className="spinner" />
           ) : state === "ok" ? (
             <Check size={14} strokeWidth={2.25} />
+          ) : state === "warn" ? (
+            <AlertTriangle size={13} strokeWidth={2.25} />
           ) : (
             <X size={14} strokeWidth={2.25} />
           )}
@@ -2759,19 +2764,26 @@ interface ToolsSummary {
   categoryText: string;
   added: number;
   removed: number;
-  failedTools: { tool: ToolRow; index: number }[];
+  /** Tools that broke (red). */
+  broken: number;
+  /** Commands that ran and exited non-zero (amber). */
+  exited: number;
   activeToolLabel: string | null;
   liveLine: string | null;
 }
 
-function summarizeTools(tools: ToolRow[], hasSteps: boolean, lang: Lang): ToolsSummary {
-  const failedTools: { tool: ToolRow; index: number }[] = [];
+function summarizeTools(tools: ToolRow[], lang: Lang): ToolsSummary {
+  let broken = 0;
+  let exited = 0;
   let added = 0;
   let removed = 0;
 
   for (let i = 0; i < tools.length; i++) {
     const t = tools[i];
-    if (t.ok === false) failedTools.push({ tool: t, index: i });
+    if (t.ok === false) {
+      if (exitedNonZero(t.preview)) exited += 1;
+      else broken += 1;
+    }
     if (EDIT_TOOLS.has(t.name)) {
       const p = parseArgs(t.args);
       const o = p && typeof p === "object" ? (p as Record<string, unknown>) : null;
@@ -2783,7 +2795,8 @@ function summarizeTools(tools: ToolRow[], hasSteps: boolean, lang: Lang): ToolsS
     }
   }
 
-  const filtered = hasSteps ? tools.filter((t) => !TASK_NOISE_TOOLS.has(t.name)) : tools;
+  // Step bookkeeping is shown in the strip above the composer, not counted here.
+  const filtered = tools.filter((t) => !TASK_NOISE_TOOLS.has(t.name));
   const counted = filtered.length > 0 ? filtered : tools;
 
   let reads = 0;
@@ -2835,164 +2848,24 @@ function summarizeTools(tools: ToolRow[], hasSteps: boolean, lang: Lang): ToolsS
     categoryText: parts.join(", "),
     added,
     removed,
-    failedTools,
+    broken,
+    exited,
     activeToolLabel,
     liveLine,
   };
 }
 
-const STEP_RING_R = 5.5;
-const STEP_RING_C = 2 * Math.PI * STEP_RING_R;
-
-function StepRing({ completed, total }: { completed: number; total: number }) {
-  const ratio = total > 0 ? Math.min(1, Math.max(0, completed / total)) : 0;
-  const allDone = total > 0 && completed >= total;
-  const dashOffset = STEP_RING_C * (1 - ratio);
-  return (
-    <svg
-      width={14}
-      height={14}
-      viewBox="0 0 14 14"
-      className="steps-ring"
-      aria-hidden="true"
-    >
-      <circle
-        cx={7}
-        cy={7}
-        r={STEP_RING_R}
-        fill="none"
-        stroke="var(--line-strong)"
-        strokeWidth={1.75}
-      />
-      <circle
-        cx={7}
-        cy={7}
-        r={STEP_RING_R}
-        fill="none"
-        stroke={allDone ? "var(--ok-text)" : "var(--accent)"}
-        strokeWidth={1.75}
-        strokeLinecap="round"
-        strokeDasharray={STEP_RING_C}
-        strokeDashoffset={dashOffset}
-        transform="rotate(-90 7 7)"
-        className="steps-ring-progress"
-      />
-    </svg>
-  );
-}
-
-const StepsCardBody = memo(function StepsCardBody({ tasks }: { tasks: Todo[] }) {
-  return (
-    <div className="steps-card" role="list">
-      {tasks.map((t) => {
-        const desc = (t.description ?? "").trim();
-        const kind =
-          t.status === "in_progress"
-            ? "in_progress"
-            : t.status === "pending"
-              ? "pending"
-              : desc === "[failed]"
-                ? "failed"
-                : desc === "[skipped]"
-                  ? "skipped"
-                  : "completed";
-        return (
-          <div key={t.id} className={`step-row ${kind}`} role="listitem">
-            <span className="step-icon" aria-hidden="true">
-              {kind === "in_progress" ? (
-                <Loader2 size={15} strokeWidth={1.85} className="step-spin" />
-              ) : kind === "pending" ? (
-                <Circle size={15} strokeWidth={1.75} />
-              ) : kind === "failed" ? (
-                <XCircle size={15} strokeWidth={1.85} />
-              ) : kind === "skipped" ? (
-                <MinusCircle size={15} strokeWidth={1.85} />
-              ) : (
-                <CheckCircle2 size={15} strokeWidth={1.85} />
-              )}
-            </span>
-            <span className="step-title">{t.subject}</span>
-          </div>
-        );
-      })}
-    </div>
-  );
-});
-
-const StandaloneStepsCard = memo(function StandaloneStepsCard({
-  tasks,
-  streaming,
-}: {
-  tasks: Todo[];
-  streaming: boolean;
-}) {
-  const lang = useLang();
-  const completed = useMemo(
-    () => tasks.filter((t) => t.status === "completed").length,
-    [tasks],
-  );
-  const hasActive = useMemo(
-    () => tasks.some((t) => t.status === "in_progress" || t.status === "pending"),
-    [tasks],
-  );
-  const finished = tasks.length > 0 && !hasActive && !streaming;
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const prevFinishedRef = useRef(finished);
-  useEffect(() => {
-    if (prevFinishedRef.current !== finished) {
-      prevFinishedRef.current = finished;
-      setUserOpen(null);
-    }
-  }, [finished]);
-
-  const open = userOpen ?? hasActive;
-  if (tasks.length === 0) return null;
-
-  return (
-    <div className="steps-standalone">
-      <div className="activity-bar">
-        <button
-          type="button"
-          className={
-            "steps-toggle" +
-            (open ? " open" : "") +
-            (completed === tasks.length ? " done" : "")
-          }
-          aria-expanded={open}
-          onClick={() => setUserOpen(!open)}
-        >
-          <StepRing completed={completed} total={tasks.length} />
-          <span className="steps-toggle-label">
-            {completed}/{tasks.length}{" "}
-            {tr(
-              lang,
-              tasks.length === 1 ? "etapa" : "etapas",
-              tasks.length === 1 ? "step" : "steps",
-            )}
-          </span>
-          <ChevronRight size={13} strokeWidth={2} className="chev" />
-        </button>
-      </div>
-      {open ? <StepsCardBody tasks={tasks} /> : null}
-    </div>
-  );
-});
-
+/** The turn's work in one line ("Trabalhou por 2m · 3 leituras, 2 edições"):
+ * a click opens it as plain lines, one action each, with no frame around
+ * them, so the answer below stays the strongest part of the turn. */
 const ActivityDrawer = memo(function ActivityDrawer(props: {
   block: Block & { kind: "assistant" };
-  tasks?: Todo[];
   sessionId?: string | null;
-  thinking: boolean;
 }) {
   const lang = useLang();
   const toolsView = useToolsView();
   const b = props.block;
-  const stepList = props.tasks ?? [];
-  const hasTools = b.tools.length > 0;
-  const hasSteps = stepList.length > 0;
-
   const [userDrawerOpen, setUserDrawerOpen] = useState<boolean | null>(null);
-  const [userStepsOpen, setUserStepsOpen] = useState<boolean | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -3012,40 +2885,19 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
     return () => window.clearInterval(id);
   }, [b.streaming, b.startedAt]);
 
-  const completedSteps = useMemo(
-    () => stepList.filter((t) => t.status === "completed").length,
-    [stepList],
-  );
-  const hasActiveSteps = useMemo(
-    () => stepList.some((t) => t.status === "in_progress" || t.status === "pending"),
-    [stepList],
-  );
-  const stepsFinished = hasSteps && !hasActiveSteps && !b.streaming;
-  const prevStepsFinishedRef = useRef(stepsFinished);
-  useEffect(() => {
-    if (prevStepsFinishedRef.current !== stepsFinished) {
-      prevStepsFinishedRef.current = stepsFinished;
-      setUserStepsOpen(null);
-    }
-  }, [stepsFinished]);
-
-  const summary = useMemo(
-    () => summarizeTools(b.tools, hasSteps, lang),
-    [b.tools, hasSteps, lang],
-  );
+  const summary = useMemo(() => summarizeTools(b.tools, lang), [b.tools, lang]);
   const activity = useMemo(
     () => orderedActivity(b),
     [b.tools, b.timeline, b.reasoning],
   );
 
   const drawerOpen = userDrawerOpen ?? (toolsView === "detailed");
-  const stepsOpen = userStepsOpen ?? hasActiveSteps;
   const elapsedMs =
     b.startedAt != null
       ? Math.max(0, (b.streaming ? nowMs : (b.finishedAt ?? nowMs)) - b.startedAt)
       : null;
 
-  if (!hasTools && !hasSteps) return null;
+  if (b.tools.length === 0) return null;
 
   const primaryLabel = b.streaming
     ? elapsedMs != null
@@ -3058,91 +2910,60 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
         : tr(lang, `${summary.totalCount} ações`, `${summary.totalCount} actions`);
 
   const metaText = b.streaming ? summary.activeToolLabel : summary.categoryText;
-  const allStepsDone = hasSteps && completedSteps >= stepList.length;
 
   return (
     <div className="activity-wrap">
       <div className="activity-bar">
-        {hasTools ? (
-          <button
-            type="button"
-            className={
-              "activity-toggle" +
-              (drawerOpen ? " open" : "") +
-              (b.streaming ? " live" : "")
-            }
-            aria-expanded={drawerOpen}
-            onClick={() => setUserDrawerOpen(!drawerOpen)}
-          >
-            {b.streaming ? <span className="activity-live-dot" aria-hidden="true" /> : null}
-            <span className="activity-primary">{primaryLabel}</span>
-            {metaText ? (
-              <span className="activity-meta" title={metaText}>
-                · {metaText}
-              </span>
-            ) : null}
-            {summary.added > 0 || summary.removed > 0 ? (
-              <span
-                className="tool-diff-stats"
-                aria-label={`+${summary.added} -${summary.removed}`}
-              >
-                {summary.added > 0 ? <span className="tool-stat-add">+{summary.added}</span> : null}
-                {summary.removed > 0 ? <span className="tool-stat-del">−{summary.removed}</span> : null}
-              </span>
-            ) : null}
-            {summary.failedTools.length > 0 ? (
-              <span className="activity-fail-pill">
-                <AlertTriangle size={12} strokeWidth={2} aria-hidden="true" />
-                <span>
-                  {summary.failedTools.length === 1
-                    ? tr(lang, "1 erro", "1 error")
-                    : tr(
-                        lang,
-                        `${summary.failedTools.length} erros`,
-                        `${summary.failedTools.length} errors`,
-                      )}
-                </span>
-              </span>
-            ) : null}
-            <ChevronRight size={14} strokeWidth={2} className="chev" />
-          </button>
-        ) : null}
-        {hasTools && hasSteps ? (
-          <span className="activity-sep" aria-hidden="true">
-            ·
-          </span>
-        ) : null}
-        {hasSteps ? (
-          <button
-            type="button"
-            className={
-              "steps-toggle" +
-              (stepsOpen ? " open" : "") +
-              (allStepsDone ? " done" : "")
-            }
-            aria-expanded={stepsOpen}
-            onClick={() => setUserStepsOpen(!stepsOpen)}
-          >
-            <StepRing completed={completedSteps} total={stepList.length} />
-            <span className="steps-toggle-label">
-              {completedSteps}/{stepList.length}{" "}
-              {tr(
-                lang,
-                stepList.length === 1 ? "etapa" : "etapas",
-                stepList.length === 1 ? "step" : "steps",
-              )}
-            </span>
-            <ChevronRight size={13} strokeWidth={2} className="chev" />
-          </button>
-        ) : null}
-      </div>
-
-      {hasSteps && stepsOpen ? <StepsCardBody tasks={stepList} /> : null}
-
-      {hasTools && !drawerOpen && b.streaming && summary.liveLine ? (
         <button
           type="button"
-          className="activity-live-chip"
+          className={
+            "activity-toggle" +
+            (drawerOpen ? " open" : "") +
+            (b.streaming ? " live" : "")
+          }
+          aria-expanded={drawerOpen}
+          onClick={() => setUserDrawerOpen(!drawerOpen)}
+        >
+          {b.streaming ? <span className="activity-live-dot" aria-hidden="true" /> : null}
+          <span className="activity-primary">{primaryLabel}</span>
+          {metaText ? (
+            <span className="activity-meta" title={metaText}>
+              · {metaText}
+            </span>
+          ) : null}
+          {summary.added > 0 || summary.removed > 0 ? (
+            <span
+              className="tool-diff-stats"
+              aria-label={`+${summary.added} -${summary.removed}`}
+            >
+              {summary.added > 0 ? <span className="tool-stat-add">+{summary.added}</span> : null}
+              {summary.removed > 0 ? <span className="tool-stat-del">−{summary.removed}</span> : null}
+            </span>
+          ) : null}
+          {summary.broken > 0 ? (
+            <span className="activity-flag fail">
+              <X size={12} strokeWidth={2.25} aria-hidden="true" />
+              {summary.broken === 1
+                ? tr(lang, "1 falhou", "1 failed")
+                : tr(lang, `${summary.broken} falharam`, `${summary.broken} failed`)}
+            </span>
+          ) : null}
+          {summary.exited > 0 ? (
+            <span className="activity-flag warn">
+              <AlertTriangle size={12} strokeWidth={2} aria-hidden="true" />
+              {summary.exited === 1
+                ? tr(lang, "1 saiu com erro", "1 exited with an error")
+                : tr(lang, `${summary.exited} saíram com erro`, `${summary.exited} exited with an error`)}
+            </span>
+          ) : null}
+          <ChevronRight size={14} strokeWidth={2} className="chev" />
+        </button>
+      </div>
+
+      {!drawerOpen && b.streaming && summary.liveLine ? (
+        <button
+          type="button"
+          className="activity-live-line"
           onClick={() => setUserDrawerOpen(true)}
           title={summary.liveLine}
         >
@@ -3151,19 +2972,7 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
         </button>
       ) : null}
 
-      {hasTools && !drawerOpen && summary.failedTools.length > 0 ? (
-        <div className="activity-fail-strip">
-          {summary.failedTools.map(({ tool, index }) => (
-            <ToolLine
-              key={`fail-${tool.id}-${index}`}
-              row={tool}
-              sessionId={props.sessionId}
-            />
-          ))}
-        </div>
-      ) : null}
-
-      {hasTools && drawerOpen ? (
+      {drawerOpen ? (
         <div className="activity-drawer-body">
           <div className="activity-timeline">
             {activity.map((item, idx) => {
@@ -3216,7 +3025,6 @@ const ActivityDrawer = memo(function ActivityDrawer(props: {
 
 const AssistantBlock = memo(function AssistantBlock(props: {
   block: Block & { kind: "assistant" };
-  tasks?: Todo[];
   sessionId?: string | null;
   onBranch?: (id: number) => void;
   /** Resends the last prompt (only on the newest failed answer). */
@@ -3232,14 +3040,10 @@ const AssistantBlock = memo(function AssistantBlock(props: {
   const b = props.block;
   const finalText = finalAnswerText(b);
   const thinking = b.streaming && !finalText && b.tools.length === 0;
-  const hasActivity = b.tools.length > 0 || (props.tasks?.length ?? 0) > 0;
   return (
     // A continuation (a note or a child's card came in between) is the same
-    // answer: no second avatar, and the copy row waits for the last piece.
+    // answer: the copy row waits for the last piece.
     <div className={"msg-assistant" + (b.cont ? " cont" : "")}>
-      <span className="msg-avatar" aria-hidden={b.cont ? true : undefined}>
-        {b.cont ? null : <ZerithMark size={24} />}
-      </span>
       <div className="msg-body">
         {b.reasoning && b.tools.length === 0 ? (
           <div className={"think" + (showReasoning ? " open" : "") + (thinking ? " live" : "")}>
@@ -3264,17 +3068,12 @@ const AssistantBlock = memo(function AssistantBlock(props: {
             ) : null}
           </div>
         ) : null}
-        {hasActivity ? (
-          <ActivityDrawer
-            block={b}
-            tasks={props.tasks}
-            sessionId={props.sessionId}
-            thinking={thinking}
-          />
-        ) : null}
+        {b.tools.length > 0 ? <ActivityDrawer block={b} sessionId={props.sessionId} /> : null}
         {finalText ? (
-          <CompactionAware text={finalText} streaming={b.streaming} />
-        ) : thinking && !b.reasoning && !(props.tasks?.length ?? 0) ? (
+          <div className="msg-answer">
+            <CompactionAware text={finalText} streaming={b.streaming} />
+          </div>
+        ) : thinking && !b.reasoning ? (
           <span className="thinking-live" role="status">
             <Brain size={14} strokeWidth={2} />
             <span className="think-label">{tr(lang, "Pensando…", "Thinking…")}</span>
@@ -3348,6 +3147,8 @@ const AssistantBlock = memo(function AssistantBlock(props: {
  * never changes while the answer below it streams. */
 const UserRow = memo(function UserRow(props: {
   block: Block & { kind: "user" };
+  /** Position among the prompts: the pinned bar finds the row by it. */
+  ord: number;
   onEdit?: (id: number, text: string) => void;
 }) {
   const lang = useLang();
@@ -3362,7 +3163,7 @@ const UserRow = memo(function UserRow(props: {
   const bodyId = useId();
   const folded = long && !expanded;
   return (
-    <div className="msg-user-row">
+    <div className="msg-user-row" data-uord={props.ord}>
       <div className="msg-user">
         {imgs.length ? (
           <div className="msg-user-imgs">
@@ -3407,6 +3208,50 @@ const UserRow = memo(function UserRow(props: {
   );
 });
 
+/** Closes a turn: when it ended and how long it took, so the next prompt
+ * reads as a new start. History rows carry no times: the line alone. */
+function TurnEnd({ at, ms }: { at?: number; ms?: number }) {
+  const lang = useLang();
+  const parts = [tr(lang, "fim do turno", "end of turn")];
+  if (at != null) {
+    parts.push(new Date(at).toLocaleTimeString(lang === "en" ? "en-US" : "pt-BR", { hour: "2-digit", minute: "2-digit" }));
+  }
+  if (ms != null && ms >= 1000) parts.push(formatElapsed(ms));
+  return (
+    <div className="turn-end" role="separator">
+      <span>{parts.join(" · ")}</span>
+    </div>
+  );
+}
+
+/** The prompt above the part of the conversation in view, once its bubble
+ * has scrolled out of sight (as Hermes pins it): one line, and a click goes
+ * back to the whole prompt. Found by geometry on scroll, not by `sticky`:
+ * pinned bubbles of different heights would peek out under each other. */
+function findPinnedPrompt(box: HTMLElement): number | null {
+  const rows = box.querySelectorAll<HTMLElement>(".msg-user-row");
+  if (rows.length === 0) return null;
+  const top = box.getBoundingClientRect().top;
+  // The rows are in document order: the last one whose bottom is above the
+  // view is the prompt whose answer is on screen.
+  let lo = 0;
+  let hi = rows.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].getBoundingClientRect().bottom < top + 4) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  if (found < 0) return null;
+  // The next prompt is arriving at the top: the bar would cover it.
+  const next = rows[found + 1];
+  if (next && next.getBoundingClientRect().top < top + 44) return null;
+  const ord = Number(rows[found].dataset.uord);
+  return Number.isFinite(ord) ? ord : null;
+}
+
 function goalStateLabel(sub: string, lang: Lang): { label: string; tone: string } {
   switch (sub) {
     case "start":
@@ -3428,7 +3273,6 @@ function goalStateLabel(sub: string, lang: Lang): { label: string; tone: string 
 
 export const Transcript = memo(function Transcript(props: {
   blocks: Block[];
-  tasks?: Todo[];
   tail?: React.ReactNode;
   sessionId?: string | null;
   /** A turn is running: no edit/branch until it lands. */
@@ -3444,8 +3288,15 @@ export const Transcript = memo(function Transcript(props: {
   const lang = useLang();
   const box = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const lastTop = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const [away, setAway] = useState(false);
+  const [pin, setPin] = useState<number | null>(null);
+  const pinRafRef = useRef<number | null>(null);
+  const prompts = useMemo(
+    () => props.blocks.flatMap((b) => (b.kind === "user" ? [b.text] : [])),
+    [props.blocks],
+  );
   const onEdit = props.busy ? undefined : props.onEdit;
   const onBranch = props.busy ? undefined : props.onBranch;
   const onRetry = props.busy ? undefined : props.onRetry;
@@ -3461,11 +3312,28 @@ export const Transcript = memo(function Transcript(props: {
     const el = box.current;
     if (!el) return;
     const onScroll = () => {
-      pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      const top = el.scrollTop;
+      const near = el.scrollHeight - top - el.clientHeight < 80;
+      // Only scrolling up lets go of the end. Content that grew between our
+      // scroll to the end and its event (a tall block drawn for the first
+      // time) left the view short of the end with nobody moving it, and the
+      // view stopped following the answer.
+      pinned.current = near || (pinned.current && top >= lastTop.current - 1);
+      lastTop.current = top;
       setAway(!pinned.current);
+      if (pinRafRef.current === null) {
+        pinRafRef.current = requestAnimationFrame(() => {
+          pinRafRef.current = null;
+          setPin(findPinnedPrompt(el));
+        });
+      }
     };
     el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      if (pinRafRef.current !== null) cancelAnimationFrame(pinRafRef.current);
+      pinRafRef.current = null;
+    };
   }, []);
 
   // A prompt just sent: follow it even when the view was scrolled up.
@@ -3524,20 +3392,44 @@ export const Transcript = memo(function Transcript(props: {
             const showBusyPlaceholder = Boolean(
               props.busy && !props.blocks.some((b) => b.kind === "assistant" && b.streaming),
             );
-            const activeTasks = props.tasks && props.tasks.length > 0 ? props.tasks : undefined;
-            const tasksOnIndex = showBusyPlaceholder ? -1 : lastAssistant;
-            const showStandaloneSteps =
-              Boolean(activeTasks) && !showBusyPlaceholder && lastAssistant < 0;
 
             const rendered: ReactNode[] = [];
+            // The turn being walked: from a prompt to the block before the next.
+            let turnAnswered = false;
+            let turnLive = false;
+            let turnStart: number | undefined;
+            let turnEnd: number | undefined;
+            const closeTurn = (atEnd: boolean) => {
+              if (turnAnswered && !turnLive && !(atEnd && props.busy)) {
+                rendered.push(
+                  <TurnEnd
+                    key={`end-${uOrd}`}
+                    at={turnEnd}
+                    ms={turnStart != null && turnEnd != null ? turnEnd - turnStart : undefined}
+                  />,
+                );
+              }
+              turnAnswered = false;
+              turnLive = false;
+              turnStart = undefined;
+              turnEnd = undefined;
+            };
             for (let i = 0; i < props.blocks.length; i++) {
               const b = props.blocks[i];
+              if (b.kind === "assistant") {
+                turnAnswered = true;
+                if (b.streaming) turnLive = true;
+                if (b.startedAt != null) turnStart = Math.min(turnStart ?? b.startedAt, b.startedAt);
+                if (b.finishedAt != null) turnEnd = Math.max(turnEnd ?? b.finishedAt, b.finishedAt);
+              }
               // A block the event did not touch keeps its reference, so `memo`
               // skips it: only the answer being written is re-rendered. Keying
               // by per-kind ordinal keeps keys stable across streaming→stored
               // transitions and borrowIds while preventing cross-kind collisions.
               if (b.kind === "user") {
-                rendered.push(<UserRow key={`u-${uOrd++}`} block={b} onEdit={onEdit} />);
+                closeTurn(false);
+                const ord = uOrd++;
+                rendered.push(<UserRow key={`u-${ord}`} block={b} ord={ord} onEdit={onEdit} />);
                 continue;
               }
               if (b.kind === "subagent") {
@@ -3580,7 +3472,6 @@ export const Transcript = memo(function Transcript(props: {
                 <AssistantBlock
                   key={`a-${aOrd++}`}
                   block={b}
-                  tasks={i === tasksOnIndex ? activeTasks : undefined}
                   sessionId={props.sessionId}
                   onBranch={onBranch}
                   onRetry={i === lastAssistant && b.error ? onRetry : undefined}
@@ -3588,6 +3479,7 @@ export const Transcript = memo(function Transcript(props: {
                 />,
               );
             }
+            closeTurn(true);
             return (
               <>
                 {rendered}
@@ -3599,12 +3491,8 @@ export const Transcript = memo(function Transcript(props: {
                   <AssistantBlock
                     key={`a-${aOrd}`}
                     block={{ kind: "assistant", text: "", reasoning: "", tools: [], streaming: true }}
-                    tasks={activeTasks}
                     sessionId={props.sessionId}
                   />
-                ) : null}
-                {showStandaloneSteps && activeTasks ? (
-                  <StandaloneStepsCard tasks={activeTasks} streaming={Boolean(props.busy)} />
                 ) : null}
               </>
             );
@@ -3612,6 +3500,23 @@ export const Transcript = memo(function Transcript(props: {
           {props.tail}
         </div>
       </div>
+      {pin != null && prompts[pin] != null ? (
+        <div className="pinned-prompt-wrap">
+          <button
+            type="button"
+            className="pinned-prompt"
+            title={tr(lang, "Voltar ao pedido", "Back to the prompt")}
+            onClick={() => {
+              const el = box.current;
+              const row = el?.querySelector<HTMLElement>(`.msg-user-row[data-uord="${pin}"]`);
+              if (!el || !row) return;
+              el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - 16;
+            }}
+          >
+            {promptHeadline(prompts[pin]) || tr(lang, "(imagem)", "(image)")}
+          </button>
+        </div>
+      ) : null}
       {away ? (
         <button
           type="button"

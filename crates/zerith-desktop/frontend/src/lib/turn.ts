@@ -796,7 +796,24 @@ export function toBlocks(list: ChatMessage[]): Block[] {
  * successful output that itself starts with `erro:` shows as failed. Store
  * `ok` next to `tool_call_id` in the runtime if that ever matters. */
 export function toolFailed(output: string): boolean {
-  return /^(erro:|negado|\[cancelado\])/.test(output);
+  // A command that exited non-zero says so on its second line (builtin.rs);
+  // without it a reopened chat drew a failed `cargo test` as done.
+  return /^(erro:|negado|\[cancelado\])/.test(output) || /^exit \S+\r?\n\[o comando FALHOU\]/.test(output);
+}
+
+/** A command that ran and exited non-zero (`exit 1`, or killed by a signal):
+ * the tool worked and reported the command's failure. It reads as a warning,
+ * kept apart from a tool that broke, which stays red (Hermes Desktop does the
+ * same: red only for explicit failures). */
+export function exitedNonZero(output: string | undefined): boolean {
+  return /^exit (?:-?[1-9]\d*|sinal)\b/.test(output ?? "");
+}
+
+/** The first line of a prompt, for the bar that keeps it in sight while its
+ * answer scrolls: attached images and `@file` contents left out. */
+export function promptHeadline(text: string): string {
+  const plain = stripAttachments(text).replace(/^!\[[^\]\n]*\]\(<[^>\n]+>\)\s*$/gm, "");
+  return plain.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? "";
 }
 
 /** Token count as the meter shows it. */

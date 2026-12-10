@@ -349,6 +349,8 @@ export default function App() {
   const histLimitRef = useRef(HISTORY_PAGE);
   const loadSeqRef = useRef(0);
   const [inspector, setInspector] = useState(true);
+  // The strip above the composer opens the panel where steps and subagents are listed.
+  const openDetails = useCallback(() => setInspector(true), []);
   // Folders used before (newest first, from the store) and the one picked for
   // a conversation that does not exist yet.
   const [recent, setRecent] = useState<string[]>([]);
@@ -2591,7 +2593,6 @@ export default function App() {
                   // transcript in the DOM under the hero after "Nova conversa".
                   key={"t:" + (selected ?? "new")}
                   blocks={surface}
-                  tasks={turn.tasks}
                   tail={tail}
                   sessionId={selected}
                   busy={turn.busy}
@@ -2620,6 +2621,9 @@ export default function App() {
                 lastUserText={lastUserText}
                 userHistory={userHistory}
                 contextGauge={contextGauge}
+                tasks={selected ? turn.tasks : undefined}
+                subagents={selected ? turn.subagents : undefined}
+                onDetails={openDetails}
                 model={model}
                 models={models}
                 onModel={setModel}

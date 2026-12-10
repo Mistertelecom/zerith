@@ -85,19 +85,25 @@ caixa-alta 10.5/600, linha com logo do provedor + título + hora; rodapé com Me
 de estado) e Ajustes (Settings).
 
 **Conversa (Abyss):** topo com título 15/600, pílula de rota (logo + modelo), pílula de estado
-(ponto respirando quando respondendo), botão de painel lateral. Usuário: bolha à direita `layer-2`,
-raio 16 com canto inferior direito 6, máx 76%. Assistente: avatar 24px (marca) + markdown
-renderizado (títulos, listas, `code`, blocos de código com faixa de linguagem e botão copiar,
-citações, links). Raciocínio: dobra "Raciocínio" (Brain). Ferramentas: linhas-cartão compactas —
-ícone por ferramenta num quadrado 22px `--accent-soft`, nome 13/600, argumento resumido em mono
-`--label-tertiary`, estado à direita (spinner / check `--ok` / x `--danger`), chevron para abrir a
-prévia mono. Erro: callout `--danger-soft` com ícone. Nota: pílula central discreta com ícone Info.
+(ponto respirando quando respondendo), botão de painel lateral. A conversa se lê numa coluna só, sem
+caixas no turno. Usuário: bolha à direita `layer-2`, raio 16 com canto inferior direito 6, máx 76%;
+quando a bolha sai da vista, a primeira linha do pedido fica fixa no topo e um clique volta a ele.
+Trabalho: uma linha-resumo ("Trabalhou por 2m · 3 leituras, 2 edições"); ao clicar, abre as ações em
+texto simples, uma por linha, sem moldura (nome 13/500 `--label-tertiary`, argumento em mono, estado
+à direita: spinner / check / x). Vermelho só quando a ferramenta falhou; um comando que rodou e saiu
+com código diferente de 0 fica em âmbar (`--warn-text`, "saiu com código 1"). Resposta: a parte mais
+forte do turno, largura toda, `--fs-answer` (15px), entrelinha 1.7, `--answer-text`; código e
+tabelas mantêm contorno fino. Raciocínio: dobra "Raciocínio" (Brain). Erro: callout `--danger-soft`
+com ícone. Nota: linha discreta com ícone Info, sem caixa. Fim de turno: linha fina com "fim do
+turno · hora · duração".
 
 **Composer (Abyss):** cartão flutuante `layer-1`, hairline `--line-strong`, `--shadow-composer`,
 raio `--r-xl`; foco = borda acento + anel `--accent-soft`. Linha inferior: pílulas (modo com
 ShieldCheck, modelo com logo) à esquerda; Parar (Square) e Enviar (círculo 32px acento, ArrowUp,
 `--glow-accent` quando pode enviar) à direita. Popup de `/` e `@` = popover `layer-3`, linhas com
-ícone. Dica abaixo com `.kbd`.
+ícone. Acima do campo, uma faixa com etapas (anel + "Etapas 3/5" + etapa atual), contexto (%,
+clique compacta) e subagentes rodando; etapas e subagentes abrem o painel lateral. Dica abaixo com
+`.kbd`.
 
 **Estado vazio da conversa:** herói centralizado — marca 40px, "Como posso ajudar?" (`--fs-hero`,
 600, -0.01em), subtítulo, composer, 4 sugestões em cartões com ícone.

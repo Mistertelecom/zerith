@@ -300,7 +300,11 @@ fn shell_returns_at_its_timeout_and_the_command_keeps_running_as_a_job() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);
     // Prints, outlives the timeout, prints again and ends on its own.
-    let cmd = "echo first && ping -n 4 127.0.0.1 > hold.txt && echo second";
+    let cmd = if cfg!(windows) {
+        "echo first && ping -n 4 127.0.0.1 > hold.txt && echo second"
+    } else {
+        "echo first && sleep 3 && echo second"
+    };
     let r = Registry::new();
     let started = Instant::now();
     let out = r
@@ -333,7 +337,11 @@ fn shell_returns_at_its_timeout_and_the_command_keeps_running_as_a_job() {
 fn a_gui_test_past_its_timeout_is_still_stopped() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);
-    let cmd = "ping -n 30 127.0.0.1 > test_app.log && python -m unittest tests.test_app";
+    let cmd = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > test_app.log && python -m unittest tests.test_app"
+    } else {
+        "sleep 30 && python -m unittest tests.test_app"
+    };
     let started = Instant::now();
     let err = Registry::new()
         .call(

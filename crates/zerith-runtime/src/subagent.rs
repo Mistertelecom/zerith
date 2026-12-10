@@ -686,6 +686,9 @@ pub(crate) fn run_child_with(
     let session = store
         .create_subagent_session(&spec.parent, &spec.title, Some(&spec.model))
         .map_err(|e| fail(&e))?;
+    if let Some(Ok(mut s)) = spec.control.as_ref().map(|c| c.session.lock()) {
+        s.clone_from(&session.id);
+    }
     // No git (or no repository): the child runs in the shared folder and
     // says so. Failing the delegation instead ended 18 children of one
     // session before they started, in a folder that was never a repository.
@@ -1383,6 +1386,13 @@ pub(crate) fn run_child_with(
 /// Times a SubagentStop hook may send one child back to work.
 const SUBAGENT_STOP_ROUNDS: usize = 3;
 
+/// What the parent reads after a child ran out of time or steps. The limits
+/// stretch while a child keeps working, so reaching one means the task was
+/// too big for one child: 3 of 19 children in a day of delegations were cut
+/// at 30 minutes, and the ones that finished took 10 to 26. Handed back as
+/// one task again, the rest runs into the same wall.
+const SPLIT_REST: &str = "Não recomece do zero: o que ele fez está nos arquivos e no texto acima. A tarefa era grande demais para um subagente só: divida o que falta em 2 ou 3 partes menores e independentes (arquivos diferentes), cada uma com critério de aceite e comando de verificação, e delegue-as em paralelo.";
+
 /// The design skills a child gets when its delegation names none and its own
 /// prompt is UI work. In the field the parent loaded ui-ux-pro-max and
 /// impeccable 40 times, but none of its 16 children (the ones that wrote the
@@ -1721,6 +1731,9 @@ struct BgSlot {
     /// The child's own token: the parent turn ending (or stopping) pulls it.
     cancel: Cancel,
     state: Mutex<Bg>,
+    /// Where it is and what it changed: what its parent is told when the
+    /// turn ends without it.
+    control: Option<Arc<Control>>,
 }
 
 impl BgSlot {
@@ -1815,26 +1828,111 @@ pub(crate) fn background_finished(session: &str) -> bool {
     })
 }
 
+/// A background child its turn ended without.
+pub(crate) struct Abandoned {
+    pub id: String,
+    pub name: String,
+    /// Where it stopped, what it changed and its last words; `None` when it
+    /// had done nothing yet.
+    pub left: Option<String>,
+}
+
 /// Stops and forgets every background child `session` still has. The turn
 /// calls it on its way out (error, stop, step limit): returns who was
-/// stopped, so the person is told instead of left with a child that never
-/// reports.
-pub(crate) fn abandon(session: &str) -> Vec<(String, String)> {
-    let Ok(mut m) = background().lock() else {
-        return Vec::new();
+/// stopped and what each left, so the person is told and the next turn
+/// knows, instead of a child that never reports.
+pub(crate) fn abandon(store: &Store, session: &str) -> Vec<Abandoned> {
+    let slots: Vec<(String, Arc<BgSlot>)> = {
+        let Ok(mut m) = background().lock() else {
+            return Vec::new();
+        };
+        let gone: Vec<String> = m
+            .iter()
+            .filter(|(_, s)| s.parent == session)
+            .map(|(k, _)| k.clone())
+            .collect();
+        gone.into_iter()
+            .filter_map(|id| m.remove(&id).map(|s| (id, s)))
+            .collect()
     };
-    let gone: Vec<String> = m
-        .iter()
-        .filter(|(_, s)| s.parent == session)
-        .map(|(k, _)| k.clone())
-        .collect();
-    gone.into_iter()
-        .filter_map(|id| m.remove(&id).map(|s| (id, s)))
+    let mut out: Vec<Abandoned> = slots
+        .into_iter()
         .map(|(id, s)| {
+            // Read before the cancel: a stopped child writes its own partial
+            // text over what it was doing.
+            let left = s.control.as_ref().and_then(|c| left_by(store, c));
             s.cancel.cancel();
-            (id, s.name.clone())
+            Abandoned {
+                id,
+                name: s.name.clone(),
+                left,
+            }
         })
-        .collect()
+        .collect();
+    out.sort_by_key(|a| a.id.trim_start_matches("sub-").parse::<u64>().unwrap_or(0));
+    out
+}
+
+/// What a child leaves when its turn ends without it: where it was, the
+/// files it changed and the last thing it said. `None` before its first step.
+fn left_by(store: &Store, c: &Control) -> Option<String> {
+    let steps = c.steps.load(Ordering::Relaxed);
+    let changed = c.changed.lock().map(|v| v.clone()).unwrap_or_default();
+    if steps == 0 && changed.is_empty() {
+        return None;
+    }
+    let mut out = format!("Parou no passo {steps} de {}", c.max_steps.max(steps));
+    let failed = c.failed.load(Ordering::Relaxed);
+    if failed > 0 {
+        out.push_str(&format!(", com {failed} chamada(s) de ferramenta falhas"));
+    }
+    out.push('.');
+    if let Ok(a) = c.activity.lock() {
+        if !a.is_empty() {
+            out.push_str(&format!("\nÚltima ação: {a}"));
+        }
+    }
+    if changed.is_empty() {
+        out.push_str("\nNenhum arquivo alterado.");
+    } else {
+        let shown: Vec<&str> = changed.iter().take(12).map(String::as_str).collect();
+        out.push_str(&format!("\nArquivos alterados: {}", shown.join(", ")));
+        if changed.len() > shown.len() {
+            out.push_str(&format!(" e mais {}", changed.len() - shown.len()));
+        }
+        out.push('.');
+    }
+    let session = c.session.lock().map(|s| s.clone()).unwrap_or_default();
+    if let Some(t) = (!session.is_empty())
+        .then(|| last_real_text(store, &session))
+        .flatten()
+    {
+        out.push_str(&format!("\nÚltimo texto: {}", clip_chars(&t, 800)));
+    }
+    Some(out)
+}
+
+/// The note the next turn reads about children a turn ended without, or
+/// `None` when none of them had done anything. Stored in the conversation:
+/// stopped mid-work, seven children's 9 to 11 minutes of edits were left on
+/// disk with no word of them, and the next turn could only guess.
+pub(crate) fn interrupted_report(gone: &[Abandoned]) -> Option<String> {
+    let worked: Vec<&Abandoned> = gone.iter().filter(|a| a.left.is_some()).collect();
+    if worked.is_empty() {
+        return None;
+    }
+    let mut s = String::from(
+        "[Subagentes interrompidos (mensagem automática do Zerith): a conversa parou antes de eles terminarem, e eles não rodam mais. As edições deles ficaram no disco, possivelmente pela metade. Isto é contexto, não um pedido: se a próxima mensagem retomar esse trabalho, confira os arquivos abaixo e delegue só o que falta, em vez de recomeçar; se ela pedir outra coisa, siga o que ela pede.]",
+    );
+    for a in worked {
+        s.push_str(&format!(
+            "\n\n## {} ({})\n{}",
+            a.id,
+            a.name,
+            a.left.as_deref().unwrap_or_default()
+        ));
+    }
+    Some(s)
 }
 
 // --- the live registry ------------------------------------------------------------
@@ -1869,6 +1967,9 @@ pub struct Control {
     changed: Mutex<Vec<String>>,
     /// Tool calls of it that failed so far.
     failed: AtomicUsize,
+    /// Its own session, once it started: where its last words are read
+    /// when its turn ends without it.
+    session: Mutex<String>,
 }
 
 impl Control {
@@ -1899,6 +2000,7 @@ impl Control {
             activity: Mutex::default(),
             changed: Mutex::default(),
             failed: AtomicUsize::new(0),
+            session: Mutex::default(),
         })
     }
 
@@ -2607,6 +2709,7 @@ impl Services for Runtime {
         if let (Ok(mut m), Some(c)) = (live().lock(), &spec.control) {
             m.insert(id.clone(), c.clone());
         }
+        let bg_control = spec.control.clone();
         let work = move || -> Result<String, String> {
             let _listed = listed;
             // Waiting for a permit must be visible: without it the card says
@@ -2651,7 +2754,9 @@ impl Services for Runtime {
                         t.add(s);
                     }
                     announce("limited", &text);
-                    Ok(format!("[resultado parcial: limite de passos]\n{text}"))
+                    Ok(format!(
+                        "[resultado parcial: limite de passos]\n{text}\n{SPLIT_REST}"
+                    ))
                 }
                 Err(ChildError::TimedOutPartial(text, s)) => {
                     if let Ok(mut t) = totals.lock() {
@@ -2663,7 +2768,7 @@ impl Services for Runtime {
                     // What it did is in the files and in its last text: redoing
                     // it from scratch threw away a child's 15 minutes of work.
                     Ok(format!(
-                        "[resultado parcial: tempo esgotado]\n{text}\nContinue a partir daqui (delegue só o que falta); não recomece do zero."
+                        "[resultado parcial: tempo esgotado]\n{text}\n{SPLIT_REST}"
                     ))
                 }
                 Err(ChildError::Stalled(text, s)) => {
@@ -2694,6 +2799,7 @@ impl Services for Runtime {
             name: format!("{name}: {description}"),
             cancel: bg_cancel,
             state: Mutex::new(Bg::Running),
+            control: bg_control,
         });
         background()
             .lock()
@@ -3849,6 +3955,7 @@ mod wrap_up_tests {
                 name: "explore: x".into(),
                 cancel: Cancel::default(),
                 state: Mutex::new(state),
+                control: None,
             })
         };
         {
@@ -3882,6 +3989,7 @@ mod wrap_up_tests {
                 name: "review: mapa".into(),
                 cancel: Cancel::default(),
                 state: Mutex::new(Bg::Done("10 bugs no mapa".into())),
+                control: None,
             }),
         );
         assert_eq!(collect_finished("rd-s").len(), 1);
@@ -3892,5 +4000,84 @@ mod wrap_up_tests {
             redeliver("rd-outra", "rd-1").is_none(),
             "another chat does not see it"
         );
+    }
+
+    /// Stopped mid-work, children were cancelled with nothing said: the next
+    /// turn did not know which files they had left half edited.
+    #[test]
+    fn a_child_its_turn_ends_without_leaves_its_progress_for_the_next_turn() {
+        let store = Store::open_in_memory().unwrap();
+        let child = store
+            .create_session("subagente: tela", zerith_sessions::SessionSource::Native)
+            .unwrap();
+        store
+            .append(
+                &child.id,
+                &zerith_sessions::NewMessage::new(
+                    Role::Assistant,
+                    "Rotas prontas; falta o formulário.",
+                ),
+            )
+            .unwrap();
+        let worker = Control::new(
+            "ab-s",
+            "general: tela".into(),
+            "general".into(),
+            "faça a tela".into(),
+            Vec::new(),
+            true,
+            120,
+        );
+        worker.steps.store(28, Ordering::Relaxed);
+        worker.failed.store(2, Ordering::Relaxed);
+        *worker.activity.lock().unwrap() = "passo 28 de 120 · edit_file src/form.ts · ok".into();
+        worker
+            .changed
+            .lock()
+            .unwrap()
+            .extend(["src/routes.ts".to_string(), "src/form.ts".to_string()]);
+        *worker.session.lock().unwrap() = child.id.clone();
+        let idle = Control::new(
+            "ab-s",
+            "explore: x".into(),
+            "explore".into(),
+            "procure x".into(),
+            Vec::new(),
+            true,
+            40,
+        );
+        let slot = |name: &str, control: Arc<Control>| {
+            Arc::new(BgSlot {
+                parent: "ab-s".into(),
+                name: name.into(),
+                cancel: Cancel::default(),
+                state: Mutex::new(Bg::Running),
+                control: Some(control),
+            })
+        };
+        let (working, waiting) = (slot("general: tela", worker), slot("explore: x", idle));
+        {
+            let mut m = background().lock().unwrap();
+            m.insert("sub-91".into(), working.clone());
+            m.insert("sub-92".into(), waiting.clone());
+        }
+        let gone = abandon(&store, "ab-s");
+        assert_eq!(gone.len(), 2);
+        assert!(working.cancel.is_cancelled() && waiting.cancel.is_cancelled());
+        assert!(gone[1].left.is_none(), "no step yet, nothing to tell");
+        let report = interrupted_report(&gone).expect("one child had worked");
+        for part in [
+            "## sub-91 (general: tela)",
+            "Parou no passo 28 de 120, com 2 chamada(s)",
+            "Última ação: passo 28 de 120 · edit_file src/form.ts · ok",
+            "Arquivos alterados: src/routes.ts, src/form.ts.",
+            "Último texto: Rotas prontas; falta o formulário.",
+            "não um pedido",
+        ] {
+            assert!(report.contains(part), "{part}\n{report}");
+        }
+        assert!(!report.contains("sub-92"), "{report}");
+        assert!(background().lock().unwrap().get("sub-91").is_none());
+        assert!(interrupted_report(&gone[1..]).is_none());
     }
 }

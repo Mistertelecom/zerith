@@ -318,6 +318,46 @@ fn one_tool_call_round_trips_and_history_is_paired() {
     assert_eq!(tool["tool_call_id"], "c1");
 }
 
+/// DeepSeek's server left the call in its own markup as text: the turn ended
+/// on it and a subagent handed the markup over as its report. The call runs
+/// and the markup leaves the stored answer.
+#[test]
+fn a_call_left_as_deepseek_markup_in_the_text_runs() {
+    let dir = workspace();
+    std::fs::write(dir.path().join("a.txt"), "conteudo do arquivo").unwrap();
+    let markup = "Vou ler.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let fake = serve(vec![text(markup), text("li o arquivo")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let policy = Policy::new(
+        preset("workspace-write").unwrap(),
+        Mode::Default,
+        dir.path(),
+    );
+    let mut events = Vec::new();
+    let report = turn(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        &policy,
+        &sid,
+        |e| events.push(e),
+    )
+    .unwrap();
+    assert_eq!(report.text, "li o arquivo");
+    assert!(events.iter().any(|e| matches!(e, RunEvent::ToolResult { ok: true, output_preview, .. } if output_preview.contains("conteudo do arquivo"))));
+    let r = rows(&store, &sid);
+    assert_eq!(r[1], (Role::Assistant, "Vou ler.".to_string()));
+    assert_eq!(r[2].0, Role::Tool);
+    let seen = fake.seen.lock().unwrap();
+    let msgs = seen[1].1["messages"].as_array().unwrap();
+    let n = msgs.len();
+    assert_eq!(
+        msgs[n - 2]["tool_calls"][0]["function"]["name"],
+        "read_file"
+    );
+    assert_eq!(msgs[n - 1]["role"], "tool");
+}
+
 #[test]
 fn two_tool_calls_in_one_step_both_run_and_a_tool_error_does_not_end_the_turn() {
     let dir = workspace();

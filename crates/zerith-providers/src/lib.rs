@@ -13,6 +13,7 @@ mod antigravity;
 pub mod bili;
 mod codex;
 mod config;
+pub mod dsml;
 pub mod explain;
 pub mod gateway;
 pub mod images;

@@ -1236,6 +1236,87 @@ fn a_turn_that_stops_takes_its_background_children_with_it_and_says_so() {
     );
 }
 
+/// Stopped by the person with children mid-work, the next turn read nothing
+/// about them: what they had done is written into the conversation.
+#[test]
+fn the_turn_after_a_stop_is_told_what_the_stopped_children_left() {
+    let next: Arc<Mutex<Option<Value>>> = Arc::default();
+    let seen = next.clone();
+    let url = serve(move |b| {
+        let all = messages(b)
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<String>();
+        if all.contains("DEPOIS") {
+            *seen.lock().unwrap() = Some(b.clone());
+            return text("ok");
+        }
+        match prompt_of(b).as_str() {
+            "PAI" if tool_msgs(b).is_empty() => calls(&[(
+                "c1",
+                "agent",
+                json!({"description": "longo", "prompt": "LONGO", "agent": "explore", "run_in_background": true}),
+            )]),
+            "PAI" => text("já volto"),
+            _ => slow("nunca", Duration::from_secs(5)),
+        }
+    });
+    let e = env(Mode::Default);
+    let reg = Registry::new();
+    let cancel = Cancel::default();
+    let stopper = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        stopper.cancel();
+    });
+    let opts = || AgentOptions {
+        subagents: subs(2),
+        max_steps: 50,
+        ..AgentOptions::default()
+    };
+    let r = turn(
+        &e,
+        &url,
+        &reg,
+        opts(),
+        TurnContext::default(),
+        "PAI",
+        &cancel,
+        |_| {},
+    );
+    assert!(r.is_err(), "a stopped turn is an error");
+    let stored = e.store.messages(&e.sid, 100, 0).unwrap();
+    let note = stored
+        .iter()
+        .find(|m| m.content.contains("Subagentes interrompidos"))
+        .expect("the note is stored");
+    assert_eq!(note.role, Role::User);
+    assert!(
+        note.content.contains("(explore: longo)"),
+        "{}",
+        note.content
+    );
+    assert!(
+        note.content.contains("Parou no passo 1"),
+        "{}",
+        note.content
+    );
+    turn(
+        &e,
+        &url,
+        &reg,
+        opts(),
+        TurnContext::default(),
+        "DEPOIS",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let body = next.lock().unwrap().clone().expect("the next turn asked");
+    let sent = body["messages"].to_string();
+    assert!(sent.contains("Subagentes interrompidos"), "{sent}");
+}
+
 #[test]
 fn a_child_that_goes_silent_is_stopped_and_reported_as_stalled() {
     // The child's provider sends the response headers and then nothing: the

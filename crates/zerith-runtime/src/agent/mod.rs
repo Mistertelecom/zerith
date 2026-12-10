@@ -244,11 +244,31 @@ pub fn run_agent_turn(
         &log,
     );
     // No child may outlive its turn unseen: whatever is still running in the
-    // background (error, stop, step limit) is stopped and reported.
-    for (id, name) in subagent::abandon(session_id) {
+    // background (error, stop, step limit) is stopped and reported, and what
+    // it left is written into the conversation for the next turn.
+    let gone = subagent::abandon(store, session_id);
+    if agent.subagents.depth == 0 {
+        if let Some(text) = subagent::interrupted_report(&gone) {
+            let stored = store.append(
+                session_id,
+                &NewMessage {
+                    raw: Some(json!({"subagents_joined": true, "interrupted": true})),
+                    ..NewMessage::new(Role::User, text)
+                },
+            );
+            if let Ok(id) = stored {
+                log.emit(
+                    "subagent/interrupted",
+                    json!({"n": gone.iter().filter(|a| a.left.is_some()).count(),
+                           "message_id": id}),
+                );
+            }
+        }
+    }
+    for a in gone {
         on_event(RunEvent::Subagent {
-            id,
-            name,
+            id: a.id,
+            name: a.name,
             state: "cancelled".into(),
             summary: "parado: a conversa terminou antes dele".into(),
             model: String::new(),
@@ -1213,6 +1233,25 @@ fn turn_body(
         } else if cut {
             out.text.push_str(CUT_TEXT);
             on_event(RunEvent::Delta(CUT_TEXT.into()));
+        }
+        // DeepSeek's own call markup (DSML) that its server left in the text:
+        // a call there never ran, and a child ended its turn on it, handing the
+        // markup to its parent as the report. With no real call, the markup's
+        // calls run; with one, the leftover copy only leaves the text.
+        if zerith_providers::dsml::present(&out.text) {
+            let (text, calls) = zerith_providers::dsml::recover(&out.text, &req.tools);
+            if text != out.text {
+                let recovered = if out.calls.is_empty() { calls.len() } else { 0 };
+                log.emit(
+                    "assistant/dsml",
+                    json!({"step": step, "recovered_calls": recovered,
+                           "chars_removed": out.text.chars().count().saturating_sub(text.chars().count())}),
+                );
+                out.text = text;
+                if out.calls.is_empty() {
+                    out.calls = calls;
+                }
+            }
         }
         let stop = out
             .stop_reason

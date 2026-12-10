@@ -1867,7 +1867,7 @@ pub fn replay_items(rows: &[Message]) -> Vec<Item> {
     pair(out.into_iter().map(|(_, i)| i).collect())
 }
 
-fn is_synthetic_raw(raw: Option<&serde_json::Value>) -> bool {
+pub(crate) fn is_synthetic_raw(raw: Option<&serde_json::Value>) -> bool {
     let Some(obj) = raw.and_then(|v| v.as_object()) else {
         return false;
     };

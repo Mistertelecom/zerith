@@ -1405,6 +1405,19 @@ pub(crate) fn run_child_with(
             if !off.is_empty() {
                 text.push_str(&crate::claims::parent_note(&off));
             }
+            // A review says which changed files it never opened.
+            if spec.def.as_ref().is_some_and(|d| d.name == "review") {
+                let task_start = parent_task_start(&store, &spec.parent);
+                if let Some(note) = task_start.and_then(|t| {
+                    crate::claims::unread_note(
+                        &crate::claims::evidence(&store, &session.id),
+                        &spec.policy.workspace,
+                        t,
+                    )
+                }) {
+                    text.push_str(&note);
+                }
+            }
             // A child that ends without writing anything must not hand the
             // parent an empty string: say where it stopped and what it last
             // did, so the parent can decide instead of guessing.
@@ -1431,6 +1444,23 @@ pub(crate) fn run_child_with(
             })
         }
     }
+}
+
+/// When the parent's task began: its newest request from the person (not a
+/// note the harness wrote, nor a remark sent mid-turn). The files changed
+/// since then are the task's.
+fn parent_task_start(store: &Store, parent: &str) -> Option<std::time::SystemTime> {
+    let rows = store.history_rows(parent, 200).ok()?;
+    let at = rows
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == Role::User
+                && !crate::compact::is_synthetic_raw(m.raw.as_ref())
+                && m.raw.as_ref().is_none_or(|r| r.get("steer").is_none())
+        })?
+        .created_at;
+    Some(std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at).ok()?))
 }
 
 /// Times a SubagentStop hook may send one child back to work.

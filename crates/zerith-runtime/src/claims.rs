@@ -31,6 +31,8 @@ pub(crate) struct Evidence {
     pub edited: Vec<String>,
     /// Commands it ran, in order, with their exit status and output.
     pub runs: Vec<Run>,
+    /// Files it opened with `read_file`.
+    pub read: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -107,6 +109,13 @@ fn record(ev: &mut Evidence, name: &str, args: &Value, output: &str, ok: bool) {
             ev.edited.push(p.to_string());
         }
     };
+    if name == "read_file" && ok {
+        if let Some(p) = args["path"].as_str() {
+            if !ev.read.iter().any(|r| r == p) {
+                ev.read.push(p.to_string());
+            }
+        }
+    }
     match name {
         "write_file" | "edit_file" | "multi_edit" | "notebook_edit" if ok => {
             if let Some(p) = args["path"].as_str() {
@@ -716,6 +725,42 @@ fn check_mismatch(report: &str, ev: &Evidence) -> Option<String> {
     }
 }
 
+/// Names shown in a coverage note before "+N".
+const MAX_UNREAD: usize = 15;
+
+/// The files changed during the parent's task (since `since`) that a
+/// reviewer never opened, as the note its parent reads under the review, or
+/// `None` when it opened them all. A reviewer that skipped the README cannot
+/// flag a README that contradicts the code: the parent learns which files
+/// went unreviewed instead of reading "nada sério" as "all reviewed". After
+/// open-code-review's coverage manifest (Apache-2.0); the code is Zerith's.
+pub(crate) fn unread_note(ev: &Evidence, workspace: &Path, since: SystemTime) -> Option<String> {
+    let fresh = |p: &str| {
+        std::fs::metadata(workspace.join(p))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t + Duration::from_secs(2) >= since)
+    };
+    let unread: Vec<String> = crate::review::changed_paths(workspace)
+        .into_iter()
+        .filter(|p| fresh(p) && !ev.read.iter().any(|r| same_path(r, p)))
+        .collect();
+    if unread.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = unread
+        .iter()
+        .take(MAX_UNREAD)
+        .map(|p| format!("`{p}`"))
+        .collect();
+    if unread.len() > MAX_UNREAD {
+        names.push(format!("+{}", unread.len() - MAX_UNREAD));
+    }
+    Some(format!(
+        "\n\n[Zerith: arquivos alterados nesta tarefa que o revisor não abriu: {}. Revise-os ou peça uma revisão deles antes de concluir.]",
+        names.join(", ")
+    ))
+}
+
 /// What the child is sent back with, once, when its report does not match.
 pub(crate) fn send_back(found: &[String]) -> String {
     format!(
@@ -951,6 +996,65 @@ mod tests {
         assert!(ok(
             "1. Timeout inconsistente (`internal/api/api.go:181`); falta corrigir o default."
         ));
+    }
+
+    /// A reviewer that never opened a file changed in the task: the parent
+    /// is told which, so "nothing serious" does not read as "all reviewed".
+    #[test]
+    fn a_reviewer_is_told_apart_from_the_files_it_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .current_dir(d)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(d.join("old.txt"), "x").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let since = SystemTime::now() - Duration::from_secs(5);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/db.rs"), "fn a() {}").unwrap();
+        std::fs::write(d.join("README.md"), "# x").unwrap();
+        std::fs::write(d.join("Cargo.lock"), "# lock").unwrap();
+        let (store, sid) = session();
+        call(
+            &store,
+            &sid,
+            "r",
+            "read_file",
+            json!({"path": "src/db.rs"}),
+            "fn a() {}",
+            true,
+        );
+        let ev = evidence(&store, &sid);
+        let note = unread_note(&ev, d, since).expect("README.md unread");
+        assert!(note.contains("`README.md`"), "{note}");
+        assert!(
+            !note.contains("db.rs") && !note.contains("Cargo.lock"),
+            "{note}"
+        );
+        call(
+            &store,
+            &sid,
+            "s",
+            "read_file",
+            json!({"path": "README.md"}),
+            "# x",
+            true,
+        );
+        assert!(unread_note(&evidence(&store, &sid), d, since).is_none());
+        // Changed before the task began: not this review's business.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        assert!(unread_note(&ev, d, later).is_none());
     }
 
     #[test]

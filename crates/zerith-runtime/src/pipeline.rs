@@ -1502,8 +1502,21 @@ fn secret_destination(args: &Value) -> String {
 
 /// The vault entry a call names, if any: `secret`, `secret_ref`,
 /// `token_secret`, `url_secret`, any `*_secret`. A password typed inline is
-/// not a vault reference (it already shows on the card).
+/// not a vault reference (it already shows on the card). A browser batch
+/// names the secrets of its steps (a login with fill_secret), every one of
+/// them, so a step cannot carry a secret past the question.
 fn vault_secret_named(args: &Value) -> Option<String> {
+    if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+        let mut names: Vec<String> = Vec::new();
+        for n in steps.iter().filter_map(vault_secret_named) {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        if !names.is_empty() {
+            return Some(names.join("`, `"));
+        }
+    }
     let obj = args.as_object()?;
     obj.iter().find_map(|(k, v)| {
         let k = k.to_ascii_lowercase();
@@ -2412,6 +2425,15 @@ mod remote_tests {
                 Some("gmail"),
             ),
             (json!({"token_secret": "zbx"}), Some("zbx")),
+            (
+                json!({"action": "batch", "steps": [
+                    {"action": "type", "ref": 3, "text": "netops"},
+                    {"action": "fill_secret", "ref": 4, "secret": "panel-a"},
+                    {"action": "type", "ref": 5, "secret": "panel-b"},
+                    {"action": "click", "ref": 7}
+                ]}),
+                Some("panel-a`, `panel-b"),
+            ),
             (json!({"password": "inline"}), None),
             (json!({"secret_ref": ""}), None),
         ] {

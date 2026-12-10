@@ -61,12 +61,13 @@ Login em painel (OLT, roteador, firewall): type o usuário e use fill_secret {re
 screenshot salva o PNG (passe full_page=true para capturar páginas longas com scroll), anexa a imagem automaticamente para você inspecionar visualmente e devolve uma linha Markdown ![screenshot](caminho) para mostrar ao usuário. \
 viewport altera a resolução da página (ex.: width=390, height=844 para mobile ou width=1440, height=900 para desktop; reset=true restaura) para testar responsividade. \
 console lista erros/avisos de console JavaScript e exceções não tratadas capturadas desde o último navigate. \
-batch executa várias ações seguidas (`steps`: lista de objetos com o mesmo formato de `browser`, de 1 a 16 passos, ex.: navigate + console + viewport + screenshot + eval) numa única chamada. \
+batch executa várias ações seguidas (`steps`: lista de objetos com o mesmo formato de `browser`, de 1 a 16 passos, ex.: navigate + console + viewport + screenshot + eval, ou o login inteiro com type + fill_secret + click) numa única chamada. \
+wait espera um texto ou seletor aparecer (ou sumir, gone=true) depois de um clique que carrega dados, em vez de eval com setTimeout. \
 network lista as requisições que a página fez (método, status, campos do corpo, tipo da resposta) desde que o navegador abriu; request=N mostra uma inteira, com cabeçalhos, corpo e o formato da resposta. \
 replay reenvia a requisição N de dentro da página (mesmos cookies e cabeçalhos, como o CSRF), uma vez por item de `items`, trocando os campos que o item nomeia: para repetir uma ação de painel em lote (ex.: cadastrar 50 ONUs), faça a primeira pela tela, ache o POST em network e mande os outros 49 num replay. Reenviar POST/PUT/DELETE muda o equipamento: em produção, mostre o pedido e espere o OK do usuário.",
         json!({"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["navigate", "snapshot", "click", "type", "fill_secret", "press", "eval", "screenshot", "viewport", "console", "network", "replay", "back", "close", "install", "batch"]},
-            "steps": {"type": "array", "description": "batch: sequência de 1 a 16 ações do browser (exceto batch, fill_secret e replay) executadas em ordem numa única chamada", "items": {"type": "object"}},
+            "action": {"type": "string", "enum": ["navigate", "snapshot", "click", "type", "fill_secret", "press", "wait", "eval", "screenshot", "viewport", "console", "network", "replay", "back", "close", "install", "batch"]},
+            "steps": {"type": "array", "description": "batch: sequência de 1 a 16 ações do browser (exceto batch e replay; fill_secret pode) executadas em ordem numa única chamada", "items": {"type": "object"}},
             "request": {"type": "integer", "description": "network: número #N de uma requisição para vê-la inteira; replay: a requisição a reenviar"},
             "filter": {"type": "string", "description": "network: só as requisições cuja URL contém este texto, ou deste método (POST) ou tipo (XHR, Fetch, Document)"},
             "all": {"type": "boolean", "description": "network: inclui imagens, scripts, estilos e fontes (ocultos por padrão)"},
@@ -78,8 +79,10 @@ replay reenvia a requisição N de dentro da página (mesmos cookies e cabeçalh
             "engine": {"type": "string", "enum": ["auto", "obscura", "kitesurf", "chromium"], "description": "motor CDP: auto (Obscura se instalado, senão Kitesurf/Chromium; volta ao Chromium em falha), obscura, kitesurf ou chromium"},
             "url": {"type": "string", "description": "navigate: endereço http(s)"},
             "ref": {"type": "integer", "description": "click/type: número [n] do elemento no último snapshot"},
-            "selector": {"type": "string", "description": "click/type: seletor CSS, alternativa ao ref"},
-            "text": {"type": "string", "description": "type: texto a digitar (substitui o conteúdo do campo)"},
+            "selector": {"type": "string", "description": "click/type: seletor CSS, alternativa ao ref; wait: espera este seletor existir"},
+            "text": {"type": "string", "description": "type: texto a digitar (substitui o conteúdo do campo); wait: espera este texto aparecer na página"},
+            "gone": {"type": "boolean", "description": "wait: espera o seletor ou o texto sumir (um \"Carregando...\")"},
+            "timeout_secs": {"type": "integer", "description": "wait: limite em segundos (padrão 10, máximo 30); sem selector nem text, só pausa esse tempo"},
             "submit": {"type": "boolean", "description": "type: aperta Enter depois de digitar"},
             "key": {"type": "string", "description": "press: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, PageUp, PageDown, Home, End, Space ou um caractere"},
             "expression": {"type": "string", "description": "eval: expressão JavaScript; o valor volta como JSON (promises são aguardadas)"},
@@ -168,6 +171,8 @@ fn viewport_spec(args: &Value) -> Result<ViewportSpec> {
 
 /// What the approval prompt shows: the action and what it targets.
 fn label(args: &Value) -> Result<String> {
+    let norm = normalized(args);
+    let args: &Value = &norm;
     let action = str_arg(args, "action")?;
     let detail: String = match action {
         "navigate" => str_arg(args, "url")?.into(),
@@ -177,6 +182,12 @@ fn label(args: &Value) -> Result<String> {
         // The approval card names the secret and the page, never the value.
         "fill_secret" => format!("{} no campo ref {}", str_arg(args, "secret")?, args["ref"]),
         "press" => str_arg(args, "key")?.into(),
+        "wait" => opt_str(args, "selector")
+            .or_else(|| opt_str(args, "text"))
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect(),
         "eval" => str_arg(args, "expression")?.chars().take(200).collect(),
         "viewport" => match viewport_spec(args)? {
             ViewportSpec::Reset => "reset".into(),
@@ -225,7 +236,9 @@ fn validate_batch_steps(args: &Value) -> Result<&Vec<Value>> {
             ToolError::BadArguments(format!("steps[{idx}] precisa do campo string `action`"))
         })?;
         // A replay is already a batch, and its approval names what it sends.
-        if matches!(act, "batch" | "fill_secret" | "install" | "replay") {
+        // A fill_secret step is fine: the pipeline reads the secrets a
+        // batch's steps name and asks for each, as for a lone fill_secret.
+        if matches!(act, "batch" | "install" | "replay") {
             return Err(ToolError::BadArguments(format!(
                 "steps[{idx}]: `{act}` não é permitido dentro de `batch`"
             )));
@@ -236,7 +249,7 @@ fn validate_batch_steps(args: &Value) -> Result<&Vec<Value>> {
 
 fn bad_action(a: &str) -> ToolError {
     ToolError::BadArguments(format!(
-        "ação desconhecida: {a}; use navigate, snapshot, click, type, fill_secret, press, eval, screenshot, viewport, console, network, replay, back, close, install ou batch"
+        "ação desconhecida: {a}; use navigate, snapshot, click, type, fill_secret, press, wait, eval, screenshot, viewport, console, network, replay, back, close, install ou batch"
     ))
 }
 
@@ -457,7 +470,21 @@ fn resolve_browser_config(args: &Value) -> Result<(BrowserEngine, Option<String>
     Ok((engine, kitesurf_url, headless))
 }
 
+/// `type` with `secret` and no `text` is a fill_secret: models reach for it
+/// that way, and the answer "text precisa ser uma string" taught nothing.
+fn normalized(args: &Value) -> std::borrow::Cow<'_, Value> {
+    if args["action"] == "type" && args["text"].is_null() && args["secret"].is_string() {
+        let mut a = args.clone();
+        a["action"] = "fill_secret".into();
+        std::borrow::Cow::Owned(a)
+    } else {
+        std::borrow::Cow::Borrowed(args)
+    }
+}
+
 fn run(args: &Value, _ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let norm = normalized(args);
+    let args: &Value = &norm;
     let action = str_arg(args, "action")?;
     if action == "batch" {
         let steps = validate_batch_steps(args)?;
@@ -719,6 +746,54 @@ fn act(c: &mut Cdp, action: &str, args: &Value, root: &Path, exec: &Exec<'_>) ->
                 c.page(exec)?
             ))
         }
+        "wait" => {
+            let limit =
+                Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(10).clamp(1, 30));
+            let gone = args["gone"].as_bool().unwrap_or(false);
+            let (cond, what) = match (opt_str(args, "selector"), opt_str(args, "text")) {
+                (Some(sel), _) => (
+                    format!("!!document.querySelector({})", Value::from(sel)),
+                    format!("o seletor {sel}"),
+                ),
+                (None, Some(t)) => (
+                    format!(
+                        "(document.body ? document.body.innerText : '').includes({})",
+                        Value::from(t)
+                    ),
+                    format!("o texto \"{t}\""),
+                ),
+                // A plain pause: a page that animates or polls on its own.
+                (None, None) => {
+                    let end = Instant::now() + limit;
+                    while Instant::now() < end {
+                        exec.check()?;
+                        std::thread::sleep(POLL);
+                    }
+                    return Ok(format!("Esperou {} s.\n{}", limit.as_secs(), c.page(exec)?));
+                }
+            };
+            let start = Instant::now();
+            loop {
+                let hit = c.eval(&cond, exec)?["value"] == true;
+                if hit != gone {
+                    let verb = if gone { "Sumiu" } else { "Apareceu" };
+                    return Ok(format!(
+                        "{verb} {what} em {:.1} s.\n{}",
+                        start.elapsed().as_secs_f32(),
+                        c.page(exec)?
+                    ));
+                }
+                if start.elapsed() >= limit {
+                    let verb = if gone { "não sumiu" } else { "não apareceu" };
+                    return Err(ToolError::Failed(format!(
+                        "{what} {verb} em {} s; rode snapshot para ver a página",
+                        limit.as_secs()
+                    )));
+                }
+                exec.check()?;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
         "press" => {
             let key = str_arg(args, "key")?;
             press(c, key, exec)?;
@@ -868,9 +943,7 @@ fn find(args: &Value) -> Result<String> {
             .ok()
     });
     match (n, opt_str(args, "selector")) {
-        (Some(n), _) => Ok(format!(
-            "document.querySelector('[data-zerith-ref=\"{n}\"]')"
-        )),
+        (Some(n), _) => Ok(REF_JS.replace("__N__", &n.to_string())),
         // A JSON string literal is a valid JS string literal.
         (None, Some(s)) => Ok(format!("document.querySelector({})", Value::from(s))),
         (None, None) => Err(ToolError::BadArguments(
@@ -878,6 +951,24 @@ fn find(args: &Value) -> Result<String> {
         )),
     }
 }
+
+/// The element numbered `__N__` by the last snapshot. When the page redrew it
+/// (the attribute is gone), the one element that still matches what the
+/// snapshot saw: same description and, among look-alikes, the same place,
+/// but only while their count is unchanged. A list that grew or shrank is
+/// ambiguous and gives nothing: clicking the wrong "Excluir" is worse than
+/// asking for a new snapshot.
+const REF_JS: &str = r#"(() => {
+  let e = document.querySelector('[data-zerith-ref="__N__"]');
+  if (e) return e;
+  const d = (window.__zerithRefs || {})[__N__], key = window.__zerithKey, shown = window.__zerithShown;
+  if (!d || !key || !shown) return null;
+  const same = [...document.querySelectorAll(window.__zerithSel)].filter(x => shown(x) && key(x) === d.key);
+  if (same.length !== d.of) return null;
+  e = same[d.at] || null;
+  if (e) e.setAttribute('data-zerith-ref', '__N__');
+  return e;
+})()"#;
 
 fn nav_url(u: &str) -> Result<String> {
     let u = u.trim();
@@ -974,18 +1065,32 @@ fn press(c: &mut Cdp, key: &str, exec: &Exec<'_>) -> Result<()> {
 }
 
 /// Visible text plus every visible interactive element, numbered through a
-/// `data-zerith-ref` attribute that `find` targets later.
+/// `data-zerith-ref` attribute that `find` targets later. Each number also
+/// keeps what the element is (tag, role, name, placeholder, text) and its
+/// place among look-alikes, so `find` can pick it up again after the page
+/// redraws it: a React or live-updating app replaces the nodes and the
+/// attribute goes with them, which read as "elemento não encontrado" even
+/// right after a snapshot.
 const SNAPSHOT_JS: &str = r#"(() => {
   document.querySelectorAll('[data-zerith-ref]').forEach(e => e.removeAttribute('data-zerith-ref'));
   const sel = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[contenteditable=""],[contenteditable=true]';
+  const shown = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return !(r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none'); };
+  const key = e => { const t = e.tagName.toLowerCase(), a = x => e.getAttribute(x) || '';
+    const field = t === 'input' || t === 'textarea' || t === 'select';
+    return [t, a('role'), a('aria-label'), a('name'), a('id'), a('placeholder'), a('type'), a('title'), t === 'a' ? a('href') : '',
+      field ? '' : (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80)].join('|'); };
+  window.__zerithSel = sel; window.__zerithShown = shown; window.__zerithKey = key;
+  const refs = {}, seen = {};
   const items = [];
   let n = 0;
   for (const e of document.querySelectorAll(sel)) {
     if (n >= 150) break;
-    const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-    if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none') continue;
+    if (!shown(e)) continue;
     n++;
     e.setAttribute('data-zerith-ref', n);
+    const k = key(e);
+    seen[k] = (seen[k] || 0) + 1;
+    refs[n] = {key: k, at: seen[k] - 1};
     const tag = e.tagName.toLowerCase();
     const role = e.getAttribute('role') || (tag === 'input' ? 'input[' + (e.type || 'text') + ']' : tag);
     const label = (e.getAttribute('aria-label') || e.innerText || (tag === 'input' && e.type !== 'password' ? e.value : '') || e.title || e.alt || '').trim().replace(/\s+/g, ' ').slice(0, 80);
@@ -994,6 +1099,8 @@ const SNAPSHOT_JS: &str = r#"(() => {
     if (tag === 'a') line += ' -> ' + e.href;
     items.push(line);
   }
+  for (const r of Object.values(refs)) r.of = seen[r.key];
+  window.__zerithRefs = refs;
   const text = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').trim();
   return {title: document.title, url: location.href, text, items};
 })()"#;
@@ -2083,9 +2190,12 @@ mod tests {
 
     #[test]
     fn targets_and_urls_are_checked() {
-        assert_eq!(
-            find(&json!({"ref": "[3]"})).unwrap(),
-            "document.querySelector('[data-zerith-ref=\"3\"]')"
+        let by_ref = find(&json!({"ref": "[3]"})).unwrap();
+        assert!(
+            by_ref.contains("document.querySelector('[data-zerith-ref=\"3\"]')")
+                && by_ref.contains("__zerithRefs || {})[3]")
+                && !by_ref.contains("__N__"),
+            "{by_ref}"
         );
         assert_eq!(
             find(&json!({"selector": "a[title=\"x\"]"})).unwrap(),
@@ -2320,11 +2430,26 @@ mod tests {
             "steps": [{"action": "batch", "steps": [{"action": "console"}]}]
         }))
         .is_err());
+        // A login in one batch: the pipeline asks for the secret it names.
         assert!(validate_batch_steps(&json!({
             "action": "batch",
             "steps": [{"action": "fill_secret", "ref": 1, "secret": "s"}]
         }))
+        .is_ok());
+        assert!(validate_batch_steps(&json!({
+            "action": "batch",
+            "steps": [{"action": "replay", "request": 1}]
+        }))
         .is_err());
+        // `type` with a secret is a fill_secret, and its card names the secret.
+        assert_eq!(
+            label(&json!({"action": "type", "ref": 4, "secret": "panel-a"})).unwrap(),
+            "navegador fill_secret panel-a no campo ref 4"
+        );
+        assert_eq!(
+            label(&json!({"action": "wait", "text": "Conectado"})).unwrap(),
+            "navegador wait Conectado"
+        );
         let lbl = label(&json!({
             "action": "batch",
             "steps": [
@@ -2399,6 +2524,95 @@ mod tests {
         assert!(shot.contains(".png"), "{shot}");
         assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
         assert!(go(json!({"action": "close"})).contains("encerrada"));
+    }
+
+    /// Real Chromium/Edge run (`cargo test -p zerith-tools redrawn -- --ignored`):
+    /// a page that rebuilds its form every 400 ms, like a live React panel,
+    /// still answers to the numbers of the last snapshot, and `wait` sees
+    /// text that shows up late.
+    #[test]
+    #[ignore = "opens the local Edge/Chrome"]
+    fn a_redrawn_page_keeps_its_snapshot_refs_on_chromium() {
+        use std::net::TcpListener;
+        use zerith_security::{preset, Mode, Policy};
+        let page = r##"<html><head><title>Painel</title></head><body><div id=app></div><script>
+let v = '', n = 0;
+function go() { document.title = 'ok:' + document.querySelector('#q').value; }
+function draw() {
+  const old = document.querySelector('#q'); if (old) v = old.value;
+  document.getElementById('app').innerHTML = '<input id=q placeholder=Usuario><button onclick=go()>Entrar</button><p>' + (n++) + '</p>';
+  document.querySelector('#q').value = v;
+}
+draw(); setInterval(draw, 400);
+setTimeout(() => { const d = document.createElement('div'); d.textContent = 'Carregado'; document.body.appendChild(d); }, 2500);
+</script></body></html>"##;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+            }
+        });
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ZERITH_HOME", home.path());
+        let policy = Policy::new(
+            preset("workspace-write").unwrap(),
+            Mode::AcceptEdits,
+            home.path(),
+        );
+        let ws = home.path().to_path_buf();
+        let ctx = CallCtx {
+            workspace: &ws,
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let cancel = zerith_providers::Cancel::default();
+        let host = crate::Host::default();
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(120),
+            timeout: Duration::from_secs(120),
+            host: &host,
+        };
+        let go = |a: Value| run(&a, &ctx, &exec);
+        go(json!({"action": "navigate", "engine": "chromium",
+            "url": format!("http://127.0.0.1:{port}/")}))
+        .unwrap();
+        let snap = go(json!({"action": "snapshot"})).unwrap();
+        assert!(
+            snap.contains("[1] input[text]") && snap.contains("[2] button \"Entrar\""),
+            "{snap}"
+        );
+        // Two redraws later every node of the snapshot is gone.
+        std::thread::sleep(Duration::from_millis(900));
+        let gone = go(json!({"action": "eval",
+            "expression": "document.querySelector('[data-zerith-ref]') === null"}))
+        .unwrap();
+        assert_eq!(gone, "true", "the page did not redraw");
+        let out = go(json!({"action": "batch", "steps": [
+            {"action": "type", "ref": 1, "text": "abc"},
+            {"action": "click", "ref": 2}
+        ]}));
+        let title = go(json!({"action": "eval", "expression": "document.title"})).unwrap();
+        let waited = go(json!({"action": "wait", "text": "Carregado", "timeout_secs": 10}));
+        let missing = go(json!({"action": "wait", "selector": "#nunca", "timeout_secs": 1}));
+        let _ = go(json!({"action": "close"}));
+        out.unwrap();
+        assert_eq!(title, "ok:abc");
+        assert!(waited
+            .unwrap()
+            .starts_with("Apareceu o texto \"Carregado\""));
+        assert!(missing
+            .unwrap_err()
+            .to_string()
+            .contains("não apareceu em 1 s"));
     }
 
     #[test]

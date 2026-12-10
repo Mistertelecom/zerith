@@ -2680,14 +2680,20 @@ impl Drop for MaskTyped<'_> {
         if !self.root {
             return;
         }
-        let typed: Vec<String> = zerith_core::secrets::known_secrets()
+        // Stored as its label, not `[redacted]`: a later turn ("agora
+        // cadastre ele") still has something to pass to a device tool.
+        let typed: Vec<(String, String)> = zerith_core::secrets::known_secrets()
             .into_iter()
             .filter(|v| self.prompt.contains(v.as_str()))
+            .map(|v| {
+                let label = zerith_core::secrets::typed_label(&v);
+                (v, label)
+            })
             .collect();
         if !typed.is_empty() {
             let _ = self
                 .store
-                .mask_in_message(self.session_id, self.message_id, &typed);
+                .replace_in_message(self.session_id, self.message_id, &typed);
         }
     }
 }

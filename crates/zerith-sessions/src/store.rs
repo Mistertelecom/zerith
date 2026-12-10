@@ -361,6 +361,21 @@ impl Store {
         message_id: i64,
         values: &[String],
     ) -> Result<bool> {
+        let pairs: Vec<(String, String)> = values
+            .iter()
+            .map(|v| (v.clone(), "[redacted]".to_string()))
+            .collect();
+        self.replace_in_message(session_id, message_id, &pairs)
+    }
+
+    /// Like [`Store::mask_in_message`], each value replaced by its own text
+    /// (a typed password by its label). Empty values are skipped.
+    pub fn replace_in_message(
+        &self,
+        session_id: &str,
+        message_id: i64,
+        pairs: &[(String, String)],
+    ) -> Result<bool> {
         let content: Option<String> = self
             .conn
             .query_row(
@@ -372,10 +387,10 @@ impl Store {
         let Some(content) = content else {
             return Ok(false);
         };
-        let masked = values
+        let masked = pairs
             .iter()
-            .filter(|v| !v.trim().is_empty())
-            .fold(content.clone(), |t, v| t.replace(v.as_str(), "[redacted]"));
+            .filter(|(v, _)| !v.trim().is_empty())
+            .fold(content.clone(), |t, (v, with)| t.replace(v.as_str(), with));
         if masked == content {
             return Ok(false);
         }

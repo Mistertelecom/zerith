@@ -896,7 +896,11 @@ impl Pipeline<'_> {
     }
 
     fn run_one(&self, tools: &Registry, policy: &Policy, inv: &ToolInvocation) -> (bool, String) {
-        run_caught(|| tools.run_raw(&inv.name, &inv.args, &self.ctx(policy), self.cancel))
+        let args = match typed_args(inv) {
+            Ok(a) => a,
+            Err(why) => return (false, why),
+        };
+        run_caught(|| tools.run_raw(&inv.name, &args, &self.ctx(policy), self.cancel))
     }
 
     /// Phases 6-7: after-middleware, then spill/truncate. Returns the outcome
@@ -1110,10 +1114,20 @@ const MASK: &str = "[redacted]";
 /// into a file that did not have it. The marker came from reading masked
 /// text back; sending it on breaks the login or the script silently.
 fn masked_marker_misuse(tool: &str, args: &Value, cwd: &Path) -> Option<String> {
-    const WHY: &str = "erro: valor mascarado `[redacted]` não é um valor real; releia o arquivo de origem, peça o valor ao usuário ou use `secret_ref`/`fill_secret` com o nome do cofre";
+    const WHY: &str = "erro: valor mascarado `[redacted]` não é um valor real. Se o usuário digitou a senha no chat, a mensagem dele mostra `[credencial digitada #…]`: passe esse marcador como está. Senão, releia o arquivo de origem, peça o valor ao usuário ou use `secret_ref`/`fill_secret` com o nome do cofre";
+    const TYPED_OUTSIDE: &str = "erro: o marcador `[credencial digitada #…]` só vira a senha em ferramentas de equipamento (`net_*`, `terminal_*`); num comando ou arquivo ele ficaria escrito como texto. Use `net_connect`/`terminal_send` com o marcador, ou peça ao usuário para guardar a senha no cofre e use `secret_ref`/`fill_secret`";
     let has = |v: &Value| v.as_str().is_some_and(|s| s.contains(MASK));
     if zerith_security::is_device_tool(tool) && args.to_string().contains(MASK) {
         return Some(WHY.into());
+    }
+    if matches!(
+        tool,
+        "shell" | "monitor" | "write_file" | "edit_file" | "multi_edit"
+    ) && args
+        .to_string()
+        .contains(zerith_core::secrets::TYPED_LABEL_PREFIX)
+    {
+        return Some(TYPED_OUTSIDE.into());
     }
     let new_text: Vec<&Value> = match tool {
         "write_file" => vec![&args["content"]],
@@ -2121,11 +2135,48 @@ fn run_plain(
         memory: None,
         scope: None,
     };
-    run_caught(|| tools.run_raw(&inv.name, &inv.args, &ctx, cancel))
+    let args = match typed_args(inv) {
+        Ok(a) => a,
+        Err(why) => return (false, why),
+    };
+    run_caught(|| tools.run_raw(&inv.name, &args, &ctx, cancel))
 }
 
 /// A tool that panics fails its call, not the turn: an unwinding turn would
 /// skip abandoning its subagents and writing `turn/end`.
+/// A device tool's arguments with each typed-password label put back as the
+/// password the person typed ([`zerith_core::secrets::typed_label`]). Only
+/// here, as the tool starts: the card, the logs and the history keep the
+/// label. Any other tool gets its arguments as they are.
+fn typed_args(inv: &ToolInvocation) -> Result<std::borrow::Cow<'_, Value>, String> {
+    use std::borrow::Cow;
+    if !zerith_security::is_device_tool(&inv.name)
+        || !inv
+            .args
+            .to_string()
+            .contains(zerith_core::secrets::TYPED_LABEL_PREFIX)
+    {
+        return Ok(Cow::Borrowed(&inv.args));
+    }
+    fn walk(v: &Value) -> Result<Value, String> {
+        Ok(match v {
+            Value::String(s) => Value::String(zerith_core::secrets::resolve_typed(s)?),
+            Value::Array(a) => Value::Array(a.iter().map(walk).collect::<Result<_, _>>()?),
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .map(|(k, v)| Ok((k.clone(), walk(v)?)))
+                    .collect::<Result<_, String>>()?,
+            ),
+            other => other.clone(),
+        })
+    }
+    walk(&inv.args).map(Cow::Owned).map_err(|label| {
+        format!(
+            "erro: o marcador {label} não vale mais: o Zerith foi reiniciado depois que o usuário digitou essa senha. Peça a senha de novo ao usuário ou use `secret_ref` com o nome do cofre"
+        )
+    })
+}
+
 fn run_caught(run: impl FnOnce() -> zerith_tools::Result<String>) -> (bool, String) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         Ok(Ok(o)) => (true, o),
@@ -2219,6 +2270,77 @@ mod global_input_tests {
         assert!(sh("rg -n SendKeys src").is_none());
         assert!(sh("cargo test -q").is_none());
         assert!(global_input("write_file", &json!({ "content": "SendKeys" })).is_none());
+    }
+}
+
+#[cfg(test)]
+mod typed_label_tests {
+    use super::{masked_marker_misuse, typed_args, ToolInvocation};
+    use serde_json::json;
+
+    fn inv(name: &str, args: serde_json::Value) -> ToolInvocation {
+        ToolInvocation {
+            id: "c".into(),
+            name: name.into(),
+            args,
+            session_id: "s".into(),
+            cwd: std::env::temp_dir(),
+        }
+    }
+
+    /// The person typed a password Zerith already masks: the model passes
+    /// its label, a device tool gets the value, and nothing else does.
+    #[test]
+    fn a_device_tool_gets_the_typed_password_and_nothing_else_does() {
+        let label = zerith_core::secrets::typed_label("Typed7Upsert");
+        let up = inv(
+            "net_inventory",
+            json!({"action": "upsert", "password": label, "tags": ["acme"]}),
+        );
+        assert!(masked_marker_misuse(&up.name, &up.args, &up.cwd).is_none());
+        assert_eq!(typed_args(&up).unwrap()["password"], "Typed7Upsert");
+        assert_eq!(
+            up.args["password"], label,
+            "the call itself keeps the label"
+        );
+        let cmd = inv(
+            "terminal_batch",
+            json!({"commands": [format!("/user set admin password={label}")]}),
+        );
+        assert_eq!(
+            typed_args(&cmd).unwrap()["commands"][0],
+            "/user set admin password=Typed7Upsert"
+        );
+        // Outside a device tool the label would be written down as text.
+        let sh = inv(
+            "shell",
+            json!({"command": format!("sshpass -p '{label}' ssh netops@10.0.0.1")}),
+        );
+        let why = masked_marker_misuse(&sh.name, &sh.args, &sh.cwd).unwrap();
+        assert!(why.contains("ferramentas de equipamento"), "{why}");
+        let w = inv("write_file", json!({"path": "a.txt", "content": label}));
+        assert!(masked_marker_misuse(&w.name, &w.args, &w.cwd).is_some());
+        assert_eq!(typed_args(&w).unwrap()["content"], label);
+        // A bare `[redacted]` is still refused, now pointing at the label.
+        let old = inv(
+            "net_inventory",
+            json!({"action": "upsert", "password": "[redacted]"}),
+        );
+        let why = masked_marker_misuse(&old.name, &old.args, &old.cwd).unwrap();
+        assert!(why.contains("[credencial digitada #"), "{why}");
+    }
+
+    #[test]
+    fn a_label_typed_before_a_restart_says_what_to_do() {
+        let stale = inv(
+            "net_connect",
+            json!({"password": "[credencial digitada #zzzzz]"}),
+        );
+        let why = typed_args(&stale).unwrap_err();
+        assert!(
+            why.contains("reiniciado") && why.contains("secret_ref"),
+            "{why}"
+        );
     }
 }
 

@@ -1726,11 +1726,17 @@ fn row_to_chat(m: &Message, strict: &HashSet<String>) -> Option<ChatMessage> {
             };
             // Replayed without the secrets that are certain (vault values,
             // keys): what the user typed for a dev project ("o login de
-            // teste é admin/admin123") is meant for the model to use.
-            let mut msg = ChatMessage::new(role, zerith_security::redact_exact(&m.content));
-            if m.role == Role::User && is_synthetic_raw(m.raw.as_ref()) {
-                msg.synthetic = true;
-            }
+            // teste é admin/admin123") is meant for the model to use. A
+            // password the person typed that is one of those reads as its
+            // typed label, which a device tool turns back into the value.
+            let synthetic = m.role == Role::User && is_synthetic_raw(m.raw.as_ref());
+            let content = if m.role == Role::User && !synthetic {
+                zerith_security::redact_typed(&m.content)
+            } else {
+                zerith_security::redact_exact(&m.content)
+            };
+            let mut msg = ChatMessage::new(role, content);
+            msg.synthetic = synthetic;
             Some(msg)
         }
         Role::Assistant => {

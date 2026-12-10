@@ -226,6 +226,39 @@ fn a_plain_answer_streams_and_is_stored_once() {
     );
 }
 
+/// A device password the person types that Zerith already masks (it came
+/// from the vault or a login) reaches the model as a label it can pass to a
+/// device tool, and the stored prompt keeps the label, never the value.
+#[test]
+fn a_typed_known_password_reaches_the_model_as_its_label() {
+    let pw = "Typed9Router";
+    zerith_core::secrets::remember_known(pw);
+    let label = zerith_core::secrets::typed_label(pw);
+    let fake = serve(vec![text("ok")]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    run_turn_cancellable(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        None,
+        None,
+        &sid,
+        "m",
+        &format!("entre no switch usuario netops senha {pw} e cadastre"),
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let sent = fake.seen.lock().unwrap()[0].1["messages"].to_string();
+    assert!(!sent.contains(pw), "the value reached the model");
+    assert!(sent.contains(&label), "{sent}");
+    let stored = &rows(&store, &sid)[0].1;
+    assert_eq!(
+        stored,
+        &format!("entre no switch usuario netops senha {label} e cadastre")
+    );
+}
+
 #[test]
 fn one_tool_call_round_trips_and_history_is_paired() {
     let dir = workspace();

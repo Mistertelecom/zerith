@@ -394,6 +394,95 @@ pub fn known_secrets() -> Vec<String> {
     known().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// How a password the person typed in the chat reads to the model when
+/// Zerith already masks that value (the vault handed it out, or a device
+/// login used it): `[credencial digitada #k3f9q]`. The model passes the label on
+/// as it is, and Zerith puts the value back only when a device tool runs.
+/// With a bare `[redacted]` the model had nothing to pass: adding a device
+/// whose password the person had just typed failed every time.
+pub const TYPED_LABEL_PREFIX: &str = "[credencial digitada #";
+
+/// Label id → the typed value, for as long as this process runs.
+fn typed() -> &'static RwLock<HashMap<String, String>> {
+    static T: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// The label for `value`: the same one for as long as this process runs.
+/// Ids come from a hash keyed at random per process, so after a restart an
+/// old label names nothing, never another password.
+pub fn typed_label(value: &str) -> String {
+    use std::hash::BuildHasher;
+    static SEED: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    let seed = SEED.get_or_init(Default::default);
+    let mut map = typed().write().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, _)) = map.iter().find(|(_, v)| v.as_str() == value) {
+        return format!("{TYPED_LABEL_PREFIX}{id}]");
+    }
+    let mut salt = 0u32;
+    loop {
+        let id = base36(seed.hash_one((value, salt)), 5);
+        if !map.contains_key(&id) {
+            map.insert(id.clone(), value.to_string());
+            return format!("{TYPED_LABEL_PREFIX}{id}]");
+        }
+        salt += 1;
+    }
+}
+
+fn base36(mut n: u64, len: usize) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    (0..len)
+        .map(|_| {
+            let d = DIGITS[(n % 36) as usize] as char;
+            n /= 36;
+            d
+        })
+        .collect()
+}
+
+/// Each typed label in `text`, as (label, id), in order.
+pub fn typed_labels(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(TYPED_LABEL_PREFIX) {
+        let tail = &rest[at + TYPED_LABEL_PREFIX.len()..];
+        let id: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !id.is_empty() && tail[id.len()..].starts_with(']') {
+            out.push((format!("{TYPED_LABEL_PREFIX}{id}]"), id.clone()));
+        }
+        rest = &tail[id.len()..];
+    }
+    out
+}
+
+/// `text` is one typed label and nothing else (a `password` argument).
+pub fn is_typed_label(text: &str) -> bool {
+    let t = text.trim();
+    matches!(typed_labels(t).as_slice(), [(label, _)] if label == t)
+}
+
+/// `text` with each typed label replaced by its password. `Err` carries the
+/// first label this process does not hold (typed before a restart).
+pub fn resolve_typed(text: &str) -> Result<String, String> {
+    let labels = typed_labels(text);
+    if labels.is_empty() {
+        return Ok(text.to_string());
+    }
+    let map = typed().read().unwrap_or_else(|e| e.into_inner());
+    let mut out = text.to_string();
+    for (label, id) in labels {
+        match map.get(&id) {
+            Some(v) => out = out.replace(&label, v),
+            None => return Err(label),
+        }
+    }
+    Ok(out)
+}
+
 pub fn delete_secret(name: &str) -> Result<(), SecretError> {
     Configured.delete(name)
 }
@@ -595,6 +684,30 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_typed_password_keeps_one_label_that_resolves_back() {
+        let a = typed_label("Tp-label-Alpha#91");
+        let b = typed_label("Tp-label-Bravo#92");
+        assert_eq!(a, typed_label("Tp-label-Alpha#91"), "one label per value");
+        assert_ne!(a, b);
+        assert!(a.starts_with(TYPED_LABEL_PREFIX) && a.ends_with(']'), "{a}");
+        assert!(is_typed_label(&a) && !is_typed_label(&format!("x {a}")));
+        let cmd = format!("/user set admin password={a}; /user add pass={b}");
+        assert_eq!(
+            resolve_typed(&cmd).unwrap(),
+            "/user set admin password=Tp-label-Alpha#91; /user add pass=Tp-label-Bravo#92"
+        );
+        assert_eq!(resolve_typed("sem marcador").unwrap(), "sem marcador");
+    }
+
+    #[test]
+    fn a_label_from_before_a_restart_resolves_to_nothing() {
+        let old = format!("{TYPED_LABEL_PREFIX}zzzzz]");
+        assert_eq!(resolve_typed(&format!("pw {old}")), Err(old));
+        // Not a label: no closing bracket right after the id.
+        assert!(typed_labels("[credencial digitada #abc").is_empty());
+    }
 
     struct Mem(RefCell<HashMap<String, String>>, bool);
 

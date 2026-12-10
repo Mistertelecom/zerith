@@ -1161,6 +1161,27 @@ fn slashes(p: &Path) -> String {
 /// Deliberately blunt: a false positive costs one unreadable log line, a false
 /// negative leaks a key into a file the user may share.
 pub fn redact(text: &str) -> String {
+    // A typed-password label holds no secret and is what the model passes
+    // again: the text around it is masked and the label stays whole (the
+    // keyword rules would read `password=[credencial` as a password).
+    let labels = zerith_core::secrets::typed_labels(text);
+    if labels.is_empty() {
+        return redact_plain(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    for (label, _) in labels {
+        if let Some(at) = rest.find(&label) {
+            out.push_str(&redact_plain(&rest[..at]));
+            out.push_str(&label);
+            rest = &rest[at + label.len()..];
+        }
+    }
+    out.push_str(&redact_plain(rest));
+    out
+}
+
+fn redact_plain(text: &str) -> String {
     let exact = mask_known(text);
     let text = &redact_pem(&exact);
     let mut out = String::with_capacity(text.len());
@@ -1443,8 +1464,10 @@ fn is_secret_name(k: &str) -> bool {
 /// the value of any key whose name says secret (`password`,
 /// `enable_password`, `api_token`, `community`), and [`redact`] over every
 /// other string (a WireGuard `PrivateKey = ...` inside `vpn_config`). Vault
-/// references (`*_ref`) name an entry, not its value, and stay. `arguments`
-/// that are themselves JSON text (a stored tool call) are masked inside.
+/// references (`*_ref`) name an entry, not its value, and stay, and so does
+/// a typed-password label (`[credencial digitada #…]`), which holds no secret and
+/// is what the model passes again. `arguments` that are themselves JSON text
+/// (a stored tool call) are masked inside.
 pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let secret_key = |k: &str| {
@@ -1456,7 +1479,11 @@ pub fn redact_json(v: &serde_json::Value) -> serde_json::Value {
             m.iter()
                 .map(|(k, val)| {
                     let masked = match val {
-                        Value::String(s) if secret_key(k) && !s.is_empty() => {
+                        Value::String(s)
+                            if secret_key(k)
+                                && !s.is_empty()
+                                && !zerith_core::secrets::is_typed_label(s) =>
+                        {
                             Value::String("[redacted]".into())
                         }
                         Value::String(s) if k == "arguments" => {
@@ -1625,6 +1652,22 @@ pub fn redact_exact(text: &str) -> String {
         out.push_str(&token[body.len()..]);
     }
     out
+}
+
+/// What the person typed, as the model reads it: a password Zerith already
+/// masks (a vault value, a device login) becomes its typed label
+/// ([`zerith_core::secrets::typed_label`]) instead of `[redacted]`, so the
+/// model can hand it to a device tool without ever seeing it. The rest is
+/// [`redact_exact`].
+pub fn redact_typed(text: &str) -> String {
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for v in zerith_core::secrets::known_secrets() {
+        if out.contains(v.as_str()) {
+            let label = zerith_core::secrets::typed_label(&v);
+            out = out.replace(v.as_str(), &label).into();
+        }
+    }
+    redact_exact(&out)
 }
 
 /// [`redact_exact`] over every string of a JSON value; keys are kept.
@@ -2942,6 +2985,38 @@ mod tests {
         zerith_core::secrets::remember_known("1234");
         assert_eq!(redact("vlan 1234"), "vlan 1234");
         assert_eq!(base64(b"admin:pw"), "YWRtaW46cHc=");
+    }
+
+    /// A password the person typed that Zerith already masks reaches the
+    /// model as a label it can pass on; the stored call keeps the label and
+    /// still hides a real value.
+    #[test]
+    fn a_typed_known_password_reads_as_its_label() {
+        let pw = "Typed7Switch";
+        zerith_core::secrets::remember_known(pw);
+        let seen = redact_typed(&format!(
+            "entre no switch usuario netops senha {pw} e cadastre"
+        ));
+        let label = zerith_core::secrets::typed_label(pw);
+        assert_eq!(
+            seen,
+            format!("entre no switch usuario netops senha {label} e cadastre")
+        );
+        assert_eq!(zerith_core::secrets::resolve_typed(&label).unwrap(), pw);
+        let call = serde_json::json!({"action": "upsert", "password": label});
+        assert_eq!(redact_json(&call)["password"], call["password"]);
+        let real = serde_json::json!({"password": pw});
+        assert_eq!(redact_json(&real)["password"], "[redacted]");
+        // Inside a device command the label stays whole; a real value next
+        // to it is still masked.
+        assert_eq!(
+            redact(&format!("/user set admin password={label} comment=x")),
+            format!("/user set admin password={label} comment=x")
+        );
+        assert_eq!(
+            redact(&format!("{label} password=Other9Value")),
+            format!("{label} password=[redacted]")
+        );
     }
 
     #[test]

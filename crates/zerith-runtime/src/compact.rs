@@ -771,6 +771,61 @@ pub(crate) fn summarize_into(
     let Some(b) = hist.plan_span(keep) else {
         return Ok(None);
     };
+    summarize_span(
+        store,
+        session_id,
+        hist,
+        b,
+        keep,
+        &mut |span| summarizer.summarize(&transcript(span), cancel),
+        cancel,
+        log,
+        trigger,
+    )
+}
+
+/// [`summarize_into`] with a summary of the span written earlier, on a side
+/// thread ([`Prefire`]): `hist.items[..b]` becomes `text` at once, through
+/// the same checks and the same stored row as a summary written now.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn summarize_prepared(
+    store: &Store,
+    session_id: &str,
+    hist: &mut History,
+    ready: Prepared,
+    cancel: &Cancel,
+    log: &TurnLog<'_>,
+    trigger: &str,
+) -> std::result::Result<Option<CompactReport>, String> {
+    let Prepared { b, keep, text } = ready;
+    let mut text = Some(text);
+    summarize_span(
+        store,
+        session_id,
+        hist,
+        b,
+        keep,
+        &mut |_| text.take().ok_or_else(|| "resumo já usado".to_string()),
+        cancel,
+        log,
+        trigger,
+    )
+}
+
+/// Replaces `hist.items[..b]` with the summary `write` returns for it, stored
+/// as one summary row. `keep` caps the quotes and reports appended to it.
+#[allow(clippy::too_many_arguments)]
+fn summarize_span(
+    store: &Store,
+    session_id: &str,
+    hist: &mut History,
+    b: usize,
+    keep: usize,
+    write: &mut dyn FnMut(&[Item]) -> std::result::Result<String, String>,
+    cancel: &Cancel,
+    log: &TurnLog<'_>,
+    trigger: &str,
+) -> std::result::Result<Option<CompactReport>, String> {
     let span = &hist.items[..b];
     let ids: Vec<&Item> = span.iter().filter(|i| i.lo > 0).collect();
     let (Some(lo), Some(hi)) = (
@@ -821,7 +876,7 @@ pub(crate) fn summarize_into(
         Ok(None) => {}
         Err(e) => return fail(e),
     }
-    let text = match summarizer.summarize(&transcript(span), cancel) {
+    let text = match write(span) {
         Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
         Ok(_) => return fail("resumo vazio".into()),
         Err(e) => return fail(e),
@@ -1275,6 +1330,163 @@ impl Summarizer for FailoverSummarizer<'_> {
         } else {
             errs.join("; ")
         })
+    }
+}
+
+impl FailoverSummarizer<'_> {
+    /// The same chain with nothing borrowed, for a side thread.
+    pub(crate) fn detach(&self) -> DetachedSummarizer {
+        DetachedSummarizer {
+            chain: self.chain.clone(),
+            last: self.last.map(|(c, m)| (c.config().clone(), m.to_string())),
+            db: self
+                .store
+                .and_then(|s| s.conn().path().map(str::to_string))
+                .filter(|p| !p.is_empty()),
+        }
+    }
+}
+
+/// A [`FailoverSummarizer`] that owns what it needs: it opens its own store
+/// connection and clients on the thread that summarizes.
+pub(crate) struct DetachedSummarizer {
+    chain: Vec<zerith_providers::RouteCandidate>,
+    last: Option<(zerith_providers::ProviderConfig, String)>,
+    db: Option<String>,
+}
+
+impl DetachedSummarizer {
+    pub(crate) fn summarize(
+        &self,
+        transcript: &str,
+        cancel: &Cancel,
+    ) -> std::result::Result<String, String> {
+        let store = self.db.as_deref().and_then(|p| Store::open(p).ok());
+        let last = self
+            .last
+            .as_ref()
+            .and_then(|(cfg, m)| Client::new(cfg.clone()).ok().map(|c| (c, m.as_str())));
+        FailoverSummarizer {
+            chain: self.chain.clone(),
+            last: last.as_ref().map(|(c, m)| (c, *m)),
+            store: store.as_ref(),
+        }
+        .summarize(transcript, cancel)
+    }
+}
+
+/// A summary of what the next in-turn compaction will take, written on a
+/// side thread before the turn needs it. Written at the line, it held the
+/// turn up: 34 in-turn summaries in a month of use waited 19 s in the
+/// median, 11 minutes in all. Started a little before the line, it is
+/// usually ready when the line is crossed, and storing it takes no time.
+/// Idea from grok-build's "prefire" compaction (Apache-2.0); the code is
+/// Zerith's.
+#[derive(Default)]
+pub(crate) struct Prefire {
+    job: Option<PrefireJob>,
+}
+
+struct PrefireJob {
+    /// `(lo, hi, summary_row)` of each item of the span: the summary is used
+    /// only while that span is still the front of the history.
+    ids: Vec<(i64, i64, Option<i64>)>,
+    keep: usize,
+    rx: std::sync::mpsc::Receiver<std::result::Result<String, String>>,
+    stop: Cancel,
+}
+
+/// A summary ready to store: `items[..b]` become `text`; `keep` as in
+/// [`summarize_into`].
+pub(crate) struct Prepared {
+    pub b: usize,
+    pub keep: usize,
+    pub text: String,
+}
+
+impl Prefire {
+    pub(crate) fn idle(&self) -> bool {
+        self.job.is_none()
+    }
+
+    /// Starts writing the summary that a compaction keeping the newest `keep`
+    /// tokens would store now. `write` gets the span's transcript and a
+    /// cancel token this `Prefire` owns, on its own thread. Returns the
+    /// span's first and last row, or `None` with nothing to summarize.
+    pub(crate) fn start(
+        &mut self,
+        hist: &History,
+        keep: usize,
+        write: impl FnOnce(String, Cancel) -> std::result::Result<String, String> + Send + 'static,
+    ) -> Option<(i64, i64)> {
+        let b = hist.plan_span(keep)?;
+        let span = &hist.items[..b];
+        let lo = span.iter().filter(|i| i.lo > 0).map(|i| i.lo).min()?;
+        let hi = span.iter().map(|i| i.hi).max()?;
+        let ids = span.iter().map(|i| (i.lo, i.hi, i.summary_row)).collect();
+        let text = transcript(span);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Cancel::default();
+        let c = stop.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(write(text, c));
+        });
+        self.clear();
+        self.job = Some(PrefireJob {
+            ids,
+            keep,
+            rx,
+            stop,
+        });
+        Some((lo, hi))
+    }
+
+    /// The summary, when its span is still the front of `hist`; one still
+    /// being written is waited for (`cancel` ends the wait). Otherwise it is
+    /// dropped and `None` says to summarize now.
+    pub(crate) fn take(&mut self, hist: &History, cancel: &Cancel) -> Option<Prepared> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let job = self.job.take()?;
+        let b = job.ids.len();
+        let fits = hist.items.len() >= b
+            && hist.items[..b]
+                .iter()
+                .zip(&job.ids)
+                .all(|(i, id)| (i.lo, i.hi, i.summary_row) == *id);
+        if !fits {
+            job.stop.cancel();
+            return None;
+        }
+        loop {
+            match job.rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(Ok(text)) if !text.trim().is_empty() => {
+                    return Some(Prepared {
+                        b,
+                        keep: job.keep,
+                        text,
+                    })
+                }
+                Ok(_) => return None,
+                Err(RecvTimeoutError::Timeout) if !cancel.is_cancelled() => {}
+                Err(_) => {
+                    job.stop.cancel();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Stops and forgets the summary being written.
+    pub(crate) fn clear(&mut self) {
+        if let Some(j) = self.job.take() {
+            j.stop.cancel();
+        }
+    }
+}
+
+impl Drop for Prefire {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -2683,6 +2895,127 @@ mod tests {
             assert!(r.is_some(), "compaction {round} must store a summary");
         }
         assert_eq!(sum.0.get(), 3);
+    }
+
+    /// A session of `n` exchanges, and its history as the turn holds it.
+    fn exchanges(n: usize) -> (Store, String, History) {
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("p", SessionSource::Native).unwrap().id;
+        for i in 0..n {
+            store
+                .append(&sid, &NewMessage::new(Role::User, format!("pedido {i}")))
+                .unwrap();
+            store
+                .append(
+                    &sid,
+                    &NewMessage::new(Role::Assistant, format!("feito {i} {}", "x".repeat(800))),
+                )
+                .unwrap();
+        }
+        let hist = History::new(
+            Vec::new(),
+            replay_items(&store.recent_messages(&sid, 100).unwrap()),
+        );
+        (store, sid, hist)
+    }
+
+    /// Written ahead, the summary is stored when the cut comes, with no new
+    /// call, and what the turn added meanwhile stays verbatim.
+    #[test]
+    fn a_prefired_summary_is_stored_without_a_new_call() {
+        let (store, sid, mut hist) = exchanges(6);
+        let mut pre = Prefire::default();
+        let span = pre.start(&hist, 0, |t, _| {
+            assert!(t.contains("pedido 0") && !t.contains("pedido 5"), "{t}");
+            Ok("resumo escrito antes".into())
+        });
+        assert!(span.is_some());
+        for text in ["pedido 6", "resposta 6"] {
+            let role = if text.starts_with("pedido") {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            let id = store.append(&sid, &NewMessage::new(role, text)).unwrap();
+            let msg = if role == Role::User {
+                ChatMessage::user(text)
+            } else {
+                ChatMessage::assistant(text, Vec::new())
+            };
+            hist.push(msg, id);
+        }
+        let c = Cancel::default();
+        let ready = pre.take(&hist, &c).expect("ready and still the front");
+        let log = TurnLog::outside_turn(&store, &sid);
+        let r = summarize_prepared(&store, &sid, &mut hist, ready, &c, &log, "prefire")
+            .unwrap()
+            .expect("stored");
+        assert!(r.tokens_after < r.tokens_before);
+        let wire = replay(&store.recent_messages(&sid, 100).unwrap());
+        assert!(wire[0].content.starts_with(SUMMARY_HEADER), "{wire:?}");
+        assert!(wire[0].content.contains("resumo escrito antes"));
+        let rest: Vec<&str> = wire[1..].iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(rest[rest.len() - 2..], ["pedido 6", "resposta 6"]);
+        assert!(rest[0].starts_with("pedido 5"), "{rest:?}");
+        assert_eq!(hist.chat().len(), wire.len());
+    }
+
+    /// A summary for a front that changed meanwhile (a cut dropped turns), or
+    /// one that failed, is not used: the cut writes its own.
+    #[test]
+    fn a_prefired_summary_for_another_history_is_dropped() {
+        let c = Cancel::default();
+        let (_store, _sid, mut hist) = exchanges(6);
+        let mut pre = Prefire::default();
+        pre.start(&hist, 0, |_, _| Ok("resumo".into())).unwrap();
+        hist.items.remove(0);
+        assert!(pre.take(&hist, &c).is_none());
+        assert!(pre.idle());
+
+        let (_store, _sid, hist) = exchanges(6);
+        pre.start(&hist, 0, |_, _| Err("429".into())).unwrap();
+        assert!(pre.take(&hist, &c).is_none());
+    }
+
+    /// One still being written is waited for (less than starting over), and
+    /// the turn's cancel ends that wait, stopping the side thread too.
+    #[test]
+    fn a_prefired_summary_still_being_written_is_waited_for() {
+        let (_store, _sid, hist) = exchanges(6);
+        let mut pre = Prefire::default();
+        pre.start(&hist, 0, |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok("resumo lento".into())
+        })
+        .unwrap();
+        let ready = pre.take(&hist, &Cancel::default()).expect("waited");
+        assert_eq!(ready.text, "resumo lento");
+
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = stopped.clone();
+        pre.start(&hist, 0, move |_, own| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !own.is_cancelled() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            seen.store(own.is_cancelled(), std::sync::atomic::Ordering::SeqCst);
+            Err("cancelado".into())
+        })
+        .unwrap();
+        let turn = Cancel::default();
+        let t2 = turn.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            t2.cancel();
+        });
+        let started = std::time::Instant::now();
+        assert!(pre.take(&hist, &turn).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "side thread kept going"
+        );
     }
 
     #[test]

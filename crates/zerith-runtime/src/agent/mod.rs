@@ -801,6 +801,14 @@ fn turn_body(
         (None, None) => &default_summarizer,
     };
     let mut summary_backoff = SummaryBackoff::default();
+    // The summary the next cut will store, started before the line on a side
+    // thread (`compact::Prefire`). Only with the failover chain: a summarizer
+    // handed in by the host is borrowed and cannot leave this thread.
+    let detached = match (agent.summarizer, failover_summarizer.as_ref()) {
+        (None, Some(f)) => Some(std::sync::Arc::new(f.detach())),
+        _ => None,
+    };
+    let mut prefire = crate::compact::Prefire::default();
     // Calibrated size below which no shrink runs, after one that gained little.
     let mut shrink_floor = 0usize;
     let offered: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
@@ -957,16 +965,34 @@ fn turn_body(
             };
             let calibrated = (hist.tokens() as f64 * real_scale) as usize;
             let line = shrink_at(window, schema_tokens, b, folded());
+            // shrink measures in estimate units: the same cap, in them.
+            // Only when calibrated; the floor keeps a wild ratio from
+            // summarizing everything, and never raises a smaller cap.
+            let b = if real_scale > 1.0 {
+                ((b as f64 / real_scale) as usize).max((MIN_COMFORT / 2).min(b))
+            } else {
+                b
+            };
+            // Close to the line, the summary the cut will store starts on a
+            // side thread, keeping what the cut keeps (`shrink` summarizes
+            // with half its budget kept): at the line it is usually ready.
+            if let Some(d) = detached.as_ref() {
+                let near = calibrated > line * PREFIRE_PCT / 100 && calibrated <= line;
+                if near && prefire.idle() && summary_backoff.ready(step) {
+                    let d = d.clone();
+                    let keep = b * SHRINK_TO_PCT / 100 / 2;
+                    if let Some((lo, hi)) =
+                        prefire.start(&hist, keep, move |t, c| d.summarize(&t, &c))
+                    {
+                        log.emit(
+                            "compaction/prefire",
+                            json!({"start_id": lo, "end_id": hi, "step": step}),
+                        );
+                    }
+                }
+            }
             if calibrated > line && calibrated >= shrink_floor {
                 let before = hist.tokens();
-                // shrink measures in estimate units: the same cap, in them.
-                // Only when calibrated; the floor keeps a wild ratio from
-                // summarizing everything, and never raises a smaller cap.
-                let b = if real_scale > 1.0 {
-                    ((b as f64 / real_scale) as usize).max((MIN_COMFORT / 2).min(b))
-                } else {
-                    b
-                };
                 // Well under the line, not just under it: trimmed to the line
                 // itself, the next step crossed it again and one more old
                 // result went, every step. Each cut rewrites the cached
@@ -978,6 +1004,7 @@ fn turn_body(
                     &mut hist,
                     b * SHRINK_TO_PCT / 100,
                     summarizer,
+                    &mut prefire,
                     &mut summary_backoff,
                     step,
                     cancel,
@@ -2325,6 +2352,7 @@ fn shrink(
     hist: &mut History,
     budget: usize,
     summarizer: &dyn Summarizer,
+    prefire: &mut crate::compact::Prefire,
     backoff: &mut SummaryBackoff,
     step: usize,
     cancel: &Cancel,
@@ -2371,28 +2399,53 @@ fn shrink(
             false
         };
         if !blocked {
-            match crate::compact::summarize_into(
-                store,
-                session_id,
-                hist,
-                budget / 2,
-                summarizer,
-                cancel,
-                log,
-                "pressure",
-            ) {
+            // The summary written ahead, when it is still for this history;
+            // one still being written is waited for (less than starting over).
+            let mut done = prefire.take(hist, cancel).and_then(|p| {
+                crate::compact::summarize_prepared(
+                    store, session_id, hist, p, cancel, log, "prefire",
+                )
+                .ok()
+                .flatten()
+            });
+            // None ready, or not enough: the summary is written now.
+            let now = if done.is_none() || hist.tokens() > budget {
+                crate::compact::summarize_into(
+                    store,
+                    session_id,
+                    hist,
+                    budget / 2,
+                    summarizer,
+                    cancel,
+                    log,
+                    "pressure",
+                )
+            } else {
+                Ok(None)
+            };
+            match now {
                 Ok(Some(r)) => {
-                    on_event(RunEvent::Compacted {
-                        before: r.tokens_before,
-                        after: r.tokens_after,
+                    done = Some(match done {
+                        Some(first) => crate::compact::CompactReport {
+                            tokens_before: first.tokens_before,
+                            ..r
+                        },
+                        None => r,
                     });
-                    backoff.succeeded();
-                    summary = Some(r);
                 }
                 Ok(None) => {}
                 // A failed summary must not fail the turn: drop instead, and
                 // try again a few steps later (the 429 may have cleared).
-                Err(_) => backoff.failed(step),
+                Err(_) if done.is_none() => backoff.failed(step),
+                Err(_) => {}
+            }
+            if let Some(r) = done {
+                on_event(RunEvent::Compacted {
+                    before: r.tokens_before,
+                    after: r.tokens_after,
+                });
+                backoff.succeeded();
+                summary = Some(r);
             }
         }
     }
@@ -2501,6 +2554,11 @@ const MIN_COMFORT: usize = 60_000;
 /// off: the room left lets ~10-20 steps append to a cached prefix before the
 /// next cut.
 const SHRINK_TO_PCT: usize = 60;
+
+/// Share of the cut line at which the cut's summary starts on a side thread
+/// ([`crate::compact::Prefire`]): late enough that a turn this long usually
+/// reaches the line, early enough that the summary (14-30 s) is ready by then.
+const PREFIRE_PCT: usize = 85;
 
 /// The output budget a 402 says the credit still covers (OpenRouter: "You
 /// requested up to 32768 tokens, but can only afford 3391"), kept a little

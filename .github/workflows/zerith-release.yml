@@ -38,7 +38,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # Linux pinned: an ubuntu-latest image (26.04, 2026-12-07) came with no
+        # Ubuntu apt sources, so the Tauri libraries were not found.
+        os: [windows-latest, ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Exclude workspace from Windows Defender

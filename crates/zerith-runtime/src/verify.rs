@@ -614,6 +614,31 @@ pub(crate) fn is_verification(
     })
 }
 
+/// Each simple command of `line` with its words and its own outcome, when
+/// the line lets it be known, by the same rules as [`is_verification`]:
+/// `Some(true)` passed, `Some(false)` failed, `None` unknown (behind a
+/// pipe or `&`, or one link of a failed `&&` chain).
+pub(crate) fn outcomes(line: &str, exit: i64, output: &str) -> Vec<(Vec<String>, Option<bool>)> {
+    let native_cmd =
+        zerith_core::shellparse::Dialect::NATIVE() == zerith_core::shellparse::Dialect::Cmd;
+    let (line, cmd) = unwrap_shell(line, native_cmd);
+    let segs = segments_in(&line, cmd);
+    let echoed = echoed_statuses(&segs, output);
+    let filtered = filtered_passes(&segs, output, &echoed);
+    segs.iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let r = match echoed.get(&i) {
+                Some(code) => Some(*code == 0),
+                None if filtered.contains(&i) => Some(true),
+                None if attributable(&segs, i, exit) => Some(exit == 0),
+                None => None,
+            };
+            (s.tokens.clone(), r)
+        })
+        .collect()
+}
+
 /// What a status reference reads: `$?` (the status of the pipeline before
 /// it) or `${PIPESTATUS[j]}` (the j-th command of that pipeline).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -984,7 +1009,7 @@ pub(crate) fn checked_files(line: &str, exit: i64, edited: &[String]) -> Vec<Str
 }
 
 /// `NAME=value` assignments anywhere in a shell line, quotes removed.
-fn assignments(line: &str) -> HashMap<String, String> {
+pub(crate) fn assignments(line: &str) -> HashMap<String, String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;

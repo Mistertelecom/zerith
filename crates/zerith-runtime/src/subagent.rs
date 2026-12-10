@@ -682,6 +682,13 @@ pub(crate) fn run_child_with(
     middleware: &[SharedMiddleware],
 ) -> Result<ChildOutput, ChildError> {
     let fail = |e: &dyn std::fmt::Display| ChildError::Failed(e.to_string());
+    // For the report check (`crate::claims`): when the work started, and
+    // whether the child could write files at all.
+    let since = std::time::SystemTime::now();
+    let can_edit = ["write_file", "edit_file", "multi_edit", "apply_patch"]
+        .iter()
+        .any(|t| spec.registry.get(t).is_some());
+    let can_run = spec.registry.get("shell").is_some();
     let store = Store::open(&spec.db).map_err(|e| fail(&e))?;
     let session = store
         .create_subagent_session(&spec.parent, &spec.title, Some(&spec.model))
@@ -1156,6 +1163,17 @@ pub(crate) fn run_child_with(
     };
     let mut rounds = 0usize;
     let mut asked_summary = false;
+    let mut claims_checked = false;
+    let check_claims = |text: &str| {
+        crate::claims::mismatches(
+            text,
+            &crate::claims::evidence(&store, &session.id),
+            &spec.policy.workspace,
+            since,
+            can_edit,
+            can_run,
+        )
+    };
     let run = loop {
         let r = turn(&prompt);
         // Worked for several steps, then answered "OK": the parent cannot
@@ -1171,6 +1189,21 @@ pub(crate) fn run_child_with(
                 asked_summary = true;
                 prompt = THIN_SUMMARY_PROMPT.to_string();
                 continue;
+            }
+            // A report that says it wrote a file its tools never touched, or
+            // that the tests passed when the last run failed: sent back once
+            // with what does not match, on the same session.
+            if !claims_checked && report.stop_reason == "done" && !cancel.is_cancelled() {
+                claims_checked = true;
+                let found = check_claims(&report.text);
+                if !found.is_empty() {
+                    crate::events::TurnLog::outside_turn(&store, &session.id).emit(
+                        "claims/mismatch",
+                        serde_json::json!({"found": found, "sent_back": true}),
+                    );
+                    prompt = crate::claims::send_back(&found);
+                    continue;
+                }
             }
         }
         let Some(st) = &spec.settings else { break r };
@@ -1354,7 +1387,24 @@ pub(crate) fn run_child_with(
                 };
                 return Err(ChildError::StepLimit(msg, saved));
             }
+            // Checked again on the report the parent gets: still off after
+            // the child was sent back (or changed by a stop hook), the
+            // parent reads what does not match under it.
+            let off = if claims_checked {
+                check_claims(&report.text)
+            } else {
+                Vec::new()
+            };
+            if !off.is_empty() {
+                crate::events::TurnLog::outside_turn(&store, &session.id).emit(
+                    "claims/mismatch",
+                    serde_json::json!({"found": off, "sent_back": false}),
+                );
+            }
             let mut text = cap_summary(report.text);
+            if !off.is_empty() {
+                text.push_str(&crate::claims::parent_note(&off));
+            }
             // A child that ends without writing anything must not hand the
             // parent an empty string: say where it stopped and what it last
             // did, so the parent can decide instead of guessing.

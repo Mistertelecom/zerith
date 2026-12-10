@@ -784,7 +784,7 @@ fn the_new_tools_are_in_the_default_registry() {
 /// timeout takes the whole tree down instead of leaving a grandchild behind.
 #[test]
 #[cfg(windows)]
-fn shell_runs_jailed_and_a_timeout_kills_the_tree() {
+fn shell_runs_jailed_and_returns_at_the_timeout() {
     use std::time::{Duration, Instant};
     use zerith_providers::Cancel;
     use zerith_security::{Policy, PRESETS};
@@ -810,19 +810,32 @@ fn shell_runs_jailed_and_a_timeout_kills_the_tree() {
         .expect("a jailed command still runs");
     assert!(ok.contains("jailed-ok"), "{ok}");
 
+    // Past its timeout the jailed command returns as a job, and the job's
+    // kill stops it.
     let start = Instant::now();
-    let err = reg
+    let out = reg
         .run_approved(
             "shell",
             &serde_json::json!({"command": "ping -n 30 127.0.0.1 >nul", "timeout_secs": 1}),
             &ctx,
             &Cancel::default(),
         )
-        .unwrap_err();
+        .expect("past the timeout the command becomes a job");
     assert!(
         start.elapsed() < Duration::from_secs(10),
-        "timeout did not stop the tree: {err}"
+        "the call did not return at the timeout: {out}"
     );
+    assert!(out.contains("continua em segundo plano"), "{out}");
+    let id = out.split_whitespace().next().unwrap();
+    let killed = reg
+        .run_approved(
+            "process",
+            &serde_json::json!({"action": "kill", "id": id}),
+            &ctx,
+            &Cancel::default(),
+        )
+        .expect("the job stops");
+    assert!(!killed.is_empty());
 }
 
 /// The point of shipping a program with a skill: the model's shell finds it

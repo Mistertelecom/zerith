@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -411,6 +411,69 @@ impl Jobs {
             ));
             id
         };
+        if let Ok(mut keep) = KEEP.lock() {
+            if !keep.iter().any(|t| Arc::ptr_eq(t, &self.jobs)) {
+                keep.push(self.jobs.clone());
+            }
+        }
+        join_readers_with_grace(to_join, Duration::from_millis(150));
+        Ok(id)
+    }
+
+    /// Takes over a foreground `shell` command that ran past its timeout: the
+    /// process keeps running as a plain job instead of being killed (a build
+    /// or a test suite that needed 301 s used to start over from zero). Its
+    /// output so far is `already` (already shown to the model), and its pipe
+    /// readers keep writing through `handoffs`. Fails when the table is full,
+    /// and the caller then stops the command as before.
+    pub(crate) fn adopt(
+        &self,
+        command: &str,
+        jailed: Jailed,
+        session: Option<String>,
+        already: &str,
+        readers: Vec<(Arc<AtomicBool>, JoinHandle<()>)>,
+        handoffs: &[&Handoff],
+    ) -> std::result::Result<String, Jailed> {
+        let Ok(mut jobs) = self.jobs.lock() else {
+            return Err(jailed);
+        };
+        let mut to_join = Vec::new();
+        for (_, j) in jobs.iter_mut() {
+            to_join.extend(refresh(j));
+        }
+        if jobs.iter().filter(|(_, j)| j.exit.is_none()).count() >= MAX_JOBS {
+            return Err(jailed);
+        }
+        let mut first = Output::default();
+        append(&mut first, already);
+        first.seen = first.text.len();
+        let out = Arc::new(Mutex::new(first));
+        for h in handoffs {
+            let _ = h.0.set(out.clone());
+        }
+        let id = format!("job-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        jobs.push((
+            id.clone(),
+            Job {
+                jailed,
+                out,
+                readers: readers
+                    .into_iter()
+                    .map(|(done, handle)| Reader { done, handle })
+                    .collect(),
+                command: command.to_string(),
+                exit: None,
+                session,
+                started: Instant::now(),
+                watch: None,
+                notified: false,
+                quiet: false,
+                modal_notified: None,
+                empty_polls: 0,
+            },
+        ));
+        drop(jobs);
         if let Ok(mut keep) = KEEP.lock() {
             if !keep.iter().any(|t| Arc::ptr_eq(t, &self.jobs)) {
                 keep.push(self.jobs.clone());
@@ -929,19 +992,41 @@ fn pump(r: Option<Box<dyn Read + Send>>, out: &Arc<Mutex<Output>>) -> Reader {
             };
             let s = String::from_utf8_lossy(&buf[..n]);
             let Ok(mut o) = out.lock() else { return };
-            o.text.push_str(&s);
-            if o.text.len() > MAX_OUTPUT {
-                let mut cut = o.text.len() - MAX_OUTPUT;
-                while !o.text.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                o.text.drain(..cut);
-                o.seen = o.seen.saturating_sub(cut);
-                o.truncated = true;
-            }
+            append(&mut o, &s);
         }
     });
     Reader { done, handle }
+}
+
+/// Adds output to a job, dropping the oldest bytes past [`MAX_OUTPUT`].
+fn append(o: &mut Output, s: &str) {
+    o.text.push_str(s);
+    if o.text.len() > MAX_OUTPUT {
+        let mut cut = o.text.len() - MAX_OUTPUT;
+        while !o.text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        o.text.drain(..cut);
+        o.seen = o.seen.saturating_sub(cut);
+        o.truncated = true;
+    }
+}
+
+/// Where a foreground command's pipe readers also write once the command
+/// became a job ([`Jobs::adopt`]): empty until then. A reader forwards each
+/// chunk while it holds its own capture lock, and `adopt` copies the captures
+/// under those same locks, so no chunk is lost or counted twice.
+#[derive(Clone, Default)]
+pub(crate) struct Handoff(Arc<OnceLock<Arc<Mutex<Output>>>>);
+
+impl Handoff {
+    pub(crate) fn push(&self, s: &str) {
+        if let Some(out) = self.0.get() {
+            if let Ok(mut o) = out.lock() {
+                append(&mut o, s);
+            }
+        }
+    }
 }
 
 struct ProcessTool {

@@ -280,7 +280,7 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "shell",
-            "Executa um comando no shell dentro do workspace: bash (Git Bash no Windows, quando instalado; senão cmd), sh nos demais. Programa que não termina sozinho (servidor, `python -m http.server`) precisa de run_in_background: em primeiro plano ele é encerrado no timeout. App com janela (`tauri dev`, o exe que o projeto gerou) é aberto pelo Zerith em modo com janela e devolve um id de job; também pode usar `desktop_inspect action=launch`. Em testes de GUI (Tkinter/PyQt/etc.), use timeout_secs curto (20-30s), mocke diálogos modais (ex.: messagebox) e evite esconder stdout atrás de `| tail`.",
+            "Executa um comando no shell dentro do workspace: bash (Git Bash no Windows, quando instalado; senão cmd), sh nos demais. Programa que não termina sozinho (servidor, `python -m http.server`) precisa de run_in_background: em primeiro plano ele prende o turno até o timeout e então vira job em segundo plano (teste de GUI que estoura o timeout é encerrado). App com janela (`tauri dev`, o exe que o projeto gerou) é aberto pelo Zerith em modo com janela e devolve um id de job; também pode usar `desktop_inspect action=launch`. Em testes de GUI (Tkinter/PyQt/etc.), use timeout_secs curto (20-30s), mocke diálogos modais (ex.: messagebox) e evite esconder stdout atrás de `| tail`.",
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_secs": {"type": "integer", "description": "padrão 120, máximo 600"},
@@ -907,7 +907,9 @@ fn shell(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
 }
 
 /// Runs a foreground shell command without triggering `before_shell` workspace
-/// snapshots (used by `diagnostics` for read-only checkers like `cargo check`).
+/// snapshots (used by `diagnostics` for read-only checkers like `cargo check`
+/// and by an edit's `verify_cmd`). These callers need the command's verdict,
+/// so one that runs past its timeout is stopped, never kept as a job.
 pub(crate) fn shell_without_snapshot(
     args: &Value,
     ctx: &CallCtx<'_>,
@@ -1196,19 +1198,32 @@ fn slow_foreground_hint(elapsed: Duration) -> Option<&'static str> {
     )
 }
 
+/// What the model reads when its command outlived `timeout_secs` and became
+/// a job instead of being killed.
+fn adopted_note(id: &str, secs: u64, stdout: &str, stderr: &str) -> String {
+    format!(
+        "{id} continua em segundo plano: passou de {secs}s ainda rodando e NÃO foi encerrado. Quando terminar chega sozinho um aviso [Job {id}: ...] com o código de saída e as últimas linhas: siga com outra parte ou espere o aviso, sem rodar o mesmo comando de novo. Saída nova: process action=output id={id}; se travou: process action=kill id={id}.\n--- stdout (até agora)\n{stdout}\n--- stderr (até agora)\n{stderr}"
+    )
+}
+
+/// A GUI test (`python -m unittest tests.test_app`): one that outlives its
+/// timeout is usually stuck on its window, so it is stopped, not kept.
+fn is_gui_test(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    ["unittest", "pytest", "test_app", "test_gui", "test_ui"]
+        .iter()
+        .any(|w| low.contains(w))
+        && ["tkinter", "tk", "gui", "app", "qt", "pyside", "ui"]
+            .iter()
+            .any(|w| low.contains(w))
+}
+
 /// A GUI test run with a long timeout (`timeout 250 python -m unittest
 /// tests.test_app`): in the Parks session these runs took 76-300 s each
 /// and decided most of the 48 minutes. Long waits in a GUI test mean the
 /// logic is being driven through the window.
 fn slow_gui_test_hint(cmd: &str, elapsed: Duration) -> Option<&'static str> {
-    let low = cmd.to_ascii_lowercase();
-    let test = ["unittest", "pytest", "test_app", "test_gui", "test_ui"]
-        .iter()
-        .any(|w| low.contains(w));
-    let gui = ["tkinter", "tk", "gui", "app", "qt", "pyside", "ui"]
-        .iter()
-        .any(|w| low.contains(w));
-    (test && gui && elapsed >= Duration::from_secs(60)).then_some(
+    (is_gui_test(cmd) && elapsed >= Duration::from_secs(60)).then_some(
         "[note: this GUI test took over a minute. Split the app: the logic (parsing, the device session, the plan) in a module tested without a window, in seconds; the window test only checks the wiring, with the device faked and short waits. Rerunning a slow GUI suite costs a minute every time.]",
     )
 }
@@ -1275,7 +1290,10 @@ pub(crate) fn is_gui_launch(cmd: &str, dir: &std::path::Path) -> bool {
     })
 }
 
-fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) -> Result<String> {
+/// `tool_call`: the model's own `shell` call (snapshot first; past the
+/// timeout the command becomes a job). Internal checks pass `false`.
+fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool) -> Result<String> {
+    let snapshot = tool_call;
     let cmd = str_arg(args, "command")?;
     let dir = shell_dir(args, ctx)?;
     if snapshot {
@@ -1324,8 +1342,10 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
     let drain = |r: Option<Box<dyn Read + Send>>, sink: crate::EventSink| {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Capture::default()));
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handoff = crate::jobs::Handoff::default();
         let (fill, finished, activity) = (buf.clone(), done.clone(), last_activity_ms.clone());
-        std::thread::spawn(move || {
+        let forward = handoff.clone();
+        let handle = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             let mut pending = Vec::new();
             let mut last_emit = std::time::Instant::now();
@@ -1338,9 +1358,12 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
                         started.elapsed().as_millis() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                    fill.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(&chunk[..n]);
+                    {
+                        // Forwarded under the capture lock: see `Handoff`.
+                        let mut cap = fill.lock().unwrap_or_else(|e| e.into_inner());
+                        cap.push(&chunk[..n]);
+                        forward.push(&decode(&chunk[..n]));
+                    }
                     if pending.len() < 1024 {
                         let take = (1024 - pending.len()).min(n);
                         pending.extend_from_slice(&chunk[..take]);
@@ -1363,17 +1386,21 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
             }
             finished.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        (buf, done)
+        (buf, done, handle, handoff)
     };
     let sink = exec.host.sink();
-    let (out, out_done) = drain(
+    let (out, out_done, out_reader, out_handoff) = drain(
         jailed.child.stdout.take().map(|s| Box::new(s) as _),
         sink.clone(),
     );
-    let (err, err_done) = drain(
+    let (err, err_done, err_reader, err_handoff) = drain(
         jailed.child.stderr.take().map(|s| Box::new(s) as _),
         sink.clone(),
     );
+    let mut readers = Some(vec![
+        (out_done.clone(), out_reader),
+        (err_done.clone(), err_reader),
+    ]);
     let text_of = |b: &std::sync::Arc<std::sync::Mutex<Capture>>| {
         decode(&b.lock().unwrap_or_else(|e| e.into_inner()).bytes())
     };
@@ -1397,6 +1424,33 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, snapshot: bool) 
             None
         };
         if let Some(e) = stop {
+            // Past its timeout, a command that is not a hung GUI test keeps
+            // running as a job: a build or a suite that needed one more minute
+            // used to start over from zero.
+            if tool_call && matches!(e, ToolError::Timeout(_)) && !is_gui_test(cmd) {
+                let (o, r) = (
+                    out.lock().unwrap_or_else(|e| e.into_inner()),
+                    err.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                let (so, se) = (decode(&o.bytes()), decode(&r.bytes()));
+                if gui_thread_hint(&format!("{so}\n{se}")).is_none() {
+                    let already = format!("{so}{se}");
+                    match exec.host.jobs().adopt(
+                        cmd,
+                        jailed,
+                        exec.host.session(),
+                        &already,
+                        readers.take().unwrap_or_default(),
+                        &[&out_handoff, &err_handoff],
+                    ) {
+                        Ok(id) => {
+                            drop((o, r));
+                            return Ok(adopted_note(&id, secs, &so, &se));
+                        }
+                        Err(back) => jailed = back,
+                    }
+                }
+            }
             jailed.kill_tree();
             // The pipe may still hold what the command printed before it was
             // stopped; a timeout that says nothing is not diagnosable.

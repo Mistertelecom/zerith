@@ -289,24 +289,59 @@ fn shell_runs_captures_output_and_reports_failure() {
     assert!(bad.to_string().starts_with("exit 3"), "{bad}");
 }
 
+/// The job id a timed-out `shell` result names (`job-7 continua em ...`).
+fn adopted_id(out: &str) -> String {
+    assert!(out.contains("continua em segundo plano"), "{out}");
+    out.split_whitespace().next().unwrap().to_string()
+}
+
 #[test]
-fn shell_is_killed_at_its_timeout_not_after_it_returns() {
+fn shell_returns_at_its_timeout_and_the_command_keeps_running_as_a_job() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);
-    let sleep = if cfg!(windows) {
-        "ping -n 30 127.0.0.1 > NUL"
-    } else {
-        "sleep 30"
-    };
+    // Prints, outlives the timeout, prints again and ends on its own.
+    let cmd = "echo first && ping -n 4 127.0.0.1 > hold.txt && echo second";
+    let r = Registry::new();
+    let started = Instant::now();
+    let out = r
+        .call(
+            "shell",
+            &json!({"command": cmd, "timeout_secs": 1}),
+            &ctx(&p),
+        )
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3), "returned late");
+    let id = adopted_id(&out);
+    assert!(out.contains("first"), "{out}");
+    let mut seen = String::new();
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until && !seen.contains("exit") {
+        std::thread::sleep(Duration::from_millis(300));
+        seen.push_str(
+            &r.call("process", &json!({"action": "output", "id": id}), &ctx(&p))
+                .unwrap(),
+        );
+    }
+    // The rest arrives through the job, once: nothing shown is shown again.
+    assert!(seen.contains("second") && seen.contains("exit 0"), "{seen}");
+    assert!(!seen.contains("first"), "{seen}");
+}
+
+/// A GUI test that outlives its timeout is stuck on its window: it is
+/// stopped, not kept.
+#[test]
+fn a_gui_test_past_its_timeout_is_still_stopped() {
+    let dir = scratch();
+    let p = policy(dir.path(), Mode::Bypass);
+    let cmd = "ping -n 30 127.0.0.1 > test_app.log && python -m unittest tests.test_app";
     let started = Instant::now();
     let err = Registry::new()
         .call(
             "shell",
-            &json!({"command": sleep, "timeout_secs": 1}),
+            &json!({"command": cmd, "timeout_secs": 1}),
             &ctx(&p),
         )
         .unwrap_err();
-    // The timeout now says what happened and shows what was printed before it.
     assert!(err.to_string().contains("tempo esgotado"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -454,10 +489,11 @@ fn grep_modes_case_and_head_limit() {
         .is_err());
 }
 
-/// A grandchild of the shell must die with it. The grandchild appends to a
-/// file; once the shell is killed the file must stop growing.
+/// A grandchild of the shell lives and dies with it. The grandchild appends
+/// to a file: past the timeout it keeps growing (the command became a job),
+/// and once the job is killed it stops.
 #[test]
-fn shell_timeout_kills_the_whole_process_tree() {
+fn a_timed_out_command_keeps_its_tree_until_the_job_is_killed() {
     let dir = scratch();
     let p = policy(dir.path(), Mode::Bypass);
     let cmd = if cfg!(windows) {
@@ -466,15 +502,21 @@ fn shell_timeout_kills_the_whole_process_tree() {
     } else {
         "sh -c 'while :; do echo x >> grand.txt; sleep 1; done'"
     };
-    let err = Registry::new()
+    let r = Registry::new();
+    let out = r
         .call(
             "shell",
             &json!({"command": cmd, "timeout_secs": 2}),
             &ctx(&p),
         )
-        .unwrap_err();
-    assert!(err.to_string().contains("tempo esgotado"), "{err}");
+        .unwrap();
+    let id = adopted_id(&out);
     let size = || std::fs::metadata(dir.path().join("grand.txt")).map(|m| m.len());
+    let before = size().unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(size().unwrap() > before, "the job stopped at the timeout");
+    r.call("process", &json!({"action": "kill", "id": id}), &ctx(&p))
+        .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     let first = size().unwrap();
     assert!(first > 0, "the grandchild never ran");

@@ -2,189 +2,223 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="crates/zerith-desktop/icons/logo-white.svg" />
     <source media="(prefers-color-scheme: light)" srcset="crates/zerith-desktop/icons/logo-black.svg" />
-    <img alt="Zerith logo" src="crates/zerith-desktop/icons/logo-black.svg" width="96" />
+    <img alt="Zerith logo" src="crates/zerith-desktop/icons/logo-black.svg" width="88" />
   </picture>
 
   <h1>Zerith</h1>
   <p>
-    <strong>Native Rust AI agent harness &amp; Tauri 2 desktop workbench</strong><br />
-    Built for heavy software engineering, multi-vendor network consulting, visual cron/WhatsApp automations, and personal finance/research workflows.
+    <strong>High-speed AI agent harness, TrueColor terminal UI &amp; Tauri 2 desktop workbench — written in native Rust.</strong><br />
+    Built for deep software engineering, multi-vendor network consulting, visual DAG automations, and persistent hybrid memory.
   </p>
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.85" src="https://img.shields.io/badge/version-v0.4.85-111827?style=flat-square" />
+      <img alt="Release v0.4.85" src="https://img.shields.io/badge/release-v0.4.85-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
     </a>
-    <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-14_crates-b7410e?style=flat-square" />
-    <img alt="Tauri 2" src="https://img.shields.io/badge/Desktop-Tauri_2-24c8db?style=flat-square" />
+    <img alt="Rust 15 crates" src="https://img.shields.io/badge/Rust-15_crates-b7410e?style=flat-square" />
+    <img alt="Tauri 2 Desktop" src="https://img.shields.io/badge/Desktop-Tauri_2-24c8db?style=flat-square" />
+    <img alt="SQLite V13" src="https://img.shields.io/badge/Memory-4--Arm_Hybrid_%2B_SQLite_V13-34d399?style=flat-square" />
     <a href="LICENSE">
       <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" />
     </a>
   </p>
+
+  <p>
+    <a href="#highlights">Highlights</a> ·
+    <a href="#visual-tour">Screenshots</a> ·
+    <a href="#whats-new-in-v0485">What's New</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#installation--quick-start">Quick Start</a> ·
+    <a href="#cli-reference">CLI Reference</a> ·
+    <a href="#security--governance">Security</a>
+  </p>
+</div>
+
+<br />
+
+<div align="center">
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.85 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <br />
+  <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
 
 ---
 
-Zerith is an original, self-contained AI agent harness written in **Rust** across **14 workspace crates**, paired with a **Tauri 2** desktop app (`zerith-desktop`) and a fast single-binary CLI (`zerith`).
-
-It combines a **pure-SVG Visual Workflows Studio** (`zerith-workflows`), **Strict Orchestrator Mode** (dual Brain + Execution model routing), **Hermes-parity global persistent memory**, **6-language i18n** (English default), **7 auto-enabled bundled plugins**, human-in-the-loop tool governance, semantic LSP & worktree coding tools, interactive SSH/PTY network device automation, cron scheduling, and multi-channel notifications (Evolution API v2, WAHA, WhatsApp Cloud API, Telegram, Discord, Slack, Webhooks)—with zero external Electron/Node runtime daemons.
-
----
-
-## Screenshots
+## Highlights
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Workspace Chat, Active SSH Terminals &amp; Syntax Highlighting</strong><br />
-      <sub>Multi-vendor network CLI &amp; Rust highlighting, live PTY strips, tool previews, reasoning effort selector, and session context controls.</sub>
-      <br /><br />
-      <img src="docs/img/chat.png" alt="Zerith Desktop Chat, Active Terminals and Syntax Highlighting" />
+      <h3>Native Rust Speed &amp; Clean Workbench UI</h3>
+      Pure <strong>15-crate Rust workspace</strong> compiled into a fast single CLI binary (<code>zerith</code>) and a lightweight <strong>Tauri 2</strong> desktop app (<code>zerith-desktop</code>) — zero Electron or background Node runtimes.<br /><br />
+      <ul>
+        <li><strong>Chronological Transcript:</strong> Alternating work drawers &amp; prose blocks show exact execution order.</li>
+        <li><strong>24-bit TrueColor CLI:</strong> Vertical tool rails, rounded REPL cards, wrapped approval boxes, and automatic <code>NO_COLOR</code> fallback.</li>
+        <li><strong>Ed25519 Self-Updater:</strong> Signed updates across Desktop (<code>NSIS</code>) and CLI (<code>zerith update</code>).</li>
+      </ul>
     </td>
     <td width="50%" valign="top">
-      <strong>Multi-Model Delegation &amp; Routing Tree</strong><br />
-      <sub>Assign separate models/accounts for Main, Subagents, Explore, Plan, and Smart Compaction roles plus multi-model failover combos.</sub>
-      <br /><br />
-      <img src="docs/img/routing.png" alt="Zerith Multi-Model Routing Tree" />
+      <h3>4-Arm Hybrid Memory &amp; Living Pages</h3>
+      Persistent scoped memory stored in transactional <strong>SQLite (<code>V13</code>)</strong> with deterministic retrieval and O(1) synthesized context.<br /><br />
+      <ul>
+        <li><strong>4-Arm Recall + RRF Fusion:</strong> FTS5 BM25 + pure-Rust <code>pg_trgm</code> trigram + temporal decay + 1-hop entity graph.</li>
+        <li><strong>Living Memory Pages:</strong> Curated scope profiles (<code>zerith memory pages</code> &amp; Desktop UI) injected at turn start with zero search latency.</li>
+        <li><strong>Proof Counts &amp; Redaction:</strong> Reinforcement tracking (<code>proof_count</code>), timestamps (<code>occurred_at</code>), and secret scrubbing before storage.</li>
+      </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Skills, Plugins &amp; Hermes Importer</strong><br />
-      <sub>Review-before-run Agent Skills inspector with static security findings, toggle controls, GitHub catalog, and Hermes migration.</sub>
-      <br /><br />
-      <img src="docs/img/skills.png" alt="Zerith Skills Manager" />
+      <h3>Strict Orchestrator, Bots &amp; Pure-SVG Workflows</h3>
+      Separate planning from execution and automate recurring tasks with zero third-party graph dependencies.<br /><br />
+      <ul>
+        <li><strong>Dual Brain + Executor Routing:</strong> Restrict the Brain model to planning &amp; delegation while subagents run code, shell, and SSH tools.</li>
+        <li><strong>Specialist Bots Roster:</strong> Dedicated views and threads for <code>@noc-engineer</code>, <code>@workflow-architect</code>, <code>@finance-analyst</code>, and custom bots.</li>
+        <li><strong>13-Block Visual Studio:</strong> Cron, Webhook (<code>127.0.0.1:47891</code>), SSH, AI Loop, HTTP, Condition, ForEach Loop, Mock Pins, and 8 delivery channels.</li>
+      </ul>
     </td>
     <td width="50%" valign="top">
-      <strong>Scoped Persistent Memory (SQLite FTS5)</strong><br />
-      <sub>Project- and user-scoped instructions, preferences, decisions, and inferred facts ranked with BM25 + recency scoring.</sub>
-      <br /><br />
-      <img src="docs/img/memory.png" alt="Zerith Memory Panel" />
+      <h3>Engineering &amp; Network Consulting Suite</h3>
+      Built for production codebases and live telecom/ISP infrastructure.<br /><br />
+      <ul>
+        <li><strong>Code Intelligence:</strong> <code>ripgrep</code> fast search, transactional <code>multi_edit</code>, stdio LSP diagnostics/definitions, Git worktree isolation &amp; turn <code>rewind</code>.</li>
+        <li><strong>Live PTY &amp; Bastion SSH/Telnet:</strong> ConPTY/PTY strips, auto-paging (<code>--More--</code>), legacy SSH support, and OS-keyring credentials.</li>
+        <li><strong>Red-Flag Safety:</strong> Platform-aware gating prevents destructive router/OLT commands without explicit approval.</li>
+      </ul>
     </td>
   </tr>
 </table>
 
 ---
 
-## What's Inside (v0.4.17)
+## Visual Tour
 
-### 1. Bots Workbench, Visual Workflows Studio & Global Channels (`zerith-workflows`)
-- **Autonomous Bot Loop & Deduplication:** Workflow `AI Agent` nodes now support bounded **Agent Loop mode** (`use_tools`, `max_turns`, `tool_mode`) with full Skills, Plugins, MCP tools, and SQLite memory access, plus persistent **Deduplication (`workflow_seen` / `dedup_lines`)** and a 1-click **"Create Routine (Heartbeat)"** generator on every Bot screen (staying quiet when scheduled cron runs find nothing new).
-- **Hardened Orchestrator & Antigravity-Standard Subagent Cards:** Subagents now inherit the parent turn's **Workspace Checkpoint** (automatic backups + inline diff/undo even for delegated writes), the Orchestrator Brain keeps read-only inspection (`read_file`, `list_dir`, `glob`, `grep`), duplicate-call loop detection stops GUI launch retries (`run_in_background: true`), and delegated subagents render as crisp expandable cards instead of raw status pills.
-- **Specialist Bots Contact Roster (`Chat | Bots | Workflows`):** Create, customize, and chat directly with specialist bots (`@noc-engineer`, `@finance-analyst`, `@workflow-architect`, `@code-reviewer`, or your own custom bots) featuring custom emblems, quick-action prompt chips, per-bot filtered history, live busy/waiting status dots, and automatic workflow completion reports delivered straight into the bot's chat thread.
-- **Ultra-Lightweight Pure-SVG Canvas (Tauri 2):** Lazy-loaded automation studio (`zero` heavy graph dependencies) with infinite pan/zoom, minimap, Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), 1-click **Auto-Arrange** topological layout, JSON Import/Export, clickable `{{...}}` variable chips, floating **`+` quick-add** node chaining, live dash-flow execution animations, and a side **Inspector + Runs** drawer.
-- **13 Combinable Global Blocks + Retry & Mock Pins:** `trigger_cron`, `trigger_manual`, `trigger_webhook` (built-in local HTTP server on `127.0.0.1:47891`), `shell`, `ssh_command`, `http_request`, `transform` (`json_path`, `filter_lines`, `template`), `condition` (`true`/`false` branches), `loop` (ForEach over JSON arrays or lines), `delay`, `ai_agent` (bind directly to any specialist Bot or model), `notify_channel`, and `save_file` — plus per-node retry configuration (`0-5` attempts), **Pin / Mock Output** testing (`MOCK` badge), and `/run <workflow>` chat commands.
-- **8 Global Delivery Channels (`~/.zerith/workflows.db`):** Configure **WhatsApp (Evolution API v2, WAHA, Meta Cloud API)**, **Telegram Bot**, **Discord Webhook**, **Slack Webhook**, **Generic HTTP Webhook**, or **Desktop Notifications** once with built-in **Send Test**.
-- **AI-Driven Workflow Authoring:** Generate visual workflows directly from natural language in the studio bar or ask the assistant in Chat (`workflow_*` tools + bundled `zerith-workflows` plugin) to build, modify, toggle, and validate workflows live.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>24-bit TrueColor Terminal UI (<code>zerith repl</code> / <code>zerith chat</code>)</strong><br />
+      <sub>Monochrome obsidian palette with surgical blue/emerald/amber accents, vertical action rails, wrapped approval prompts, and compact turn metrics.</sub>
+      <br /><br />
+      <img src="docs/img/cli.png" alt="Zerith CLI TrueColor Terminal Preview" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Hybrid Memory &amp; Living Pages</strong><br />
+      <sub>Inspect scoped facts, semantic scores, and synthesized living Markdown profiles (<code>user:local</code> / workspace) injected in O(1).</sub>
+      <br /><br />
+      <img src="docs/img/memory.png" alt="Zerith Hybrid Memory and Living Pages Panel" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Pure-SVG Visual Workflows Studio</strong><br />
+      <sub>Infinite pan/zoom canvas, live run telemetry, block inspector, mock pins, minimap, auto-arrange, and 8 delivery channels (WhatsApp, Telegram, Discord, Slack, Webhooks).</sub>
+      <br /><br />
+      <img src="docs/img/workflows.png" alt="Zerith Pure-SVG Visual Workflows Studio" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Multi-Model Routing, Combos &amp; Failover</strong><br />
+      <sub>Route Main (Brain), Subagents, Explore, Plan, and Compact roles independently across OpenAI, Anthropic, Codex, DeepSeek, Gemini, OpenRouter, Ollama, and custom endpoints.</sub>
+      <br /><br />
+      <img src="docs/img/routing.png" alt="Zerith Multi-Model Routing Tree" />
+    </td>
+  </tr>
+</table>
 
-### 2. Strict Orchestrator Mode, Skills & Official Plugins
-- **100% Strict Orchestrator Routing:** Toggle **Orchestrator** in the Composer with dedicated **Thinking (Brain)** and **Execution** model selectors on a clean `.orch-bar` toolbar. The Brain model is physically restricted to coordination, memory, inventory, and delegation tools (`agent`, `task_*`, `skill`), delegating file/shell/SSH execution to subagents (`executor`, `workflow-architect`, `finance-analyst`).
-- **Contextual Tool-Schema Pruning & Auto-Inlined Skills:** Heavy tool groups (`browser_*`, `lsp_*`, media authoring, `workflow_*`) are injected only when relevant to the prompt, and top matched plugin skills are auto-inlined cleanly into the transient turn reminder.
-- **Browser Network Capture & Replay:** `browser action=network` lists the requests a page sent (method, status, body fields, response type) and shows one whole with credentials masked and the JSON shape of its answer; `action=replay` sends a captured request again from inside the page, with its cookies and CSRF header, once per item with the item's fields swapped in. A device web panel that adds one ONU per form is driven once by hand and repeated for 50 serial numbers in one approved call. Replays that change data are blocked in plan/read-only mode and never run inside `batch`.
-- **4 Auto-Enabled Official Plugins + Marketplace:** Ships out of the box with `zerith-infra` (one infrastructure specialist: routing, GPON OLTs from Huawei/ZTE/Fiberhome/Parks/VSOL, Linux, Proxmox and NOC, with safe changes that back up before and after and protect the management link), `zerith-dev` (reads failing GitHub Actions logs with `gh`, fixes and watches CI until green), `zerith-workflows`, and `zerith-finance` (B3 & global undervalued stock screening with Graham/Bazin valuation), plus 1-click Marketplace entries including `last30days` (`mvanhorn/last30days-skill`), `finance-market-analysis` (`himself65/finance-skills`), and `trading-ideas` (`quant-sentiment-ai/claude-equity-research`).
+---
 
-### 3. Hermes-Parity Global Memory & Modern Workbench UX
-- **Global User-Scoped Persistent Memory:** `Preference`, `Instruction`, `Fact`, `Entity` (clients, devices, IPs, ASNs, people), and `Decision` memories follow you globally across workspaces, auto-load into turn context, and expose full AI CRUD (`memory_save`, `memory_recall`, `memory_update`, `memory_forget`), manual UI creation (`+ New fact`), and 1-click **Import from Hermes**.
-- **6-Language Internationalization:** Defaults to **English (`en`)** with live switching across `English`, `Português (BR)`, `Español`, `Français`, `Deutsch`, and `中文`.
-- **Clean Activity & Conversation UX:** Antigravity-style tool activity lines displaying language badges and `#Lstart-end` ranges (`Analyzed [R] learn.rs #L1-165`), plus a right-click sidebar conversation menu (`Rename`, `Pin/Unpin`, `Archive`, `Delete`) with a dedicated **Pinned** section.
+## What's New in `v0.4.85`
 
-### 4. Speed, Prompt Caching & Native Gateway
-- **Native Multi-Account LLM Gateway (`zerith-providers`):** Direct support for OpenAI, Anthropic, Codex (OAuth), Antigravity (OAuth), Muse (your own muse.ai account), DeepSeek, Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI/Anthropic endpoints—with per-account quotas, cooldowns, combos, and automatic failover.
-- **Muse (muse.ai) provider:** Meta's Muse Spark through **your own muse.ai account and weekly quota**, like the Claude and Codex subscriptions. It speaks the web app's **unofficial** protocol (Noise over WebSocket). Meta's terms apply, Meta can change the protocol without notice, and the account can be limited. This is not Meta's Model API (dev.meta.ai / `api.meta.ai`). Log in with `zerith login muse` (a browser window; Zerith only keeps the session cookies, in the OS vault). It has no native tools (tool calls go through the prompt), and its usage is estimated. See [docs/providers.md](docs/providers.md#muse-museai).
-- **Prompt Caching & Token Saver (`zerith-runtime`):** Provider prompt-cache optimization, the deterministic `RTK` tool-output filter, and dynamic `compact_model` routing with automatic 70% background pre-compaction.
-- **Zero Cold-Start Warm Caches:** Pre-warmed, generation-invalidated `McpCache` registries and SQLite schema caching.
-
-### 5. Desktop Workbench & Interactive CLI
-- **Desktop App (`zerith-desktop`):** Non-blocking background turn runner, Ed25519-signed auto-updater (`update.rs`), live command palette (`Ctrl+K` / `Cmd+K`), `Shift+Tab` mode cycling, `ArrowUp` prompt recall, context window gauge, and diff review with per-turn file `undo`.
-- **Live Turn Control:** Real-time mid-turn steering (`steer_turn`), throttled `ToolProgress` output streaming, end-to-end `reasoning_effort` (`off` / `low` / `medium` / `high`), and session-scoped approval grants with safe command-prefix matching.
-- **Zero-Dependency Syntax Highlighter:** Pure TypeScript tokenizer highlighting Rust, TypeScript/JavaScript, Python, Shell, JSON, TOML, YAML, SQL, and multi-vendor Network CLIs (Cisco IOS/XR/NX-OS, Huawei VRP, Juniper Junos, MikroTik RouterOS, Fortinet FortiOS, FRR) with IP/CIDR, interface, `permit`/`established`, and `deny`/`shutdown` color tokens.
-- **Interactive CLI REPL (`zerith repl`):** Multi-turn terminal session retaining warm HTTP clients, MCP tools, session grants, and slash commands (`/help`, `/model`, `/mode`, `/effort`, `/compact`, `/rewind`, `/sessions`, `/clear`, `/exit`).
-
-### 6. Heavy Software Engineering Toolkit
-- **Fast Search (`glob`, `grep`, `ripgrep` fast-path):** Root and nested `.gitignore` filtering, `-A`/`-B`/`-C` context lines, `case_insensitive` toggles, `rg --sort path` acceleration when present, and multi-threaded Rust fallback.
-- **Atomic Batch Editing (`multi_edit`):** All-or-nothing transactional multi-hunk edits with automatic rollback on failure, CRLF preservation, unique normalized-whitespace matching fallback, ambiguity refusal, and legacy Latin-1 round-trip support.
-- **Stdio LSP Bridge (`lsp.rs`):** Native `lsp_diagnostics`, `lsp_definition`, `lsp_references`, and `lsp_symbols` across Rust, TypeScript/JavaScript, Python, Go, and C/C++.
-- **Git Worktree Isolation & Rewind:** Subagents can run isolated via `WorktreeGuard` (`git worktree`), automatically cleaning up untouched worktrees or preserving dirty ones with a `git diff --stat` report; file + conversation checkpoints restore via `zerith rewind`.
-- **Remote Targets (`--remote` & `zerith remote`):** Run sessions and `remote_shell` against `ssh://` hosts or `docker://` containers with configured aliases in `[remote.targets]` and POSIX shell/flag-injection hardening.
-
-### 7. Network Consulting Suite
-- **Interactive PTY Terminals (`terminal.rs`):** ConPTY/PTY sessions with tail checks, automatic pager handling (`auto_page` for `--More--` / `---- More ----`), interruptible `Ctrl+C` (`0x03`), and the Desktop **Active Terminals** strip (`Tail`, `Ctrl+C`, `Close`).
-- **Device Inventory & Bastion SSH (`network.rs`):** Merge global and workspace `.zerith/inventory.toml` inventories with OS-keyring credentials, `net_inventory`, `net_connect` (auto disable-paging, `jump_host`, `legacy_ssh`), and multi-command `terminal_batch`.
-- **Risk Classification & Red-Flag Safety:** Automatic platform-aware classification (`ReadOnly` / `Mutation` / `Dangerous`) in `pipeline.rs` forcing explicit confirmation on destructive router/switch operations (`reload`, `write erase`, `reset bgp`, etc.) even under `Bypass` mode, alongside expanded `READ_ONLY` shell network diagnostics and RTK `network-config`/`network-table` compression.
-- **Bundled Skill:** Ships with [`bundled-skills/network-consulting/SKILL.md`](bundled-skills/network-consulting/SKILL.md).
-
-### 8. Autonomy, CLI Scheduler & Telegram Gateway
-- **Unified SQLite Store (`zerith-sessions` & `zerith-memory`):** Single transactional SQLite file with `V1–V10` schema migrations, `session_search` across past chats, and FTS5 recall combining BM25 with PT/EN stopword stripping, project-scope affinity, and recency weighting.
-- **Cron Scheduler & Daemon (`zerith schedule` / `zerith daemon`):** UTC cron expressions persisted in SQLite supporting zero-LLM-token `--no-agent` shell checks or fail-closed autonomous agent runs, minute deduplication, and Telegram failure alerts.
-- **Telegram Bot Gateway (`zerith gateway telegram`):** OS-keyring token storage (`telegram_bot_token`), fail-closed `allowed_chats` allowlist, inline-keyboard tool approval (`Permitir 1x`, `Permitir sessão`, `Negar`), and UTF-8 safe 4096-char chunking.
+- **Antigravity-Style Desktop Shell & Chronological Chat:** Redesigned `1440×900` dark/light UI with unified left sidebar navigation (`Chat | Bots | Workflows | Inventory`), minimal titlebar, workspace breadcrumb, collapsed inspector by default, inline `Changes` review pill, and strictly chronological `WorkSegment` + `ProseSegment` turn rendering.
+- **24-bit TrueColor CLI (`zerith-cli`):** New `ui.rs` terminal formatter featuring vertical tool rails, aligned rounded REPL session cards, wrapped approval boxes, grouped help, turn stats footer, `zerith ui-preview`, and `NO_COLOR`/non-TTY plain fallback.
+- **4-Arm Hybrid Memory & Living Pages (`zerith-memory` + `zerith-sessions` V13):**
+  - Combines **FTS5 BM25**, pure-Rust **`pg_trgm` trigram similarity**, **exponential temporal decay**, and **1-hop entity/link graph propagation** via Reciprocal Rank Fusion (`fusion.rs`).
+  - Adds **Living Memory Pages** (`MemoryPage` table, CLI `zerith memory pages list|show|refresh`, and Desktop editor) for zero-latency O(1) context injection, alongside `proof_count` reinforcement, `occurred_at` parsing, secret redaction (`remember_redacted`), and automated curation.
+- **Zero-Runtime-Overhead Polish:** Clean TypeScript/Vite bundling and workspace-wide `clippy --all-targets -- -D warnings` compliance.
 
 ---
 
 ## Architecture
 
+Zerith is organized across **15 cohesive Rust crates** plus a Tauri 2 + React 18/TypeScript frontend:
+
 | Crate | Responsibility |
 | --- | --- |
-| `zerith-core` | Identity, OS `Paths`, layered TOML/env config (`accounts`, `routing`, `gateway`, `remote`, `token_saver`) with `tighten_only` project security, and OS keyring credential storage |
-| `zerith-sessions` | SQLite ownership, versioned `V1–V10` migrations, sessions, messages, checkpoints/`rewind`, usage/quota/savings telemetry, and cron `schedules` CRUD |
-| `zerith-memory` | `MemoryBackend` + `SqliteMemory` FTS5 store with PT/EN stopword filtering, scope/recency scoring, and explicit tombstone forgetting |
-| `zerith-providers` | Direct multi-account gateway (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `ollama`, `lmstudio`, `codex`, `antigravity`, `muse`), prompt cache & `reasoning_effort` mapping, media client |
-| `zerith-runtime` | Agent loop, policy & approval middleware, network risk gating, Token Saver (`RTK`), smart compaction, subagent delegation & `git worktree` isolation |
-| `zerith-importers` | Read-only importer for Hermes (`~/.hermes/state.db` & JSONL) plus skills/MCP detection |
-| `zerith-skills` | `SKILL.md` parser/validator, static risk scanner, remote GitHub skill installer with rollback |
-| `zerith-mcp` | Stdio and HTTP MCP client with warm registry caching, resource expansion (`@server:res`), and per-project approval gating |
-| `zerith-tools` | Tool registry & built-ins (`read_file`, `write_file`, `edit_file`, `multi_edit`, `grep`, `glob`, `shell`, `terminal_*`, `net_*`, `lsp_*`, `remote_shell`, `session_search`, `web_*`) |
-| `zerith-plugins` | Directory plugin manifests (`plugin.json`), explicit trust workflow, hooks, bundled agents/skills/MCP |
-| `zerith-workflows` | Global SQLite DAG workflow engine, pure-Rust 5-field cron evaluator, single-node test, multi-channel HTTP dispatcher (Evolution API, WAHA, Cloud API, Telegram, Discord, Slack, Webhooks) |
-| `zerith-security` | Presets (`read-only`, `workspace-write`, `danger-full-access`), modes (`Default`, `AcceptEdits`, `Plan`, `DontAsk`, `Bypass`), compound shell parser & redaction |
-| `zerith-cli` | Single native `zerith` binary (chat, `-p` headless, `repl`, `schedule`, `daemon`, `gateway`, `remote`, admin) |
-| `zerith-desktop` | Tauri 2 + React 18/TypeScript UI with streaming turns, diff undo, active PTY strip, zero-dep highlighting, and Ed25519 self-updater |
+| `zerith-core` | App identity, OS `Paths`, layered TOML/env config (`accounts`, `routing`, `gateway`, `remote`, `token_saver`) with `tighten_only` project security, hooks, and OS keyring vault |
+| `zerith-sessions` | Transactional SQLite ownership, versioned `V1–V13` migrations, sessions, messages, file/turn checkpoints (`rewind`), usage/cost telemetry, and cron `schedules` |
+| `zerith-memory` | `MemoryBackend` & `SqliteMemory`: 4-arm hybrid recall (`BM25` + `trigram` + `temporal` + `graph` + `fusion`), `curate`, `remember_redacted`, and `MemoryPage` living models |
+| `zerith-providers` | Multi-account LLM gateway (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `ollama`, `lmstudio`, `codex`, `antigravity`, `muse`), prompt cache, failover & media APIs |
+| `zerith-runtime` | Agent execution loop, O(1) living-page prompt injection, policy & approval middleware, network risk classifier, `RTK` token saver, smart compaction, and `git worktree` subagents |
+| `zerith-tools` | Tool registry & built-ins (`read_file`, `write_file`, `edit_file`, `multi_edit`, `grep`, `glob`, `shell`, `terminal_*`, `net_*`, `lsp_*`, `remote_shell`, `browser`, `web_*`) |
+| `zerith-workflows` | Global SQLite DAG workflow engine (`workflows.db`), 5-field cron evaluator, webhook server, retry/mock pins, and multi-channel HTTP dispatcher |
+| `zerith-skills` | `SKILL.md` parser/validator, static security risk scanner, GitHub skill installer with rollback, and bundled engineering/networking skills |
+| `zerith-mcp` | Stdio & HTTP MCP client with warm registry cache, `@server:resource` mention expansion, and per-project trust approval |
+| `zerith-plugins` | Plugin manifest loader (`plugin.json`), explicit trust workflow, hooks, and bundled agents/skills/MCP server definitions |
+| `zerith-importers` | Read-only importers for Hermes (`state.db` / JSONL), Claude Code, and Codex sessions, credentials, skills, and MCP configs |
+| `zerith-security` | Permission presets (`read-only`, `workspace-write`, `danger-full-access`), modes (`Default`, `AcceptEdits`, `Plan`, `DontAsk`, `Bypass`), shell AST checks & secret redaction |
+| `zerith-update` | Signed release downloader & SHA-256 + Ed25519 verifier shared between CLI (`zerith update`) and Desktop auto-updater |
+| `zerith-cli` | Single native `zerith` binary (24-bit TrueColor REPL, streaming `chat`, `-p` headless JSON, `memory pages`, `schedule`, `daemon`, `server`, `telegram`, `connect`, `remote`) |
+| `zerith-desktop` | Tauri 2 + React 18/TypeScript workbench with chronological transcripts, pure-SVG Workflows Studio, Bot roster, Inventory view, PTY terminals, and zero-dep syntax highlighting |
 
-More architectural details are available in [ARCHITECTURE.md](ARCHITECTURE.md) and [UPSTREAMS.md](UPSTREAMS.md).
+Deep dives: [ARCHITECTURE.md](ARCHITECTURE.md) · [UPSTREAMS.md](UPSTREAMS.md) · [docs/agent-method.md](docs/agent-method.md)
 
 ---
 
 ## Installation & Quick Start
 
 ### Pre-built Binaries
-Download portable CLI archives (Windows, Linux, macOS) or the signed Windows NSIS desktop installer (`Zerith_<version>_x64-setup.exe` with `.sha256` + Ed25519 `.sig`) from [GitHub Releases](https://github.com/Mistertelecom/zerith/releases).
 
-### Build from Source
-Requirements: **Rust (stable)**, **Node.js 22+** (for `zerith-desktop`), and on Linux WebKitGTK/GTK (`libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev`).
+Download portable CLI archives (**Windows**, **Linux**, **macOS**) or the Windows NSIS Desktop installer (`Zerith_<version>_x64-setup.exe` with `.sha256` + Ed25519 `.sig`) directly from **[GitHub Releases](https://github.com/Mistertelecom/zerith/releases)**.
+
+Or upgrade an existing CLI install in place:
 
 ```bash
-# Run workspace tests & checks
+zerith update --check
+zerith update
+```
+
+### Build from Source
+
+Requirements: **Rust (stable)**, **Node.js 22+** (for `zerith-desktop`), and on Linux WebKitGTK/GTK packages (`libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev`).
+
+```bash
+# 1. Verify tests & lints across the 15-crate workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the CLI health check
+# 2. Preview the TrueColor CLI UI & run diagnostics
+cargo run -p zerith-cli -- ui-preview
 cargo run -p zerith-cli -- doctor
 
-# Build and launch the Desktop app (Tauri 2)
+# 3. Build & launch the Desktop workbench (Tauri 2)
 cd crates/zerith-desktop/frontend && npm install && npm run build && cd ../../..
 cargo run -p zerith-desktop
 ```
 
-### Quick Usage Examples
+### Usage Examples
 
 ```bash
-# Interactive multi-turn REPL with high reasoning effort
+# Interactive TrueColor REPL with high reasoning effort
 zerith repl --mode acceptEdits --effort high
 
-# Remote execution over SSH or inside a Docker container
+# Inspect or refresh Living Memory Pages from the CLI
+zerith memory pages list
+zerith memory pages refresh user:local perfil --title "User Profile"
+
+# Remote operations over SSH or inside a Docker container
 zerith remote add core-lab ssh://ops@10.0.0.10:2222/srv/configs
 zerith repl --remote core-lab
 
-# Headless CI / automation turn with strict JSON output
+# Headless CI / scripting turn with strict JSON output
 zerith -p "Audit open PR diff for race conditions" --output-format json --max-turns 8
 
-# Cron monitoring without spending LLM tokens (--no-agent), alerts via Telegram on failure
+# Zero-token cron monitoring (--no-agent) with Telegram failure alerts
 zerith schedule add link-check --cron "*/5 * * * *" --command "ping -c 3 10.250.0.1" --no-agent
 zerith daemon
 
-# Configure & run the fail-closed Telegram Bot gateway (token stored in OS keyring)
+# Fail-closed Telegram bot gateway (bot token stored in OS keyring)
 zerith gateway telegram setup --token - --chats 123456789
 zerith gateway telegram run
 ```
@@ -194,27 +228,22 @@ zerith gateway telegram run
 ## CLI Reference
 
 ```text
-zerith version | paths | doctor [--offline] | policy [check <path>] | bench | backup | restore <file>
-zerith session list|new|show|rename
-zerith search <query> [--limit N]
-zerith export <session> [--format md|jsonl] [--out FILE]
-zerith checkpoints <session>
-zerith rewind <session> [--turn N] [--code|--conversation|--both] [--purge]
-zerith repl [--session <id>|--resume [id|name]|--continue] [--model M] [--mode MODE] [--effort off|low|medium|high] [--remote <uri|alias>]
-zerith chat [--session <id>|--resume [id|name]|--continue] [--fork] [--model M] [--remote <uri|alias>] <prompt>
-zerith -p <prompt> [--output-format text|json|stream-json] [--model M] [--permission-mode MODE] [--max-turns N] [--remote <uri|alias>] ...
-zerith schedule add <name> --cron <expr> (--command <cmd> --no-agent | --prompt <p>) [--workspace dir] [--model M]
-zerith schedule list | remove <id|name> | toggle <id|name> <on|off> | run <id|name>
-zerith daemon [--once] [--poll-secs N]
-zerith gateway telegram setup --token <tok|-> --chats <id1,id2> [--model M] [--workspace dir]
-zerith gateway telegram run [--poll-secs N]
-zerith remote list | add <alias> <ssh://...|docker://...> | remove <alias> | exec <target> [--] <cmd...>
-zerith providers | accounts | routing | usage | quota | tokensaver | media | login | secret | config
-zerith memory list|recall|remember|edit|forget|export|import|pause|resume|status
+zerith version | paths | doctor | update [--check] | policy [check <path>] | bench | backup | restore <file> | ui-preview
+zerith session list|new|show|rename|scrub
+zerith search <query> [--limit N] | export <session> [--format md|jsonl] [--out FILE]
+zerith checkpoints <session> | rewind <session> [--turn N] [--code|--conversation|--both] [--purge]
+zerith repl [--session <id>|--resume [id|name]|--continue] [--model M] [--mode MODE] [--effort off|low|medium|high|xhigh|max] [--remote <uri|alias>]
+zerith chat [--session <id>|--resume [id|name]|--continue] [--fork] [--model M] [--remote <uri|alias>] [<prompt>]
+zerith -p <prompt> | -p --goal <objective> [--output-format text|json|stream-json] [--model M] [--max-turns N] [--permission-mode MODE] ...
+zerith memory remember|recall|list|edit|forget|curate|unarchive|export|import|pause|resume|status
+zerith memory pages list [scope] | show <scope> <slug> | refresh <scope> <slug> [--title T] [--query Q]
 zerith skills list|installed|catalog|install|update|remove|enable|disable|rollback|validate
 zerith mcp list|add|remove|approve|tools|call | plugin list|show|install|enable|disable|trust|untrust|tools|remove
+zerith providers | accounts | routing | usage | quota | tokensaver | media | login | secret | config
+zerith schedule add|list|remove|toggle|run | daemon [--once] [--poll-secs N] | server init|token|serve
+zerith gateway telegram setup|run | remote list|add|exec | connect <device> [--transport ssh|telnet|serial]
 zerith plan run <file|-> [--agents N] [--model M] | plan list | agents list | tools [list|call]
-zerith import detect | hermes | hermes-skills | mcp import-hermes
+zerith import detect | hermes [--all] | claude-code | codex | hermes-skills | mcp import-hermes
 ```
 
 ---
@@ -223,17 +252,18 @@ zerith import detect | hermes | hermes-skills | mcp import-hermes
 
 | Variable | Effect |
 | --- | --- |
-| `ZERITH_HOME` | Overrides the entire data directory (useful for tests & portable installs) |
+| `ZERITH_HOME` | Overrides the entire data directory (ideal for isolated tests & portable installs) |
 | `ZERITH_PROVIDER` | Overrides active provider (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `ollama`, `lmstudio`, `custom`) |
 | `ZERITH_BASE_URL` | Overrides the provider endpoint URL |
-| `ZERITH_API_KEY` | Explicit API key (otherwise resolved via OS keyring) |
+| `ZERITH_API_KEY` | Explicit API key (otherwise resolved securely via OS keyring) |
 | `ZERITH_MODEL` | Overrides the default main model |
 | `ZERITH_ACCOUNT_ID` | Forces a specific gateway account ID |
 | `ZERITH_SUBAGENT_MODEL` | Overrides `[routing] subagent_model` |
-| `ZERITH_SUBAGENT_EFFORT` | Overrides `[routing] subagent_effort` (reasoning effort of every subagent; unset = the agent's `effort:`, else the parent's; under an orchestrator the built-in `executor` inherits at most `medium`, except on network or infrastructure tasks) |
-| `ZERITH_EFFORT` | Overrides `[routing] effort` (effort of a turn that asks for none; `[routing.model_effort]` sets it per model, like Claude Code's `modelSettings`) |
-| `ZERITH_MODE` | Overrides default permission mode |
+| `ZERITH_SUBAGENT_EFFORT` | Overrides `[routing] subagent_effort` for delegated subagents |
+| `ZERITH_EFFORT` | Overrides `[routing] effort` (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
+| `ZERITH_MODE` | Overrides default permission mode (`default`, `acceptEdits`, `plan`, `dontAsk`, `bypass`) |
 | `ZERITH_USER` | Overrides the default `user:<id>` memory scope owner |
+| `CLICOLOR_FORCE` / `NO_COLOR` | Forces 24-bit TrueColor ANSI output or disables color sequences in CLI output |
 
 **Default Data Locations:**
 - **Windows:** `%APPDATA%\Zerith`
@@ -244,11 +274,11 @@ zerith import detect | hermes | hermes-skills | mcp import-hermes
 
 ## Security & Governance
 
-- **No Plaintext Secrets:** API keys, OAuth tokens, device SSH passwords, and Telegram bot tokens live exclusively in the OS credential manager (`keyring` crate) and are redacted from logs/errors (`zerith-security::redact`).
-- **Project Layer Hardening (`tighten_only`):** Repository `.zerith/settings.toml` / `settings.local.toml` files can restrict permissions, **never** widen `allow` rules or hijack `providers`, `accounts`, `gateway`, `[remote.targets]`, `hooks`, or `media`.
-- **Fail-Closed Automation:** Headless runs (`-p`), cron agent jobs (`daemon`), Telegram `allowed_chats` checks, and dangerous network CLI commands require explicit configuration or interactive confirmation before executing.
+- **Zero Plaintext Secrets:** API keys, OAuth credentials, SSH device passwords, and bot tokens live exclusively inside the OS credential manager (`keyring` crate) and are redacted on errors/logs/memory writes (`zerith-security::redact` & `remember_redacted`).
+- **Project-Layer Hardening (`tighten_only`):** Repository `.zerith/settings.toml` and `settings.local.toml` files can tighten permissions, **never** widen `allow` rules or override `providers`, `accounts`, `gateway`, `[remote.targets]`, `hooks`, or `media`.
+- **Fail-Closed Automation:** Headless runs (`-p`), scheduled cron agent jobs (`daemon`), Telegram `allowed_chats` checks, and dangerous network CLI commands require explicit configuration or interactive confirmation before running.
 
-See [SECURITY.md](SECURITY.md) and [docs/permissions.md](docs/permissions.md) for the complete model.
+See [SECURITY.md](SECURITY.md) and [docs/permissions.md](docs/permissions.md) for the full security model.
 
 ---
 
@@ -257,8 +287,7 @@ See [SECURITY.md](SECURITY.md) and [docs/permissions.md](docs/permissions.md) fo
 - [Architecture](ARCHITECTURE.md) · [Agent Method](docs/agent-method.md) · [Upstream Attribution](UPSTREAMS.md)
 - [Providers & Gateway](docs/providers.md) · [Permissions](docs/permissions.md) · [Sandbox](docs/sandbox.md) · [Settings](docs/settings.md)
 - [Checkpoints & Rewind](docs/checkpoints.md) · [Memory](docs/memory.md) · [Skills](docs/skills.md) · [MCP](docs/mcp.md) · [Plugins](docs/plugins.md) · [Hooks](docs/hooks.md)
-- [Media Generation](docs/media.md) · [Hermes Import](docs/hermes-import.md)
-- [Build Guide](docs/build.md) · [Testing](docs/testing.md) · [Release & Verification](docs/release.md) · [Acceptance Spec](docs/aceite.md)
+- [Workflows Server](docs/servidor.md) · [Media Generation](docs/media.md) · [Hermes Import](docs/hermes-import.md) · [Release & Verification](docs/release.md)
 
 <details>
 <summary>Windows MSVC dev-profile note</summary>

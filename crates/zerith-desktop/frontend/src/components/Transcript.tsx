@@ -3270,7 +3270,7 @@ const UserRow = memo(function UserRow(props: {
             onClick={() => setExpanded((v) => !v)}
           >
             <ChevronRight size={14} strokeWidth={2} className="chev" />
-            {expanded ? "Mostrar menos" : "Mostrar tudo"}
+            {expanded ? tr(lang, "Mostrar menos", "Show less") : tr(lang, "Mostrar tudo", "Show all")}
           </button>
         ) : null}
       </div>

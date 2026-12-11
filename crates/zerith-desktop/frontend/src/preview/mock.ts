@@ -1094,6 +1094,9 @@ export function installMock(theme: string) {
           return null;
         case "inventory_remove":
           return true;
+        case "inventory_test":
+        case "inventory_vpn_status":
+          return [];
         case "inventory_list": {
           const dev = (name: string, host: string, extra: Record<string, unknown> = {}) => ({
             name, site: null, host, port: 22, user: "noc", vendor: "cisco_iosxe", role: "core",

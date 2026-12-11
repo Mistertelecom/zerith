@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Copy, Globe, Minus, Square, X } from "lucide-react";
+import { Copy, Globe, Minus, PanelLeft, Square, X } from "lucide-react";
 import { ZerithMark } from "./ui";
 import { UpdatePill } from "./Update";
 import { LANG_OPTIONS, LANG_SHORT, setLang, tr, useLang, type Lang } from "../lib/i18n";
@@ -13,11 +13,15 @@ export type AppView = "chat" | "bots" | "workflows" | "inventory";
 export function TitleBar({
   title,
   brand = false,
+  sidebarOpen,
+  onToggleSidebar,
 }: {
   title?: string;
   brand?: boolean;
   view?: AppView;
   onView?: (v: AppView) => void;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
 }) {
   const [max, setMax] = useState(false);
   const lang = useLang();
@@ -46,6 +50,17 @@ export function TitleBar({
         <ZerithMark size={brand ? 16 : 15} />
         <span data-tauri-drag-region>Zerith</span>
       </span>
+      {!brand && onToggleSidebar ? (
+        <button
+          type="button"
+          className={"icon-btn titlebar-side-btn" + (sidebarOpen === false ? " off" : "")}
+          onClick={onToggleSidebar}
+          title={tr(lang, "Alternar barra lateral (Ctrl+B)", "Toggle sidebar (Ctrl+B)")}
+          aria-label={tr(lang, "Alternar barra lateral", "Toggle sidebar")}
+        >
+          <PanelLeft size={14} strokeWidth={1.8} />
+        </button>
+      ) : null}
       {title ? (
         <span className="titlebar-title" data-tauri-drag-region>
           {title}

@@ -2765,6 +2765,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
       setTestingKeys((prev) => new Set(prev).add(trackKey));
       try {
         const results = await api.inventoryTest(client, name);
+        if (!Array.isArray(results)) return;
         setProbes((prev) => {
           const next = { ...prev };
           for (const r of results) {
@@ -2801,6 +2802,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
     void api
       .inventoryVpnStatus(force)
       .then((entries) => {
+        if (!Array.isArray(entries)) return;
         setGroups((prev) => {
           if (!prev) return prev;
           return prev.map((g) => {

@@ -44,6 +44,7 @@ import {
 } from "../lib/api";
 import { catalogEntry, NOT_CHAT as CHAT_EXCLUDE } from "../lib/catalog";
 import { resolveAccountModelIds } from "../lib/accountModels";
+import { tr, useLang } from "../lib/i18n";
 import { Card, EmptyState, Logo } from "./ui";
 
 type Key =
@@ -333,6 +334,7 @@ function Picker(p: {
   onPick: (v: string) => void;
   end?: boolean;
 }) {
+  const lang = useLang();
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [other, setOther] = useState<string | null>(null);
@@ -460,7 +462,7 @@ function Picker(p: {
             ? `${cur.name} · ${cur.sub}`
             : p.emptyLabel
               ? `${p.inherit.name} · ${p.inherit.sub}`
-              : `Herdar: ${p.inherit.name}`
+              : `${tr(lang, "Herdar", "Inherit")}: ${p.inherit.name}`
         }
         onClick={() => {
           if (open) return close();
@@ -477,7 +479,7 @@ function Picker(p: {
         )}
         <span className="dg-text">
           <span className="dg-model">
-            {cur ? cur.name : p.emptyLabel ? p.inherit.name : "Herdar"}
+            {cur ? cur.name : p.emptyLabel ? p.inherit.name : tr(lang, "Herdar", "Inherit")}
           </span>
           <span className="dg-sub">
             {cur ? (
@@ -505,7 +507,7 @@ function Picker(p: {
               aria-label={`Buscar modelo para ${p.label}`}
               aria-controls={`${id}-list`}
               aria-activedescendant={`${id}-${at}`}
-              placeholder="Buscar modelo, conta ou provedor"
+              placeholder={tr(lang, "Buscar modelo, conta ou provedor", "Search model, account, or provider")}
               value={q}
               onChange={(e) => {
                 setQ(e.target.value);
@@ -541,7 +543,7 @@ function Picker(p: {
                     strokeWidth={2}
                     className="dg-opt-icon"
                   />
-                  <span className="dg-opt-name">Herdar</span>
+                  <span className="dg-opt-name">{tr(lang, "Herdar", "Inherit")}</span>
                   <code>{p.inherit.name}</code>
                 </>
               ),
@@ -625,6 +627,7 @@ export function RoutingTab(p: {
   onChange: (r: Routing) => void;
   onSave: () => void;
 }) {
+  const lang = useLang();
   const [agents, setAgents] = useState<AgentView[] | null>(null);
   useEffect(() => {
     void api
@@ -694,9 +697,13 @@ export function RoutingTab(p: {
                   ) : (
                     <>
                       <CornerLeftUp size={11} strokeWidth={2} />
-                      {d.from
-                        ? "herda de " + ROLES[d.from].label
-                        : "herda da conversa"}
+                      {d.from ? (
+                        <>
+                          {tr(lang, "herda de", "inherits from")} <span>{ROLES[d.from].label}</span>
+                        </>
+                      ) : (
+                        tr(lang, "herda da conversa", "inherits from chat")
+                      )}
                     </>
                   )}
                 </span>
@@ -735,20 +742,24 @@ export function RoutingTab(p: {
   return (
     <div className="page">
       <Card
-        title="Quem faz a delegação"
+        title={tr(lang, "Quem faz a delegação", "Who delegates")}
         icon={Route}
-        description={`O Principal conversa com você e distribui o trabalho; cada papel pode usar outro modelo. ${count} modelos de ${groups.length} contas e provedores conectados.`}
+        description={tr(
+          lang,
+          `O Principal conversa com você e distribui o trabalho; cada papel pode usar outro modelo. ${count} modelos de ${groups.length} contas e provedores conectados.`,
+          `Main talks with you and delegates tasks; each role can use its own model. ${count} models across ${groups.length} connected accounts and providers.`,
+        )}
         actions={
           <button className="btn btn-primary btn-sm" onClick={p.onSave}>
-            <Save size={14} strokeWidth={2} /> Salvar
+            <Save size={14} strokeWidth={2} /> {tr(lang, "Salvar", "Save")}
           </button>
         }
       >
         <div className="dg-flow">
           <div className="dg-you">
             <MessageSquare size={14} strokeWidth={2} />
-            <strong>Você</strong>
-            <span>conversa</span>
+            <strong>{tr(lang, "Você", "You")}</strong>
+            <span>{tr(lang, "conversa", "chat")}</span>
           </div>
           <div className="dg-stem" />
           {node("main_model", "dg-main")}
@@ -763,18 +774,22 @@ export function RoutingTab(p: {
           <div className="dg-agents">
             <div className="dg-agents-head">
               <Bot size={14} strokeWidth={2} />
-              <strong>Agentes</strong>
+              <strong>{tr(lang, "Agentes", "Agents")}</strong>
               <span>
-                quem não tem modelo próprio usa o de Subagentes ({sub.name})
+                {tr(
+                  lang,
+                  `quem não tem modelo próprio usa o de Subagentes (${sub.name})`,
+                  `agents without a custom model inherit Subagents (${sub.name})`,
+                )}
               </span>
             </div>
             {agents === null ? (
               <div className="dg-agents-note">
-                <span className="spinner" /> Carregando agentes…
+                <span className="spinner" /> {tr(lang, "Carregando agentes…", "Loading agents…")}
               </div>
             ) : !list.length && !extras.length ? (
               <div className="dg-agents-note">
-                Nenhum agente. Crie um na aba Agentes.
+                {tr(lang, "Nenhum agente. Crie um na aba Agentes.", "No agents yet. Create one under Agents.")}
               </div>
             ) : null}
             {list.map((a) => {

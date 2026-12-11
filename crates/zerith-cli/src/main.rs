@@ -974,6 +974,7 @@ fn execute_cli_turn(
     let mut had_work = false;
     let mut wrote_prose_sep = false;
     let mut streamed = false;
+    let mut md = ui::MarkdownStream::new(color);
     let mut digest = zerith_runtime::learn::TurnDigest::new(prompt);
     let result = run_agent_turn(
         ctx.store,
@@ -1001,8 +1002,11 @@ fn execute_cli_turn(
                         wrote_prose_sep = true;
                     }
                     streamed = true;
-                    print!("{text}");
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    let rendered = md.push(&text);
+                    if !rendered.is_empty() {
+                        print!("{rendered}");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                    }
                 }
                 RunEvent::Reasoning(r) => {
                     let line = ui::render_reasoning(color, &r);
@@ -1095,12 +1099,18 @@ fn execute_cli_turn(
         Err(e) => return Err(e.into()),
     };
     if streamed {
+        let tail = md.finish();
+        if !tail.is_empty() {
+            print!("{tail}");
+        }
         println!();
     } else {
         if had_work && !report.text.is_empty() {
             println!();
         }
-        println!("{}", report.text);
+        let mut rendered = md.push(&report.text);
+        rendered.push_str(&md.finish());
+        println!("{rendered}");
     }
     if color == ui::ColorMode::TrueColor {
         eprintln!(

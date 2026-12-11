@@ -349,6 +349,7 @@ export default function App() {
   const histLimitRef = useRef(HISTORY_PAGE);
   const loadSeqRef = useRef(0);
   const [inspector, setInspector] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   // The strip above the composer opens the panel where steps and subagents are listed.
   const openDetails = useCallback(() => setInspector(true), []);
   // Folders used before (newest first, from the store) and the one picked for
@@ -1638,6 +1639,11 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteQuery("");
@@ -2246,8 +2252,11 @@ export default function App() {
 
   return (
     <div className="frame">
-      <TitleBar />
-      <div className="shell">
+      <TitleBar
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+      />
+      <div className={"shell" + (sidebarOpen ? "" : " side-collapsed")}>
         <Sidebar
           sessions={sessions}
           selected={selected}

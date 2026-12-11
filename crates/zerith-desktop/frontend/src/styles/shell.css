@@ -35,6 +35,16 @@
   font-weight: 550;
   letter-spacing: -0.005em;
 }
+.icon-btn.titlebar-side-btn {
+  margin-left: 8px;
+  width: 24px;
+  height: 24px;
+  color: var(--label-tertiary);
+}
+.icon-btn.titlebar-side-btn.off {
+  color: var(--label-primary);
+  background: var(--hover);
+}
 .titlebar-title {
   margin-left: 14px;
   overflow: hidden;
@@ -365,6 +375,16 @@
   flex: 1;
   min-height: 0;
   background: var(--bg-chrome);
+}
+.shell.side-collapsed {
+  grid-template-columns: 0 minmax(0, 1fr);
+}
+.shell.side-collapsed > .sidebar {
+  overflow: hidden;
+  padding: 0;
+  border-right: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* ---- sidebar -------------------------------------------------------- */

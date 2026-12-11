@@ -24,6 +24,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api, type CuratePlan, type Fact, type FactKind, type MemoryPage } from "../lib/api";
+import { tr, useLang } from "../lib/i18n";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Row, Stat, Switch } from "./ui";
 
@@ -39,6 +40,7 @@ const KINDS: [FactKind, string, LucideIcon, string][] = [
 /** `paused`/`onPause` come from the window when it wires them; alone, the tab
  * reads and writes the flag itself (the window rereads it when Ajustes closes). */
 export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean) => void } = {}) {
+  const lang = useLang();
   const [subTab, setSubTab] = useState<"facts" | "pages">("facts");
   const [facts, setFacts] = useState<Fact[] | null>(null);
   const [pages, setPages] = useState<MemoryPage[]>([]);
@@ -351,7 +353,7 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
             onClick={() => setSubTab("pages")}
           >
             <BookOpen size={13} strokeWidth={2} />
-            <span>Páginas vivas</span>
+            <span>{tr(lang, "Páginas vivas", "Living pages")}</span>
             <span className="pn-count">{pages.length}</span>
           </button>
         </div>
@@ -361,11 +363,15 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
         <>
           <div className="pn-toolbar">
             <span className="pn-hint">
-              Modelos mentais sintetizados por escopo: injetados em O(1) no início da conversa sem custo de busca.
+              {tr(
+                lang,
+                "Modelos mentais sintetizados por escopo: injetados em O(1) no início da conversa sem custo de busca.",
+                "Scope-synthesized mental models: injected in O(1) at conversation start with zero search cost.",
+              )}
             </span>
             <span className="pn-spacer" />
             <button type="button" className="btn btn-sm" onClick={() => void generateProfilePage()}>
-              <Sparkles size={14} strokeWidth={2} /> Sintetizar perfil
+              <Sparkles size={14} strokeWidth={2} /> {tr(lang, "Sintetizar perfil", "Synthesize profile")}
             </button>
             <button
               type="button"
@@ -373,7 +379,7 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
               onClick={() => setAddingPage((v) => !v)}
             >
               {addingPage ? <X size={14} strokeWidth={2} /> : <Plus size={14} strokeWidth={2} />}
-              {addingPage ? "Cancelar" : "Nova página"}
+              {addingPage ? tr(lang, "Cancelar", "Cancel") : tr(lang, "Nova página", "New page")}
             </button>
           </div>
 
@@ -386,50 +392,58 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
 
           {addingPage ? (
             <Card
-              title="Nova página viva"
+              title={tr(lang, "Nova página viva", "New living page")}
               icon={BookOpen}
-              description="Deixe o conteúdo em branco para gerar automaticamente a partir dos fatos do escopo."
+              description={tr(
+                lang,
+                "Deixe o conteúdo em branco para gerar automaticamente a partir dos fatos do escopo.",
+                "Leave content empty to synthesize automatically from facts in this scope.",
+              )}
             >
               <div className="pn" style={{ gap: 10 }}>
                 <div className="pn-inline wrap">
                   <input
                     className="input"
                     style={{ width: 160 }}
-                    placeholder="Escopo (user:local)"
+                    placeholder={tr(lang, "Escopo (user:local)", "Scope (user:local)")}
                     value={newPageScope}
                     onChange={(e) => setNewPageScope(e.target.value)}
                   />
                   <input
                     className="input"
                     style={{ width: 150 }}
-                    placeholder="Slug (ex: perfil)"
+                    placeholder={tr(lang, "Slug (ex: perfil)", "Slug (e.g. profile)")}
                     value={newPageSlug}
                     onChange={(e) => setNewPageSlug(e.target.value)}
                   />
                   <input
                     className="input"
                     style={{ flex: 1, minWidth: 180 }}
-                    placeholder="Título (ex: Arquitetura & Convenções)"
+                    placeholder={tr(lang, "Título (ex: Arquitetura & Convenções)", "Title (e.g. Architecture & Conventions)")}
                     value={newPageTitle}
                     onChange={(e) => setNewPageTitle(e.target.value)}
                   />
                 </div>
                 <input
                   className="input"
-                  placeholder="Filtro opcional (source_query, ex: MikroTik BGP OLT)"
+                  placeholder={tr(lang, "Filtro opcional (source_query, ex: MikroTik BGP OLT)", "Optional filter (source_query, e.g. MikroTik BGP OLT)")}
                   value={newPageQuery}
                   onChange={(e) => setNewPageQuery(e.target.value)}
                 />
                 <textarea
                   className="input"
                   rows={4}
-                  placeholder="Conteúdo em Markdown (opcional: deixe vazio para sintetizar automaticamente)"
+                  placeholder={tr(
+                    lang,
+                    "Conteúdo em Markdown (opcional: deixe vazio para sintetizar automaticamente)",
+                    "Markdown content (optional: leave empty to synthesize automatically)",
+                  )}
                   value={newPageContent}
                   onChange={(e) => setNewPageContent(e.target.value)}
                 />
                 <div className="pn-inline pn-end">
                   <button type="button" className="btn btn-primary btn-sm" onClick={() => void createPage()}>
-                    <Check size={14} strokeWidth={2} /> Criar página
+                    <Check size={14} strokeWidth={2} /> {tr(lang, "Criar página", "Create page")}
                   </button>
                 </div>
               </div>
@@ -440,8 +454,12 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
             <div className="card">
               <EmptyState
                 icon={BookOpen}
-                title="Nenhuma página viva ainda"
-                text='Clique em "Sintetizar perfil" ou crie uma página por projeto/tópico.'
+                title={tr(lang, "Nenhuma página viva ainda", "No living pages yet")}
+                text={tr(
+                  lang,
+                  'Clique em "Sintetizar perfil" ou crie uma página por projeto/tópico.',
+                  'Click "Synthesize profile" or create a page per project/topic.',
+                )}
               />
             </div>
           ) : (
@@ -454,18 +472,18 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
                   key={p.id}
                   title={p.title}
                   icon={BookOpen}
-                  description={`${p.scope} / ${p.slug}${p.source_query ? ` · filtro: "${p.source_query}"` : ""}`}
+                  description={`${p.scope} / ${p.slug}${p.source_query ? ` · ${tr(lang, "filtro", "filter")}: "${p.source_query}"` : ""}`}
                   actions={
                     <div className="pn-inline">
-                      {p.dirty ? <span className="badge warn">desatualizada</span> : null}
+                      {p.dirty ? <span className="badge warn">{tr(lang, "desatualizada", "stale")}</span> : null}
                       <button
                         type="button"
                         className="btn btn-sm"
                         disabled={busy}
                         onClick={() => void refreshPage(p)}
-                        title="Re-sintetizar esta página a partir dos fatos atuais"
+                        title={tr(lang, "Re-sintetizar esta página a partir dos fatos atuais", "Re-synthesize this page from current facts")}
                       >
-                        <RefreshCw size={13} strokeWidth={2} /> Atualizar
+                        <RefreshCw size={13} strokeWidth={2} /> {tr(lang, "Atualizar", "Refresh")}
                       </button>
                       {modified ? (
                         <button

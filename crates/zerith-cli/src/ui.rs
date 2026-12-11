@@ -993,6 +993,172 @@ pub fn render_demo(mode: ColorMode) -> String {
     out
 }
 
+/// Live lightweight Markdown-to-TrueColor streamer for CLI responses.
+/// In `ColorMode::Plain`, chunks pass through untouched; in `ColorMode::TrueColor`,
+/// completed lines are styled (headings, fenced code, lists, inline code & bold).
+pub struct MarkdownStream {
+    mode: ColorMode,
+    buf: String,
+    in_code_fence: bool,
+}
+
+impl MarkdownStream {
+    pub fn new(mode: ColorMode) -> Self {
+        Self {
+            mode,
+            buf: String::new(),
+            in_code_fence: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        if self.mode == ColorMode::Plain {
+            return chunk.to_string();
+        }
+        self.buf.push_str(chunk);
+        let mut out = String::new();
+        while let Some(nl) = self.buf.find('\n') {
+            let line: String = self.buf.drain(..=nl).collect();
+            let raw = line.trim_end_matches('\n').trim_end_matches('\r');
+            out.push_str(&self.render_line(raw));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.mode == ColorMode::Plain || self.buf.is_empty() {
+            self.buf.clear();
+            return String::new();
+        }
+        let rem = std::mem::take(&mut self.buf);
+        self.render_line(rem.trim_end_matches('\r'))
+    }
+
+    fn render_line(&mut self, line: &str) -> String {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            self.in_code_fence = !self.in_code_fence;
+            return fg_rgb(self.mode, MUTED, line);
+        }
+        if self.in_code_fence {
+            return fg_rgb(self.mode, SECONDARY, line);
+        }
+        if let Some(heading) = strip_heading_prefix(trimmed) {
+            return fg_bold(self.mode, PRIMARY, heading);
+        }
+        let indent_len = line.len() - trimmed.len();
+        let indent = &line[..indent_len];
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            return format!(
+                "{}{} {}",
+                indent,
+                fg_rgb(self.mode, ACCENT, "│"),
+                render_inline_md(self.mode, rest, SECONDARY)
+            );
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            return format!(
+                "{}{} {}",
+                indent,
+                fg_rgb(self.mode, MUTED, "•"),
+                render_inline_md(self.mode, rest, PRIMARY)
+            );
+        }
+        if let Some((num, rest)) = split_ordered_list(trimmed) {
+            return format!(
+                "{}{} {}",
+                indent,
+                fg_rgb(self.mode, MUTED, num),
+                render_inline_md(self.mode, rest, PRIMARY)
+            );
+        }
+        render_inline_md(self.mode, line, PRIMARY)
+    }
+}
+
+fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=4).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if let Some(title) = rest.strip_prefix(' ') {
+            return Some(title.trim_start());
+        }
+    }
+    None
+}
+
+fn split_ordered_list(trimmed: &str) -> Option<(&str, &str)> {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 {
+        return None;
+    }
+    let after = &trimmed[digits..];
+    let rest = after.strip_prefix(". ")?;
+    Some((&trimmed[..=digits], rest))
+}
+
+fn render_inline_md(mode: ColorMode, text: &str, base_rgb: (u8, u8, u8)) -> String {
+    if mode == ColorMode::Plain {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        match (next_code, next_bold) {
+            (Some(c), Some(b)) if c < b => {
+                if c > 0 {
+                    out.push_str(&fg_rgb(mode, base_rgb, &rest[..c]));
+                }
+                let after = &rest[c + 1..];
+                if let Some(end) = after.find('`') {
+                    out.push_str(&inline_code(mode, &after[..end]));
+                    rest = &after[end + 1..];
+                } else {
+                    out.push_str(&fg_rgb(mode, base_rgb, rest));
+                    break;
+                }
+            }
+            (Some(c), None) => {
+                if c > 0 {
+                    out.push_str(&fg_rgb(mode, base_rgb, &rest[..c]));
+                }
+                let after = &rest[c + 1..];
+                if let Some(end) = after.find('`') {
+                    out.push_str(&inline_code(mode, &after[..end]));
+                    rest = &after[end + 1..];
+                } else {
+                    out.push_str(&fg_rgb(mode, base_rgb, rest));
+                    break;
+                }
+            }
+            (_, Some(b)) => {
+                if b > 0 {
+                    out.push_str(&fg_rgb(mode, base_rgb, &rest[..b]));
+                }
+                let after = &rest[b + 2..];
+                if let Some(end) = after.find("**") {
+                    out.push_str(&fg_bold(mode, PRIMARY, &after[..end]));
+                    rest = &after[end + 2..];
+                } else {
+                    out.push_str(&fg_rgb(mode, base_rgb, rest));
+                    break;
+                }
+            }
+            (None, None) => {
+                out.push_str(&fg_rgb(mode, base_rgb, rest));
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,5 +1215,29 @@ mod tests {
         let cut = truncate_chars(&accented, 12);
         assert_eq!(cut.chars().count(), 12);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn markdown_stream_styles_chunks_and_respects_plain_mode() {
+        let mut plain = MarkdownStream::new(ColorMode::Plain);
+        assert_eq!(plain.push("## Titulo\n"), "## Titulo\n");
+        assert_eq!(plain.push("`cmd` e **ok**"), "`cmd` e **ok**");
+        assert_eq!(plain.finish(), "");
+
+        let mut styled = MarkdownStream::new(ColorMode::TrueColor);
+        let mut out = String::new();
+        out.push_str(&styled.push("## Cliente "));
+        assert!(out.is_empty(), "must buffer until newline");
+        out.push_str(&styled.push(
+            "HTTP\n- use `http::client()` com **pool**\n```rust\nlet x = 1;\n```\n1. passo final",
+        ));
+        out.push_str(&styled.finish());
+        assert!(out.contains("Cliente HTTP"));
+        assert!(!out.contains("## "));
+        assert!(out.contains("•"));
+        assert!(out.contains("http::client()"));
+        assert!(out.contains("let x = 1;"));
+        assert!(out.contains("1."));
+        assert!(out.contains("\x1b["));
     }
 }

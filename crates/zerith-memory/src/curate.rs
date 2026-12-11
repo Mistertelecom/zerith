@@ -25,6 +25,9 @@ use crate::sqlite::SqliteMemory;
 pub const ARCHIVE_AFTER_DAYS: i64 = 30;
 /// Semelhança de palavras (Jaccard) a partir da qual dois fatos são o mesmo.
 pub const SIMILARITY: f64 = 0.75;
+/// Semelhança de trigramas (`pg_trgm`) para capturar quase-duplicatas com
+/// pequenas variações ortográficas ou pontuação diferente.
+pub const TRIGRAM_SIMILARITY: f64 = 0.78;
 const DAY_MS: i64 = 86_400_000;
 
 /// Fundir: `drop` passa a ser substituído por `keep`, cujo texto fica.
@@ -152,6 +155,10 @@ pub fn plan(mem: &SqliteMemory, now: i64) -> Result<Plan> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let sets: Vec<HashSet<String>> = rows.iter().map(|r| words(&r.text)).collect();
+    let trgms: Vec<HashSet<String>> = rows
+        .iter()
+        .map(|r| crate::trigram::trigram_set(&r.text))
+        .collect();
 
     // União de grupos: i e j juntos quando são do mesmo escopo e parecidos.
     let mut parent: Vec<usize> = (0..rows.len()).collect();
@@ -167,7 +174,9 @@ pub fn plan(mem: &SqliteMemory, now: i64) -> Result<Plan> {
             if rows[j].scope != rows[i].scope {
                 break; // ordenado por escopo
             }
-            if similarity(&sets[i], &sets[j]) >= SIMILARITY {
+            if similarity(&sets[i], &sets[j]) >= SIMILARITY
+                || crate::trigram::trigram_set_similarity(&trgms[i], &trgms[j]) >= TRIGRAM_SIMILARITY
+            {
                 let (a, b) = (root(&mut parent, i), root(&mut parent, j));
                 parent[b] = a;
             }

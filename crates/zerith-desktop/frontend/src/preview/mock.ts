@@ -1057,6 +1057,35 @@ export function installMock(theme: string) {
           return state.memory_paused;
         case "memory_facts":
           return facts;
+        case "memory_pages":
+          return [
+            {
+              id: 1,
+              scope: "user:local",
+              slug: "perfil",
+              title: "Perfil do usuário",
+              source_query: "",
+              content: "### Instruções\n- Sempre rodar testes antes de entregar\n\n### Preferências\n- Respostas diretas em PT-BR",
+              updated_at: now * 1000,
+              last_fact_id: 3,
+              dirty: false,
+            },
+          ];
+        case "memory_page_save":
+        case "memory_page_refresh":
+          return {
+            id: 1,
+            scope: a.scope ?? "user:local",
+            slug: a.slug ?? "perfil",
+            title: a.title ?? "Perfil",
+            source_query: a.sourceQuery ?? "",
+            content: a.content ?? "### Fatos\n- Página sintetizada no preview",
+            updated_at: now * 1000,
+            last_fact_id: 3,
+            dirty: false,
+          };
+        case "memory_page_delete":
+          return null;
         case "inventory_set_password":
           return null;
         case "inventory_save":

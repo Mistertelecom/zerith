@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  BookOpen,
   Brain,
   Check,
   CircleAlert,
@@ -22,7 +23,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { api, type CuratePlan, type Fact, type FactKind } from "../lib/api";
+import { api, type CuratePlan, type Fact, type FactKind, type MemoryPage } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Row, Stat, Switch } from "./ui";
 
@@ -38,7 +39,17 @@ const KINDS: [FactKind, string, LucideIcon, string][] = [
 /** `paused`/`onPause` come from the window when it wires them; alone, the tab
  * reads and writes the flag itself (the window rereads it when Ajustes closes). */
 export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean) => void } = {}) {
+  const [subTab, setSubTab] = useState<"facts" | "pages">("facts");
   const [facts, setFacts] = useState<Fact[] | null>(null);
+  const [pages, setPages] = useState<MemoryPage[]>([]);
+  const [pageDrafts, setPageDrafts] = useState<Record<number, string>>({});
+  const [addingPage, setAddingPage] = useState(false);
+  const [newPageScope, setNewPageScope] = useState("user:local");
+  const [newPageSlug, setNewPageSlug] = useState("");
+  const [newPageTitle, setNewPageTitle] = useState("");
+  const [newPageQuery, setNewPageQuery] = useState("");
+  const [newPageContent, setNewPageContent] = useState("");
+  const [busyPageId, setBusyPageId] = useState<number | null>(null);
   const [hits, setHits] = useState<number[] | null>(null);
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<{ id: number; text: string } | null>(null);
@@ -61,6 +72,19 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
         setError(null);
       })
       .catch((e) => setError(String(e)));
+    api
+      .memoryPages()
+      .then((list) => {
+        setPages(list);
+        setPageDrafts((prev) => {
+          const next: Record<number, string> = {};
+          for (const p of list) {
+            next[p.id] = prev[p.id] ?? p.content;
+          }
+          return next;
+        });
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(load, [load]);
@@ -197,6 +221,83 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
       setCurating(false);
     }
   };
+
+  const refreshPage = async (p: MemoryPage) => {
+    setBusyPageId(p.id);
+    try {
+      const updated = await api.memoryPageRefresh(p.scope, p.slug, p.title, p.source_query);
+      setPages((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setPageDrafts((prev) => ({ ...prev, [updated.id]: updated.content }));
+      setNotice(`Página "${updated.title}" atualizada a partir dos fatos.`);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusyPageId(null);
+    }
+  };
+
+  const savePage = async (p: MemoryPage) => {
+    setBusyPageId(p.id);
+    try {
+      const text = pageDrafts[p.id] ?? p.content;
+      const saved = await api.memoryPageSave(p.scope, p.slug, p.title, p.source_query, text);
+      setPages((prev) => prev.map((x) => (x.id === saved.id ? saved : x)));
+      setPageDrafts((prev) => ({ ...prev, [saved.id]: saved.content }));
+      setNotice(`Página "${saved.title}" salva.`);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusyPageId(null);
+    }
+  };
+
+  const createPage = async () => {
+    const scope = newPageScope.trim() || "user:local";
+    const slug = newPageSlug.trim() || newPageTitle.trim();
+    const title = newPageTitle.trim() || slug;
+    if (!slug) return;
+    try {
+      const created = newPageContent.trim()
+        ? await api.memoryPageSave(scope, slug, title, newPageQuery.trim(), newPageContent.trim())
+        : await api.memoryPageRefresh(scope, slug, title, newPageQuery.trim());
+      setPages((prev) => [...prev.filter((x) => x.id !== created.id), created]);
+      setPageDrafts((prev) => ({ ...prev, [created.id]: created.content }));
+      setAddingPage(false);
+      setNewPageSlug("");
+      setNewPageTitle("");
+      setNewPageQuery("");
+      setNewPageContent("");
+      setNotice(`Página "${created.title}" criada.`);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const generateProfilePage = async () => {
+    try {
+      const created = await api.memoryPageRefresh("user:local", "perfil", "Perfil do usuário", "");
+      setPages((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
+      setPageDrafts((prev) => ({ ...prev, [created.id]: created.content }));
+      setNotice("Página de perfil sintetizada a partir dos fatos atuais.");
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const deletePage = async (p: MemoryPage) => {
+    try {
+      await api.memoryPageDelete(p.id);
+      setPages((prev) => prev.filter((x) => x.id !== p.id));
+      setNotice(`Página "${p.title}" removida.`);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
   if (!facts && error)
     return (
       <div className="page pn">
@@ -229,6 +330,189 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
           </button>
         </div>
       ) : null}
+      <div className="pn-inline">
+        <div className="segmented" role="tablist" aria-label="Visão da memória">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "facts"}
+            className={"seg" + (subTab === "facts" ? " on" : "")}
+            onClick={() => setSubTab("facts")}
+          >
+            <Brain size={13} strokeWidth={2} />
+            <span>Fatos</span>
+            <span className="pn-count">{facts.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "pages"}
+            className={"seg" + (subTab === "pages" ? " on" : "")}
+            onClick={() => setSubTab("pages")}
+          >
+            <BookOpen size={13} strokeWidth={2} />
+            <span>Páginas vivas</span>
+            <span className="pn-count">{pages.length}</span>
+          </button>
+        </div>
+      </div>
+
+      {subTab === "pages" ? (
+        <>
+          <div className="pn-toolbar">
+            <span className="pn-hint">
+              Modelos mentais sintetizados por escopo: injetados em O(1) no início da conversa sem custo de busca.
+            </span>
+            <span className="pn-spacer" />
+            <button type="button" className="btn btn-sm" onClick={() => void generateProfilePage()}>
+              <Sparkles size={14} strokeWidth={2} /> Sintetizar perfil
+            </button>
+            <button
+              type="button"
+              className={"btn btn-sm " + (addingPage ? "btn-ghost" : "btn-primary")}
+              onClick={() => setAddingPage((v) => !v)}
+            >
+              {addingPage ? <X size={14} strokeWidth={2} /> : <Plus size={14} strokeWidth={2} />}
+              {addingPage ? "Cancelar" : "Nova página"}
+            </button>
+          </div>
+
+          {notice ? (
+            <div className="toast" role="status">
+              <CircleCheck size={16} strokeWidth={1.75} />
+              <span>{notice}</span>
+            </div>
+          ) : null}
+
+          {addingPage ? (
+            <Card
+              title="Nova página viva"
+              icon={BookOpen}
+              description="Deixe o conteúdo em branco para gerar automaticamente a partir dos fatos do escopo."
+            >
+              <div className="pn" style={{ gap: 10 }}>
+                <div className="pn-inline wrap">
+                  <input
+                    className="input"
+                    style={{ width: 160 }}
+                    placeholder="Escopo (user:local)"
+                    value={newPageScope}
+                    onChange={(e) => setNewPageScope(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ width: 150 }}
+                    placeholder="Slug (ex: perfil)"
+                    value={newPageSlug}
+                    onChange={(e) => setNewPageSlug(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 180 }}
+                    placeholder="Título (ex: Arquitetura & Convenções)"
+                    value={newPageTitle}
+                    onChange={(e) => setNewPageTitle(e.target.value)}
+                  />
+                </div>
+                <input
+                  className="input"
+                  placeholder="Filtro opcional (source_query, ex: MikroTik BGP OLT)"
+                  value={newPageQuery}
+                  onChange={(e) => setNewPageQuery(e.target.value)}
+                />
+                <textarea
+                  className="input"
+                  rows={4}
+                  placeholder="Conteúdo em Markdown (opcional: deixe vazio para sintetizar automaticamente)"
+                  value={newPageContent}
+                  onChange={(e) => setNewPageContent(e.target.value)}
+                />
+                <div className="pn-inline pn-end">
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void createPage()}>
+                    <Check size={14} strokeWidth={2} /> Criar página
+                  </button>
+                </div>
+              </div>
+            </Card>
+          ) : null}
+
+          {pages.length === 0 ? (
+            <div className="card">
+              <EmptyState
+                icon={BookOpen}
+                title="Nenhuma página viva ainda"
+                text='Clique em "Sintetizar perfil" ou crie uma página por projeto/tópico.'
+              />
+            </div>
+          ) : (
+            pages.map((p) => {
+              const draft = pageDrafts[p.id] ?? p.content;
+              const modified = draft !== p.content;
+              const busy = busyPageId === p.id;
+              return (
+                <Card
+                  key={p.id}
+                  title={p.title}
+                  icon={BookOpen}
+                  description={`${p.scope} / ${p.slug}${p.source_query ? ` · filtro: "${p.source_query}"` : ""}`}
+                  actions={
+                    <div className="pn-inline">
+                      {p.dirty ? <span className="badge warn">desatualizada</span> : null}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => void refreshPage(p)}
+                        title="Re-sintetizar esta página a partir dos fatos atuais"
+                      >
+                        <RefreshCw size={13} strokeWidth={2} /> Atualizar
+                      </button>
+                      {modified ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busy}
+                          onClick={() => void savePage(p)}
+                        >
+                          <Check size={13} strokeWidth={2} /> Salvar
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="icon-btn sm danger"
+                        title="Remover página"
+                        aria-label="Remover página"
+                        onClick={async () => {
+                          if (
+                            await askConfirm({
+                              title: "Remover página",
+                              message: `Remover a página viva "${p.title}"? Os fatos originais continuam salvos.`,
+                              confirmLabel: "Remover",
+                              danger: true,
+                            })
+                          ) {
+                            void deletePage(p);
+                          }
+                        }}
+                      >
+                        <Trash2 size={14} strokeWidth={2} />
+                      </button>
+                    </div>
+                  }
+                >
+                  <textarea
+                    className="input mono"
+                    style={{ width: "100%", minHeight: 110, resize: "vertical", fontSize: 12.5, lineHeight: 1.55 }}
+                    value={draft}
+                    onChange={(e) => setPageDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                  />
+                </Card>
+              );
+            })
+          )}
+        </>
+      ) : (
+      <>
       <div className="pn-stats">
         <Stat icon={Brain} value={String(facts.length)} label="Fatos guardados" tone="accent" />
         <Stat icon={CircleCheck} value={String(confirmed)} label="Confirmados por você" />
@@ -470,6 +754,8 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
           </div>
         </Card>
       ))}
+      </>
+      )}
     </div>
   );
 }

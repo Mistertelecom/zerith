@@ -9,14 +9,16 @@ use rusqlite::Connection;
 /// Highest version this build knows. Migrations are applied by version number,
 /// not by "everything above the maximum", so a gap (v6 present, v5 not yet) is
 /// filled in later instead of being skipped forever.
-pub const CURRENT_VERSION: i32 = 11;
+pub const CURRENT_VERSION: i32 = 13;
 
 /// Sequential migrations. Index 0 is version 1.
 const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Migrations with an explicit version, applied after the sequential ones.
 /// Task list owns v5, checkpoints v6, usage/cooldowns v7, session folder v8,
-/// prompt cache & TTFT metrics v9, scheduled cron tasks v10, memory curation v11.
+/// prompt cache & TTFT metrics v9, scheduled cron tasks v10, memory curation v11,
+/// memory proof_count/occurred_at and lightweight entity/link graph v12,
+/// living memory pages (Mental Models) v13.
 const VERSIONED: &[(i32, &str)] = &[
     (5, V5),
     (6, V6),
@@ -25,7 +27,60 @@ const VERSIONED: &[(i32, &str)] = &[
     (9, V9),
     (10, V10),
     (11, V11),
+    (12, V12),
+    (13, V13),
 ];
+
+const V13: &str = r#"
+-- Living memory pages (Mental Models): synthesized per-scope summaries read
+-- in O(1) at turn start and refreshed when new facts arrive.
+CREATE TABLE IF NOT EXISTS memory_pages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope        TEXT NOT NULL,
+    slug         TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    source_query TEXT NOT NULL DEFAULT '',
+    content      TEXT NOT NULL DEFAULT '',
+    updated_at   INTEGER NOT NULL,
+    last_fact_id INTEGER NOT NULL DEFAULT 0,
+    dirty        INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(scope, slug)
+);
+CREATE INDEX IF NOT EXISTS memory_pages_by_scope ON memory_pages(scope, dirty);
+"#;
+
+const V12: &str = r#"
+-- Memory evidence counting, event timestamp, and lightweight 1-hop entity/link graph.
+ALTER TABLE memory_facts ADD COLUMN proof_count INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE memory_facts ADD COLUMN occurred_at INTEGER;
+
+CREATE TABLE IF NOT EXISTS memory_entities (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope          TEXT NOT NULL,
+    canonical_name TEXT NOT NULL,
+    norm_name      TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    UNIQUE(scope, norm_name)
+);
+CREATE INDEX IF NOT EXISTS memory_entities_by_scope ON memory_entities(scope, norm_name);
+
+CREATE TABLE IF NOT EXISTS memory_fact_entities (
+    fact_id   INTEGER NOT NULL REFERENCES memory_facts(id) ON DELETE CASCADE,
+    entity_id INTEGER NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (fact_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS memory_fact_entities_by_entity ON memory_fact_entities(entity_id);
+
+CREATE TABLE IF NOT EXISTS memory_links (
+    from_id    INTEGER NOT NULL REFERENCES memory_facts(id) ON DELETE CASCADE,
+    to_id      INTEGER NOT NULL REFERENCES memory_facts(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    weight     REAL NOT NULL DEFAULT 1.0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (from_id, to_id, kind)
+);
+CREATE INDEX IF NOT EXISTS memory_links_by_to ON memory_links(to_id);
+"#;
 
 const V11: &str = r#"
 -- Memory curation (zerith memory curate): when a fact last reached a prompt,

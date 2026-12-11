@@ -252,11 +252,14 @@ fn relevant_hits(
     };
     let best_score = best.score;
     let best_matched = matched(&best.fact.text);
-    // bm25: lower is better; -4 is a solid match in a small library.
+    // bm25 / fused score: lower is better; -4 is a solid multi-arm match.
     let strong = best_matched >= 2 || best_score <= -4.0;
     hits.into_iter()
         .enumerate()
         .filter(|(i, h)| {
+            if h.hybrid_match {
+                return true;
+            }
             let m = matched(&h.fact.text);
             m >= 2
                 || (m >= 1 && m * 2 >= terms.len())
@@ -1111,6 +1114,24 @@ pub(crate) fn recall_block_within(
     let mut seen = std::collections::HashSet::new();
     let mut block = String::from("# O que você já sabe sobre o usuário\n");
     let mut used = block.len();
+
+    // O(1) living memory pages (Mental Models): injected first when present,
+    // keeping a stable prefix for provider prompt caching within a bounded share.
+    let pages_cap = (budget / 3).min(1200);
+    let mut pages_used = 0usize;
+    let pages = memory.live_pages(scope).unwrap_or_default();
+    let mut injected_pages = false;
+    for page in &pages {
+        let section = format!("## {}\n{}\n", page.title.trim(), page.content.trim());
+        if pages_used + section.len() > pages_cap || used + section.len() > budget {
+            continue;
+        }
+        pages_used += section.len();
+        used += section.len();
+        block.push_str(&section);
+        injected_pages = true;
+    }
+
     let mut profile_used = 0usize;
     let mut injected = Vec::new();
     let facts = rules
@@ -1140,7 +1161,7 @@ pub(crate) fn recall_block_within(
     }
     // A curadoria arquiva o que não chega ao prompt há muito tempo.
     let _ = memory.touch(&injected);
-    if !injected.is_empty() {
+    if !injected.is_empty() || injected_pages {
         block
     } else {
         String::new()
@@ -1846,8 +1867,11 @@ mod tests {
                         created_at: 0,
                         updated_at: 0,
                         superseded_by: None,
+                        proof_count: 1,
+                        occurred_at: None,
                     },
                     score: 0.0,
+                    hybrid_match: false,
                 })
                 .collect())
         }

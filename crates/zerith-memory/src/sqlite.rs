@@ -223,7 +223,8 @@ pub struct SqliteMemory {
     pub(crate) conn: Connection,
 }
 
-const COLUMNS: &str = "id, scope, kind, text, source, session_id, confidence,                        created_at, updated_at, superseded_by";
+const COLUMNS: &str = "id, scope, kind, text, source, session_id, confidence, \
+                       created_at, updated_at, superseded_by, proof_count, occurred_at";
 
 impl SqliteMemory {
     /// Takes a connection whose schema `zerith-sessions` already migrated.
@@ -295,7 +296,7 @@ impl SqliteMemory {
         Ok(Self::new(store.into_conn()))
     }
 
-    fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
+    pub(crate) fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
         let kind: String = r.get(2)?;
         let confidence: String = r.get(6)?;
         Ok(Fact {
@@ -313,6 +314,8 @@ impl SqliteMemory {
             created_at: r.get(7)?,
             updated_at: r.get(8)?,
             superseded_by: r.get(9)?,
+            proof_count: r.get(10)?,
+            occurred_at: r.get(11)?,
         })
     }
 
@@ -558,7 +561,10 @@ impl MemoryBackend for SqliteMemory {
             "INSERT INTO memory_facts(scope, kind, text, source, confidence, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(scope, text) WHERE deleted = 0
-             DO UPDATE SET updated_at = excluded.updated_at, superseded_by = NULL, archived_at = NULL",
+             DO UPDATE SET updated_at = excluded.updated_at,
+                           proof_count = memory_facts.proof_count + 1,
+                           superseded_by = NULL,
+                           archived_at = NULL",
             params![scope.write_for(kind), kind.as_str(), text, source, confidence.as_str(), ts],
         )?;
         let id: i64 = self.conn.query_row(
@@ -566,48 +572,122 @@ impl MemoryBackend for SqliteMemory {
             params![scope.write_for(kind), text],
             |r| r.get(0),
         )?;
+        let _ = crate::graph::index_fact_entities(
+            &self.conn,
+            id,
+            scope.write_for(kind),
+            text,
+            &[],
+            ts,
+        );
+        let _ = self.mark_pages_dirty(scope.write_for(kind));
         Ok(id)
     }
 
     fn recall(&self, scope: &Scope, query: &str, limit: usize) -> Result<Vec<RecallHit>> {
-        let Some(query) = fts_query(query) else {
+        if limit == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
-        };
-        let fetch = (limit.saturating_mul(3)).clamp(20, 200);
-        let sql = "SELECT f.id, f.scope, f.kind, f.text, f.source, f.session_id, f.confidence,
-                          f.created_at, f.updated_at, f.superseded_by, bm25(memory_fts) AS score
-                   FROM memory_fts
-                   JOIN memory_facts f ON f.id = memory_fts.rowid
-                   WHERE memory_fts MATCH ?1 AND (?2 = '*' OR instr('|' || ?2 || '|', '|' || f.scope || '|') > 0) AND f.deleted = 0 AND f.superseded_by IS NULL AND f.archived_at IS NULL
-                   ORDER BY score LIMIT ?3";
-        let mut st = self.conn.prepare(sql)?;
-        let rows = st.query_map(params![query, scope.as_str(), fetch as i64], |r| {
-            Ok(RecallHit {
-                fact: Self::row_to_fact(r)?,
-                score: r.get(10)?,
-            })
-        })?;
-        let now = now_ms();
-        let mut hits: Vec<RecallHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        // FTS5 `bm25()` returns smaller (more negative) values for better matches.
-        // Subtract small workspace and recency bonuses to nudge recent project
-        // facts ahead without overriding strongly higher keyword matches.
-        for h in &mut hits {
-            let ws_bonus =
-                if h.fact.scope.starts_with("project:") || h.fact.scope.starts_with("workspace:") {
-                    0.35
-                } else {
-                    0.0
-                };
-            let age_days = (now - h.fact.updated_at).max(0) as f64 / 86_400_000.0;
-            let recency_bonus = 0.25 / (1.0 + age_days / 30.0);
-            h.score -= ws_bonus + recency_bonus;
         }
-        hits.sort_by(|a, b| {
-            a.score
-                .partial_cmp(&b.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        let fetch = (limit.saturating_mul(3)).clamp(20, 120);
+        let now = now_ms();
+        let mut arms: Vec<(crate::fusion::Arm, Vec<Fact>)> = Vec::new();
+
+        // 1. BM25 (FTS5) arm
+        let bm25_facts = if let Some(q) = fts_query(query) {
+            let sql = "SELECT f.id, f.scope, f.kind, f.text, f.source, f.session_id, f.confidence,
+                              f.created_at, f.updated_at, f.superseded_by, f.proof_count, f.occurred_at
+                       FROM memory_fts
+                       JOIN memory_facts f ON f.id = memory_fts.rowid
+                       WHERE memory_fts MATCH ?1
+                         AND (?2 = '*' OR instr('|' || ?2 || '|', '|' || f.scope || '|') > 0)
+                         AND f.deleted = 0 AND f.superseded_by IS NULL AND f.archived_at IS NULL
+                       ORDER BY bm25(memory_fts) LIMIT ?3";
+            let mut st = self.conn.prepare(sql)?;
+            let rows = st.query_map(params![q, scope.as_str(), fetch as i64], Self::row_to_fact)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        if !bm25_facts.is_empty() {
+            arms.push((crate::fusion::Arm::Bm25, bm25_facts.clone()));
+        }
+
+        // Load active facts in scope (bounded) once for Trigram + Temporal arms.
+        let active = self.list(scope, 2000)?;
+
+        // 2. Trigram fuzzy arm (handles typos, accents, partial identifiers)
+        let mut trgm_scored: Vec<(f64, Fact)> = active
+            .iter()
+            .filter_map(|f| {
+                let s = crate::trigram::trigram_query_score(query, &f.text);
+                (s >= 0.28).then(|| (s, f.clone()))
+            })
+            .collect();
+        trgm_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let trgm_facts: Vec<Fact> = trgm_scored.into_iter().take(fetch).map(|(_, f)| f).collect();
+        if !trgm_facts.is_empty() {
+            arms.push((crate::fusion::Arm::Trigram, trgm_facts.clone()));
+        }
+
+        // 3. Deterministic temporal arm (only when query mentions a date/time window)
+        if let Some(win) = crate::temporal::extract_temporal_window(query, now) {
+            let mut temp_scored: Vec<(f64, Fact)> = active
+                .iter()
+                .filter_map(|f| {
+                    let ts = f.occurred_at.unwrap_or(f.updated_at);
+                    let p = crate::temporal::temporal_proximity(ts, &win);
+                    (p > 0.0).then(|| (p, f.clone()))
+                })
+                .collect();
+            temp_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let temp_facts: Vec<Fact> = temp_scored.into_iter().take(fetch).map(|(_, f)| f).collect();
+            if !temp_facts.is_empty() {
+                arms.push((crate::fusion::Arm::Temporal, temp_facts));
+            }
+        }
+
+        // 4. Lightweight 1-hop entity/link graph arm seeded only by strong hits
+        // (avoids expanding single-word incidental BM25 overlaps across unrelated entities).
+        let q_terms: Vec<String> = crate::trigram::words(query)
+            .into_iter()
+            .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(&w.as_str()))
+            .collect();
+        let min_seed_terms = q_terms.len().min(2);
+        let strong_bm25 = bm25_facts.iter().filter(|f| {
+            if min_seed_terms <= 1 {
+                return true;
+            }
+            let f_words: std::collections::HashSet<String> =
+                crate::trigram::words(&f.text).into_iter().collect();
+            q_terms.iter().filter(|t| f_words.contains(*t)).count() >= min_seed_terms
         });
+        let mut seed_ids: Vec<i64> = Vec::new();
+        for f in strong_bm25.take(5).chain(trgm_facts.iter().take(5)) {
+            if !seed_ids.contains(&f.id) {
+                seed_ids.push(f.id);
+                if seed_ids.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if !seed_ids.is_empty() {
+            if let Ok(graph_facts) = crate::graph::expand_one_hop(&self.conn, scope, &seed_ids, fetch) {
+                if !graph_facts.is_empty() {
+                    arms.push((crate::fusion::Arm::Graph, graph_facts));
+                }
+            }
+        }
+
+        if arms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut hits = crate::fusion::rrf_fuse(
+            &arms,
+            60.0,
+            &crate::fusion::BoostConfig::default(),
+            now,
+        );
         hits.truncate(limit);
         Ok(hits)
     }
@@ -642,12 +722,24 @@ impl MemoryBackend for SqliteMemory {
         if zerith_security::mentions_secret(text) {
             return Err(MemoryError::Secret);
         }
+        let ts = now_ms();
         let n = self.conn.execute(
             "UPDATE memory_facts SET text = ?1, updated_at = ?2 WHERE id = ?3 AND deleted = 0",
-            params![text, now_ms(), id],
+            params![text, ts, id],
         )?;
         if n == 0 {
             return Err(MemoryError::NotFound(id));
+        }
+        if let Ok(fact) = self.get(id) {
+            let _ = crate::graph::index_fact_entities(
+                &self.conn,
+                id,
+                &fact.scope,
+                text,
+                &[],
+                ts,
+            );
+            let _ = self.mark_pages_dirty(&fact.scope);
         }
         Ok(())
     }
@@ -712,6 +804,56 @@ impl MemoryBackend for SqliteMemory {
         Ok(())
     }
 
+    fn confirm_proof(&self, id: i64) -> Result<()> {
+        let ts = now_ms();
+        let n = self.conn.execute(
+            "UPDATE memory_facts
+             SET proof_count = proof_count + 1, updated_at = ?1, last_used_at = ?1
+             WHERE id = ?2 AND deleted = 0",
+            params![ts, id],
+        )?;
+        if n == 0 {
+            return Err(MemoryError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    fn remember_redacted(
+        &self,
+        scope: &Scope,
+        kind: FactKind,
+        text: &str,
+        confidence: Confidence,
+        source: Option<&str>,
+    ) -> Result<i64> {
+        let trimmed = text.trim();
+        if !zerith_security::mentions_secret(trimmed) {
+            return self.remember(scope, kind, trimmed, confidence, source);
+        }
+        let scrubbed = zerith_security::redact_exact(trimmed);
+        if scrubbed == trimmed || zerith_security::mentions_secret(&scrubbed) {
+            return Err(MemoryError::Secret);
+        }
+        // Ensure meaningful non-secret context remains after redacting.
+        let non_redacted_alnum: usize = scrubbed
+            .split_whitespace()
+            .filter(|w| !w.to_ascii_lowercase().contains("redacted"))
+            .map(|w| w.chars().filter(|c| c.is_alphanumeric()).count())
+            .sum();
+        if non_redacted_alnum < 12 {
+            return Err(MemoryError::Secret);
+        }
+        self.remember(scope, kind, &scrubbed, confidence, source)
+    }
+
+    fn live_pages(&self, scope: &Scope) -> Result<Vec<crate::pages::MemoryPage>> {
+        Ok(self
+            .list_pages(scope)?
+            .into_iter()
+            .filter(|p| !p.content.trim().is_empty())
+            .collect())
+    }
+
     fn export(&self, scope: &Scope) -> Result<Vec<Fact>> {
         self.select_where(
             &format!(
@@ -733,10 +875,13 @@ const STOPWORDS: &[&str] = &[
     "will", "with",
 ];
 
+const MAX_FTS_TERMS: usize = 12;
+
 /// FTS5 has its own grammar: a bare `:` or a quote is a syntax error, and
 /// returning `None` for an unusable query is better than surfacing a parse
 /// failure to the agent. Common PT/EN stopwords are dropped unless nothing
-/// else remains, and surviving terms are OR-ed.
+/// else remains; long queries keep only the most selective terms (preferring
+/// identifiers, digits, uppercase tokens, and longer words) before OR-joining.
 fn fts_query(q: &str) -> Option<String> {
     let raw_words: Vec<&str> = q
         .split(|c: char| !c.is_alphanumeric())
@@ -745,25 +890,57 @@ fn fts_query(q: &str) -> Option<String> {
     if raw_words.is_empty() {
         return None;
     }
-    let filtered: Vec<String> = raw_words
+    let filtered: Vec<(usize, &str)> = raw_words
         .iter()
-        .filter(|w| {
+        .copied()
+        .enumerate()
+        .filter(|(_, w)| {
             let low = w.to_ascii_lowercase();
             !STOPWORDS.contains(&low.as_str())
         })
-        .map(|w| format!("\"{w}\""))
         .collect();
-    if !filtered.is_empty() {
-        Some(filtered.join(" OR "))
-    } else {
-        Some(
+    if filtered.is_empty() {
+        return Some(
             raw_words
                 .into_iter()
+                .take(MAX_FTS_TERMS)
                 .map(|w| format!("\"{w}\""))
                 .collect::<Vec<_>>()
                 .join(" OR "),
-        )
+        );
     }
+    if filtered.len() <= MAX_FTS_TERMS {
+        return Some(
+            filtered
+                .into_iter()
+                .map(|(_, w)| format!("\"{w}\""))
+                .collect::<Vec<_>>()
+                .join(" OR "),
+        );
+    }
+    let mut scored: Vec<(usize, usize, &str)> = filtered
+        .into_iter()
+        .map(|(idx, w)| {
+            let mut s = w.chars().count().min(16);
+            if w.chars().any(|c| c.is_ascii_digit()) {
+                s += 8;
+            }
+            if w.chars().any(|c| c.is_uppercase()) {
+                s += 4;
+            }
+            (s, idx, w)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(MAX_FTS_TERMS);
+    scored.sort_by_key(|x| x.1);
+    Some(
+        scored
+            .into_iter()
+            .map(|(_, _, w)| format!("\"{w}\""))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
 }
 
 #[cfg(test)]
@@ -1161,5 +1338,116 @@ mod fts_tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].fact.scope, "project:rede");
         assert_eq!(hits[1].fact.scope, "user:local");
+    }
+
+    #[test]
+    fn hybrid_recall_handles_typos_temporal_queries_and_one_hop_graph() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("t");
+
+        // Graph 1-hop: A and B share entity "MA5800", query only mentions "Cliente Alpha".
+        let a = mem
+            .remember(
+                &s,
+                FactKind::Entity,
+                "Cliente Alpha usa OLT Huawei MA5800 em 10.77.1.2",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        let b = mem
+            .remember(
+                &s,
+                FactKind::Entity,
+                "OLT Huawei MA5800 exige commit explícito após configurar",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        let alpha_hits = mem.recall(&s, "Cliente Alpha", 10).unwrap();
+        let alpha_ids: Vec<i64> = alpha_hits.iter().map(|h| h.fact.id).collect();
+        assert!(alpha_ids.contains(&a) && alpha_ids.contains(&b), "{alpha_ids:?}");
+
+        // Trigram typo tolerance: "mikrotk" finds "MikroTik".
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "Borda principal roda MikroTik CCR2116",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
+        let typo_hits = mem.recall(&s, "mikrotk", 10).unwrap();
+        assert!(
+            typo_hits.iter().any(|h| h.fact.text.contains("CCR2116")),
+            "{typo_hits:?}"
+        );
+
+        // Temporal arm: "semana passada" surfaces a fact updated ~10 days ago over one from 60 days ago.
+        let recent_id = mem
+            .remember(
+                &s,
+                FactKind::Decision,
+                "Migração de ASN agendada na janela",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        let old_id = mem
+            .remember(
+                &s,
+                FactKind::Decision,
+                "Política antiga de firewall revisada",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        let now = now_ms();
+        mem.conn
+            .execute(
+                "UPDATE memory_facts SET updated_at = ?1 WHERE id = ?2",
+                params![now - 9 * 86_400_000, recent_id],
+            )
+            .unwrap();
+        mem.conn
+            .execute(
+                "UPDATE memory_facts SET updated_at = ?1 WHERE id = ?2",
+                params![now - 60 * 86_400_000, old_id],
+            )
+            .unwrap();
+        let temp_hits = mem.recall(&s, "o que decidimos semana passada?", 10).unwrap();
+        assert!(
+            temp_hits.iter().any(|h| h.fact.id == recent_id),
+            "{temp_hits:?}"
+        );
+        assert!(
+            !temp_hits.iter().any(|h| h.fact.id == old_id),
+            "{temp_hits:?}"
+        );
+    }
+
+    #[test]
+    fn proof_count_increments_and_remember_redacted_masks_inline_tokens() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("t");
+        let id1 = mem
+            .remember(&s, FactKind::Fact, "o editor é Helix", Confidence::Confirmed, None)
+            .unwrap();
+        assert_eq!(mem.get(id1).unwrap().proof_count, 1);
+        mem.confirm_proof(id1).unwrap();
+        assert_eq!(mem.get(id1).unwrap().proof_count, 2);
+
+        let id2 = mem
+            .remember_redacted(
+                &s,
+                FactKind::Entity,
+                "Servidor Orion usa API com token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                Confidence::Inferred,
+                None,
+            )
+            .unwrap();
+        let saved = mem.get(id2).unwrap();
+        assert!(saved.text.contains("Servidor Orion"));
+        assert!(!saved.text.contains("sk-ant-api03"));
     }
 }

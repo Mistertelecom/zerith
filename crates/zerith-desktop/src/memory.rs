@@ -225,6 +225,69 @@ pub async fn memory_curate_apply(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn memory_pages(
+    state: State<'_, AppState>,
+) -> Result<Vec<zerith_memory::MemoryPage>, String> {
+    let db = state.db().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        open_at(&db).and_then(|m| {
+            m.ensure_default_pages(&zerith_memory::default_scope())
+                .ok();
+            m.list_pages(&memory_scope()).map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_page_save(
+    state: State<'_, AppState>,
+    scope: String,
+    slug: String,
+    title: String,
+    source_query: String,
+    content: String,
+) -> Result<zerith_memory::MemoryPage, String> {
+    let db = state.db().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mem = open_at(&db)?;
+        mem.upsert_page(&scope, &slug, &title, &source_query, &content, 0, false)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_page_refresh(
+    state: State<'_, AppState>,
+    scope: String,
+    slug: String,
+    title: String,
+    source_query: String,
+) -> Result<zerith_memory::MemoryPage, String> {
+    let db = state.db().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mem = open_at(&db)?;
+        mem.refresh_page_deterministic(&scope, &slug, &title, &source_query)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_page_delete(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let db = state.db().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        open_at(&db).and_then(|m| m.delete_page(id).map_err(|e| e.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn open_at(db: &std::path::Path) -> Result<SqliteMemory, String> {
     SqliteMemory::open(db).map_err(|e| e.to_string())
 }

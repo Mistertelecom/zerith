@@ -135,6 +135,10 @@ impl Confidence {
     }
 }
 
+fn default_proof_count() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fact {
     pub id: i64,
@@ -149,13 +153,22 @@ pub struct Fact {
     pub updated_at: i64,
     /// Set when a later fact replaced this one. The row stays for history.
     pub superseded_by: Option<i64>,
+    /// How many times independent turns/extractions confirmed this fact.
+    #[serde(default = "default_proof_count")]
+    pub proof_count: i64,
+    /// Optional event timestamp (epoch ms) when the underlying event occurred.
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecallHit {
     pub fact: Fact,
-    /// FTS5 bm25 score; lower is a better match.
+    /// Fused relevance score; lower (more negative) is a better match.
     pub score: f64,
+    /// True when supported by a non-BM25 arm (trigram, 1-hop graph, or temporal).
+    #[serde(default)]
+    pub hybrid_match: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +234,30 @@ pub trait MemoryBackend {
     /// last_used_at. Backends without the column ignore it.
     fn touch(&self, _ids: &[i64]) -> Result<()> {
         Ok(())
+    }
+
+    /// Increments `proof_count` and `updated_at` when an existing fact is
+    /// confirmed again without changing its wording.
+    fn confirm_proof(&self, _id: i64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stores a fact, redacting recognized secrets inline when meaningful
+    /// non-secret context remains; refuses if the whole sentence is a secret.
+    fn remember_redacted(
+        &self,
+        scope: &Scope,
+        kind: FactKind,
+        text: &str,
+        confidence: Confidence,
+        source: Option<&str>,
+    ) -> Result<i64> {
+        self.remember(scope, kind, text, confidence, source)
+    }
+
+    /// Returns living memory pages (Mental Models) for `scope` in O(1).
+    fn live_pages(&self, _scope: &Scope) -> Result<Vec<crate::pages::MemoryPage>> {
+        Ok(Vec::new())
     }
 
     /// Recall across several scopes (e.g. user + project), merged by score.

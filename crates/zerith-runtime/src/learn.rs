@@ -323,9 +323,12 @@ pub fn route_with_store(
 
 /// The fixed instruction of the review call.
 pub const REVIEW_PROMPT: &str = r#"You review a FINISHED turn between a user and an agent and decide what is worth keeping for future conversations. Reply ONLY with a JSON object, no text outside it:
-{"memory":[{"op":"add|update","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"skill":{"op":"none|create|patch","name":"kebab-name","description":"Use when ... (up to 160 characters)","instructions":"markdown"}}
+{"memory":[{"op":"add|update|repeat|end","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"skill":{"op":"none|create|patch","name":"kebab-name","description":"Use when ... (up to 160 characters)","instructions":"markdown"}}
 
-What to keep in memory (one short, self-contained sentence per item, written in the language of the user's message, not of these instructions: a Portuguese request gets Portuguese facts):
+What to keep in memory:
+- Write ONE short, atomic, self-contained sentence per item about ONE subject and ONE facet (its IP, its role, one rule, one preference — never join unrelated facets into one sentence).
+- LANGUAGE RULE: ALWAYS write every memory in the language of the user's message, never translate it (a Portuguese message gets Portuguese facts; proper nouns, identifiers, and units stay verbatim).
+- ANTI-LOOKALIKE RULE: a name one letter or number apart ("router-01" vs "router-02", "Paulo" vs "Paula", "ledger-sync" vs "ledger-sink") is a DIFFERENT subject; never merge or overwrite across lookalikes.
 - instruction / preference: a rule the user gave or how they want to be served ("The user wants ..."). Only when the user said it or marked it general ("always", "from now on", "stop doing X"); never turn a one-off request into a standing rule.
 - entity: a durable fact about the ENVIRONMENT the agent works in, grounded in a tool result or user message of this turn: a device and what it is (model, role, OS version), how to reach it (management IP, port, jump host, user name), where it sits (client, site, upstream), a quirk that cost time ("needs MACs=+hmac-sha1", "show run interface is refused"). Name the device in the sentence.
 - project: where a project lives and what it is (folder, stack, how to run it).
@@ -333,7 +336,10 @@ What to keep in memory (one short, self-contained sentence per item, written in 
 
 Never keep: passwords, tokens, API keys, private keys or any secret value (say "credential in the vault" instead); the progress or step-by-step of this task; the agent's answer text; a value that will not hold next week (a temporary file, a PID, today's counter); a bug or limitation of Zerith itself (its masking, its tools, its vault) or the workaround for it: Zerith is updated and fixes them, and the old workaround then misleads.
 
-No duplicates: if an item under "Existing memory" (#id) already says it, do not repeat it. If this turn corrected or extended one, use "update" with its id and the full new text.
+Deduplication & state transitions against "Existing memory" (#id):
+- "repeat": an existing item #id already says this exact fact and this turn confirmed it -> emit {"op":"repeat","id":123} without duplicating it.
+- "update": this turn corrected or extended an existing item #id -> emit {"op":"update","id":123,"text":"full updated sentence"} (you may preserve the prior value briefly in parentheses when helpful).
+- "end": this turn made an existing item #id no longer true (retired device, ended role, changed setup) -> emit {"op":"end","id":123,"text":"past-tense sentence stating what ended and when"}.
 
 skill: a reusable procedure, pitfall or fix discovered BY THE WORK of this turn (a command failed and another worked, a vendor needed a different syntax). Prefer "patch" on a skill the turn loaded or one under "AI skills" on the same subject; in a patch, "instructions" carries ONLY the new short bullets appended at the end. In "create", "instructions" is the full markdown body: when to use, steps, pitfalls. Name the class of problem ("dmos-confirmed-commit"), never a ticket, a literal error message or a user file name. The description starts with "Use when". A call "denied by this session's policy" is not a lesson: permissions change between sessions.
 
@@ -501,6 +507,8 @@ pub fn after_turn_with_nudge(
 pub enum MemOp {
     Add { kind: FactKind, text: String },
     Update { id: i64, text: String },
+    Repeat { id: i64 },
+    End { id: i64, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -541,6 +549,16 @@ pub fn parse_review(text: &str) -> Option<Review> {
                 Some(id) => r.memory.push(MemOp::Update { id, text }),
                 None => r.memory.push(MemOp::Add { kind, text }),
             },
+            "repeat" => {
+                if let Some(id) = m["id"].as_i64() {
+                    r.memory.push(MemOp::Repeat { id });
+                }
+            }
+            "end" if !text.is_empty() => {
+                if let Some(id) = m["id"].as_i64() {
+                    r.memory.push(MemOp::End { id, text });
+                }
+            }
             _ => {}
         }
     }
@@ -603,17 +621,21 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             .into_iter()
             .filter(|f| matches!(f.kind, FactKind::Instruction | FactKind::Preference))
             .collect();
-        // The facts about what the turn touched: the request and the answer
-        // name the devices and projects, so an entity fact already stored
-        // shows up here and is updated instead of added twice.
-        for query in [d.user.as_str(), d.answer.as_str()] {
-            facts.extend(
-                mem.recall(scope, &clip(query, 600), 10)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|h| h.fact),
-            );
-        }
+        // The facts about what the turn touched: interleave recalls from user
+        // and answer so both query perspectives get guaranteed top slots.
+        let r_user: Vec<_> = mem
+            .recall(scope, &clip(&d.user, 600), 10)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.fact)
+            .collect();
+        let r_ans: Vec<_> = mem
+            .recall(scope, &clip(&d.answer, 600), 10)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.fact)
+            .collect();
+        facts.extend(zerith_memory::fusion::interleave_fuse(&[r_user, r_ans], 20));
         out.push_str("\n# Existing memory\n");
         let mut any = false;
         for f in facts
@@ -622,12 +644,31 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             .take(40)
         {
             if shown.insert(f.id) {
-                out.push_str(&format!(
-                    "#{} [{}] {}\n",
-                    f.id,
-                    f.kind.as_str(),
-                    clip(&f.text, 200)
-                ));
+                let mut meta = String::new();
+                if f.updated_at > 0 {
+                    meta.push_str(&zerith_memory::temporal::format_date_ymd(f.updated_at));
+                }
+                if f.proof_count > 1 {
+                    if !meta.is_empty() {
+                        meta.push_str(", ");
+                    }
+                    meta.push_str(&format!("{}x", f.proof_count));
+                }
+                if meta.is_empty() {
+                    out.push_str(&format!(
+                        "#{} [{}] {}\n",
+                        f.id,
+                        f.kind.as_str(),
+                        clip(&f.text, 200)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "#{} [{}] {} ({meta})\n",
+                        f.id,
+                        f.kind.as_str(),
+                        clip(&f.text, 200)
+                    ));
+                }
                 any = true;
             }
         }
@@ -734,8 +775,17 @@ fn apply_memory(
     shown: &HashSet<i64>,
     out: &mut Outcome,
 ) {
+    if let MemOp::Repeat { id } = op {
+        if shown.contains(id) {
+            let _ = mem.confirm_proof(*id);
+        }
+        return;
+    }
     let text = match op {
-        MemOp::Add { text, .. } | MemOp::Update { text, .. } => text.trim(),
+        MemOp::Add { text, .. } | MemOp::Update { text, .. } | MemOp::End { text, .. } => {
+            text.trim()
+        }
+        MemOp::Repeat { .. } => unreachable!(),
     };
     if text.chars().count() < 4 || text.chars().count() > MAX_FACT_CHARS {
         out.refused
@@ -743,9 +793,15 @@ fn apply_memory(
         return;
     }
     // Memory stays on this machine: a project's folder is the fact worth
-    // keeping. Only a secret is refused (skills, which can be shared, also
-    // refuse home-folder paths).
-    if zerith_security::mentions_secret(text) || names_a_secret_value(text) {
+    // keeping. Literal password values are always refused; inline tokens in
+    // rich technical sentences are redacted cleanly via `remember_redacted`.
+    if names_a_secret_value(text) {
+        out.refused
+            .push("fato parece conter uma chave ou segredo".into());
+        return;
+    }
+    if matches!(op, MemOp::Update { .. } | MemOp::End { .. }) && zerith_security::mentions_secret(text)
+    {
         out.refused
             .push("fato parece conter uma chave ou segredo".into());
         return;
@@ -756,7 +812,8 @@ fn apply_memory(
     // so; this holds it for an answer that ignores it.
     let new_kind = match op {
         MemOp::Add { kind, .. } => *kind,
-        MemOp::Update { .. } => FactKind::Fact,
+        MemOp::Update { .. } | MemOp::End { .. } => FactKind::Fact,
+        MemOp::Repeat { .. } => FactKind::Fact,
     };
     if zerith_memory::about_zerith_limitation(text)
         && !matches!(new_kind, FactKind::Instruction | FactKind::Preference)
@@ -774,28 +831,38 @@ fn apply_memory(
         .filter(|f| f.superseded_by.is_none())
         .collect();
     let target = match op {
-        MemOp::Update { id, .. } if shown.contains(id) => Some(*id),
+        MemOp::Update { id, .. } | MemOp::End { id, .. } if shown.contains(id) => Some(*id),
         _ => None,
     };
-    // NOOP: the same thing is already stored (other than the fact being updated).
-    if existing
-        .iter()
-        .any(|f| Some(f.id) != target && near_duplicate(&f.text, text))
-    {
+    // Triage NOOP: if an equivalent or near-identical fact already exists
+    // (other than the fact being updated), strengthen its proof_count instead
+    // of creating a duplicate.
+    if let Some(dup) = existing.iter().find(|f| {
+        Some(f.id) != target
+            && (near_duplicate(&f.text, text)
+                || zerith_memory::trigram::trigram_similarity(&f.text, text) >= 0.85)
+    }) {
+        let _ = mem.confirm_proof(dup.id);
         return;
     }
     match (op, target) {
-        (MemOp::Update { .. }, Some(id)) => {
+        (MemOp::Update { .. } | MemOp::End { .. }, Some(id)) => {
             let Some(old) = existing.iter().find(|f| f.id == id) else {
                 return;
             };
             if near_duplicate(&old.text, text) {
+                let _ = mem.confirm_proof(id);
                 return;
             }
             if mem.update(id, text).is_ok() {
+                let op_name = if matches!(op, MemOp::End { .. }) {
+                    "end"
+                } else {
+                    "update"
+                };
                 out.learned.push(Learned {
                     kind: "memória",
-                    op: "update",
+                    op: op_name,
                     text: text.to_string(),
                     id: Some(id),
                     name: None,
@@ -806,18 +873,26 @@ fn apply_memory(
         _ => {
             let kind = match op {
                 MemOp::Add { kind, .. } => *kind,
-                MemOp::Update { .. } => FactKind::Fact,
+                MemOp::Update { .. } | MemOp::End { .. } => FactKind::Fact,
+                MemOp::Repeat { .. } => FactKind::Fact,
             };
             let source = format!("learn:{session}");
-            if let Ok(id) = mem.remember(scope, kind, text, Confidence::Inferred, Some(&source)) {
-                out.learned.push(Learned {
-                    kind: "memória",
-                    op: "add",
-                    text: text.to_string(),
-                    id: Some(id),
-                    name: None,
-                    previous: None,
-                });
+            match mem.remember_redacted(scope, kind, text, Confidence::Inferred, Some(&source)) {
+                Ok(id) => {
+                    out.learned.push(Learned {
+                        kind: "memória",
+                        op: "add",
+                        text: text.to_string(),
+                        id: Some(id),
+                        name: None,
+                        previous: None,
+                    });
+                }
+                Err(zerith_memory::MemoryError::Secret) => {
+                    out.refused
+                        .push("fato parece conter uma chave ou segredo".into());
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1763,5 +1838,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn repeat_and_end_ops_strengthen_proof_and_transition_facts() {
+        let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
+        let scope = Scope::user("t");
+        let pass = Pass {
+            memory: Some((&mem, &scope)),
+            skills: None,
+            session_id: "s",
+        };
+        let id = mem
+            .remember(
+                &scope,
+                FactKind::Entity,
+                "Cliente Beta usa BGP no router-01",
+                Confidence::Inferred,
+                None,
+            )
+            .unwrap();
+        assert_eq!(mem.get(id).unwrap().proof_count, 1);
+
+        let rep = Canned::new(&format!(
+            r#"{{"memory":[{{"op":"repeat","id":{id}}}],"skill":{{"op":"none"}}}}"#
+        ));
+        let out = after_turn(&TurnDigest::new("lembre do router-01 do Cliente Beta"), &pass, &rep, &Cancel::default());
+        assert!(out.learned.is_empty());
+        assert_eq!(mem.get(id).unwrap().proof_count, 2);
+
+        let end = Canned::new(&format!(
+            r#"{{"memory":[{{"op":"end","id":{id},"text":"Cliente Beta aposentou o router-01 em 2026-12-11"}}],"skill":{{"op":"none"}}}}"#
+        ));
+        let out2 = after_turn(&TurnDigest::new("na verdade o router-01 do Cliente Beta foi desativado"), &pass, &end, &Cancel::default());
+        assert_eq!(out2.learned.len(), 1);
+        assert_eq!(out2.learned[0].op, "end");
+        assert!(mem.get(id).unwrap().text.contains("aposentou"));
     }
 }

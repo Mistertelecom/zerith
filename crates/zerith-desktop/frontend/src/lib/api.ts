@@ -1097,6 +1097,18 @@ export interface MigrationOpts {
 }
 
 /** Plano da curadoria da memória: fundir quase duplicatas, arquivar sem uso. */
+export interface MemoryPage {
+  id: number;
+  scope: string;
+  slug: string;
+  title: string;
+  source_query: string;
+  content: string;
+  updated_at: number;
+  last_fact_id: number;
+  dirty: boolean;
+}
+
 export interface CuratePlan {
   merges: { keep: number; text: string; drop: [number, string][] }[];
   archives: { id: number; text: string; idle_days: number }[];
@@ -1279,6 +1291,34 @@ export const api = {
   memoryCuratePlan: () => invoke<CuratePlan>("memory_curate_plan"),
   memoryCurateApply: (plan: CuratePlan) =>
     invoke<{ merged: number; archived: number }>("memory_curate_apply", { plan }),
+  memoryPages: () => invoke<MemoryPage[]>("memory_pages"),
+  memoryPageSave: (
+    scope: string,
+    slug: string,
+    title: string,
+    sourceQuery: string,
+    content: string,
+  ) =>
+    invoke<MemoryPage>("memory_page_save", {
+      scope,
+      slug,
+      title,
+      sourceQuery,
+      content,
+    }),
+  memoryPageRefresh: (
+    scope: string,
+    slug: string,
+    title: string,
+    sourceQuery: string,
+  ) =>
+    invoke<MemoryPage>("memory_page_refresh", {
+      scope,
+      slug,
+      title,
+      sourceQuery,
+    }),
+  memoryPageDelete: (id: number) => invoke<void>("memory_page_delete", { id }),
   skillsList: () => invoke<SkillView[]>("skills_list"),
   slashSkills: () => invoke<[string, string][]>("slash_skills"),
   skillsCatalog: (force = false) =>

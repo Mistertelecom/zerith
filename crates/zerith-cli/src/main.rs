@@ -13,6 +13,7 @@ mod schema;
 mod server;
 mod signals;
 mod telegram;
+mod ui;
 
 use std::process::ExitCode;
 use zerith_core::{secrets, Paths, Settings};
@@ -52,91 +53,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn usage() -> &'static str {
-    "zerith — native AI agent harness
-
-usage:
-  zerith version
-  zerith update [--check]          # baixa e instala a última versão (como `claude update`)
-  zerith paths
-  zerith doctor
-  zerith policy [check <path>]
-  zerith bench
-  zerith backup [--to <file>]
-  zerith restore <file>
-  zerith session list [--limit N]
-  zerith session new <title>
-  zerith session show <id|name>
-  zerith session rename <id|name> <new title>
-  zerith export <id|name> [--format md|jsonl] [--out FILE]
-  zerith search <query> [--limit N]
-  zerith checkpoints <id|name>
-  zerith rewind <id|name> [--turn N] [--code|--conversation|--both] [--purge]
-  zerith memory remember <scope> <text> [--inferred]
-  zerith memory recall <scope> <query>
-  zerith memory list <scope>
-  zerith memory forget <id>
-  zerith memory edit <id> <text>
-  zerith memory export [scope]
-  zerith memory import <file.jsonl>
-  zerith memory pause|resume|status
-  zerith memory curate [--yes]
-  zerith memory unarchive <id>
-  zerith skills list|installed|catalog [--refresh]
-  zerith skills install <dir> | remove <name> | enable|disable <name>
-  zerith skills update <name> <dir> | rollback <name>
-  zerith skills validate <dir>
-  zerith tools [list|call <tool> [json-args]]
-  zerith agents list
-  zerith plugin list|show <name>|install <dir>|remove|enable|disable|untrust <name>
-  zerith plugin trust <name> --yes | tools <name>
-  zerith plan run <file|-> [--agents N] [--model id]
-  zerith plan list
-  zerith mcp list|add <name> (-- <cmd..> | --url <url>)|remove <name>
-  zerith mcp approve <name> --yes
-  zerith mcp tools <server> | call <server> <tool> [json-args]
-  zerith mcp tools <command and args>            (raw server, no config)
-  zerith providers [show|probe|models|chat <model> <prompt>]
-  zerith usage [--hours N]                       (tokens e custo em US$ por modelo, dia e sessão)
-  zerith quota [--hours N]
-  zerith accounts [list|add <id> <provider> ...|remove|enable|disable|reset-cooldown <id>]
-  zerith routing [show|main|subagent|explore|plan|compact <model>|role <agent> <model>|combo <name> <m1,m2,...>]
-  zerith tokensaver [show|rtk <on|off>]
-  zerith repl [--session <id>|--resume [id|name]|--continue] [--model <id>] [--mode <mode>] [--effort <off|low|medium|high|xhigh|max>] [--remote <uri|alias>]
-  zerith chat [--session <id>|--resume [id|name]|--continue] [--fork] [--model <id>] [--remote <uri|alias>] [<prompt>]
-  zerith -p <prompt> | -p --goal <objetivo> [--output-format text|json|stream-json] [--model M]
-        [--session ID | --resume [id|name] | --continue] [--fork]
-        [--max-turns N] [--effort <off|low|medium|high|xhigh|max>]
-        [--orchestrator] [--agent <nome>]
-        [--max-budget-usd X [--price-in P --price-out P]]  (sem preço: catálogo do OpenRouter)
-        [--allowed-tools a,b] [--disallowed-tools a,b] [--permission-mode MODE]
-        [--json-schema <json|file>] [--no-tools] [--remote <uri|alias>]
-  zerith schedule add <nome> --cron <expr> (--command <cmd> --no-agent | --prompt <p>) [--workspace dir] [--model M]
-  zerith schedule list|remove <id|nome>|toggle <id|nome> <on|off>|run <id|nome>
-  zerith daemon [--once] [--poll-secs N]
-  zerith server init [--name N] [--bind ip:porta] [--url U] [--device D] [--allow-public]
-  zerith server token add <dispositivo> | list | revoke <dispositivo>
-  zerith server serve                            (API de workflows para o desktop; docs/servidor.md)
-  zerith gateway telegram setup --token <tok|-> --chats <id1,id2> [--model M] [--workspace dir]
-  zerith gateway telegram run [--poll-secs N]
-  zerith remote list|add <alias> <ssh://...|docker://...>|exec <alvo> [--] <cmd...>
-  zerith connect <equipamento> [--client C] [--host H] [--port P] [--user U] [--transport ssh|telnet|serial]
-  zerith media show|models|set|key|generate   (imagem e vídeo; veja `zerith media`)
-  zerith config show | get <chave> | set <chave> <valor> | unset <chave>
-  zerith secret set <name> [value] [--multiline] | get <name> | delete <name> | list | backend
-  zerith login <claude-code|codex|antigravity|muse> [--account <id>] [--import] [--no-browser] [--paste]
-  zerith import hermes [--profile <name>] [--jsonl <file>]
-  zerith import hermes --all [--dry-run] [--yes] [--overwrite] [--migrate-secrets]
-                       [--profile <nome>] [--only-pinned-visible] [--customized-skills]
-                       [--no-rebrand] [--only sessao,memoria,persona,credencial,skill,mcp,cron,telegram]
-                       [--home <pasta do Hermes>]   (migração inteira, com plano e backup)
-  zerith import claude-code [--dry-run] [--yes] [--sessions|--config|--all] [--all-sessions] [--visible]
-  zerith import codex       [mesmas opções]   (sessões, instruções, MCP, skills, ...)
-  zerith import detect
-  zerith import hermes-skills [nome..]   (copia skills do Hermes, ativas)
-  zerith mcp import-hermes [nome..]      (servidores de config.yaml do Hermes)"
-}
-
 /// `%USERPROFILE%` on Windows, `$HOME` elsewhere: where the CLIs write the
 /// credentials `zerith login --import` reads.
 fn home_dir() -> std::path::PathBuf {
@@ -167,9 +83,17 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return res;
     }
     let Some(cmd) = args.first().map(String::as_str) else {
-        println!("{}", usage());
+        println!("{}", ui::render_usage(ui::ColorMode::detect()));
         return Ok(());
     };
+    if matches!(cmd, "-h" | "--help" | "help") {
+        println!("{}", ui::render_usage(ui::ColorMode::detect()));
+        return Ok(());
+    }
+    if cmd == "ui-preview" {
+        print!("{}", ui::render_demo(ui::ColorMode::detect()));
+        return Ok(());
+    }
     let paths = Paths::resolve();
     seed_bundled(&paths);
     if args::is_headless(args) {
@@ -304,7 +228,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("remote", _) => remote_cmd(&paths, args)?,
         ("media", _) => media_cmd::run(&paths, args)?,
         _ => {
-            println!("{}", usage());
+            println!("{}", ui::render_usage(ui::ColorMode::detect()));
             return Err(format!("unknown command: {cmd}").into());
         }
     }
@@ -743,6 +667,52 @@ fn memory(paths: &Paths, args: &[String], sub: &str) -> Result<(), Box<dyn std::
                 println!("{id} não estava arquivado");
             }
         }
+        "pages" => {
+            let action = args.get(2).map(String::as_str).unwrap_or("list");
+            match action {
+                "list" => {
+                    let scope = Scope(args.get(3).cloned().unwrap_or_else(|| "*".into()));
+                    let pages = mem.list_pages(&scope)?;
+                    if pages.is_empty() {
+                        println!("(nenhuma página viva)");
+                    }
+                    for p in pages {
+                        let flag = if p.dirty { " [desatualizada]" } else { "" };
+                        println!("{:>4}  {} / {}  ({}){}", p.id, p.scope, p.slug, p.title, flag);
+                    }
+                }
+                "show" => {
+                    let scope = args.get(3).ok_or("memory pages show needs <scope> <slug>")?;
+                    let slug = args.get(4).ok_or("memory pages show needs <scope> <slug>")?;
+                    match mem.get_page(scope, slug)? {
+                        Some(p) => {
+                            println!("# {} ({} / {})\n\n{}", p.title, p.scope, p.slug, p.content);
+                        }
+                        None => println!("página não encontrada"),
+                    }
+                }
+                "refresh" => {
+                    let scope = args.get(3).ok_or("memory pages refresh needs <scope> <slug>")?;
+                    let slug = args.get(4).ok_or("memory pages refresh needs <scope> <slug>")?;
+                    let flag_val = |name: &str| -> Option<String> {
+                        args.iter()
+                            .position(|a| a == name)
+                            .and_then(|i| args.get(i + 1))
+                            .cloned()
+                    };
+                    let existing = mem.get_page(scope, slug)?;
+                    let title = flag_val("--title")
+                        .or_else(|| existing.as_ref().map(|p| p.title.clone()))
+                        .unwrap_or_else(|| slug.to_string());
+                    let query = flag_val("--query")
+                        .or_else(|| existing.as_ref().map(|p| p.source_query.clone()))
+                        .unwrap_or_default();
+                    let p = mem.refresh_page_deterministic(scope, slug, &title, &query)?;
+                    println!("atualizada #{} ({} / {})", p.id, p.scope, p.slug);
+                }
+                other => return Err(format!("unknown memory pages action: {other}").into()),
+            }
+        }
         "export" => {
             let scope = Scope(args.get(2).cloned().ok_or("memory export needs a scope")?);
             let facts = mem.export(&scope)?;
@@ -913,8 +883,8 @@ fn ask_terminal(tool: &str, summary: &str, always: Option<&str>) -> zerith_runti
     let mut err = std::io::stderr();
     let _ = write!(
         err,
-        "\n\x1b[1m[aprovação]\x1b[0m {tool}: {summary}\n  Permitir? [s]im / [n]ão / [t]odos nesta conversa{}: ",
-        always.map(|r| format!(" / [p]rojeto sempre ({r})")).unwrap_or_default()
+        "{}",
+        ui::render_approval_box(ui::ColorMode::detect(), tool, summary, always)
     );
     let _ = err.flush();
     let mut line = String::new();
@@ -987,6 +957,11 @@ fn execute_cli_turn(
         Err(e) => eprintln!("zerith: resumo automático falhou: {e}"),
     }
 
+    let color = ui::ColorMode::detect();
+    let started = std::time::Instant::now();
+    let mut tool_count = 0usize;
+    let mut had_work = false;
+    let mut wrote_prose_sep = false;
     let mut streamed = false;
     let mut digest = zerith_runtime::learn::TurnDigest::new(prompt);
     let result = run_agent_turn(
@@ -1010,11 +985,21 @@ fn execute_cli_turn(
             sink(&e);
             match e {
                 RunEvent::Delta(text) => {
+                    if had_work && !wrote_prose_sep {
+                        println!();
+                        wrote_prose_sep = true;
+                    }
                     streamed = true;
                     print!("{text}");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
-                RunEvent::Reasoning(r) => eprintln!("[reasoning] {r}"),
+                RunEvent::Reasoning(r) => {
+                    let line = ui::render_reasoning(color, &r);
+                    if !line.is_empty() {
+                        had_work = true;
+                        eprintln!("{line}");
+                    }
+                }
                 RunEvent::ApprovalNeeded {
                     id,
                     tool,
@@ -1024,27 +1009,45 @@ fn execute_cli_turn(
                     ctx.approver
                         .answer(id, ask_terminal(&tool, &summary, always.as_deref()));
                 }
-                RunEvent::Notice { text } => eprintln!("[permissão] {text}"),
-                RunEvent::ToolCall { name, args, .. } => eprintln!("\n[tool] {name} {args}"),
+                RunEvent::Notice { text } => {
+                    had_work = true;
+                    eprintln!("{}", ui::render_notice(color, &text));
+                }
+                RunEvent::ToolCall { name, args, .. } => {
+                    had_work = true;
+                    tool_count += 1;
+                    eprintln!("{}", ui::render_tool_call(color, &name, &args));
+                }
                 RunEvent::ToolResult {
                     name,
                     ok,
                     output_preview,
                     ..
-                } => eprintln!(
-                    "[tool:{}] {name}: {output_preview}",
-                    if ok { "ok" } else { "erro" }
-                ),
-                RunEvent::Steered { text } => eprintln!("\n[steer] {text}"),
-                RunEvent::SkillsLoaded { names } => eprintln!("[skill] {}", names.join(", ")),
+                } => {
+                    had_work = true;
+                    eprintln!("{}", ui::render_tool_result(color, &name, ok, &output_preview));
+                }
+                RunEvent::Steered { text } => {
+                    had_work = true;
+                    eprintln!("{}", ui::render_steered(color, &text));
+                }
+                RunEvent::SkillsLoaded { names } => {
+                    let line = ui::render_skills_loaded(color, &names);
+                    if !line.is_empty() {
+                        had_work = true;
+                        eprintln!("{line}");
+                    }
+                }
                 RunEvent::Route {
                     account_id,
                     provider,
                     model,
                     attempts,
                 } if attempts > 1 => {
+                    had_work = true;
                     eprintln!(
-                        "[gateway:failover] tentativa #{attempts} -> conta {account_id} ({provider}/{model})"
+                        "{}",
+                        ui::render_failover(color, attempts, &account_id, &provider, &model)
                     );
                 }
                 _ => {}
@@ -1080,9 +1083,19 @@ fn execute_cli_turn(
     if streamed {
         println!();
     } else {
+        if had_work && !report.text.is_empty() {
+            println!();
+        }
         println!("{}", report.text);
     }
-    eprintln!("{}", format_chat_footer(&report, model));
+    if color == ui::ColorMode::TrueColor {
+        eprintln!(
+            "{}",
+            ui::render_turn_footer(color, &report, model, started.elapsed().as_millis(), tool_count)
+        );
+    } else {
+        eprintln!("{}", format_chat_footer(&report, model));
+    }
     Ok(report)
 }
 
@@ -1342,12 +1355,34 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
 
+    let color = ui::ColorMode::detect();
+    let ws_name = workspace
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| workspace.display().to_string());
     eprintln!(
-        "zerith REPL · modelo `{model}` · modo `{}` · /help para comandos, /exit para sair",
-        mode_handle.get().settings_name()
+        "{}",
+        ui::render_repl_banner(
+            color,
+            zerith_core::VERSION,
+            &ws_name,
+            &model,
+            mode_handle.get().settings_name(),
+            settings.memory.paused,
+            effort.as_deref(),
+            remote_label.as_deref(),
+        )
     );
     if let Some(raw) = &remote_label {
-        eprintln!("zerith: alvo remoto ativo `{raw}` (ferramenta remote_shell habilitada)");
+        eprintln!(
+            "{}",
+            ui::render_status(
+                color,
+                "✦",
+                ui::StatusKind::Info,
+                &format!("alvo remoto ativo `{raw}` (ferramenta remote_shell habilitada)")
+            )
+        );
     }
 
     loop {
@@ -1356,9 +1391,14 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
             .map(|s| s.chars().take(8).collect::<String>())
             .unwrap_or_else(|| "nova".into());
         eprint!(
-            "\nzerith[{sid_tag}|{}|{}]> ",
-            mode_handle.get().settings_name(),
-            model
+            "{}",
+            ui::render_repl_prompt(
+                color,
+                &ws_name,
+                &sid_tag,
+                mode_handle.get().settings_name(),
+                &model,
+            )
         );
         let _ = std::io::stderr().flush();
 
@@ -1373,11 +1413,7 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
         let mut goal: Option<String> = None;
         if let Some(cmd) = parse_repl_slash(trimmed) {
             match cmd {
-                ReplSlash::Help => eprintln!(
-                    "/help  /model <id>  /mode <default|acceptEdits|plan|bypass>  \
-                     /effort <off|low|medium|high|xhigh|max>  /compact  /rewind [N]  \
-                     /sessions [id]  /goal <objetivo>  /btw <pergunta>  /review [foco]  /clear  /exit"
-                ),
+                ReplSlash::Help => eprintln!("{}", ui::render_repl_help(color)),
                 ReplSlash::Exit => break,
                 ReplSlash::Clear => {
                     session_id = None;
@@ -1385,44 +1421,96 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     if let Ok(mut g) = grants.lock() {
                         g.clear();
                     }
-                    eprintln!("zerith: próxima mensagem iniciará nova sessão (grants limpos).");
+                    eprintln!(
+                        "{}",
+                        ui::render_status(
+                            color,
+                            "✓",
+                            ui::StatusKind::Ok,
+                            "próxima mensagem iniciará nova sessão (grants limpos)."
+                        )
+                    );
                 }
                 ReplSlash::Model(Some(m)) => {
                     model = m.to_string();
-                    eprintln!("zerith: modelo -> {model}");
+                    eprintln!(
+                        "{}",
+                        ui::render_status(color, "✓", ui::StatusKind::Ok, &format!("modelo → {model}"))
+                    );
                 }
-                ReplSlash::Model(None) => eprintln!("zerith: modelo atual -> {model}"),
+                ReplSlash::Model(None) => eprintln!(
+                    "{}",
+                    ui::render_status(color, "·", ui::StatusKind::Info, &format!("modelo atual → {model}"))
+                ),
                 ReplSlash::Mode(Some(m)) => match zerith_security::Mode::parse(m) {
                     Some(parsed_mode) => {
                         mode_handle.set(parsed_mode);
-                        eprintln!("zerith: modo -> {}", parsed_mode.settings_name());
+                        eprintln!(
+                            "{}",
+                            ui::render_status(
+                                color,
+                                "✓",
+                                ui::StatusKind::Ok,
+                                &format!("modo → {}", parsed_mode.settings_name())
+                            )
+                        );
                     }
                     None => eprintln!(
-                        "zerith: modo inválido `{m}` (use default, acceptEdits, plan ou bypass)"
+                        "{}",
+                        ui::render_status(
+                            color,
+                            "✗",
+                            ui::StatusKind::Err,
+                            &format!("modo inválido `{m}` (use default, acceptEdits, plan ou bypass)")
+                        )
                     ),
                 },
                 ReplSlash::Mode(None) => {
                     eprintln!(
-                        "zerith: modo atual -> {}",
-                        mode_handle.get().settings_name()
+                        "{}",
+                        ui::render_status(
+                            color,
+                            "·",
+                            ui::StatusKind::Info,
+                            &format!("modo atual → {}", mode_handle.get().settings_name())
+                        )
                     )
                 }
                 ReplSlash::Effort(Some(e)) => {
                     let norm = e.to_ascii_lowercase();
                     if norm == "off" {
                         effort = None;
-                        eprintln!("zerith: effort -> off");
+                        eprintln!(
+                            "{}",
+                            ui::render_status(color, "✓", ui::StatusKind::Ok, "effort → off")
+                        );
                     } else if matches!(norm.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
                         effort = Some(norm.clone());
-                        eprintln!("zerith: effort -> {norm}");
+                        eprintln!(
+                            "{}",
+                            ui::render_status(color, "✓", ui::StatusKind::Ok, &format!("effort → {norm}"))
+                        );
                     } else {
-                        eprintln!("zerith: effort inválido `{e}` (use off, low, medium, high, xhigh ou max)");
+                        eprintln!(
+                            "{}",
+                            ui::render_status(
+                                color,
+                                "✗",
+                                ui::StatusKind::Err,
+                                &format!("effort inválido `{e}` (use off, low, medium, high, xhigh ou max)")
+                            )
+                        );
                     }
                 }
                 ReplSlash::Effort(None) => {
                     eprintln!(
-                        "zerith: effort atual -> {}",
-                        effort.as_deref().unwrap_or("off")
+                        "{}",
+                        ui::render_status(
+                            color,
+                            "·",
+                            ui::StatusKind::Info,
+                            &format!("effort atual → {}", effort.as_deref().unwrap_or("off"))
+                        )
                     )
                 }
                 ReplSlash::Compact => {
@@ -1544,7 +1632,15 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     }
                 }
                 ReplSlash::Unknown(other) => {
-                    eprintln!("zerith: comando desconhecido {other} (tente /help)");
+                    eprintln!(
+                        "{}",
+                        ui::render_status(
+                            color,
+                            "!",
+                            ui::StatusKind::Warn,
+                            &format!("comando desconhecido {other} (tente /help)")
+                        )
+                    );
                 }
             }
             if goal.is_none() {

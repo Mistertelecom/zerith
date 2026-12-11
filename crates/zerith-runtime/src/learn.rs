@@ -800,7 +800,8 @@ fn apply_memory(
             .push("fato parece conter uma chave ou segredo".into());
         return;
     }
-    if matches!(op, MemOp::Update { .. } | MemOp::End { .. }) && zerith_security::mentions_secret(text)
+    if matches!(op, MemOp::Update { .. } | MemOp::End { .. })
+        && zerith_security::mentions_secret(text)
     {
         out.refused
             .push("fato parece conter uma chave ou segredo".into());
@@ -1863,14 +1864,24 @@ mod tests {
         let rep = Canned::new(&format!(
             r#"{{"memory":[{{"op":"repeat","id":{id}}}],"skill":{{"op":"none"}}}}"#
         ));
-        let out = after_turn(&TurnDigest::new("lembre do router-01 do Cliente Beta"), &pass, &rep, &Cancel::default());
+        let out = after_turn(
+            &TurnDigest::new("lembre do router-01 do Cliente Beta"),
+            &pass,
+            &rep,
+            &Cancel::default(),
+        );
         assert!(out.learned.is_empty());
         assert_eq!(mem.get(id).unwrap().proof_count, 2);
 
         let end = Canned::new(&format!(
             r#"{{"memory":[{{"op":"end","id":{id},"text":"Cliente Beta aposentou o router-01 em 2026-12-11"}}],"skill":{{"op":"none"}}}}"#
         ));
-        let out2 = after_turn(&TurnDigest::new("na verdade o router-01 do Cliente Beta foi desativado"), &pass, &end, &Cancel::default());
+        let out2 = after_turn(
+            &TurnDigest::new("na verdade o router-01 do Cliente Beta foi desativado"),
+            &pass,
+            &end,
+            &Cancel::default(),
+        );
         assert_eq!(out2.learned.len(), 1);
         assert_eq!(out2.learned[0].op, "end");
         assert!(mem.get(id).unwrap().text.contains("aposentou"));

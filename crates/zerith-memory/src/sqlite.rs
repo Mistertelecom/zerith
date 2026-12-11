@@ -572,14 +572,8 @@ impl MemoryBackend for SqliteMemory {
             params![scope.write_for(kind), text],
             |r| r.get(0),
         )?;
-        let _ = crate::graph::index_fact_entities(
-            &self.conn,
-            id,
-            scope.write_for(kind),
-            text,
-            &[],
-            ts,
-        );
+        let _ =
+            crate::graph::index_fact_entities(&self.conn, id, scope.write_for(kind), text, &[], ts);
         let _ = self.mark_pages_dirty(scope.write_for(kind));
         Ok(id)
     }
@@ -624,7 +618,11 @@ impl MemoryBackend for SqliteMemory {
             })
             .collect();
         trgm_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let trgm_facts: Vec<Fact> = trgm_scored.into_iter().take(fetch).map(|(_, f)| f).collect();
+        let trgm_facts: Vec<Fact> = trgm_scored
+            .into_iter()
+            .take(fetch)
+            .map(|(_, f)| f)
+            .collect();
         if !trgm_facts.is_empty() {
             arms.push((crate::fusion::Arm::Trigram, trgm_facts.clone()));
         }
@@ -640,7 +638,11 @@ impl MemoryBackend for SqliteMemory {
                 })
                 .collect();
             temp_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let temp_facts: Vec<Fact> = temp_scored.into_iter().take(fetch).map(|(_, f)| f).collect();
+            let temp_facts: Vec<Fact> = temp_scored
+                .into_iter()
+                .take(fetch)
+                .map(|(_, f)| f)
+                .collect();
             if !temp_facts.is_empty() {
                 arms.push((crate::fusion::Arm::Temporal, temp_facts));
             }
@@ -671,7 +673,9 @@ impl MemoryBackend for SqliteMemory {
             }
         }
         if !seed_ids.is_empty() {
-            if let Ok(graph_facts) = crate::graph::expand_one_hop(&self.conn, scope, &seed_ids, fetch) {
+            if let Ok(graph_facts) =
+                crate::graph::expand_one_hop(&self.conn, scope, &seed_ids, fetch)
+            {
                 if !graph_facts.is_empty() {
                     arms.push((crate::fusion::Arm::Graph, graph_facts));
                 }
@@ -682,12 +686,8 @@ impl MemoryBackend for SqliteMemory {
             return Ok(Vec::new());
         }
 
-        let mut hits = crate::fusion::rrf_fuse(
-            &arms,
-            60.0,
-            &crate::fusion::BoostConfig::default(),
-            now,
-        );
+        let mut hits =
+            crate::fusion::rrf_fuse(&arms, 60.0, &crate::fusion::BoostConfig::default(), now);
         hits.truncate(limit);
         Ok(hits)
     }
@@ -731,14 +731,7 @@ impl MemoryBackend for SqliteMemory {
             return Err(MemoryError::NotFound(id));
         }
         if let Ok(fact) = self.get(id) {
-            let _ = crate::graph::index_fact_entities(
-                &self.conn,
-                id,
-                &fact.scope,
-                text,
-                &[],
-                ts,
-            );
+            let _ = crate::graph::index_fact_entities(&self.conn, id, &fact.scope, text, &[], ts);
             let _ = self.mark_pages_dirty(&fact.scope);
         }
         Ok(())
@@ -1366,7 +1359,10 @@ mod fts_tests {
             .unwrap();
         let alpha_hits = mem.recall(&s, "Cliente Alpha", 10).unwrap();
         let alpha_ids: Vec<i64> = alpha_hits.iter().map(|h| h.fact.id).collect();
-        assert!(alpha_ids.contains(&a) && alpha_ids.contains(&b), "{alpha_ids:?}");
+        assert!(
+            alpha_ids.contains(&a) && alpha_ids.contains(&b),
+            "{alpha_ids:?}"
+        );
 
         // Trigram typo tolerance: "mikrotk" finds "MikroTik".
         mem.remember(
@@ -1415,7 +1411,9 @@ mod fts_tests {
                 params![now - 60 * 86_400_000, old_id],
             )
             .unwrap();
-        let temp_hits = mem.recall(&s, "o que decidimos semana passada?", 10).unwrap();
+        let temp_hits = mem
+            .recall(&s, "o que decidimos semana passada?", 10)
+            .unwrap();
         assert!(
             temp_hits.iter().any(|h| h.fact.id == recent_id),
             "{temp_hits:?}"
@@ -1431,7 +1429,13 @@ mod fts_tests {
         let mem = SqliteMemory::open_in_memory().unwrap();
         let s = Scope::user("t");
         let id1 = mem
-            .remember(&s, FactKind::Fact, "o editor é Helix", Confidence::Confirmed, None)
+            .remember(
+                &s,
+                FactKind::Fact,
+                "o editor é Helix",
+                Confidence::Confirmed,
+                None,
+            )
             .unwrap();
         assert_eq!(mem.get(id1).unwrap().proof_count, 1);
         mem.confirm_proof(id1).unwrap();

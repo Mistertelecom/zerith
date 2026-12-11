@@ -30,11 +30,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   build:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +77,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev lld clang
+      - name: Use lld and cap Linux build/test memory
+        if: runner.os == 'Linux'
+        run: |
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
       # The updater compares the tag with the version compiled into the app; a
       # tag that disagrees with Cargo.toml or tauri.conf.json would offer the
       # same update forever, so refuse it here.
@@ -96,7 +103,7 @@ jobs:
           echo "version=${cargo_ver}" >> "$GITHUB_OUTPUT"
       - name: Test workspace
         if: runner.os == 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=2
       - name: Build release CLI binary
         run: cargo build --release -p zerith-cli
       - name: Package portable CLI archive

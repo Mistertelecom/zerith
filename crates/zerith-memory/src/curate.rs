@@ -175,7 +175,8 @@ pub fn plan(mem: &SqliteMemory, now: i64) -> Result<Plan> {
                 break; // ordenado por escopo
             }
             if similarity(&sets[i], &sets[j]) >= SIMILARITY
-                || crate::trigram::trigram_set_similarity(&trgms[i], &trgms[j]) >= TRIGRAM_SIMILARITY
+                || crate::trigram::trigram_set_similarity(&trgms[i], &trgms[j])
+                    >= TRIGRAM_SIMILARITY
             {
                 let (a, b) = (root(&mut parent, i), root(&mut parent, j));
                 parent[b] = a;

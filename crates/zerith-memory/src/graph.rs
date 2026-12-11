@@ -67,7 +67,9 @@ fn is_asn(tok: &str) -> bool {
     let low = tok.to_ascii_lowercase();
     low.strip_prefix("asn")
         .or_else(|| low.strip_prefix("as"))
-        .is_some_and(|num| !num.is_empty() && num.len() <= 10 && num.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|num| {
+            !num.is_empty() && num.len() <= 10 && num.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 fn is_tech_id(tok: &str) -> bool {
@@ -88,8 +90,13 @@ fn is_tech_id(tok: &str) -> bool {
 }
 
 fn strip_punct(tok: &str) -> &str {
-    tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'' | '!' | '?'))
-        .trim_end_matches('.')
+    tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'' | '!' | '?'
+        )
+    })
+    .trim_end_matches('.')
 }
 
 /// Deterministically extracts entity names from `text` without an LLM call.
@@ -187,12 +194,7 @@ pub fn extract_entities(text: &str) -> Vec<String> {
     out
 }
 
-fn resolve_or_create_entity(
-    conn: &Connection,
-    scope: &str,
-    name: &str,
-    ts: i64,
-) -> Result<i64> {
+fn resolve_or_create_entity(conn: &Connection, scope: &str, name: &str, ts: i64) -> Result<i64> {
     let clean = normalize_name(name);
     let norm = norm_key(&clean);
 
@@ -291,7 +293,9 @@ pub fn index_fact_entities(
              LIMIT ?3",
         )?;
         let siblings: Vec<i64> = st
-            .query_map(params![eid, fact_id, MAX_SIBLING_LINKS as i64], |r| r.get(0))?
+            .query_map(params![eid, fact_id, MAX_SIBLING_LINKS as i64], |r| {
+                r.get(0)
+            })?
             .collect::<rusqlite::Result<_>>()?;
         for sib in siblings {
             conn.execute(
@@ -366,7 +370,10 @@ pub fn expand_one_hop(
     }
 
     let mut st = conn.prepare(&sql)?;
-    let rows = st.query_map(params_vec.as_slice(), crate::sqlite::SqliteMemory::row_to_fact)?;
+    let rows = st.query_map(
+        params_vec.as_slice(),
+        crate::sqlite::SqliteMemory::row_to_fact,
+    )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

@@ -678,12 +678,19 @@ fn memory(paths: &Paths, args: &[String], sub: &str) -> Result<(), Box<dyn std::
                     }
                     for p in pages {
                         let flag = if p.dirty { " [desatualizada]" } else { "" };
-                        println!("{:>4}  {} / {}  ({}){}", p.id, p.scope, p.slug, p.title, flag);
+                        println!(
+                            "{:>4}  {} / {}  ({}){}",
+                            p.id, p.scope, p.slug, p.title, flag
+                        );
                     }
                 }
                 "show" => {
-                    let scope = args.get(3).ok_or("memory pages show needs <scope> <slug>")?;
-                    let slug = args.get(4).ok_or("memory pages show needs <scope> <slug>")?;
+                    let scope = args
+                        .get(3)
+                        .ok_or("memory pages show needs <scope> <slug>")?;
+                    let slug = args
+                        .get(4)
+                        .ok_or("memory pages show needs <scope> <slug>")?;
                     match mem.get_page(scope, slug)? {
                         Some(p) => {
                             println!("# {} ({} / {})\n\n{}", p.title, p.scope, p.slug, p.content);
@@ -692,8 +699,12 @@ fn memory(paths: &Paths, args: &[String], sub: &str) -> Result<(), Box<dyn std::
                     }
                 }
                 "refresh" => {
-                    let scope = args.get(3).ok_or("memory pages refresh needs <scope> <slug>")?;
-                    let slug = args.get(4).ok_or("memory pages refresh needs <scope> <slug>")?;
+                    let scope = args
+                        .get(3)
+                        .ok_or("memory pages refresh needs <scope> <slug>")?;
+                    let slug = args
+                        .get(4)
+                        .ok_or("memory pages refresh needs <scope> <slug>")?;
                     let flag_val = |name: &str| -> Option<String> {
                         args.iter()
                             .position(|a| a == name)
@@ -1025,7 +1036,10 @@ fn execute_cli_turn(
                     ..
                 } => {
                     had_work = true;
-                    eprintln!("{}", ui::render_tool_result(color, &name, ok, &output_preview));
+                    eprintln!(
+                        "{}",
+                        ui::render_tool_result(color, &name, ok, &output_preview)
+                    );
                 }
                 RunEvent::Steered { text } => {
                     had_work = true;
@@ -1091,7 +1105,13 @@ fn execute_cli_turn(
     if color == ui::ColorMode::TrueColor {
         eprintln!(
             "{}",
-            ui::render_turn_footer(color, &report, model, started.elapsed().as_millis(), tool_count)
+            ui::render_turn_footer(
+                color,
+                &report,
+                model,
+                started.elapsed().as_millis(),
+                tool_count
+            )
         );
     } else {
         eprintln!("{}", format_chat_footer(&report, model));
@@ -1435,12 +1455,22 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                     model = m.to_string();
                     eprintln!(
                         "{}",
-                        ui::render_status(color, "✓", ui::StatusKind::Ok, &format!("modelo → {model}"))
+                        ui::render_status(
+                            color,
+                            "✓",
+                            ui::StatusKind::Ok,
+                            &format!("modelo → {model}")
+                        )
                     );
                 }
                 ReplSlash::Model(None) => eprintln!(
                     "{}",
-                    ui::render_status(color, "·", ui::StatusKind::Info, &format!("modelo atual → {model}"))
+                    ui::render_status(
+                        color,
+                        "·",
+                        ui::StatusKind::Info,
+                        &format!("modelo atual → {model}")
+                    )
                 ),
                 ReplSlash::Mode(Some(m)) => match zerith_security::Mode::parse(m) {
                     Some(parsed_mode) => {
@@ -1461,7 +1491,9 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                             color,
                             "✗",
                             ui::StatusKind::Err,
-                            &format!("modo inválido `{m}` (use default, acceptEdits, plan ou bypass)")
+                            &format!(
+                                "modo inválido `{m}` (use default, acceptEdits, plan ou bypass)"
+                            )
                         )
                     ),
                 },
@@ -1488,7 +1520,12 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                         effort = Some(norm.clone());
                         eprintln!(
                             "{}",
-                            ui::render_status(color, "✓", ui::StatusKind::Ok, &format!("effort → {norm}"))
+                            ui::render_status(
+                                color,
+                                "✓",
+                                ui::StatusKind::Ok,
+                                &format!("effort → {norm}")
+                            )
                         );
                     } else {
                         eprintln!(

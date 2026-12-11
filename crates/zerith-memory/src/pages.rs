@@ -185,8 +185,7 @@ impl SqliteMemory {
                 i64::from(dirty)
             ],
         )?;
-        self.get_page(scope, &slug)?
-            .ok_or(MemoryError::Empty)
+        self.get_page(scope, &slug)?.ok_or(MemoryError::Empty)
     }
 
     pub fn delete_page(&self, id: i64) -> Result<()> {
@@ -245,15 +244,14 @@ impl SqliteMemory {
     /// `scope` when at least 3 active facts are stored and no page exists yet.
     pub fn ensure_default_pages(&self, scope: &Scope) -> Result<Vec<MemoryPage>> {
         let user_scope = scope.rsplit_user_or_first();
-        if !user_scope.is_empty() && user_scope != "*" && self.get_page(user_scope, "perfil")?.is_none() {
+        if !user_scope.is_empty()
+            && user_scope != "*"
+            && self.get_page(user_scope, "perfil")?.is_none()
+        {
             let count = self.list(&Scope(user_scope.to_string()), 5)?.len();
             if count >= 3 {
-                let _ = self.refresh_page_deterministic(
-                    user_scope,
-                    "perfil",
-                    "Perfil do usuário",
-                    "",
-                );
+                let _ =
+                    self.refresh_page_deterministic(user_scope, "perfil", "Perfil do usuário", "");
             }
         }
         self.list_pages(scope)
@@ -262,10 +260,7 @@ impl SqliteMemory {
 
 impl Scope {
     fn rsplit_user_or_first(&self) -> &str {
-        self.0
-            .rsplit(crate::SEP)
-            .next()
-            .unwrap_or(self.0.as_str())
+        self.0.rsplit(crate::SEP).next().unwrap_or(self.0.as_str())
     }
 }
 
@@ -278,12 +273,30 @@ mod tests {
     fn pages_crud_dirty_tracking_and_deterministic_refresh() {
         let mem = SqliteMemory::open_in_memory().unwrap();
         let s = Scope::user("local");
-        mem.remember(&s, FactKind::Instruction, "Sempre rodar testes antes de entregar", Confidence::Confirmed, None)
-            .unwrap();
-        mem.remember(&s, FactKind::Preference, "Prefere respostas diretas em PT-BR", Confidence::Confirmed, None)
-            .unwrap();
-        mem.remember(&s, FactKind::Entity, "OLT Huawei MA5800 em 10.77.1.2", Confidence::Confirmed, None)
-            .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Instruction,
+            "Sempre rodar testes antes de entregar",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "Prefere respostas diretas em PT-BR",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "OLT Huawei MA5800 em 10.77.1.2",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
 
         let page = mem
             .refresh_page_deterministic("user:local", "perfil", "Perfil do usuário", "")
@@ -293,8 +306,14 @@ mod tests {
         assert!(page.content.contains("Huawei MA5800"));
 
         // Storing a new fact marks existing pages in that scope dirty.
-        mem.remember(&s, FactKind::Fact, "Usa Windows com Rust", Confidence::Confirmed, None)
-            .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Fact,
+            "Usa Windows com Rust",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
         let reloaded = mem.get_page("user:local", "perfil").unwrap().unwrap();
         assert!(reloaded.dirty);
 

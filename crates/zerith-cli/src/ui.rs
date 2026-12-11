@@ -112,7 +112,15 @@ fn inline_code(mode: ColorMode, text: &str) -> String {
     if mode == ColorMode::Plain {
         return format!("`{text}`");
     }
-    style(mode, &format!(" {text} "), Some(ACCENT), Some(CODE_BG), false, false, false)
+    style(
+        mode,
+        &format!(" {text} "),
+        Some(ACCENT),
+        Some(CODE_BG),
+        false,
+        false,
+        false,
+    )
 }
 
 /// Safe UTF-8 truncation by Unicode scalar count (never slices mid-codepoint).
@@ -143,7 +151,8 @@ pub fn compact_tool_args(raw: &str) -> String {
         return String::new();
     }
     if trimmed.starts_with('{') {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
         {
             const PRIORITY_KEYS: &[&str] = &[
                 "path", "file", "command", "cmd", "query", "pattern", "url", "scope", "slug",
@@ -192,7 +201,12 @@ struct BoxSpan<'a> {
     bold: bool,
 }
 
-fn box_top(mode: ColorMode, border_rgb: (u8, u8, u8), width: usize, title: Option<(&str, (u8, u8, u8))>) -> String {
+fn box_top(
+    mode: ColorMode,
+    border_rgb: (u8, u8, u8),
+    width: usize,
+    title: Option<(&str, (u8, u8, u8))>,
+) -> String {
     match title {
         Some((label, label_rgb)) => {
             let label_str = format!(" {label} ");
@@ -215,7 +229,12 @@ fn box_bottom(mode: ColorMode, border_rgb: (u8, u8, u8), width: usize) -> String
     format!("  {bar}")
 }
 
-fn box_row(mode: ColorMode, border_rgb: (u8, u8, u8), inner_width: usize, spans: &[BoxSpan<'_>]) -> String {
+fn box_row(
+    mode: ColorMode,
+    border_rgb: (u8, u8, u8),
+    inner_width: usize,
+    spans: &[BoxSpan<'_>],
+) -> String {
     // Inner layout: `│ ` + content(inner_width - 2) + ` │`
     let content_cap = inner_width.saturating_sub(2);
     let mut used = 0usize;
@@ -263,28 +282,64 @@ pub fn render_usage(mode: ColorMode) -> String {
         (
             "Conversa & Headless",
             &[
-                ("zerith repl [--resume [id|nome]] [--model M] [--mode M]", "REPL interativo no terminal"),
-                ("zerith chat [--resume [id|nome]] [--model M] [<prompt>]", "Turno único com streaming"),
-                ("zerith -p <prompt> [--goal <obj>] [--output-format json]", "Execução headless / scriptável"),
+                (
+                    "zerith repl [--resume [id|nome]] [--model M] [--mode M]",
+                    "REPL interativo no terminal",
+                ),
+                (
+                    "zerith chat [--resume [id|nome]] [--model M] [<prompt>]",
+                    "Turno único com streaming",
+                ),
+                (
+                    "zerith -p <prompt> [--goal <obj>] [--output-format json]",
+                    "Execução headless / scriptável",
+                ),
             ],
         ),
         (
             "Sessões, Memória & Skills",
             &[
-                ("zerith session list|new|show|rename|scrub", "Gerenciar conversas locais"),
-                ("zerith memory recall|remember|pages|curate|pause", "Memória híbrida e páginas vivas"),
-                ("zerith skills list|installed|catalog|install|validate", "Skills do agente"),
-                ("zerith checkpoints <id> | rewind <id> [--turn N]", "Snapshots de arquivos e turnos"),
+                (
+                    "zerith session list|new|show|rename|scrub",
+                    "Gerenciar conversas locais",
+                ),
+                (
+                    "zerith memory recall|remember|pages|curate|pause",
+                    "Memória híbrida e páginas vivas",
+                ),
+                (
+                    "zerith skills list|installed|catalog|install|validate",
+                    "Skills do agente",
+                ),
+                (
+                    "zerith checkpoints <id> | rewind <id> [--turn N]",
+                    "Snapshots de arquivos e turnos",
+                ),
             ],
         ),
         (
             "Infraestrutura, Modelos & Segurança",
             &[
-                ("zerith providers [show|probe|models] | routing [show]", "Provedores, modelos e roteamento"),
-                ("zerith accounts | login <provedor> | quota | usage [--hours N]", "Contas, OAuth e consumo"),
-                ("zerith mcp list|add|approve|tools | plugin list|install", "Servidores MCP e plugins"),
-                ("zerith schedule|daemon|server|gateway|connect|remote", "Agendamento, servidor e redes"),
-                ("zerith doctor | config | secret | backup | restore | update", "Diagnóstico, segredos e atualização"),
+                (
+                    "zerith providers [show|probe|models] | routing [show]",
+                    "Provedores, modelos e roteamento",
+                ),
+                (
+                    "zerith accounts | login <provedor> | quota | usage [--hours N]",
+                    "Contas, OAuth e consumo",
+                ),
+                (
+                    "zerith mcp list|add|approve|tools | plugin list|install",
+                    "Servidores MCP e plugins",
+                ),
+                (
+                    "zerith schedule|daemon|server|gateway|connect|remote",
+                    "Agendamento, servidor e redes",
+                ),
+                (
+                    "zerith doctor | config | secret | backup | restore | update",
+                    "Diagnóstico, segredos e atualização",
+                ),
             ],
         ),
     ];
@@ -329,11 +384,31 @@ pub fn render_repl_banner(
         BORDER,
         INNER,
         &[
-            BoxSpan { text: "▸", rgb: ACCENT, bold: true },
-            BoxSpan { text: " Zerith ", rgb: PRIMARY, bold: true },
-            BoxSpan { text: &ver_tag, rgb: MUTED, bold: false },
-            BoxSpan { text: "  ·  ", rgb: BORDER, bold: false },
-            BoxSpan { text: workspace_name, rgb: SECONDARY, bold: false },
+            BoxSpan {
+                text: "▸",
+                rgb: ACCENT,
+                bold: true,
+            },
+            BoxSpan {
+                text: " Zerith ",
+                rgb: PRIMARY,
+                bold: true,
+            },
+            BoxSpan {
+                text: &ver_tag,
+                rgb: MUTED,
+                bold: false,
+            },
+            BoxSpan {
+                text: "  ·  ",
+                rgb: BORDER,
+                bold: false,
+            },
+            BoxSpan {
+                text: workspace_name,
+                rgb: SECONDARY,
+                bold: false,
+            },
         ],
     ));
     lines.push(box_row(
@@ -341,27 +416,75 @@ pub fn render_repl_banner(
         BORDER,
         INNER,
         &[
-            BoxSpan { text: "modelo ", rgb: MUTED, bold: false },
-            BoxSpan { text: model, rgb: PRIMARY, bold: false },
-            BoxSpan { text: "   modo ", rgb: MUTED, bold: false },
-            BoxSpan { text: perm_mode, rgb: ACCENT, bold: false },
-            BoxSpan { text: "   memória ", rgb: MUTED, bold: false },
-            BoxSpan { text: mem_dot, rgb: mem_rgb, bold: true },
-            BoxSpan { text: &format!(" {mem_label}"), rgb: SECONDARY, bold: false },
+            BoxSpan {
+                text: "modelo ",
+                rgb: MUTED,
+                bold: false,
+            },
+            BoxSpan {
+                text: model,
+                rgb: PRIMARY,
+                bold: false,
+            },
+            BoxSpan {
+                text: "   modo ",
+                rgb: MUTED,
+                bold: false,
+            },
+            BoxSpan {
+                text: perm_mode,
+                rgb: ACCENT,
+                bold: false,
+            },
+            BoxSpan {
+                text: "   memória ",
+                rgb: MUTED,
+                bold: false,
+            },
+            BoxSpan {
+                text: mem_dot,
+                rgb: mem_rgb,
+                bold: true,
+            },
+            BoxSpan {
+                text: &format!(" {mem_label}"),
+                rgb: SECONDARY,
+                bold: false,
+            },
         ],
     ));
     if effort.is_some() || remote.is_some() {
         let mut extra = Vec::new();
         if let Some(ef) = effort {
-            extra.push(BoxSpan { text: "effort ", rgb: MUTED, bold: false });
-            extra.push(BoxSpan { text: ef, rgb: SECONDARY, bold: false });
+            extra.push(BoxSpan {
+                text: "effort ",
+                rgb: MUTED,
+                bold: false,
+            });
+            extra.push(BoxSpan {
+                text: ef,
+                rgb: SECONDARY,
+                bold: false,
+            });
         }
         if let Some(rm) = remote {
             if !extra.is_empty() {
-                extra.push(BoxSpan { text: "   ", rgb: MUTED, bold: false });
+                extra.push(BoxSpan {
+                    text: "   ",
+                    rgb: MUTED,
+                    bold: false,
+                });
             }
-            extra.push(BoxSpan { text: "remoto ", rgb: MUTED, bold: false });
-            extra.push(BoxSpan { text: rm, rgb: ACCENT, bold: false });
+            extra.push(BoxSpan {
+                text: "remoto ",
+                rgb: MUTED,
+                bold: false,
+            });
+            extra.push(BoxSpan {
+                text: rm,
+                rgb: ACCENT,
+                bold: false,
+            });
         }
         lines.push(box_row(mode, BORDER, INNER, &extra));
     }
@@ -405,7 +528,10 @@ pub fn render_repl_help(mode: ColorMode) -> String {
         ("/mode <modo>", "default · acceptEdits · plan · bypass"),
         ("/effort <nível>", "off · low · medium · high · xhigh · max"),
         ("/compact", "Resume o histórico da conversa atual"),
-        ("/rewind [turno]", "Lista ou restaura um checkpoint anterior"),
+        (
+            "/rewind [turno]",
+            "Lista ou restaura um checkpoint anterior",
+        ),
         ("/sessions [id]", "Lista sessões recentes ou troca a ativa"),
         ("/goal <objetivo>", "Executa loop autônomo até atingir meta"),
         ("/btw <pergunta>", "Pergunta paralela sem sujar o histórico"),
@@ -568,16 +694,37 @@ pub fn render_approval_box(
     }
 
     let mut lines = Vec::new();
-    lines.push(box_top(mode, WARN, INNER, Some(("Aprovação necessária", WARN))));
+    lines.push(box_top(
+        mode,
+        WARN,
+        INNER,
+        Some(("Aprovação necessária", WARN)),
+    ));
     lines.push(box_row(
         mode,
         WARN,
         INNER,
         &[
-            BoxSpan { text: "▸ ", rgb: WARN, bold: true },
-            BoxSpan { text: tool, rgb: PRIMARY, bold: true },
-            BoxSpan { text: "  ", rgb: MUTED, bold: false },
-            BoxSpan { text: &wrapped[0], rgb: SECONDARY, bold: false },
+            BoxSpan {
+                text: "▸ ",
+                rgb: WARN,
+                bold: true,
+            },
+            BoxSpan {
+                text: tool,
+                rgb: PRIMARY,
+                bold: true,
+            },
+            BoxSpan {
+                text: "  ",
+                rgb: MUTED,
+                bold: false,
+            },
+            BoxSpan {
+                text: &wrapped[0],
+                rgb: SECONDARY,
+                bold: false,
+            },
         ],
     ));
     for cont in wrapped.iter().skip(1).take(2) {
@@ -586,8 +733,16 @@ pub fn render_approval_box(
             WARN,
             INNER,
             &[
-                BoxSpan { text: "    ", rgb: MUTED, bold: false },
-                BoxSpan { text: cont, rgb: SECONDARY, bold: false },
+                BoxSpan {
+                    text: "    ",
+                    rgb: MUTED,
+                    bold: false,
+                },
+                BoxSpan {
+                    text: cont,
+                    rgb: SECONDARY,
+                    bold: false,
+                },
             ],
         ));
     }
@@ -595,7 +750,11 @@ pub fn render_approval_box(
         mode,
         WARN,
         INNER,
-        &[BoxSpan { text: &opts, rgb: MUTED, bold: false }],
+        &[BoxSpan {
+            text: &opts,
+            rgb: MUTED,
+            bold: false,
+        }],
     ));
     lines.push(box_bottom(mode, WARN, INNER));
     format!("\n{}\n  {} ", lines.join("\n"), fg_bold(mode, WARN, "›"))
@@ -624,7 +783,10 @@ pub fn render_turn_footer(
     }
     segs.push(elapsed);
     segs.push(mdl.to_string());
-    segs.push(format!("{}→{} tok", report.prompt_tokens, report.completion_tokens));
+    segs.push(format!(
+        "{}→{} tok",
+        report.prompt_tokens, report.completion_tokens
+    ));
     if report.saved_rtk_tokens > 0 {
         segs.push(format!("rtk -{}", report.saved_rtk_tokens));
     } else if report.saved_tokens > 0 {
@@ -700,27 +862,49 @@ pub fn render_demo(mode: ColorMode) -> String {
     let _ = writeln!(
         out,
         "{}",
-        render_tool_call(mode, "read_file", r#"{"path":"crates/zerith-providers/src/openai.rs"}"#)
+        render_tool_call(
+            mode,
+            "read_file",
+            r#"{"path":"crates/zerith-providers/src/openai.rs"}"#
+        )
     );
     let _ = writeln!(
         out,
         "{}",
-        render_tool_result(mode, "read_file", true, "312 linhas · ureq::Agent::new() chamado por turno")
+        render_tool_result(
+            mode,
+            "read_file",
+            true,
+            "312 linhas · ureq::Agent::new() chamado por turno"
+        )
     );
     let _ = writeln!(
         out,
         "{}",
-        render_tool_call(mode, "edit_file", r#"{"path":"crates/zerith-providers/src/http.rs"}"#)
+        render_tool_call(
+            mode,
+            "edit_file",
+            r#"{"path":"crates/zerith-providers/src/http.rs"}"#
+        )
     );
     let _ = writeln!(
         out,
         "{}",
-        render_tool_result(mode, "edit_file", true, "+38 -14 · http::client(timeout) com pool")
+        render_tool_result(
+            mode,
+            "edit_file",
+            true,
+            "+38 -14 · http::client(timeout) com pool"
+        )
     );
     let _ = writeln!(
         out,
         "{}",
-        render_tool_call(mode, "shell", r#"{"command":"cargo test -p zerith-providers"}"#)
+        render_tool_call(
+            mode,
+            "shell",
+            r#"{"command":"cargo test -p zerith-providers"}"#
+        )
     );
     let _ = writeln!(
         out,
@@ -740,11 +924,19 @@ pub fn render_demo(mode: ColorMode) -> String {
     let _ = writeln!(out);
 
     // Assistant prose response
-    let _ = writeln!(out, "  {}", fg_bold(mode, PRIMARY, "Cliente HTTP do OpenAI"));
+    let _ = writeln!(
+        out,
+        "  {}",
+        fg_bold(mode, PRIMARY, "Cliente HTTP do OpenAI")
+    );
     let _ = writeln!(
         out,
         "  {} {} {} {}",
-        fg_rgb(mode, SECONDARY, "O provedor agora reutiliza o pool de conexões via"),
+        fg_rgb(
+            mode,
+            SECONDARY,
+            "O provedor agora reutiliza o pool de conexões via"
+        ),
         inline_code(mode, "http::client(timeout)"),
         fg_rgb(mode, SECONDARY, "em"),
         inline_code(mode, "openai.rs")
@@ -754,7 +946,11 @@ pub fn render_demo(mode: ColorMode) -> String {
         "  {} {} {}",
         fg_rgb(mode, MUTED, "•"),
         inline_code(mode, "crates/zerith-providers/src/http.rs"),
-        fg_rgb(mode, SECONDARY, "— pool compartilhado e backoff de keep-alive")
+        fg_rgb(
+            mode,
+            SECONDARY,
+            "— pool compartilhado e backoff de keep-alive"
+        )
     );
     let _ = writeln!(
         out,
@@ -785,7 +981,13 @@ pub fn render_demo(mode: ColorMode) -> String {
     let _ = write!(
         out,
         "{}",
-        render_repl_prompt(mode, "zerith", "9f3c2a1b", "acceptEdits", "claude-sonnet-5-5")
+        render_repl_prompt(
+            mode,
+            "zerith",
+            "9f3c2a1b",
+            "acceptEdits",
+            "claude-sonnet-5-5"
+        )
     );
     let _ = writeln!(out);
     out
@@ -798,7 +1000,10 @@ mod tests {
     #[test]
     fn plain_mode_emits_zero_ansi_sequences() {
         let demo = render_demo(ColorMode::Plain);
-        assert!(!demo.contains("\x1b["), "Plain mode must not emit ANSI escapes");
+        assert!(
+            !demo.contains("\x1b["),
+            "Plain mode must not emit ANSI escapes"
+        );
         assert!(!render_usage(ColorMode::Plain).contains("\x1b["));
         assert!(!render_repl_help(ColorMode::Plain).contains("\x1b["));
     }
@@ -829,7 +1034,10 @@ mod tests {
             None,
         );
         let widths: Vec<usize> = plain_banner.lines().map(|l| l.chars().count()).collect();
-        assert!(widths.windows(2).all(|w| w[0] == w[1]), "box borders misaligned: {widths:?}");
+        assert!(
+            widths.windows(2).all(|w| w[0] == w[1]),
+            "box borders misaligned: {widths:?}"
+        );
     }
 
     #[test]

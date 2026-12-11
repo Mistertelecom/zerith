@@ -232,8 +232,7 @@ pub async fn memory_pages(
     let db = state.db().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         open_at(&db).and_then(|m| {
-            m.ensure_default_pages(&zerith_memory::default_scope())
-                .ok();
+            m.ensure_default_pages(&zerith_memory::default_scope()).ok();
             m.list_pages(&memory_scope()).map_err(|e| e.to_string())
         })
     })

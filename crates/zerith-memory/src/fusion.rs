@@ -67,12 +67,12 @@ pub fn rrf_fuse(
 
         for (idx, fact) in facts.iter().enumerate() {
             let rank = (idx + 1) as f64;
-            let scope_div = if fact.scope.starts_with("project:") || fact.scope.starts_with("workspace:")
-            {
-                boosts.project_rank_divisor.max(1.0)
-            } else {
-                1.0
-            };
+            let scope_div =
+                if fact.scope.starts_with("project:") || fact.scope.starts_with("workspace:") {
+                    boosts.project_rank_divisor.max(1.0)
+                } else {
+                    1.0
+                };
             let eff_rank = rank / (arm_divisor * scope_div);
             // Scale by 100.0 so fused scores live in a human-readable ~[-6.0, -0.5]
             // range comparable to FTS5 bm25 without triggering strong=-4.0 on 1-arm hits.
@@ -158,7 +158,11 @@ mod tests {
         let d = fact(4, "user:local", "top temporal");
         let temporal = vec![d.clone(), fact(5, "user:local", "t2"), c.clone()];
         let hits = rrf_fuse(
-            &[(Arm::Bm25, vec![a.clone()]), (Arm::Trigram, vec![b]), (Arm::Temporal, temporal)],
+            &[
+                (Arm::Bm25, vec![a.clone()]),
+                (Arm::Trigram, vec![b]),
+                (Arm::Temporal, temporal),
+            ],
             60.0,
             &BoostConfig::default(),
             1000,

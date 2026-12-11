@@ -60,7 +60,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --workspace -- --test-threads=2
+        run: |
+          set -euo pipefail
+          for crate in zerith-core zerith-security zerith-sessions zerith-memory zerith-providers zerith-importers zerith-skills zerith-mcp zerith-plugins zerith-tools zerith-workflows zerith-runtime zerith-update zerith-cli zerith-desktop; do
+            echo "::group::cargo test -p $crate"
+            timeout --signal=TERM --kill-after=10 180 cargo test -p "$crate" -- --test-threads=2
+            echo "::endgroup::"
+          done
       - name: Test workspace (Windows)
         if: runner.os != 'Linux'
         run: cargo test --workspace

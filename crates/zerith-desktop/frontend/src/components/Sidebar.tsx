@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  Bot,
   Brain,
   Check,
   Gauge,
@@ -22,7 +23,7 @@ import type { AgentView, Session } from "../lib/api";
 import { translateText, tr, useLang } from "../lib/i18n";
 import { BotEmblem, emblemForAgent } from "./BotEmblem";
 import type { AppView } from "./TitleBar";
-import { Logo, ZerithMark } from "./ui";
+import { Logo } from "./ui";
 import { useServerTrouble } from "./Servers";
 
 const DAY = 86_400_000;
@@ -78,6 +79,7 @@ export const Sidebar = memo(function Sidebar(props: {
   onWorkflows?: () => void;
   onInventory?: () => void;
   view?: AppView;
+  onView?: (v: AppView) => void;
   agents?: AgentView[];
   activeBot?: string | null;
   onSelectBot?: (bot: AgentView) => void;
@@ -189,11 +191,6 @@ export const Sidebar = memo(function Sidebar(props: {
 
   return (
     <aside className="sidebar">
-      <div className="side-brand">
-        <ZerithMark size={22} />
-        <span>Zerith</span>
-      </div>
-
       <button
         className="btn side-new"
         onClick={props.view === "bots" ? (props.onNewBotChat ?? props.onNew) : props.onNew}
@@ -209,6 +206,49 @@ export const Sidebar = memo(function Sidebar(props: {
           <kbd className="kbd">N</kbd>
         </span>
       </button>
+
+      <nav className="side-nav" aria-label={tr(lang, "Navegação principal", "Primary navigation")}>
+        <button
+          type="button"
+          className={"list-row side-nav-row" + (!props.view || props.view === "chat" ? " on" : "")}
+          onClick={() => props.onView?.("chat")}
+        >
+          <MessageSquare size={15} strokeWidth={1.75} />
+          <span className="side-row-title">{tr(lang, "Chat", "Chat")}</span>
+        </button>
+        <button
+          type="button"
+          className={"list-row side-nav-row" + (props.view === "bots" ? " on" : "")}
+          onClick={() => props.onView?.("bots")}
+        >
+          <Bot size={15} strokeWidth={1.75} />
+          <span className="side-row-title">Bots</span>
+        </button>
+        <button
+          type="button"
+          className={"list-row side-nav-row" + (props.view === "workflows" ? " on" : "")}
+          onClick={() => (props.onView ? props.onView("workflows") : props.onWorkflows?.())}
+        >
+          <Workflow size={15} strokeWidth={1.75} />
+          <span className="side-row-title">{tr(lang, "Automações", "Workflows")}</span>
+          {serverTrouble ? (
+            <span className="side-state" data-testid="wf-trouble">
+              <span
+                className="dot danger"
+                title={tr(lang, "Servidor fora do ar ou workflow remoto com falha", "Server down or remote workflow failing")}
+              />
+            </span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          className={"list-row side-nav-row" + (props.view === "inventory" ? " on" : "")}
+          onClick={() => (props.onView ? props.onView("inventory") : props.onInventory?.())}
+        >
+          <Network size={15} strokeWidth={1.75} />
+          <span className="side-row-title">{tr(lang, "Inventário", "Inventory")}</span>
+        </button>
+      </nav>
 
       <label className="side-search">
         <Search size={14} strokeWidth={2} aria-hidden />
@@ -578,7 +618,7 @@ export const Sidebar = memo(function Sidebar(props: {
               : tr(lang, "Pausar memória", "Pause memory")
           }
         >
-          <Brain size={16} strokeWidth={1.75} />
+          <Brain size={15} strokeWidth={1.75} />
           <span className="side-row-title">{tr(lang, "Memória", "Memory")}</span>
           <span className="side-state">
             <span className={"dot" + (props.memoryPaused ? " warn" : " ok")} />
@@ -587,34 +627,21 @@ export const Sidebar = memo(function Sidebar(props: {
               : tr(lang, "ativa", "active")}
           </span>
         </button>
-        {props.onInventory ? (
-          <button className="list-row side-foot-row" onClick={props.onInventory}>
-            <Network size={16} strokeWidth={1.75} />
-            <span className="side-row-title">{tr(lang, "Inventário", "Inventory")}</span>
+        <div className="side-foot-bar">
+          <button className="list-row side-foot-row" onClick={props.onSettings}>
+            <Settings size={15} strokeWidth={1.75} />
+            <span className="side-row-title">{tr(lang, "Ajustes", "Settings")}</span>
           </button>
-        ) : null}
-        {props.onWorkflows ? (
-          <button className="list-row side-foot-row" onClick={props.onWorkflows}>
-            <Workflow size={16} strokeWidth={1.75} />
-            <span className="side-row-title">{tr(lang, "Automações", "Workflows")}</span>
-            {serverTrouble ? (
-              <span className="side-state" data-testid="wf-trouble">
-                <span
-                  className="dot danger"
-                  title={tr(lang, "Servidor fora do ar ou workflow remoto com falha", "Server down or remote workflow failing")}
-                />
-              </span>
-            ) : null}
+          <button
+            type="button"
+            className="icon-btn side-foot-icon"
+            onClick={props.onQuotas}
+            title={tr(lang, "Cotas", "Quotas")}
+            aria-label={tr(lang, "Cotas", "Quotas")}
+          >
+            <Gauge size={15} strokeWidth={1.75} />
           </button>
-        ) : null}
-        <button className="list-row side-foot-row" onClick={props.onQuotas}>
-          <Gauge size={16} strokeWidth={1.75} />
-          <span className="side-row-title">{tr(lang, "Cotas", "Quotas")}</span>
-        </button>
-        <button className="list-row side-foot-row" onClick={props.onSettings}>
-          <Settings size={16} strokeWidth={1.75} />
-          <span className="side-row-title">{tr(lang, "Ajustes", "Settings")}</span>
-        </button>
+        </div>
       </div>
     </aside>
   );

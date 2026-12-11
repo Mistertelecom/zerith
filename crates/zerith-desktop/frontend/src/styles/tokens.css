@@ -7,29 +7,29 @@
 
 :root {
   /* our window title bar (decorations: false) */
-  --titlebar-h: 34px;
+  --titlebar-h: 36px;
   /* surfaces */
-  --bg-chrome: #000000;
-  --bg-base: #000000;
-  --layer-1: #0a0a0a;
-  --layer-2: #121212;
-  --layer-3: #161616;
-  --bg-mask: rgba(0, 0, 0, 0.72);
+  --bg-chrome: #111216;
+  --bg-base: #08090c;
+  --layer-1: #111216;
+  --layer-2: #171920;
+  --layer-3: #1e212a;
+  --bg-mask: rgba(8, 9, 12, 0.76);
   --hover: rgba(255, 255, 255, 0.06);
   --active: rgba(255, 255, 255, 0.1);
 
   /* hairlines */
-  --line-faint: rgba(255, 255, 255, 0.06);
-  --line: rgba(255, 255, 255, 0.1);
+  --line-faint: rgba(255, 255, 255, 0.055);
+  --line: rgba(255, 255, 255, 0.095);
   --line-strong: rgba(255, 255, 255, 0.16);
 
   /* labels */
-  --label-primary: #ffffff;
-  --label-secondary: #b4b4b4;
-  --label-tertiary: #8f8f8f;
-  --label-caption: #808080;
-  /* the answer's text: bright, a shade off pure white for long reading */
-  --answer-text: #f2f2f4;
+  --label-primary: #f1f3f7;
+  --label-secondary: #a4acb9;
+  --label-tertiary: #798292;
+  --label-caption: #5e6675;
+  /* the answer's text: bright, crisp off-white for long reading */
+  --answer-text: #e6e8ee;
 
   /* accent: sapphire. The fill is dark enough for white text (4.5:1). */
   --accent: #ffffff;
@@ -58,19 +58,19 @@
   --logo-tile: #ffffff;
 
   /* code */
-  --code-bg: #0a0a0a;
-  --code-banner: #111111;
+  --code-bg: #0d0f14;
+  --code-banner: #14171f;
 
   /* chat (transcrição): paleta própria, só dentro da conversa; a moldura
      continua monocromática (DESIGN.md, exceção do chat). Todo texto daqui
      mede >= 4.5:1 sobre --bg-base, --code-bg e --layer-2 (balão). */
-  --chat-accent: #fab283;
-  --chat-link: #9dbefe;
-  --chat-heading: #b79cf2;
-  --chat-code: #7fd88f;
-  --chat-code-bg: rgba(255, 255, 255, 0.08);
-  --chat-quote: #fab283;
-  --chat-marker: #fab283;
+  --chat-accent: #93b4f5;
+  --chat-link: #93b4f5;
+  --chat-heading: #f1f3f7;
+  --chat-code: #93b4f5;
+  --chat-code-bg: rgba(147, 180, 245, 0.11);
+  --chat-quote: #93b4f5;
+  --chat-marker: #646c7a;
   /* realce de sintaxe */
   --syn-kw: #c4a2ff;
   --syn-str: #7fd88f;
@@ -91,9 +91,9 @@
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.6);
   --shadow-2: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.6);
   --shadow-3: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 24px 64px rgba(0, 0, 0, 0.8);
-  --shadow-composer: 0 0 0 1px rgba(255, 255, 255, 0.03), 0 12px 40px rgba(0, 0, 0, 0.7);
+  --shadow-composer: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 16px 44px rgba(0, 0, 0, 0.72);
   --glow-accent: 0 0 0 3px rgba(255, 255, 255, 0.12);
-  --inset-edge: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --inset-edge: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
   /* radius */
   --r-xs: 6px;
@@ -124,7 +124,7 @@
   --t-slow: 0.3s;
 
   /* layout */
-  --sidebar-w: 264px;
+  --sidebar-w: 248px;
   --rail-w: 288px;
   --inset: 8px;
 

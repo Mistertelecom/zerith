@@ -348,7 +348,7 @@ export default function App() {
   } | null>(null);
   const histLimitRef = useRef(HISTORY_PAGE);
   const loadSeqRef = useRef(0);
-  const [inspector, setInspector] = useState(true);
+  const [inspector, setInspector] = useState(false);
   // The strip above the composer opens the panel where steps and subagents are listed.
   const openDetails = useCallback(() => setInspector(true), []);
   // Folders used before (newest first, from the store) and the one picked for
@@ -2246,8 +2246,38 @@ export default function App() {
 
   return (
     <div className="frame">
-      <TitleBar view={activeView} onView={handleSwitchView} />
+      <TitleBar />
       <div className="shell">
+        <Sidebar
+          sessions={sessions}
+          selected={selected}
+          query={query}
+          onQuery={setQuery}
+          view={activeView}
+          onView={handleSwitchView}
+          agents={agents}
+          activeBot={activeAgent}
+          onSelectBot={selectBot}
+          onSelectBotSession={handleSelectBotSession}
+          onCreateBot={handleCreateBot}
+          onEditBot={handleEditBot}
+          onNewBotChat={handleNewBotChat}
+          onSelect={handleSelectSession}
+          onNew={handleNewChat}
+          pinned={pinnedSessions}
+          onTogglePin={handleTogglePin}
+          onRename={handleRenameSession}
+          onArchive={handleArchiveSession}
+          onDelete={handleDeleteSession}
+          status={sidebarStatus}
+          onSettings={handleOpenSettings}
+          onQuotas={handleOpenQuotas}
+          onWorkflows={handleOpenWorkflows}
+          onInventory={handleOpenInventory}
+          memoryPaused={memoryPaused}
+          onToggleMemory={handleToggleMemory}
+        />
+        <main className="main">
         {activeView === "workflows" ? (
           <InlineBoundary>
             <Suspense fallback={null}>
@@ -2280,37 +2310,16 @@ export default function App() {
           </div>
         ) : (
         <>
-        <Sidebar
-          sessions={sessions}
-          selected={selected}
-          query={query}
-          onQuery={setQuery}
-          view={activeView}
-          agents={agents}
-          activeBot={activeAgent}
-          onSelectBot={selectBot}
-          onSelectBotSession={handleSelectBotSession}
-          onCreateBot={handleCreateBot}
-          onEditBot={handleEditBot}
-          onNewBotChat={handleNewBotChat}
-          onSelect={handleSelectSession}
-          onNew={handleNewChat}
-          pinned={pinnedSessions}
-          onTogglePin={handleTogglePin}
-          onRename={handleRenameSession}
-          onArchive={handleArchiveSession}
-          onDelete={handleDeleteSession}
-          status={sidebarStatus}
-          onSettings={handleOpenSettings}
-          onQuotas={handleOpenQuotas}
-          onWorkflows={handleOpenWorkflows}
-          onInventory={handleOpenInventory}
-          memoryPaused={memoryPaused}
-          onToggleMemory={handleToggleMemory}
-        />
-        <main className="main">
           <header className="topbar">
             <h1 className="topbar-title">
+              {folder ? (
+                <>
+                  <span className="topbar-crumb" title={folder}>
+                    {folder.split(/[\\/]/).filter(Boolean).pop() ?? folder}
+                  </span>
+                  <span className="topbar-sep" aria-hidden>/</span>
+                </>
+              ) : null}
               {activeAgent ? (
                 <BotEmblem
                   icon={activeBotSpec?.icon || emblemForAgent(activeAgent)}
@@ -2856,9 +2865,9 @@ export default function App() {
               </aside>
             ) : null}
           </div>
-        </main>
         </>
         )}
+        </main>
         {gitPanelOpen && folder ? (
           <Suspense fallback={null}>
             <GitPanel

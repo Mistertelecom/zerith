@@ -17,6 +17,7 @@
   height: var(--titlebar-h);
   padding-left: 16px;
   background: var(--bg-chrome);
+  border-bottom: 1px solid var(--line-faint);
   /* above every overlay (settings z 40, lightbox z 60): the window controls stay reachable */
   position: relative;
   z-index: 100;
@@ -28,9 +29,11 @@
 .titlebar-brand {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   color: var(--label-secondary);
-  font-weight: 600;
+  font-size: var(--fs-ui);
+  font-weight: 550;
+  letter-spacing: -0.005em;
 }
 .titlebar-title {
   margin-left: 14px;
@@ -42,37 +45,26 @@
   flex: 1;
   align-self: stretch;
 }
-.titlebar-tabs {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  gap: 2px;
-  margin-left: 12px;
-  padding: 2px;
-  border-radius: var(--r-full);
-  background: var(--layer-1);
-  border: 1px solid var(--line);
-}
 .titlebar-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 10px;
-  border-radius: var(--r-full);
-  font-size: 11.5px;
-  font-weight: 550;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
   color: var(--label-tertiary);
   transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 .titlebar-tab:hover {
+  background: var(--hover);
   color: var(--label-primary);
 }
 .titlebar-tab.on {
-  background: var(--layer-3);
+  background: var(--layer-2);
   color: var(--label-primary);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
 }
 
 /* ---- expressive bot emblems & Bots contact list --------------------- */
@@ -383,38 +375,53 @@
   min-width: 0;
   min-height: 0;
   padding: 12px 10px 10px;
+  background: var(--bg-chrome);
 }
 
-.side-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 32px;
-  padding: 0 6px;
-  margin-bottom: 12px;
-  font-size: var(--fs-title);
-  font-weight: 650;
-  letter-spacing: -0.01em;
+.side-nav {
+  display: grid;
+  gap: 1px;
+  margin-top: 8px;
+  flex: none;
+}
+.list-row.side-nav-row {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: var(--fs-ui);
+  font-weight: 450;
+  color: var(--label-secondary);
+}
+.list-row.side-nav-row:hover {
+  background: var(--hover);
   color: var(--label-primary);
 }
-.side-brand .zerith-mark {
-  flex: none;
+.list-row.side-nav-row.on {
+  background: var(--layer-2);
+  color: var(--label-primary);
+  font-weight: 500;
 }
 
 .btn.side-new {
   width: 100%;
-  height: 34px;
+  height: 32px;
   justify-content: flex-start;
   gap: 9px;
   padding: 0 8px 0 10px;
-  border-radius: var(--r-sm);
-  border-color: transparent;
-  background: transparent;
+  border-radius: 8px;
+  border-color: var(--line-faint);
+  background: rgba(255, 255, 255, 0.04);
   box-shadow: none;
   color: var(--label-primary);
+  font-size: var(--fs-ui);
 }
 .btn.side-new:hover {
-  background: var(--hover);
+  background: var(--layer-2);
+  border-color: var(--line);
+}
+:root[data-theme="light"] .btn.side-new {
+  background: var(--layer-2);
+  border-color: var(--line);
 }
 .side-keys {
   opacity: 0;
@@ -511,6 +518,7 @@
   gap: 10px;
   min-height: 34px;
   padding: 0 10px;
+  border-radius: 8px;
   font-size: var(--fs-ui);
 }
 /* provider marks go grey in the list, so colour never competes with text */
@@ -563,10 +571,27 @@
   padding-top: 8px;
   border-top: 1px solid var(--line-faint);
 }
+.side-foot-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.side-foot-bar > .side-foot-row {
+  flex: 1;
+  min-width: 0;
+}
+.side-foot-icon {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  color: var(--label-secondary);
+}
 .list-row.side-foot-row {
-  min-height: 34px;
+  min-height: 30px;
   padding: 0 10px;
-  font-size: var(--fs-ui);
+  border-radius: 8px;
+  font-size: var(--fs-small);
+  color: var(--label-secondary);
 }
 .side-foot-row > svg {
   flex: none;
@@ -615,8 +640,8 @@
   align-items: center;
   gap: 8px;
   flex: none;
-  height: 48px;
-  padding: 0 10px 0 20px;
+  height: 44px;
+  padding: 0 14px 0 20px;
   border-bottom: 1px solid var(--line-faint);
 }
 .topbar-title {
@@ -629,6 +654,26 @@
   font-weight: 550;
   letter-spacing: -0.005em;
   color: var(--label-primary);
+}
+.topbar-crumb {
+  color: var(--label-tertiary);
+  font-weight: 450;
+  flex: none;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-sep {
+  color: var(--label-quaternary);
+  font-weight: 400;
+  flex: none;
+}
+.topbar-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .topbar-title-text {
   min-width: 0;

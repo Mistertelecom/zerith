@@ -387,6 +387,10 @@ export function TurnChanges({
         <span className={"changes-count del" + (removed ? "" : " zero")}>−{removed}</span>
         {done ? <span className="badge">{tr(lang, "desfeito", "undone")}</span> : null}
         <ChevronRight size={14} strokeWidth={2} className="chev" />
+        <span className="changes-review-pill">
+          <FilePen size={12} strokeWidth={2} aria-hidden />
+          {open ? tr(lang, "Fechar", "Close") : tr(lang, "Revisar", "Review")}
+        </span>
       </button>
       {open ? (
         <div className="changes-body">

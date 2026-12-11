@@ -20,14 +20,15 @@
       {
         "label": "main",
         "title": "Zerith",
-        "width": 1180,
-        "height": 780,
-        "minWidth": 900,
-        "minHeight": 600,
+        "width": 1440,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
         "create": false,
         "decorations": false,
         "shadow": true,
-        "backgroundColor": "#000000"
+        "backgroundColor": "#08090c"
       }
     ],
     "security": {

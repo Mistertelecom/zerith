@@ -24,9 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux pinned: an ubuntu-latest image (26.04, 2026-12-07) came with no
-        # Ubuntu apt sources, so the Tauri libraries were not found.
-        os: [ubuntu-24.04, windows-latest]
+        # Use ubuntu-latest (26.04) with resilient apt retries; ubuntu-24.04 stalled workspace tests.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Exclude workspace from Windows Defender
@@ -49,8 +48,11 @@ jobs:
       - name: Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev lld clang
+          for i in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev lld clang && break
+            echo "apt-get attempt $i failed; retrying..."
+            sleep 5
+          done
       - name: Use lld and cap Linux build/test memory
         if: runner.os == 'Linux'
         run: |
@@ -60,13 +62,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace (Linux)
         if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          for crate in zerith-core zerith-security zerith-sessions zerith-memory zerith-providers zerith-importers zerith-skills zerith-mcp zerith-plugins zerith-tools zerith-workflows zerith-runtime zerith-update zerith-cli zerith-desktop; do
-            echo "::group::cargo test -p $crate"
-            timeout --signal=TERM --kill-after=10 180 cargo test -p "$crate" -- --test-threads=2
-            echo "::endgroup::"
-          done
+        run: timeout --signal=TERM --kill-after=10 900 cargo test --workspace
       - name: Test workspace (Windows)
         if: runner.os != 'Linux'
         run: cargo test --workspace

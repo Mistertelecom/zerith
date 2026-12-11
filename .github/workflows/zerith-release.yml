@@ -40,9 +40,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux pinned: an ubuntu-latest image (26.04, 2026-12-07) came with no
-        # Ubuntu apt sources, so the Tauri libraries were not found.
-        os: [windows-latest, ubuntu-24.04, macos-latest]
+        # Use ubuntu-latest with resilient apt retries; ubuntu-24.04 stalled workspace tests.
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Exclude workspace from Windows Defender
@@ -76,8 +75,11 @@ jobs:
       - name: Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev lld clang
+          for i in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev lld clang && break
+            echo "apt-get attempt $i failed; retrying..."
+            sleep 5
+          done
       - name: Use lld and cap Linux build/test memory
         if: runner.os == 'Linux'
         run: |
@@ -103,7 +105,7 @@ jobs:
           echo "version=${cargo_ver}" >> "$GITHUB_OUTPUT"
       - name: Test workspace
         if: runner.os == 'Linux'
-        run: cargo test --workspace -- --test-threads=2
+        run: timeout --signal=TERM --kill-after=10 900 cargo test --workspace
       - name: Build release CLI binary
         run: cargo build --release -p zerith-cli
       - name: Package portable CLI archive

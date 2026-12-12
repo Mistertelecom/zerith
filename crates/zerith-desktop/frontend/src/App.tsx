@@ -1317,7 +1317,26 @@ export default function App() {
     async (text: string) => {
       if (!selected || !text.trim()) return;
       const trimmed = text.trim();
+      const pendingQ = turnsRef.current[selected]?.question;
       setDraft("");
+      if (pendingQ) {
+        try {
+          const ok = await api.answerQuestion(selected, pendingQ.id, [trimmed]);
+          if (!ok) {
+            setDraft(trimmed);
+            setStatus("A pergunta já foi encerrada; envie novamente como nova mensagem");
+            return;
+          }
+          updateTurn(selected, (prev) =>
+            prev.question?.id === pendingQ.id ? { ...prev, question: null } : prev,
+          );
+          setStatus("Resposta enviada ao assistente");
+        } catch (e) {
+          setDraft(trimmed);
+          setError(String(e));
+        }
+        return;
+      }
       try {
         const ok = await api.steerTurn(selected, trimmed);
         if (!ok) {

@@ -2218,7 +2218,7 @@ pub(crate) fn tool_guidance(tools: &zerith_tools::Registry) -> String {
     }
     if has("ask_user") {
         out.push_str(
-            "\n\n# Perguntas\nSe falta uma decisão que só o usuário pode tomar, use `ask_user` em vez de adivinhar.",
+            "\n\n# Perguntas\nSe falta uma decisão que só o usuário pode tomar, use `ask_user` em vez de adivinhar. O usuário pode escolher uma das opções sugeridas ou escrever uma resposta livre diferente delas — entenda e siga exatamente o que ele respondeu.",
         );
     }
     if has("memory") {

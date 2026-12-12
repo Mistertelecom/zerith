@@ -175,4 +175,33 @@ mod tests {
         );
         assert!(!ok && !asked, "{text}");
     }
+
+    #[test]
+    fn custom_free_text_answer_is_returned_verbatim() {
+        let (tx, gate) = question_channel();
+        let cancel = Cancel::default();
+        std::thread::scope(|s| {
+            let (ev_tx, ev_rx) = mpsc::channel::<u64>();
+            s.spawn(move || {
+                let id = ev_rx.recv().unwrap();
+                tx.answer(
+                    id,
+                    vec![
+                        "Usar DuckDB embutido".into(),
+                        "A, C (customizado com cache local)".into(),
+                    ],
+                );
+            });
+            let (ok, text) = settle(Some(&gate), &args(), &cancel, &mut |e| {
+                if let RunEvent::Question { id, .. } = &e {
+                    ev_tx.send(*id).unwrap();
+                }
+            });
+            assert!(ok, "{text}");
+            assert_eq!(
+                text,
+                "Qual banco? -> Usar DuckDB embutido\nQuais extras? -> A, C (customizado com cache local)"
+            );
+        });
+    }
 }

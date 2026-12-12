@@ -98,8 +98,12 @@ fn run(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let mut total = 0usize;
     let mut plan = Vec::new();
     let mut touched = Vec::new();
+    const MAX_AST_FILE_BYTES: u64 = 4 * 1024 * 1024;
     for (rel, path) in &files {
         exec.check()?;
+        if std::fs::metadata(path).map_or(true, |m| m.len() > MAX_AST_FILE_BYTES) {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };

@@ -546,6 +546,152 @@ fn read_pdf(path: &std::path::Path, args: &Value, raw: &[u8]) -> Result<String> 
 const READ_LINE_CHARS: usize = 2000;
 /// Characters one `read_file` call returns, roughly (stops on a line boundary).
 const READ_TOTAL_CHARS: usize = 100_000;
+/// Files larger than this stream line by line instead of buffering whole in RAM.
+const LARGE_READ_BYTES: u64 = 10 * 1024 * 1024;
+/// Tail window read when `offset < 0` targets a large file.
+const LARGE_TAIL_BYTES: u64 = 512 * 1024;
+
+fn decode_utf16_bom(raw: &[u8]) -> Option<(&'static str, String)> {
+    let (label, rest, le) = if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        ("UTF-16 LE", rest, true)
+    } else {
+        let rest = raw.strip_prefix(&[0xFE, 0xFF])?;
+        ("UTF-16 BE", rest, false)
+    };
+    let (chunks, rem) = rest.as_chunks::<2>();
+    let units = chunks.iter().map(|c| {
+        if le {
+            u16::from_le_bytes(*c)
+        } else {
+            u16::from_be_bytes(*c)
+        }
+    });
+    let mut text: String = char::decode_utf16(units)
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect();
+    if !rem.is_empty() {
+        text.push('\u{FFFD}');
+    }
+    Some((label, text))
+}
+
+fn push_formatted_line(out: &mut String, line_num: usize, line: &str) {
+    let n = line.chars().count();
+    if n > READ_LINE_CHARS {
+        let head: String = line.chars().take(READ_LINE_CHARS).collect();
+        out.push_str(&format!(
+            "{line_num}\t{head}… [linha cortada: {n} caracteres]\n"
+        ));
+    } else {
+        out.push_str(&format!("{line_num}\t{line}\n"));
+    }
+}
+
+fn read_large_file(
+    path: &std::path::Path,
+    file_len: u64,
+    args: &Value,
+    exec: &Exec<'_>,
+) -> Result<String> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    exec.host.note_read(path);
+    let raw_off = args["offset"].as_i64().unwrap_or(1);
+    if raw_off < 0 {
+        let n = raw_off.unsigned_abs() as usize;
+        let window = LARGE_TAIL_BYTES.min(file_len);
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::End(-(window as i64)))?;
+        let mut buf = Vec::with_capacity(window as usize);
+        f.read_to_end(&mut buf)?;
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.lines().collect();
+        if window < file_len && lines.len() > 1 {
+            // Seek landed mid-line; discard partial leading fragment.
+            lines.remove(0);
+        }
+        let keep = lines.len().saturating_sub(n.max(1));
+        let tail = &lines[keep..];
+        let mut out = format!(
+            "[últimas {} linha(s) do final do arquivo grande ({file_len} bytes)]\n",
+            tail.len()
+        );
+        for (idx, l) in tail.iter().enumerate() {
+            if idx > 0 && out.len() >= READ_TOTAL_CHARS {
+                out.push_str(&format!(
+                    "[saída limitada a {READ_TOTAL_CHARS} caracteres; restam linhas no fim]\n"
+                ));
+                break;
+            }
+            push_formatted_line(&mut out, idx + 1, l);
+        }
+        return Ok(out);
+    }
+
+    let offset = raw_off.max(1) as usize;
+    let limit = args["limit"].as_u64().map_or(2000, |n| n as usize).max(1);
+    let f = std::fs::File::open(path)?;
+    let mut reader = BufReader::new(f);
+    let mut line_buf = Vec::new();
+    let mut line_no = 0usize;
+    let mut last = offset - 1;
+    let mut out = String::new();
+    let mut eof = false;
+
+    loop {
+        if line_no.is_multiple_of(2048) {
+            exec.check()?;
+        }
+        line_buf.clear();
+        let read = reader.read_until(b'\n', &mut line_buf)?;
+        if read == 0 {
+            eof = true;
+            break;
+        }
+        line_no += 1;
+        if line_no < offset {
+            continue;
+        }
+        if line_no - offset >= limit {
+            break;
+        }
+        if last >= offset && out.len() >= READ_TOTAL_CHARS {
+            break;
+        }
+        while line_buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            line_buf.pop();
+        }
+        let line_str = String::from_utf8_lossy(&line_buf);
+        let cleaned = if line_no == 1 {
+            line_str.strip_prefix('\u{feff}').unwrap_or(&line_str)
+        } else {
+            &line_str
+        };
+        push_formatted_line(&mut out, line_no, cleaned);
+        last = line_no;
+    }
+
+    if out.is_empty() && offset > 1 && eof {
+        return Ok(format!(
+            "[offset {offset} além do fim do arquivo ({line_no} linhas)]\n"
+        ));
+    }
+    if !eof {
+        let cut = if out.len() >= READ_TOTAL_CHARS {
+            format!(" (limite de {READ_TOTAL_CHARS} caracteres)")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "[linhas {offset}-{last} (arquivo grande: {file_len} bytes){cut}; próximo offset: {}]\n",
+            last + 1
+        ));
+    }
+    if file_len == 0 {
+        out.push_str("[arquivo vazio]\n");
+    }
+    Ok(out)
+}
 
 fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     const BINARY_SNIFF_BYTES: usize = 8 * 1024;
@@ -558,12 +704,54 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
             path.display()
         )));
     }
+    let file_len = std::fs::metadata(&path)?.len();
+    if file_len > LARGE_READ_BYTES {
+        use std::io::Read;
+        let mut sniff = vec![0u8; BINARY_SNIFF_BYTES];
+        let n = std::fs::File::open(&path)?.read(&mut sniff)?;
+        sniff.truncate(n);
+        if sniff.starts_with(b"%PDF-") {
+            if file_len > 50 * 1024 * 1024 {
+                return Err(ToolError::Failed(format!(
+                    "PDF grande demais ({}, {file_len} bytes; limite 50 MB)",
+                    path.display()
+                )));
+            }
+        } else if sniff.starts_with(&[0xFF, 0xFE]) || sniff.starts_with(&[0xFE, 0xFF]) {
+            if file_len > 50 * 1024 * 1024 {
+                return Err(ToolError::Failed(format!(
+                    "arquivo UTF-16 grande demais ({}, {file_len} bytes; limite 50 MB)",
+                    path.display()
+                )));
+            }
+        } else {
+            if sniff.contains(&0) {
+                return Err(ToolError::Failed(format!(
+                    "arquivo binário detectado ({}, {} bytes): não pode ser lido como texto (use view_image para imagens)",
+                    path.display(),
+                    file_len
+                )));
+            }
+            if args["outline"].as_bool().unwrap_or(false)
+                || args["symbol"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(ToolError::Failed(format!(
+                    "arquivo grande demais ({file_len} bytes) para outline/symbol: use grep ou read_file com offset/limit"
+                )));
+            }
+            return read_large_file(&path, file_len, args, exec);
+        }
+    }
+
     let raw = std::fs::read(&path)?;
     if raw.starts_with(b"%PDF-") {
         exec.host.note_read(&path);
         return read_pdf(&path, args, &raw);
     }
-    if raw[..raw.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+    let utf16 = decode_utf16_bom(&raw);
+    if utf16.is_none() && raw[..raw.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
         return Err(ToolError::Failed(format!(
             "arquivo binário detectado ({}, {} bytes): não pode ser lido como texto (use view_image para imagens)",
             path.display(),
@@ -573,13 +761,14 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
     // Legacy pt-BR files are Latin-1/CP1252, not the console's OEM page:
     // decode them the same way multi_edit/edit_file write them back, so an
     // accented `old_string` copied from here is found there.
-    let lossy = std::str::from_utf8(&raw).is_err();
-    let text = if lossy {
-        raw.iter().map(|&b| b as char).collect()
-    } else {
-        decode(&raw)
+    let (utf16_enc, lossy, decoded) = match utf16 {
+        Some((enc, txt)) => (Some(enc), false, txt),
+        None if std::str::from_utf8(&raw).is_err() => {
+            (None, true, raw.iter().map(|&b| b as char).collect())
+        }
+        None => (None, false, decode(&raw)),
     };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     exec.host.note_read(&path);
     let total = text.lines().count();
     if args["outline"].as_bool().unwrap_or(false) {
@@ -618,7 +807,9 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
     // line, ~100K chars per read with a next offset): a minified JSON of one
     // 500 KB line used to come back whole and fill the window.
     let mut out = String::new();
-    if lossy {
+    if let Some(enc) = utf16_enc {
+        out.push_str(&format!("[arquivo {enc}; lido como texto]\n"));
+    } else if lossy {
         // The model must know: a UTF-8 file with one stray byte reads as
         // "Ã§Ã£o", and writing "ção" back would mix two encodings.
         let utf8_inside = raw
@@ -635,16 +826,7 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
         if last >= offset && out.len() >= READ_TOTAL_CHARS {
             break;
         }
-        let n = l.chars().count();
-        if n > READ_LINE_CHARS {
-            let head: String = l.chars().take(READ_LINE_CHARS).collect();
-            out.push_str(&format!(
-                "{}\t{head}… [linha cortada: {n} caracteres]\n",
-                i + 1
-            ));
-        } else {
-            out.push_str(&format!("{}\t{l}\n", i + 1));
-        }
+        push_formatted_line(&mut out, i + 1, l);
         last = i + 1;
     }
     if last < total {
@@ -773,9 +955,31 @@ pub(crate) fn ps1_with_bom(path: &std::path::Path, bytes: &[u8]) -> Option<Vec<u
 pub(crate) const PS1_BOM_NOTE: &str =
     "\n[BOM UTF-8 adicionado: o PowerShell 5.1 lê .ps1 sem BOM como ANSI e quebra os acentos]";
 
+/// Sniffs the leading bytes of an existing file for UTF-8 BOM and CRLF.
+fn inspect_existing_format(path: &std::path::Path) -> (bool, bool) {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(path) else {
+        return (false, false);
+    };
+    let mut buf = Vec::with_capacity(8192);
+    if f.take(65_536).read_to_end(&mut buf).is_err() {
+        return (false, false);
+    }
+    (
+        buf.starts_with(b"\xEF\xBB\xBF"),
+        buf.windows(2).any(|w| w == b"\r\n"),
+    )
+}
+
 fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let path = ctx.resolve(str_arg(args, "path")?);
-    let content = str_arg(args, "content")?;
+    if path.is_dir() {
+        return Err(ToolError::Failed(format!(
+            "{} é uma pasta, não um arquivo",
+            path.display()
+        )));
+    }
+    let raw_content = str_arg(args, "content")?;
     let force = args["force"].as_bool().unwrap_or(false);
     let _held = crate::Host::lock_path(&path);
     if force {
@@ -783,6 +987,13 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     } else {
         exec.host.check_full_read(&path)?;
     }
+    let (had_bom, had_crlf) = inspect_existing_format(&path);
+    let content: std::borrow::Cow<'_, str> =
+        if had_crlf && !raw_content.contains("\r\n") && raw_content.contains('\n') {
+            std::borrow::Cow::Owned(raw_content.replace('\n', "\r\n"))
+        } else {
+            std::borrow::Cow::Borrowed(raw_content)
+        };
     crate::lint::check(&path, content.as_bytes())?;
     let pc = crate::postcheck::before(ctx.workspace, &path);
     exec.host.before_write(&path)?;
@@ -791,7 +1002,17 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         std::fs::create_dir_all(parent)?;
     }
     let bom = ps1_with_bom(&path, content.as_bytes());
-    write_atomic(&path, bom.as_deref().unwrap_or(content.as_bytes()))?;
+    let final_bytes: std::borrow::Cow<'_, [u8]> = if let Some(b) = bom.as_deref() {
+        std::borrow::Cow::Borrowed(b)
+    } else if had_bom && !content.as_bytes().starts_with(b"\xEF\xBB\xBF") {
+        let mut with_bom = Vec::with_capacity(content.len() + 3);
+        with_bom.extend_from_slice(b"\xEF\xBB\xBF");
+        with_bom.extend_from_slice(content.as_bytes());
+        std::borrow::Cow::Owned(with_bom)
+    } else {
+        std::borrow::Cow::Borrowed(content.as_bytes())
+    };
+    write_atomic(&path, &final_bytes)?;
     let fmt_note = crate::formatter::format_if_enabled(ctx.workspace, &path);
     if let Some(edit) = tracked {
         edit.finish();
@@ -799,7 +1020,7 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     // The model knows what it just wrote; a follow-up edit needs no re-read.
     exec.host.note_read(&path);
     exec.host.note_full_read(&path);
-    let mut msg = format!("{} bytes escritos em {}", content.len(), path.display());
+    let mut msg = format!("{} bytes escritos em {}", final_bytes.len(), path.display());
     if bom.is_some() {
         msg.push_str(PS1_BOM_NOTE);
     }
@@ -3264,5 +3485,116 @@ mod ondav4_tests {
         assert!(err.contains("caixa de diálogo modal"), "{err}");
         assert!(err.contains("Zerith Modal Test"), "{err}");
         assert!(err.contains("Erro simulado de teste"), "{err}");
+    }
+
+    #[test]
+    fn read_file_decodes_utf16_le_and_be_and_streams_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let host = crate::Host::default();
+        let cancel = zerith_providers::Cancel::default();
+        let exec = crate::Exec {
+            host: &host,
+            cancel: &cancel,
+            timeout: std::time::Duration::from_secs(10),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+
+        let mut le = vec![0xFFu8, 0xFE];
+        for u in "alpha\r\nbeta".encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(dir.path().join("le.ini"), le).unwrap();
+        let out_le = super::read_file(&json!({"path": "le.ini"}), &ctx, &exec).unwrap();
+        assert!(out_le.contains("UTF-16 LE"), "{out_le}");
+        assert!(out_le.contains("1\talpha\n2\tbeta"), "{out_le}");
+
+        let mut be = vec![0xFEu8, 0xFF];
+        for u in "gamma".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        std::fs::write(dir.path().join("be.ini"), be).unwrap();
+        let out_be = super::read_file(&json!({"path": "be.ini"}), &ctx, &exec).unwrap();
+        assert!(out_be.contains("UTF-16 BE"), "{out_be}");
+        assert!(out_be.contains("1\tgamma"), "{out_be}");
+
+        let big = dir.path().join("big.log");
+        let content: String = (1..=50).map(|i| format!("row-{i}\n")).collect();
+        std::fs::write(&big, &content).unwrap();
+        let out_slice = super::read_large_file(
+            &big,
+            content.len() as u64,
+            &json!({"path": "big.log", "offset": 10, "limit": 3}),
+            &exec,
+        )
+        .unwrap();
+        assert!(out_slice.contains("10\trow-10\n11\trow-11\n12\trow-12\n"));
+        assert!(out_slice.contains("próximo offset: 13"));
+
+        let out_tail = super::read_large_file(
+            &big,
+            content.len() as u64,
+            &json!({"path": "big.log", "offset": -2}),
+            &exec,
+        )
+        .unwrap();
+        assert!(out_tail.contains("1\trow-49\n2\trow-50\n"), "{out_tail}");
+    }
+
+    #[test]
+    fn write_file_rejects_directories_and_preserves_existing_crlf_and_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let host = crate::Host::default();
+        let cancel = zerith_providers::Cancel::default();
+        let exec = crate::Exec {
+            host: &host,
+            cancel: &cancel,
+            timeout: std::time::Duration::from_secs(10),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let err = super::write_file(
+            &json!({"path": "sub", "content": "hi", "force": true}),
+            &ctx,
+            &exec,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("é uma pasta"), "{err}");
+
+        let target = dir.path().join("win.txt");
+        let mut orig = b"\xEF\xBB\xBF".to_vec();
+        orig.extend_from_slice(b"a\r\nb\r\n");
+        std::fs::write(&target, orig).unwrap();
+
+        let _ = super::write_file(
+            &json!({"path": "win.txt", "content": "x\ny\n", "force": true}),
+            &ctx,
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"\xEF\xBB\xBFx\r\ny\r\n");
     }
 }

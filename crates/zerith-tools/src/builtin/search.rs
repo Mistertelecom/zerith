@@ -1371,6 +1371,8 @@ impl SymCache {
     }
 }
 
+const MAX_TS_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Tags do arquivo, em cache por tamanho e mtime (como o Aider
 /// `repomap.py`): na memória do processo e, por `disk`, no arquivo do
 /// mapa. `None`: sem gramática ou ilegível.
@@ -1379,6 +1381,9 @@ fn ts_syms(
     meta: &std::fs::Metadata,
     disk: &HashMap<PathBuf, (Value, Arc<FileSyms>)>,
 ) -> Option<Arc<FileSyms>> {
+    if meta.len() > MAX_TS_FILE_BYTES {
+        return None;
+    }
     static CACHE: OnceLock<Mutex<SymCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let stamp = (meta.len(), meta.modified().ok());

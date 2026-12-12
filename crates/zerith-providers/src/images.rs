@@ -6,7 +6,9 @@ use base64::Engine;
 use image::imageops::FilterType;
 use image::GenericImageView;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Largest source image file read from disk before automatic normalization.
 const CAP: u64 = 20 * 1024 * 1024;
@@ -15,7 +17,9 @@ const MAX_DIM: u32 = 2_000;
 /// Maximum binary payload kept before downscaling/JPEG re-encoding (Anthropic
 /// rejects images above 5 MB with HTTP 400).
 const TARGET_MAX_BYTES: usize = 4_500_000;
+const IMAGE_CACHE_CAP: usize = 16;
 
+#[derive(Clone)]
 pub(crate) struct Image {
     pub mime: &'static str,
     /// Standard base64, no prefix.
@@ -57,7 +61,15 @@ fn refs(text: &str) -> Vec<&str> {
     out
 }
 
-/// A ref that names an existing local png/jpg/webp/gif up to 20 MB, read whole.
+type ImageCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+fn image_cache() -> &'static Mutex<Vec<(ImageCacheKey, Image)>> {
+    static CACHE: OnceLock<Mutex<Vec<(ImageCacheKey, Image)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// A ref that names an existing local png/jpg/webp/gif up to 20 MB, read whole
+/// and cached by `(path, len, modified)` across turns.
 /// Remote URLs, other files and missing paths are left to the text.
 fn load(raw: &str) -> Option<Image> {
     let p = match raw.strip_prefix("file://") {
@@ -76,13 +88,31 @@ fn load(raw: &str) -> Option<Image> {
     if !meta.is_file() || meta.len() > CAP {
         return None;
     }
+    let key: ImageCacheKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Ok(mut cache) = image_cache().lock() {
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let img = entry.1.clone();
+            cache.push(entry);
+            return Some(img);
+        }
+    }
     let bytes = std::fs::read(path).ok()?;
     let mime = sniff_mime(&bytes)?;
     let (norm_bytes, norm_mime) = normalize_image(bytes, mime);
-    Some(Image {
+    let img = Image {
         mime: norm_mime,
         data: base64::engine::general_purpose::STANDARD.encode(norm_bytes),
-    })
+    };
+    if let Ok(mut cache) = image_cache().lock() {
+        if !cache.iter().any(|(k, _)| *k == key) {
+            if cache.len() >= IMAGE_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push((key, img.clone()));
+        }
+    }
+    Some(img)
 }
 
 /// Downscales images larger than [`MAX_DIM`] on either edge or heavier than
@@ -361,5 +391,25 @@ mod tests {
             tokens < raw_sum,
             "older image turns should not bill IMAGE_TOKENS"
         );
+    }
+
+    #[test]
+    fn load_caches_encoded_images_and_invalidates_on_change() {
+        let d =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/images_cache");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let png = d.join("pic.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let s = png.to_string_lossy().replace('\\', "/");
+
+        let first = load(&s).unwrap();
+        let second = load(&s).unwrap();
+        assert_eq!(first.data, second.data);
+
+        // Changing file size invalidates the cache key cleanly.
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n\x00\x01").unwrap();
+        let third = load(&s).unwrap();
+        assert_ne!(first.data, third.data);
     }
 }

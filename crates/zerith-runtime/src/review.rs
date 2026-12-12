@@ -28,6 +28,14 @@ const MAX_GROUPS: usize = 6;
 /// A new file goes in with its text, up to this much.
 const NEW_FILE_CHARS: usize = 16_000;
 const MAX_UNTRACKED: usize = 80;
+fn read_prefix(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 const LOCKFILES: &[&str] = &[
     "package-lock.json",
     "yarn.lock",
@@ -159,7 +167,7 @@ pub(crate) fn changes(workspace: &Path) -> (Vec<Change>, Vec<String>) {
             skipped.push(format!("{p} (lockfile)"));
             continue;
         }
-        let Ok(bytes) = std::fs::read(workspace.join(&p)) else {
+        let Some(bytes) = read_prefix(&workspace.join(&p), NEW_FILE_CHARS + 1024) else {
             continue;
         };
         if bytes.iter().take(8_000).any(|b| *b == 0) {
@@ -760,5 +768,14 @@ mod tests {
             resolve_review_model(Some(&s), "deepseek-chat"),
             "anthropic:claude-opus-4-6"
         );
+    }
+
+    #[test]
+    fn read_prefix_bounds_untracked_file_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("huge.txt");
+        std::fs::write(&big, vec![b'a'; 50_000]).unwrap();
+        let got = read_prefix(&big, 1024).unwrap();
+        assert_eq!(got.len(), 1024);
     }
 }

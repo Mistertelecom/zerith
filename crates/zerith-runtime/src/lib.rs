@@ -2228,7 +2228,7 @@ pub(crate) fn tool_guidance(tools: &zerith_tools::Registry) -> String {
     }
     if has("edit_file") {
         out.push_str(
-            "\n\n# Edição\nLeia um arquivo com `read_file` antes de alterá-lo com `edit_file` ou `write_file`.",
+            "\n\n# Edição\nLeia um arquivo com `read_file` antes de alterá-lo com `edit_file` ou `write_file`. Se algum comando `shell`, formatter ou subagente modificar um arquivo já lido, releia com `read_file` antes da próxima edição. Para 2 ou mais edições no mesmo arquivo, agrupe em uma única chamada `multi_edit`.",
         );
     }
     if has("create_skill") || has("create_agent") {

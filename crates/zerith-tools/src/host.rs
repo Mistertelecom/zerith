@@ -318,16 +318,48 @@ struct Bound {
     locked: bool,
 }
 
-type Reads = HashMap<PathBuf, SystemTime>;
+const MAX_HASH_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadStamp {
+    mtime: SystemTime,
+    hash: Option<u64>,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn read_stamp(path: &Path) -> Option<ReadStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let hash = (meta.len() <= MAX_HASH_BYTES)
+        .then(|| std::fs::read(path).ok().map(|b| fnv1a64(&b)))
+        .flatten();
+    Some(ReadStamp { mtime, hash })
+}
+
+fn refreshed_if_unchanged(path: &Path, seen: ReadStamp) -> Option<ReadStamp> {
+    seen.hash?;
+    let cur = read_stamp(path)?;
+    (cur.hash == seen.hash).then_some(cur)
+}
+
+type Reads = HashMap<PathBuf, ReadStamp>;
 
 /// Files each session has read, by session id. Process-wide on purpose: a
 /// host that builds a fresh `Registry` per turn must not make the model re-read
 /// every file it already knows.
 static READS: Mutex<Option<HashMap<String, Reads>>> = Mutex::new(None);
 
-/// Files each session has read **in full** (every line), with the mtime seen.
+/// Files each session has read **in full** (every line), with the stamp seen.
 /// A whole-file overwrite needs this, not a one-page read.
-type FullReads = HashMap<PathBuf, SystemTime>;
+type FullReads = HashMap<PathBuf, ReadStamp>;
 static FULL_READS: Mutex<Option<HashMap<String, FullReads>>> = Mutex::new(None);
 
 /// Files `session` has read or written (canonical paths): what a parent
@@ -349,7 +381,7 @@ pub fn session_reads(session: &str) -> Vec<PathBuf> {
 /// reading it again.
 pub fn seed_reads(session: &str, paths: &[PathBuf]) {
     for p in paths {
-        let Ok(mtime) = std::fs::metadata(p).and_then(|m| m.modified()) else {
+        let Some(stamp) = read_stamp(p) else {
             continue;
         };
         let key = Host::key(p);
@@ -358,7 +390,7 @@ pub fn seed_reads(session: &str, paths: &[PathBuf]) {
                 g.get_or_insert_with(HashMap::new)
                     .entry(session.to_string())
                     .or_default()
-                    .insert(key.clone(), mtime);
+                    .insert(key.clone(), stamp);
             }
         }
     }
@@ -658,11 +690,11 @@ impl Host {
     /// The session has seen `path` as it is on disk now (a read or its own
     /// write). No-op on an unbound host.
     pub fn note_read(&self, path: &Path) {
-        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        let Some(stamp) = read_stamp(path) else {
             return;
         };
         let key = Self::key(path);
-        self.with_reads(|r| r.insert(key, mtime));
+        self.with_reads(|r| r.insert(key, stamp));
     }
 
     /// Records a read that covered the whole file, for whole-file overwrites.
@@ -670,7 +702,7 @@ impl Host {
         let Some(sid) = self.session() else {
             return;
         };
-        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        let Some(stamp) = read_stamp(path) else {
             return;
         };
         let key = Self::key(path);
@@ -678,16 +710,16 @@ impl Host {
             g.get_or_insert_with(HashMap::new)
                 .entry(sid)
                 .or_default()
-                .insert(key, mtime);
+                .insert(key, stamp);
         }
     }
 
     /// Err when `path` exists and this session never read it in full, or it
     /// changed since that read. `force: true` in `write_file` bypasses this.
     pub fn check_full_read(&self, path: &Path) -> Result<()> {
-        if self.session().is_none() {
+        let Some(sid) = self.session() else {
             return Ok(());
-        }
+        };
         let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
             // Missing file: creating it is always allowed.
             return Ok(());
@@ -695,20 +727,68 @@ impl Host {
         let key = Self::key(path);
         let seen = FULL_READS.lock().ok().and_then(|g| {
             g.as_ref()
-                .and_then(|m| m.get(&self.session()?))
+                .and_then(|m| m.get(&sid))
                 .and_then(|r| r.get(&key).copied())
         });
         match seen {
-            Some(seen) if seen == mtime => Ok(()),
-            Some(_) => Err(ToolError::Failed(format!(
-                "{} mudou depois da leitura completa; releia o arquivo inteiro com read_file antes de sobrescrevê-lo",
-                path.display()
-            ))),
+            Some(seen) if seen.mtime == mtime => Ok(()),
+            Some(seen) => {
+                if let Some(cur) = refreshed_if_unchanged(path, seen) {
+                    if let Ok(mut g) = FULL_READS.lock() {
+                        g.get_or_insert_with(HashMap::new)
+                            .entry(sid)
+                            .or_default()
+                            .insert(key.clone(), cur);
+                    }
+                    self.with_reads(|r| r.insert(key, cur));
+                    return Ok(());
+                }
+                Err(ToolError::Failed(format!(
+                    "{} mudou depois da leitura completa; releia o arquivo inteiro com read_file antes de sobrescrevê-lo",
+                    path.display()
+                )))
+            }
             None => Err(ToolError::Failed(format!(
                 "para sobrescrever {} inteiro, leia o arquivo inteiro com read_file (sem offset/limit) antes; para mudanças pontuais use edit_file/multi_edit/apply_patch. Se já leu tudo e quer sobrescrever assim mesmo, envie force=true",
                 path.display()
             ))),
         }
+    }
+
+    /// Returns workspace-relative display names (up to 8) of files already read
+    /// in this session whose content changed on disk. Refreshes `mtime` when
+    /// content hash matches (e.g. a formatter or editor touched the file
+    /// without altering bytes).
+    pub fn stale_read_paths(&self, workspace: &Path) -> Vec<String> {
+        let Some(entries) =
+            self.with_reads(|r| r.iter().map(|(p, s)| (p.clone(), *s)).collect::<Vec<_>>())
+        else {
+            return Vec::new();
+        };
+        let ws = Self::key(workspace);
+        let mut stale = Vec::new();
+        for (path, seen) in entries {
+            let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if mtime == seen.mtime {
+                continue;
+            }
+            if let Some(cur) = refreshed_if_unchanged(&path, seen) {
+                self.with_reads(|r| r.insert(path, cur));
+                continue;
+            }
+            let shown = path
+                .strip_prefix(&ws)
+                .or_else(|_| path.strip_prefix(workspace))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.display().to_string());
+            stale.push(shown);
+            if stale.len() >= 8 {
+                break;
+            }
+        }
+        stale
     }
 
     /// Files this session has read or written (canonical paths; empty on an
@@ -867,7 +947,7 @@ impl Host {
     }
 
     /// Err (pt-BR, for the model) when `path` exists, this session never read
-    /// it, or it changed since. New files and unbound hosts pass.
+    /// it, or its content changed since. New files and unbound hosts pass.
     pub fn check_editable(&self, path: &Path) -> Result<()> {
         if self.session().is_none() {
             return Ok(());
@@ -881,11 +961,103 @@ impl Host {
                 "leia {} com read_file antes de alterá-lo: editar sem ver o conteúdo atual é arriscado",
                 path.display()
             ))),
-            Some(seen) if seen != mtime => Err(ToolError::Failed(format!(
-                "{} mudou depois da última leitura; chame read_file de novo antes de alterá-lo",
-                path.display()
-            ))),
-            Some(_) => Ok(()),
+            Some(seen) if seen.mtime == mtime => Ok(()),
+            Some(seen) => {
+                if let Some(cur) = refreshed_if_unchanged(path, seen) {
+                    self.with_reads(|r| r.insert(key, cur));
+                    return Ok(());
+                }
+                Err(ToolError::Failed(format!(
+                    "{} mudou depois da última leitura (por outro comando, formatter, subagente ou edição anterior); chame read_file de novo antes de alterá-lo (para várias edições no mesmo arquivo, agrupe em multi_edit)",
+                    path.display()
+                )))
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod read_stamp_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct NoServices;
+
+    impl Services for NoServices {
+        fn agent(
+            &self,
+            _: &str,
+            _: AgentRequest,
+            _: &Cancel,
+            _: Instant,
+            _: EventSink,
+        ) -> std::result::Result<String, String> {
+            Err("no agent".into())
+        }
+        fn agent_result(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Cancel,
+            _: Instant,
+        ) -> std::result::Result<String, String> {
+            Err("no agent".into())
+        }
+        fn tasks(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> std::result::Result<String, String> {
+            Err("no tasks".into())
+        }
+        fn skill(&self, _: &str) -> std::result::Result<SkillLoad, String> {
+            Err("no skills".into())
+        }
+    }
+
+    #[test]
+    fn touched_mtime_with_same_bytes_stays_editable_and_real_change_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("WhatsAppPanel.tsx");
+        std::fs::write(&file, "export const x = 1;\n").unwrap();
+
+        let host = Host::default();
+        let sid = format!("read-stamp-test-{}", std::process::id());
+        host.bind(&sid, Arc::new(NoServices));
+        host.note_read(&file);
+        host.note_full_read(&file);
+
+        // Bump mtime without altering file bytes (e.g. editor/watcher touch).
+        let bumped = SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+
+        assert!(host.stale_read_paths(dir.path()).is_empty());
+        assert!(host.check_editable(&file).is_ok());
+        assert!(host.check_full_read(&file).is_ok());
+
+        // Real content change must be detected, reported as stale, and blocked.
+        std::fs::write(&file, "export const x = 2;\n").unwrap();
+        let later = bumped + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        let stale = host.stale_read_paths(dir.path());
+        assert_eq!(stale, vec!["WhatsAppPanel.tsx"]);
+        let err = host.check_editable(&file).unwrap_err().to_string();
+        assert!(
+            err.contains("mudou depois da última leitura") && err.contains("multi_edit"),
+            "{err}"
+        );
+        assert!(host.check_full_read(&file).is_err());
     }
 }

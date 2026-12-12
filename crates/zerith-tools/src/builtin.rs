@@ -163,7 +163,7 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "edit_file",
-            "Substitui um trecho exato de um arquivo. old_string precisa ser único, a menos que replace_all seja true.",
+            "Substitui um trecho exato de um arquivo já lido com read_file. old_string precisa ser único, a menos que replace_all seja true. Para 2+ alterações no mesmo arquivo no mesmo turno, prefira multi_edit em vez de vários edit_file.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "old_string": {"type": "string"},
@@ -1909,6 +1909,15 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
     {
         text.push('\n');
         text.push_str(hint);
+    }
+    if !zerith_core::shellparse::all_read_only(cmd) {
+        let stale = exec.host.stale_read_paths(ctx.workspace);
+        if !stale.is_empty() {
+            text.push_str(&format!(
+                "\n[arquivos já lidos que mudaram em disco — chame read_file antes de editar: {}]",
+                stale.join(", ")
+            ));
+        }
     }
     if ok {
         Ok(text)

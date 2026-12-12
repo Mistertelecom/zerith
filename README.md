@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.88" src="https://img.shields.io/badge/release-v0.4.88-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.89" src="https://img.shields.io/badge/release-v0.4.89-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.88 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.89 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,10 @@
 
 ---
 
-## What's New in `v0.4.88`
+## What's New in `v0.4.89`
+
+- **Core & Runtime Hardening:** Per-turn REPL `Ctrl+C` cancellation, history-windowed local image attachments, full tool-loop parity (`complete_agent_loop`) in daemon/HTTP server workflows, Unix hook process-group termination, indexed memory curation, DP `O(P × T)` security `glob_match`, `execute_code` external taint propagation, bounded `ApprovalGate` orphan cache, and `${CLAUDE_PLUGIN_ROOT}` `env` passthrough for plugin MCP servers.
+- **Tools Reliability:** VT100 column-0 carriage-return collapsing in terminal capture, `.`/`..` URL normalization in web page fetching, partial LRU eviction in the RepoMap cache, reboot-safe wall-clock terminal session persistence, and Python `py_compile` caret column extraction.
 
 - **Antigravity-Style Desktop Shell & Chronological Chat:** Redesigned `1440×900` dark/light UI with unified left sidebar navigation (`Chat | Bots | Workflows | Inventory`), minimal titlebar, workspace breadcrumb, collapsed inspector by default, inline `Changes` review pill, and strictly chronological `WorkSegment` + `ProseSegment` turn rendering.
 - **24-bit TrueColor CLI (`zerith-cli`):** New `ui.rs` terminal formatter featuring vertical tool rails, aligned rounded REPL session cards, wrapped approval boxes, grouped help, turn stats footer, `zerith ui-preview`, and `NO_COLOR`/non-TTY plain fallback.

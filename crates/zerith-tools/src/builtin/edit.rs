@@ -126,6 +126,29 @@ pub(super) fn edit_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Res
                 ))
             }
             WhitespaceFallback::None => {
+                if text.len() <= MAX_APPLY_FALLBACK_BYTES {
+                    if let Ok(Some(raw_merged)) = exec.host.apply_edit_fallback(
+                        &path,
+                        &text,
+                        raw_old,
+                        raw_new,
+                        exec.cancel,
+                    ) {
+                        if let Some(final_text) =
+                            validate_fallback_merge(&text, raw_old, raw_new, &raw_merged)
+                        {
+                            let msg = format!(
+                                "1 ocorrência aplicada em {} via apply_model (fallback após mismatch exato)",
+                                path.display()
+                            );
+                            let out = commit(&path, Some(&text), final_text.as_bytes(), msg, ctx, exec);
+                            if out.is_ok() {
+                                exec.host.note_applied(&path, raw_new);
+                            }
+                            return out;
+                        }
+                    }
+                }
                 Err(ToolError::Failed(missed(&path, &text, old, raw_new, exec)))
             }
         };
@@ -219,6 +242,36 @@ fn replace_symbol(
     commit(path, Some(&text), out.as_bytes(), msg, ctx, exec)
 }
 
+const MAX_APPLY_FALLBACK_BYTES: usize = 200_000;
+
+/// Validates a model-merged fallback output before writing: rejects no-ops,
+/// empty replacements, and suspicious >50% shrinkages, and normalizes EOLs to
+/// match `original`.
+fn validate_fallback_merge(
+    original: &str,
+    old_string: &str,
+    new_string: &str,
+    merged: &str,
+) -> Option<String> {
+    if merged == original {
+        return None;
+    }
+    if merged.is_empty() && !new_string.is_empty() {
+        return None;
+    }
+    if merged.len().saturating_mul(2) < original.len()
+        && old_string.len().saturating_mul(2) < original.len()
+    {
+        return None;
+    }
+    let normalized = if original.contains("\r\n") {
+        merged.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        merged.replace("\r\n", "\n")
+    };
+    (normalized != original).then_some(normalized)
+}
+
 /// The end common to every edit: lint, checkpoint, atomic write, formatter,
 /// LSP diagnostics and the post-write check. `msg` says what was done; when
 /// `before` is given, a short unified diff is appended so the model can see
@@ -232,7 +285,8 @@ fn commit(
     exec: &Exec<'_>,
 ) -> Result<String> {
     crate::lint::check(path, out)?;
-    let pc = crate::postcheck::before(ctx.workspace, path);
+    let lsp_warm = crate::lsp::has_warm_session(ctx.workspace, path);
+    let pc = (!lsp_warm).then(|| crate::postcheck::before(ctx.workspace, path));
     exec.host.before_write(path)?;
     let tracked = exec.host.track_file_edit(path);
     let bom = super::ps1_with_bom(path, out);
@@ -259,8 +313,9 @@ fn commit(
     }
     if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, path) {
         msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
+    } else if let Some(pc) = pc {
+        crate::postcheck::append(&mut msg, path, pc);
     }
-    crate::postcheck::append(&mut msg, path, pc);
     Ok(msg)
 }
 
@@ -922,6 +977,130 @@ mod tests {
         assert_eq!(
             detect_escape_drift(drifted_old, r#"let p = "D:\\Other";"#, src),
             EscapeDrift::Ambiguous
+        );
+    }
+
+    #[test]
+    fn apply_model_fallback_applies_valid_merge_and_rejects_truncation() {
+        use std::sync::Arc;
+        use zerith_providers::Cancel;
+
+        struct MockApplyServices(Option<String>);
+        impl crate::Services for MockApplyServices {
+            fn agent(
+                &self,
+                _: &str,
+                _: crate::AgentRequest,
+                _: &Cancel,
+                _: std::time::Instant,
+                _: crate::EventSink,
+            ) -> std::result::Result<String, String> {
+                Err("unused".into())
+            }
+            fn agent_result(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Cancel,
+                _: std::time::Instant,
+            ) -> std::result::Result<String, String> {
+                Err("unused".into())
+            }
+            fn tasks(&self, _: &str, _: &str, _: &Value) -> std::result::Result<String, String> {
+                Err("unused".into())
+            }
+            fn skill(&self, _: &str) -> std::result::Result<crate::SkillLoad, String> {
+                Err("unused".into())
+            }
+            fn apply_edit_fallback(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Cancel,
+            ) -> std::result::Result<Option<String>, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let target = dir.path().join("app.rs");
+        let original =
+            "fn header() {}\r\nfn middle() {\r\n    let x = 1;\r\n}\r\nfn footer() {}\r\n";
+        std::fs::write(&target, original).unwrap();
+
+        // 1. Truncated fallback merge (< 50% size) is rejected safely without touching disk.
+        let host_bad = crate::Host::default();
+        host_bad.bind(
+            "s-bad",
+            Arc::new(MockApplyServices(Some("fn x() {}".into()))),
+        );
+        host_bad.note_read(&target);
+        let cancel = Cancel::default();
+        let exec_bad = Exec {
+            host: &host_bad,
+            cancel: &cancel,
+            timeout: std::time::Duration::from_secs(10),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        let err = edit_file(
+            &serde_json::json!({
+                "path": "app.rs",
+                "old_string": "fn middle() { let x = 999; }",
+                "new_string": "fn middle() {\n    let x = 2;\n}",
+            }),
+            &ctx,
+            &exec_bad,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("old_string não encontrado"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+
+        // 2. Valid fallback merge succeeds, preserves CRLF, and includes diff.
+        let host_ok = crate::Host::default();
+        host_ok.bind(
+            "s-ok",
+            Arc::new(MockApplyServices(Some(
+                "fn header() {}\nfn middle() {\n    let x = 2;\n}\nfn footer() {}\n".into(),
+            ))),
+        );
+        host_ok.note_read(&target);
+        let exec_ok = Exec {
+            host: &host_ok,
+            cancel: &cancel,
+            timeout: std::time::Duration::from_secs(10),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        let res = edit_file(
+            &serde_json::json!({
+                "path": "app.rs",
+                "old_string": "fn middle() { let x = 999; }",
+                "new_string": "fn middle() {\n    let x = 2;\n}",
+            }),
+            &ctx,
+            &exec_ok,
+        )
+        .unwrap();
+        assert!(res.contains("via apply_model"), "{res}");
+        assert!(res.contains("[diff]"), "{res}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "fn header() {}\r\nfn middle() {\r\n    let x = 2;\r\n}\r\nfn footer() {}\r\n"
         );
     }
 }

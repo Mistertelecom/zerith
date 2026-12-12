@@ -295,6 +295,20 @@ pub trait Services: Send + Sync {
     fn session_search(&self, _args: &Value) -> std::result::Result<String, String> {
         Err("busca em sessões indisponível neste contexto".into())
     }
+
+    /// Optional fast-apply merge fallback when `edit_file` fails exact and
+    /// whitespace matching. Returns `Ok(Some(merged_text))` when applied or
+    /// `Ok(None)` when disabled/declined.
+    fn apply_edit_fallback(
+        &self,
+        _path: &Path,
+        _file_text: &str,
+        _old_string: &str,
+        _new_string: &str,
+        _cancel: &Cancel,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 struct Bound {
@@ -548,6 +562,20 @@ impl Host {
     pub fn session_search(&self, args: &Value) -> Result<String> {
         let (_, svc) = self.bound()?;
         svc.session_search(args).map_err(ToolError::Failed)
+    }
+
+    pub(crate) fn apply_edit_fallback(
+        &self,
+        path: &Path,
+        file_text: &str,
+        old_string: &str,
+        new_string: &str,
+        cancel: &Cancel,
+    ) -> std::result::Result<Option<String>, String> {
+        let Ok((_, svc)) = self.bound() else {
+            return Ok(None);
+        };
+        svc.apply_edit_fallback(path, file_text, old_string, new_string, cancel)
     }
 
     /// Records that the model loaded a skill, with the `allowed-tools` it

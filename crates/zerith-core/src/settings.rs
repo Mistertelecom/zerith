@@ -490,6 +490,10 @@ pub struct RoutingSettings {
     /// Optional independent reviewer model used by `/review`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_model: Option<String>,
+    /// Optional fast model used as a fail-open merge fallback when `edit_file`
+    /// fails exact/whitespace matching, avoiding a full retry turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_models: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

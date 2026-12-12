@@ -25,6 +25,7 @@ pub mod compact;
 pub mod cost;
 pub mod decision;
 pub mod events;
+mod fast_apply;
 pub mod goal;
 pub mod guards;
 mod lang;

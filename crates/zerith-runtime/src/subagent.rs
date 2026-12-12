@@ -3114,6 +3114,25 @@ impl Services for Runtime {
         let store = Store::open(self.db()?).map_err(|e| e.to_string())?;
         search_store_messages(&store, args)
     }
+
+    fn apply_edit_fallback(
+        &self,
+        path: &Path,
+        file_text: &str,
+        old_string: &str,
+        new_string: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, String> {
+        crate::fast_apply::apply_edit(
+            self.settings.as_ref(),
+            &self.cfg,
+            path,
+            file_text,
+            old_string,
+            new_string,
+            cancel,
+        )
+    }
 }
 
 /// Discovery (`query` only), read (`session_id`), scroll

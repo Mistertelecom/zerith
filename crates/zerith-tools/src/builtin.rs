@@ -995,7 +995,8 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
             std::borrow::Cow::Borrowed(raw_content)
         };
     crate::lint::check(&path, content.as_bytes())?;
-    let pc = crate::postcheck::before(ctx.workspace, &path);
+    let lsp_warm = crate::lsp::has_warm_session(ctx.workspace, &path);
+    let pc = (!lsp_warm).then(|| crate::postcheck::before(ctx.workspace, &path));
     exec.host.before_write(&path)?;
     let tracked = exec.host.track_file_edit(&path);
     if let Some(parent) = path.parent() {
@@ -1029,10 +1030,12 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     }
     if let Some(diags) = crate::lsp::warm_diagnostics_for_edit(ctx.workspace, &path) {
         msg.push_str(&format!("\n\n[diagnósticos LSP]\n{diags}"));
+    } else if let Some(pc) = pc {
+        crate::lsp::notify_save(ctx.workspace, &path);
+        crate::postcheck::append(&mut msg, &path, pc);
     } else {
         crate::lsp::notify_save(ctx.workspace, &path);
     }
-    crate::postcheck::append(&mut msg, &path, pc);
     Ok(msg)
 }
 

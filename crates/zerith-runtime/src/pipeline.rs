@@ -221,6 +221,9 @@ impl Pipeline<'_> {
     /// Stateless `concurrency_safe` tools always batch together; `terminal_batch`,
     /// `terminal_send`, and `net_connect` batch together only when their target keys
     /// (`id`, `device`, `host`) are strictly non-empty and pairwise disjoint.
+    /// File-mutating calls (`write_file`, `edit_file`, `multi_edit` without
+    /// `verify_cmd`) batch together when targeting distinct files, without mixing
+    /// reads and writes in the same batch.
     pub fn plan_batch(&self, calls: &[ToolCall]) -> usize {
         if calls.is_empty() {
             return 0;
@@ -229,17 +232,32 @@ impl Pipeline<'_> {
             return 1;
         };
         let mut seen_targets = std::collections::HashSet::new();
+        let mut file_mode: Option<bool> = None;
         let mut count = 0;
         for call in calls {
             let Ok(args) = parse_args(&call.arguments) else {
                 break;
             };
             match call_safety(tools, &call.name, &args) {
-                CallSafety::AlwaysSafe => count += 1,
-                CallSafety::DisjointTarget(k) => {
-                    if !seen_targets.insert(k) {
+                CallSafety::AlwaysSafe => {
+                    if file_mode == Some(true) {
                         break;
                     }
+                    file_mode = Some(false);
+                    count += 1;
+                }
+                CallSafety::DisjointTarget(k) => {
+                    if file_mode == Some(true) || !seen_targets.insert(k) {
+                        break;
+                    }
+                    file_mode = Some(false);
+                    count += 1;
+                }
+                CallSafety::DisjointFile(k) => {
+                    if file_mode == Some(false) || !seen_targets.insert(k) {
+                        break;
+                    }
+                    file_mode = Some(true);
                     count += 1;
                 }
                 CallSafety::Barrier => break,
@@ -979,6 +997,7 @@ impl Pipeline<'_> {
 enum CallSafety {
     AlwaysSafe,
     DisjointTarget(String),
+    DisjointFile(String),
     Barrier,
 }
 
@@ -1081,9 +1100,28 @@ fn is_call_concurrency_safe(tools: &Registry, name: &str, args: &Value) -> bool 
     }
 }
 
+fn file_target_key(name: &str, args: &Value) -> Option<String> {
+    match name {
+        "write_file" | "edit_file" => {}
+        "multi_edit" if non_empty_str(args, "verify_cmd").is_none() => {}
+        _ => return None,
+    }
+    let raw = non_empty_str(args, "path")?.replace('\\', "/");
+    let trimmed = raw.trim_start_matches("./");
+    let norm = if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    };
+    Some(format!("file:{norm}"))
+}
+
 fn call_safety(tools: &Registry, name: &str, args: &Value) -> CallSafety {
     if is_call_concurrency_safe(tools, name, args) {
         return CallSafety::AlwaysSafe;
+    }
+    if let Some(k) = file_target_key(name, args) {
+        return CallSafety::DisjointFile(k);
     }
     match target_key(name, args) {
         Some(k) => CallSafety::DisjointTarget(k),
@@ -1093,13 +1131,26 @@ fn call_safety(tools: &Registry, name: &str, args: &Value) -> CallSafety {
 
 fn jobs_can_run_parallel(tools: &Registry, jobs: &[Prepared], todo: &[usize]) -> bool {
     let mut seen_targets = std::collections::HashSet::new();
+    let mut file_mode: Option<bool> = None;
     for &i in todo {
         match call_safety(tools, &jobs[i].inv.name, &jobs[i].inv.args) {
-            CallSafety::AlwaysSafe => {}
-            CallSafety::DisjointTarget(k) => {
-                if !seen_targets.insert(k) {
+            CallSafety::AlwaysSafe => {
+                if file_mode == Some(true) {
                     return false;
                 }
+                file_mode = Some(false);
+            }
+            CallSafety::DisjointTarget(k) => {
+                if file_mode == Some(true) || !seen_targets.insert(k) {
+                    return false;
+                }
+                file_mode = Some(false);
+            }
+            CallSafety::DisjointFile(k) => {
+                if file_mode == Some(false) || !seen_targets.insert(k) {
+                    return false;
+                }
+                file_mode = Some(true);
             }
             CallSafety::Barrier => return false,
         }
@@ -4263,5 +4314,73 @@ mod external_tests {
             ),
             Some(("POST /rest/system/reboot".into(), None))
         );
+    }
+
+    #[test]
+    fn plan_batch_parallelizes_disjoint_file_edits_without_mixing_reads_or_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = zerith_tools::Registry::new();
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let pipe = Pipeline {
+            core: Some((&tools, &policy)),
+            memory: None,
+            scope: None,
+            middleware: &[],
+            approvals: None,
+            relay: false,
+            inbox: None,
+            spill_dir: None,
+            session_id: "s-file-batch",
+            cancel: &Cancel::default(),
+            orchestrator_root: false,
+            offered: &[],
+            decision: None,
+        };
+        let call = |name: &str, args: Value| ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+
+        let disjoint = vec![
+            call("write_file", json!({"path": "src/a.rs", "content": "a"})),
+            call(
+                "edit_file",
+                json!({"path": "src/b.rs", "old_string": "x", "new_string": "y"}),
+            ),
+            call("multi_edit", json!({"path": "src/c.rs", "edits": []})),
+        ];
+        assert_eq!(pipe.plan_batch(&disjoint), 3);
+
+        let same_file = vec![
+            call(
+                "edit_file",
+                json!({"path": "./src/a.rs", "old_string": "x", "new_string": "y"}),
+            ),
+            call(
+                "edit_file",
+                json!({"path": "src\\a.rs", "old_string": "y", "new_string": "z"}),
+            ),
+        ];
+        assert_eq!(pipe.plan_batch(&same_file), 1);
+
+        let read_then_edit = vec![
+            call("read_file", json!({"path": "src/a.rs"})),
+            call("write_file", json!({"path": "src/b.rs", "content": "b"})),
+        ];
+        assert_eq!(pipe.plan_batch(&read_then_edit), 1);
+
+        let with_verify = vec![
+            call(
+                "multi_edit",
+                json!({"path": "src/a.rs", "edits": [], "verify_cmd": "cargo check"}),
+            ),
+            call("write_file", json!({"path": "src/b.rs", "content": "b"})),
+        ];
+        assert_eq!(pipe.plan_batch(&with_verify), 1);
     }
 }

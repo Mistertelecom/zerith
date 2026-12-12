@@ -636,6 +636,13 @@ fn skips_wait(slow: u64) -> bool {
     slow >= 2 && !slow.is_multiple_of(8)
 }
 
+/// True when a warm, responsive LSP session is already active for `path` and
+/// will answer `warm_diagnostics_for_edit` without skipping its wait.
+pub(crate) fn has_warm_session(workspace: &Path, path: &Path) -> bool {
+    warm_session(workspace, path)
+        .is_some_and(|(sess, _)| !skips_wait(sess.slow_edits.load(Ordering::Relaxed)))
+}
+
 pub fn warm_diagnostics_for_edit(workspace: &Path, path: &Path) -> Option<String> {
     let (sess, lang) = warm_session(workspace, path)?;
     // What the server said about the old text is not about this one: drop it

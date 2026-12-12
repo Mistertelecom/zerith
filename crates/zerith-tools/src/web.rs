@@ -13,7 +13,7 @@
 
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -117,11 +117,41 @@ impl ureq::Resolver for PublicOnly {
 
 // --- fetching ---------------------------------------------------------------
 
+fn http_agent(private: bool) -> &'static ureq::Agent {
+    static PUBLIC_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static PRIVATE_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    if private {
+        PRIVATE_AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout(TIMEOUT)
+                .redirects(MAX_REDIRECTS)
+                .user_agent(BROWSER_UA)
+                .build()
+        })
+    } else {
+        PUBLIC_AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout(TIMEOUT)
+                .redirects(MAX_REDIRECTS)
+                .user_agent(BROWSER_UA)
+                .resolver(PublicOnly)
+                .build()
+        })
+    }
+}
+
 /// One GET, cancellable: the request runs on a thread and the caller polls the
 /// token. The thread is bounded by the request timeout, so a cancelled call
 /// leaves nothing running for long.
 fn get(url: &str, private: bool, exec: &Exec<'_>) -> Result<(String, Vec<u8>)> {
-    request(url, Body::None, &[], private, exec)
+    let headers = [
+        (
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+        ),
+        ("Accept-Language", "en-US,en;q=0.9,pt-BR;q=0.8".to_string()),
+    ];
+    request(url, Body::None, &headers, private, exec)
 }
 
 /// O corpo de uma requisição: nenhum (GET), formulário ou JSON (POST).
@@ -139,14 +169,7 @@ fn request(
     private: bool,
     exec: &Exec<'_>,
 ) -> Result<(String, Vec<u8>)> {
-    let mut b = ureq::AgentBuilder::new()
-        .timeout(TIMEOUT)
-        .redirects(MAX_REDIRECTS)
-        .user_agent("zerith");
-    if !private {
-        b = b.resolver(PublicOnly);
-    }
-    let agent = b.build();
+    let agent = http_agent(private).clone();
     let url_owned = url.to_string();
     let headers: Vec<(String, String)> = headers
         .iter()
@@ -223,11 +246,73 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
+const FETCH_CACHE_CAP: usize = 16;
+const FETCH_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type FetchEntry = (String, Instant, String, Vec<u8>);
+
+fn fetch_cache() -> &'static Mutex<Vec<FetchEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<FetchEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn fetch_cache_get(
+    cache: &mut Vec<FetchEntry>,
+    url: &str,
+    now: Instant,
+) -> Option<(String, Vec<u8>)> {
+    cache.retain(|(_, ts, _, _)| now.saturating_duration_since(*ts) < FETCH_CACHE_TTL);
+    let pos = cache.iter().position(|(u, _, _, _)| u == url)?;
+    let entry = cache.remove(pos);
+    let out = (entry.2.clone(), entry.3.clone());
+    cache.push(entry);
+    Some(out)
+}
+
+fn fetch_cache_put(
+    cache: &mut Vec<FetchEntry>,
+    url: String,
+    now: Instant,
+    ctype: String,
+    body: Vec<u8>,
+) {
+    cache.retain(|(u, ts, _, _)| u != &url && now.saturating_duration_since(*ts) < FETCH_CACHE_TTL);
+    if cache.len() >= FETCH_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push((url, now, ctype, body));
+}
+
 fn fetch(args: &Value, _: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let url = str_arg(args, "url")?;
     check_url(url)?;
     let private = args["allow_private"].as_bool().unwrap_or(false);
-    let (ctype, mut body) = get(url, private, exec)?;
+    let cached = if !private {
+        fetch_cache()
+            .lock()
+            .ok()
+            .and_then(|mut c| fetch_cache_get(&mut c, url, Instant::now()))
+    } else {
+        None
+    };
+    let (ctype, mut body) = match cached {
+        Some(hit) => hit,
+        None => {
+            let fetched = get(url, private, exec)?;
+            if !private {
+                if let Ok(mut c) = fetch_cache().lock() {
+                    fetch_cache_put(
+                        &mut c,
+                        url.to_string(),
+                        Instant::now(),
+                        fetched.0.clone(),
+                        fetched.1.clone(),
+                    );
+                }
+            }
+            fetched
+        }
+    };
     let cut = body.len() > MAX_BODY;
     body.truncate(MAX_BODY);
     let raw = String::from_utf8_lossy(&body).into_owned();
@@ -911,5 +996,32 @@ mod tests {
             ddg_target("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2F%aé%2F%€&x=1"),
             "https://example.com/%aé/%€"
         );
+    }
+
+    #[test]
+    fn fetch_cache_respects_ttl_and_lru_capacity() {
+        let mut cache = Vec::new();
+        let t0 = Instant::now();
+        for i in 0..(FETCH_CACHE_CAP + 2) {
+            fetch_cache_put(
+                &mut cache,
+                format!("https://example.com/{i}"),
+                t0,
+                "text/html".into(),
+                vec![i as u8],
+            );
+        }
+        assert_eq!(cache.len(), FETCH_CACHE_CAP);
+        assert!(fetch_cache_get(&mut cache, "https://example.com/0", t0).is_none());
+        assert_eq!(
+            fetch_cache_get(&mut cache, "https://example.com/2", t0)
+                .unwrap()
+                .1,
+            vec![2]
+        );
+        // Expired entries are evicted cleanly past FETCH_CACHE_TTL.
+        let expired = t0 + FETCH_CACHE_TTL + Duration::from_secs(1);
+        assert!(fetch_cache_get(&mut cache, "https://example.com/2", expired).is_none());
+        assert!(cache.is_empty());
     }
 }

@@ -14,14 +14,19 @@ use zerith_security::glob_match;
 use super::str_arg;
 use crate::{CallCtx, Exec, Result, ToolError};
 
-pub(super) fn list_dir(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
+const MAX_LIST_DIR_ENTRIES: usize = 500;
+
+pub(super) fn list_dir(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let dir: PathBuf = ctx
         .resolve(str_arg(args, "path")?)
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
+    for (idx, entry) in std::fs::read_dir(&dir)?.enumerate() {
+        if idx.is_multiple_of(256) {
+            exec.check()?;
+        }
         let entry = entry?;
         let mut n = entry.file_name().to_string_lossy().to_string();
         if entry.file_type()?.is_dir() {
@@ -36,6 +41,13 @@ pub(super) fn list_dir(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<
         return Ok(format!("(pasta vazia: {})", dir.display()));
     }
     names.sort();
+    let total = names.len();
+    if total > MAX_LIST_DIR_ENTRIES {
+        names.truncate(MAX_LIST_DIR_ENTRIES);
+        names.push(format!(
+            "[mostrados {MAX_LIST_DIR_ENTRIES} de {total} itens; use glob para filtrar]"
+        ));
+    }
     Ok(names.join("\n"))
 }
 
@@ -335,10 +347,101 @@ fn filter_keeps(filter: &str, rel: &str, name: &str) -> bool {
     hit != negated
 }
 
+fn try_rg_glob(pattern: &str, base: &Path, exec: &Exec<'_>) -> Option<Result<String>> {
+    if !base.is_dir() || pattern.starts_with('!') {
+        return None;
+    }
+    let expanded = expand_braces(pattern);
+    if expanded
+        .iter()
+        .any(|p| p.trim().is_empty() || p.starts_with('!'))
+    {
+        return None;
+    }
+    let mut cmd = Command::new(rg_program()?);
+    cmd.current_dir(base).arg("--files").arg("--hidden");
+    for d in SKIPPED_DIRS {
+        cmd.arg("--glob").arg(format!("!{d}/"));
+    }
+    for p in &expanded {
+        let pat = p.strip_prefix("./").unwrap_or(p);
+        cmd.arg("--glob").arg(pat);
+    }
+    cmd.arg(".");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut raw_line = String::new();
+    loop {
+        if let Err(e) = exec.check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(e));
+        }
+        raw_line.clear();
+        match reader.read_line(&mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if hits.len() >= MAX_MATCHES {
+                    truncated = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                let l = raw_line.trim_end_matches(['\r', '\n']);
+                let clean = l
+                    .strip_prefix("./")
+                    .or_else(|| l.strip_prefix(".\\"))
+                    .unwrap_or(l)
+                    .replace('\\', "/");
+                if !clean.is_empty() {
+                    hits.push(clean);
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    if !truncated {
+        let status = child.wait().ok()?;
+        let code = status.code().unwrap_or(2);
+        if code == 2 && hits.is_empty() {
+            return None;
+        }
+    }
+    if hits.is_empty() {
+        return Some(Ok("nenhum arquivo encontrado".into()));
+    }
+    if !truncated {
+        hits.sort();
+    } else {
+        hits.push(format!("[parado em {MAX_MATCHES} resultados]"));
+    }
+    Some(Ok(hits.join("\n")))
+}
+
 pub(super) fn glob(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let pattern = str_arg(args, "pattern")?.replace('\\', "/");
     let bare_name = !pattern.contains('/');
     let base = ctx.resolve(args["path"].as_str().unwrap_or("."));
+    if let Some(res) = try_rg_glob(&pattern, &base, exec) {
+        return res;
+    }
     let mut hits = Vec::new();
     for item in walk(&base, exec) {
         let (rel, entry) = item?;
@@ -1946,5 +2049,43 @@ mod tests {
         assert!(cache.entries.contains_key(Path::new("f4.rs")));
         assert!(!cache.entries.contains_key(Path::new("f1.rs")));
         assert!(!cache.entries.contains_key(Path::new("f2.rs")));
+    }
+
+    #[test]
+    fn list_dir_caps_large_directories_and_reports_total() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..520 {
+            std::fs::write(dir.path().join(format!("item_{i:03}.txt")), b"").unwrap();
+        }
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let host = crate::Host::default();
+        let cancel = zerith_providers::Cancel::default();
+        let exec = crate::Exec {
+            host: &host,
+            cancel: &cancel,
+            timeout: Duration::from_secs(10),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let out = list_dir(&serde_json::json!({"path": "."}), &ctx, &exec).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), MAX_LIST_DIR_ENTRIES + 1);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains(&format!("mostrados {MAX_LIST_DIR_ENTRIES} de 520")),
+            "{}",
+            lines.last().unwrap()
+        );
     }
 }

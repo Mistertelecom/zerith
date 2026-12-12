@@ -6,6 +6,8 @@ pub fn discover_local_serial_ports() -> Vec<(String, String)> {
     let mut found = Vec::new();
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(out) = std::process::Command::new("powershell")
             .args([
                 "-NoLogo",
@@ -14,6 +16,7 @@ pub fn discover_local_serial_ports() -> Vec<(String, String)> {
                 "-Command",
                 "Get-CimInstance Win32_PnPEntity | Where-Object { $_.Name -match '\\(COM\\d+\\)' } | ForEach-Object { $_.Name }",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -37,6 +40,7 @@ pub fn discover_local_serial_ports() -> Vec<(String, String)> {
                     "-Command",
                     "[System.IO.Ports.SerialPort]::GetPortNames()",
                 ])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
             {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -157,6 +161,11 @@ pub(super) fn run_command_watched(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let mut child = cmd.spawn().map_err(ToolError::Io)?;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();

@@ -400,11 +400,15 @@ fn remove_profile(profile: &Path) -> bool {
 /// in use by another Zerith is never touched.
 fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
-    let out = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let out = {
+        use std::os::windows::process::CommandExt;
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+    };
     #[cfg(not(windows))]
     let out = Command::new("kill")
         .args(["-0", &pid.to_string()])

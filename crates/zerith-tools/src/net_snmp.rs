@@ -1871,6 +1871,11 @@ fn run_snmp_v3(
     for oid in &target_oids {
         exec.check()?;
         let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         cmd.args([
             "-v3",
             "-u",

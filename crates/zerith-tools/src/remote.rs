@@ -211,11 +211,17 @@ impl crate::Tool for RemoteShellTool {
             return Err(crate::ToolError::BadArguments("command está vazio".into()));
         }
         let (prog, prog_args) = wrap_remote_command(&self.target, cmd);
-        let mut child = Command::new(&prog)
-            .args(&prog_args)
+        let mut c = Command::new(&prog);
+        c.args(&prog_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = c
             .spawn()
             .map_err(|e| crate::ToolError::Failed(format!("falha ao iniciar {prog}: {e}")))?;
 

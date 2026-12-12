@@ -166,9 +166,14 @@ mod win {
     }
 
     fn has_low_label(p: &Path) -> bool {
-        Command::new("icacls")
-            .arg(p)
-            .output()
+        let mut cmd = Command::new("icacls");
+        cmd.arg(p);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.output()
             .map(|o| {
                 // `icacls` localizes some words but not the label's name.
                 String::from_utf8_lossy(&o.stdout).contains("Low Mandatory Level")

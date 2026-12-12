@@ -520,6 +520,7 @@ fn shell(command: &str) -> Command {
     let mut c = Command::new("cmd");
     // raw_arg: std's quoting is for C runtimes, and cmd parses quotes its own way.
     c.raw_arg(format!("/S /C \"{command}\""));
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     c
 }
 
@@ -541,11 +542,13 @@ fn shell(command: &str) -> Command {
 
 #[cfg(windows)]
 fn kill_tree(child: &mut std::process::Child) {
+    use std::os::windows::process::CommandExt;
     // `cmd /C` runs the real work in a grandchild; killing cmd alone leaves it.
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .status();
     let _ = child.kill();
     let _ = child.wait();

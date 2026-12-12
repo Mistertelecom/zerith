@@ -1645,11 +1645,14 @@ fn install_obscura(root: &Path, exec: &Exec<'_>) -> Result<String> {
         .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
         .filter(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from("tar"));
-    let out = Command::new(tar)
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&stage)
+    let mut cmd = Command::new(tar);
+    cmd.arg("-xf").arg(&archive).arg("-C").arg(&stage);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
         .output()
         .map_err(|e| ToolError::Failed(format!("tar não encontrado: {e}")))?;
     let _ = std::fs::remove_file(&archive);

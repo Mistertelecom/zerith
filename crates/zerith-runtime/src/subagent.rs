@@ -585,8 +585,19 @@ struct WorktreeGuard {
 }
 
 impl WorktreeGuard {
+    fn git_cmd() -> std::process::Command {
+        #[allow(unused_mut)]
+        let mut cmd = std::process::Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd
+    }
+
     fn enter(workspace: &Path, id: &str) -> Result<Self, String> {
-        let top = std::process::Command::new("git")
+        let top = Self::git_cmd()
             .arg("-C")
             .arg(workspace)
             .args(["rev-parse", "--show-toplevel"])
@@ -600,7 +611,7 @@ impl WorktreeGuard {
         if wt_dir.exists() {
             let _ = std::fs::remove_dir_all(&wt_dir);
         }
-        let add = std::process::Command::new("git")
+        let add = Self::git_cmd()
             .arg("-C")
             .arg(&repo_root)
             .args(["worktree", "add", "--detach"])
@@ -630,7 +641,7 @@ impl WorktreeGuard {
         if !std::mem::take(&mut self.active) {
             return None;
         }
-        let status = std::process::Command::new("git")
+        let status = Self::git_cmd()
             .arg("-C")
             .arg(&self.worktree_dir)
             .args(["status", "--porcelain"])
@@ -640,7 +651,7 @@ impl WorktreeGuard {
             .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
             .unwrap_or(false);
         if !dirty {
-            let _ = std::process::Command::new("git")
+            let _ = Self::git_cmd()
                 .arg("-C")
                 .arg(&self.repo_root)
                 .args(["worktree", "remove", "--force"])
@@ -648,7 +659,7 @@ impl WorktreeGuard {
                 .output();
             return None;
         }
-        let stat = std::process::Command::new("git")
+        let stat = Self::git_cmd()
             .arg("-C")
             .arg(&self.worktree_dir)
             .args(["diff", "--stat"])

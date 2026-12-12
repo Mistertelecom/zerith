@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.91" src="https://img.shields.io/badge/release-v0.4.91-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.92" src="https://img.shields.io/badge/release-v0.4.92-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.91 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.92 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,13 @@
 
 ---
 
-## What's New in `v0.4.91`
+## What's New in `v0.4.92`
+
+- **Antigravity-Style `ask_user` Card & Custom Free-Text Replies:** Interactive question cards redesigned with hairline header/body/footer anatomy, numbered `1..N` keycaps with keyboard shortcuts, multi-question progress pill, an inline **Other / Outra resposta** free-text option (compatible with single & multi-select), direct composer-to-question routing, and reinforced runtime prompt handling.
+- **High-Throughput `shell` & Unix Process-Group Termination (`zerith-tools` + `zerith-security`):** `Condvar`-driven stdout/stderr pipe drain wakeups (removing 20 ms polling loops and fixed 150 ms teardown sleeps), silent-window prompt detection deduplication scanning only the trailing `<= 2 KB` slice, post-kill descendant pipe draining, and direct POSIX `kill(-pid, 9)` FFI on Unix instead of spawning `/bin/kill`.
+- **No Flashing Windows Consoles:** Added `CREATE_NO_WINDOW` across background subprocesses (`hooks`, `git worktree`, `icacls`, network diagnostics, `remote`, `net_snmp`, `browser` extraction, and `tasklist`) so Desktop sessions never flash transient `cmd.exe` windows.
+- **Faster File Search & Pooled HTTP Web Tools:** `rg --files` acceleration in `glob`, bounded `list_dir` entry sorting, pooled `ureq::Agent` clients for HTTP fetches, and bounded TTL/LRU caching for public `web_fetch` pages.
+- **Faster Code Writing & Merge Fallback (`v0.4.91`):** Parallel `DisjointFile` edits, warm LSP `postcheck` fast-path, streaming >10 MB `read_file`, 4-arm hybrid memory + Living Pages (`SQLite V13`), TrueColor CLI `ui.rs`, and chronological Desktop UI.
 
 - **Faster Code Writing & Merge Fallback:** Parallel execution (`DisjointFile`) for `write_file`/`edit_file`/`multi_edit` across distinct files, skipping redundant CLI `postcheck` subprocesses when a warm LSP session is already active, and fail-open `routing.apply_model` fallback in `edit_file` with anti-truncation guardrails.
 - **Streaming File I/O & Stability:** Streaming line/tail reader in `read_file` for files over 10 MB, UTF-16 LE/BE BOM decoding, automatic CRLF & UTF-8 BOM preservation plus fast directory guards in `write_file`, size bounds for `ast_grep` (4 MB), RepoMap `ts_syms` (2 MB) and `/review` untracked prefixes, and an LRU encoded image cache in `zerith-providers`.

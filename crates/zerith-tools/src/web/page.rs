@@ -405,8 +405,8 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Link absoluto a partir da URL da página. Âncora e `javascript:` não viram
-/// link. ponytail: `../` fica como está; normalizar se um modelo tropeçar.
+/// Link absoluto a partir da URL da página, normalizando `.` e `..`. Âncora
+/// e `javascript:` não viram link.
 fn resolve(href: &str, base: &str) -> Option<String> {
     let h = href.trim();
     let lower = h.to_ascii_lowercase();
@@ -423,12 +423,44 @@ fn resolve(href: &str, base: &str) -> Option<String> {
         return Some(format!("{scheme}://{net}"));
     }
     if h.starts_with('/') {
-        return Some(format!("{origin}{h}"));
+        return Some(format!("{origin}{}", normalize_path(h)));
     }
     let path = rest[host_end..].split(['?', '#']).next().unwrap_or("");
     let dir = &path[..path.rfind('/').map_or(0, |p| p + 1)];
     let dir = if dir.is_empty() { "/" } else { dir };
-    Some(format!("{origin}{dir}{h}"))
+    Some(format!("{origin}{}", normalize_path(&format!("{dir}{h}"))))
+}
+
+fn normalize_path(path_and_rest: &str) -> String {
+    let (path, suffix) = match path_and_rest.find(['?', '#']) {
+        Some(idx) => (&path_and_rest[..idx], &path_and_rest[idx..]),
+        None => (path_and_rest, ""),
+    };
+    let trailing_slash = path == "/"
+        || path.ends_with('/')
+        || path.ends_with("/.")
+        || path.ends_with("/..")
+        || path == "."
+        || path == "..";
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    let mut out = if stack.is_empty() {
+        "/".to_string()
+    } else if trailing_slash {
+        format!("/{}/", stack.join("/"))
+    } else {
+        format!("/{}", stack.join("/"))
+    };
+    out.push_str(suffix);
+    out
 }
 
 /// Entidades HTML: numéricas e as nomeadas comuns.
@@ -728,7 +760,7 @@ mod tests {
         );
         assert_eq!(
             md,
-            "Olá & mundo é!\n\n- a\n  - b\n\ntopo [rel](https://h.com/d/../x)\n\n| a\\|b |\n| --- |"
+            "Olá & mundo é!\n\n- a\n  - b\n\ntopo [rel](https://h.com/x)\n\n| a\\|b |\n| --- |"
         );
         // Um header dentro do artigo é parte do texto.
         let md = html_to_markdown(
@@ -767,5 +799,30 @@ mod tests {
         let none = extract(&md, "zzzz", None);
         assert!(none.contains("nenhum trecho casou"));
         assert!(none.contains("não foi possível gravar"));
+    }
+
+    #[test]
+    fn resolve_normalizes_dot_and_parent_segments_preserving_queries() {
+        let base = "https://docs.example.com/v2/guide/intro.html";
+        assert_eq!(
+            resolve("../api/auth.html", base).as_deref(),
+            Some("https://docs.example.com/v2/api/auth.html")
+        );
+        assert_eq!(
+            resolve("./setup/../install/", base).as_deref(),
+            Some("https://docs.example.com/v2/guide/install/")
+        );
+        assert_eq!(
+            resolve("../../../../../root.html?from=../old#top", base).as_deref(),
+            Some("https://docs.example.com/root.html?from=../old#top")
+        );
+        assert_eq!(
+            resolve("/v1/./sub/../leaf", base).as_deref(),
+            Some("https://docs.example.com/v1/leaf")
+        );
+        assert_eq!(
+            resolve("..", base).as_deref(),
+            Some("https://docs.example.com/v2/")
+        );
     }
 }

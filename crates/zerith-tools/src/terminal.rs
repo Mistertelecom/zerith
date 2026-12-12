@@ -195,6 +195,36 @@ fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Term>> {
 /// The ones `net_connect` can reopen also live in `<root>/terminals.json`
 /// (no secrets: the arguments carry the vault name, never a password), so
 /// a conversation picks its device sessions up after the app restarts.
+/// When a dropped session was last used: either a live session's `Instant`
+/// clock or a wall-clock Unix timestamp restored from `terminals.json`.
+#[derive(Clone)]
+enum LastUsed {
+    Live(Arc<Mutex<Instant>>),
+    Saved(u64),
+}
+
+impl LastUsed {
+    fn age(&self) -> Duration {
+        match self {
+            Self::Live(at) => at.lock().map_or(REOPEN_WINDOW, |t| t.elapsed()),
+            Self::Saved(ts) => Duration::from_secs(unix_now().saturating_sub(*ts)),
+        }
+    }
+
+    fn is_recent(&self) -> bool {
+        self.age() < REOPEN_WINDOW
+    }
+
+    fn unix_secs(&self, now: u64) -> u64 {
+        match self {
+            Self::Live(at) => at
+                .lock()
+                .map_or(0, |t| now.saturating_sub(t.elapsed().as_secs())),
+            Self::Saved(ts) => *ts,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Remembered {
     owner: Option<String>,
@@ -204,8 +234,8 @@ struct Remembered {
     role: Option<String>,
     /// `net_connect` arguments; `None` for `terminal_open`, never reopened.
     reopen: Option<Value>,
-    /// The live session's clock, still readable after it closed.
-    last_used: Arc<Mutex<Instant>>,
+    /// When the session was last used, across both live runs and restarts.
+    last_used: LastUsed,
 }
 
 /// A dropped session is reopened only if it was used this recently: past
@@ -254,9 +284,6 @@ fn remembered() -> std::sync::MutexGuard<'static, HashMap<String, Remembered>> {
 }
 
 /// The registry left by the previous run, within the reopen window.
-// ponytail: an entry older than the machine's uptime (reboot, then the app
-// opened right away) cannot become an `Instant` and is dropped; store wall
-// time in `Remembered` if that ever matters.
 fn load_saved(path: &std::path::Path) -> HashMap<String, Remembered> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashMap::new();
@@ -266,12 +293,9 @@ fn load_saved(path: &std::path::Path) -> HashMap<String, Remembered> {
     let mut out = HashMap::new();
     for s in saved {
         let age = Duration::from_secs(now.saturating_sub(s.last_used));
-        let Some(at) = Instant::now()
-            .checked_sub(age)
-            .filter(|_| age < REOPEN_WINDOW)
-        else {
+        if age >= REOPEN_WINDOW {
             continue;
-        };
+        }
         if let Some(n) =
             s.id.strip_prefix("term-")
                 .and_then(|n| n.parse::<u64>().ok())
@@ -287,7 +311,7 @@ fn load_saved(path: &std::path::Path) -> HashMap<String, Remembered> {
                 device: s.device,
                 role: s.role,
                 reopen: Some(s.reopen),
-                last_used: Arc::new(Mutex::new(at)),
+                last_used: LastUsed::Saved(s.last_used),
             },
         );
     }
@@ -312,7 +336,6 @@ fn write_saved(path: &std::path::Path, r: &HashMap<String, Remembered>) {
     let saved: Vec<SavedTerm> = r
         .iter()
         .filter_map(|(id, e)| {
-            let age = e.last_used.lock().map_or(REOPEN_WINDOW, |t| t.elapsed());
             Some(SavedTerm {
                 id: id.clone(),
                 owner: e.owner.clone(),
@@ -321,7 +344,7 @@ fn write_saved(path: &std::path::Path, r: &HashMap<String, Remembered>) {
                 device: e.device.clone(),
                 role: e.role.clone(),
                 reopen: e.reopen.clone()?,
-                last_used: now.saturating_sub(age.as_secs()),
+                last_used: e.last_used.unix_secs(now),
             })
         })
         .collect();
@@ -377,10 +400,7 @@ pub(crate) fn reopen_args(id: &str, session: Option<&str>) -> Option<Value> {
         return None;
     }
     let r = remembered().get(id).cloned()?;
-    let recent = r
-        .last_used
-        .lock()
-        .is_ok_and(|t| t.elapsed() < REOPEN_WINDOW);
+    let recent = r.last_used.is_recent();
     (recent && r.owner.as_deref() == session)
         .then_some(r.reopen)
         .flatten()
@@ -967,12 +987,7 @@ fn reap() {
     let live: Vec<String> = lock().keys().cloned().collect();
     let mut r = remembered();
     let before = r.len();
-    r.retain(|id, r| {
-        live.contains(id)
-            || r.last_used
-                .lock()
-                .is_ok_and(|t| t.elapsed() < REOPEN_WINDOW)
-    });
+    r.retain(|id, r| live.contains(id) || r.last_used.is_recent());
     let dropped = r.len() != before;
     save_remembered(&r, dropped);
 }
@@ -1134,7 +1149,7 @@ pub(crate) fn open_with_meta(
                 device: meta.device.clone(),
                 role: meta.role.clone(),
                 reopen: None,
-                last_used: meta.last_used.clone(),
+                last_used: LastUsed::Live(meta.last_used.clone()),
             },
         );
         notify_changed();
@@ -2206,10 +2221,32 @@ fn looks_like_prompt(text: &str) -> bool {
         })
 }
 
+/// Applies VT100 column-0 carriage-return overwrites while preserving blank-safe
+/// tails and partial line-wrapping echoes (e.g. RouterOS).
+fn apply_cr(line: &str) -> String {
+    let line = line.trim_end_matches('\r');
+    if !line.contains('\r') {
+        return line.to_string();
+    }
+    let mut buf: Vec<char> = Vec::new();
+    for seg in line.split('\r') {
+        if seg.trim().is_empty() && !buf.is_empty() {
+            continue;
+        }
+        for (i, ch) in seg.chars().enumerate() {
+            if i < buf.len() {
+                buf[i] = ch;
+            } else {
+                buf.push(ch);
+            }
+        }
+    }
+    buf.into_iter().collect()
+}
+
 /// Terminal output as text: escape sequences (colors, cursor moves, titles)
-/// and carriage returns out, trailing padding trimmed.
-// ponytail: a repaint that moves the cursor up shows as repeated lines; a
-// real screen model (vt100 crate) if a full-screen program ever matters.
+/// removed, carriage-return (`\r`) column-0 overwrites applied, and trailing
+/// padding trimmed.
 fn clean(raw: &[u8]) -> String {
     static ANSI: OnceLock<Regex> = OnceLock::new();
     let re = ANSI.get_or_init(|| {
@@ -2220,7 +2257,8 @@ fn clean(raw: &[u8]) -> String {
     let s = re.replace_all(&s, "");
     s.split('\n')
         .map(|l| {
-            l.chars()
+            apply_cr(l)
+                .chars()
                 .filter(|c| !c.is_control() || *c == '\t')
                 .collect::<String>()
                 .trim_end()
@@ -2996,7 +3034,7 @@ mod tests {
             device: Some("core-1".into()),
             role: Some("core".into()),
             reopen,
-            last_used: Arc::new(Mutex::new(Instant::now() - ago)),
+            last_used: LastUsed::Live(Arc::new(Mutex::new(Instant::now() - ago))),
         };
         let mut r = HashMap::new();
         r.insert(
@@ -3011,10 +3049,51 @@ mod tests {
         let e = &back["term-41"];
         assert_eq!(e.reopen, Some(json!({"device": "core-1"})));
         assert_eq!(e.owner.as_deref(), Some("s1"));
+        assert!(matches!(e.last_used, LastUsed::Saved(_)));
         assert!(NEXT_TERM.load(Ordering::Relaxed) > 41);
+
+        // An entry older than REOPEN_WINDOW is dropped, while one inside it
+        // survives regardless of system uptime.
+        let now = unix_now();
+        let saved_json = serde_json::to_string(&vec![
+            SavedTerm {
+                id: "term-43".into(),
+                owner: None,
+                command: "ssh host".into(),
+                vendor: None,
+                device: None,
+                role: None,
+                reopen: json!({"host": "10.0.0.2"}),
+                last_used: now.saturating_sub(REOPEN_WINDOW.as_secs() - 60),
+            },
+            SavedTerm {
+                id: "term-44".into(),
+                owner: None,
+                command: "ssh old".into(),
+                vendor: None,
+                device: None,
+                role: None,
+                reopen: json!({"host": "10.0.0.3"}),
+                last_used: now.saturating_sub(REOPEN_WINDOW.as_secs() + 60),
+            },
+        ])
+        .unwrap();
+        std::fs::write(&path, saved_json).unwrap();
+        let loaded = load_saved(&path);
+        assert!(loaded.contains_key("term-43"));
+        assert!(!loaded.contains_key("term-44"));
+
         // Nothing left to reopen: the file goes away.
         write_saved(&path, &HashMap::new());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn clean_collapses_carriage_return_overwrites_without_breaking_crlf() {
+        assert_eq!(clean(b"line1\r\nline2\r\n"), "line1\nline2");
+        assert_eq!(clean(b"10% \r50% \r100% done\r\nnext"), "100% done\nnext");
+        assert_eq!(clean(b"Router#\r"), "Router#");
+        assert_eq!(clean(b"progress 100%\r   \nend"), "progress 100%\nend");
     }
 
     #[test]
@@ -3029,7 +3108,7 @@ mod tests {
                 device: None,
                 role: None,
                 reopen: None,
-                last_used: Arc::new(Mutex::new(Instant::now())),
+                last_used: LastUsed::Live(Arc::new(Mutex::new(Instant::now()))),
             },
         );
         remember_reopen(

@@ -508,7 +508,7 @@ fn parse(out: &str) -> Vec<Diag> {
     let py_sorry = Regex::new(r"^Sorry:\s+(\w*Error):\s+(.+)\s+\((.+),\s+line\s+(\d+)\)$").unwrap();
     let num = |s: Option<regex::Match>| s.and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
     let mut v = Vec::new();
-    let mut py: Option<(String, u32)> = None;
+    let mut py: Option<(String, u32, Option<u32>)> = None;
     for line in out.lines().map(str::trim_end) {
         if let Some(c) = gh_ann.captures(line) {
             let mut file = None;
@@ -580,18 +580,27 @@ fn parse(out: &str) -> Vec<Diag> {
                 msg,
             });
         } else if let Some(c) = py_at.captures(line) {
-            py = Some((c[1].into(), num(c.get(2))));
-        } else if let (Some(c), Some((file, l))) = (py_err.captures(line), py.as_ref()) {
-            // ponytail: py_compile prints no column, only a caret under a
-            // re-indented line; col 1 until a checker with columns is used.
+            py = Some((c[1].into(), num(c.get(2)), None));
+        } else if let (Some(c), Some((file, l, col))) = (py_err.captures(line), py.as_ref()) {
             v.push(Diag {
                 file: file.clone(),
                 line: *l,
-                col: 1,
+                col: col.unwrap_or(1),
                 warn: c[1].ends_with("Warning"),
                 msg: format!("{}: {}", &c[1], &c[2]),
             });
             py = None;
+        } else if let Some((_, _, ref mut col)) = py {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && trimmed.contains('^')
+                && trimmed.chars().all(|ch| ch == '^' || ch == '~')
+            {
+                if let Some(pos) = line.chars().position(|ch| ch == '^') {
+                    // Python indents traceback source and caret lines by 4 spaces.
+                    *col = Some(pos.saturating_sub(4).saturating_add(1) as u32);
+                }
+            }
         }
     }
     v
@@ -911,7 +920,7 @@ src\\main.rs:2:18: error[E0308]: mismatched types: expected `u32`, found `&str`\
         let v = parse("exit 1\n--- stderr\n  File \"bad.py\", line 3\r\n    def f(:\r\n          ^\r\nSyntaxError: invalid syntax\r\n");
         assert_eq!(
             v,
-            vec![d("bad.py", 3, 1, false, "SyntaxError: invalid syntax")]
+            vec![d("bad.py", 3, 7, false, "SyntaxError: invalid syntax")]
         );
     }
 
@@ -1215,5 +1224,29 @@ src\\main.rs:2:18: error[E0308]: mismatched types: expected `u32`, found `&str`\
         assert!(!parsed_c[0].warn);
         assert_eq!(parsed_c[1].file, "src/d.ts");
         assert!(parsed_c[1].warn);
+    }
+
+    #[test]
+    fn py_compile_extracts_column_from_caret_and_tilde_markers() {
+        let out = "\
+  File \"app.py\", line 12
+    if x == 1
+             ^
+SyntaxError: expected ':'
+  File \"sub.py\", line 4
+    total = a +++ b
+              ~^~
+SyntaxError: invalid syntax
+";
+        let parsed = parse(out);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(
+            parsed[0],
+            d("app.py", 12, 10, false, "SyntaxError: expected ':'")
+        );
+        assert_eq!(
+            parsed[1],
+            d("sub.py", 4, 12, false, "SyntaxError: invalid syntax")
+        );
     }
 }

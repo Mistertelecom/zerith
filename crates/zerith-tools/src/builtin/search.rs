@@ -1322,6 +1322,55 @@ fn save_tag_cache(file: &Path, rows: &[(&Path, &Stamp, &FileSyms)]) {
     let _ = super::write_atomic(file, out.as_bytes());
 }
 
+const MAX_CACHE_ENTRIES: usize = 20_000;
+
+#[derive(Default)]
+struct SymCache {
+    tick: u64,
+    entries: HashMap<PathBuf, (Stamp, Arc<FileSyms>, u64)>,
+}
+
+impl SymCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, path: &Path, stamp: &Stamp) -> Option<Arc<FileSyms>> {
+        let f = self
+            .entries
+            .get(path)
+            .filter(|(s, _, _)| s == stamp)
+            .map(|(_, f, _)| Arc::clone(f))?;
+        let t = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.2 = t;
+        }
+        Some(f)
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: Stamp, syms: Arc<FileSyms>) {
+        self.insert_with_cap(path, stamp, syms, MAX_CACHE_ENTRIES);
+    }
+
+    fn insert_with_cap(&mut self, path: PathBuf, stamp: Stamp, syms: Arc<FileSyms>, cap: usize) {
+        if !self.entries.contains_key(&path) && self.entries.len() >= cap && cap > 0 {
+            let drop_count = (self.entries.len() - cap + 1).max(self.entries.len() / 2);
+            let mut order: Vec<(u64, PathBuf)> = self
+                .entries
+                .iter()
+                .map(|(k, (_, _, used))| (*used, k.clone()))
+                .collect();
+            order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, victim) in order.into_iter().take(drop_count) {
+                self.entries.remove(&victim);
+            }
+        }
+        let t = self.next_tick();
+        self.entries.insert(path, (stamp, syms, t));
+    }
+}
+
 /// Tags do arquivo, em cache por tamanho e mtime (como o Aider
 /// `repomap.py`): na memória do processo e, por `disk`, no arquivo do
 /// mapa. `None`: sem gramática ou ilegível.
@@ -1330,19 +1379,16 @@ fn ts_syms(
     meta: &std::fs::Metadata,
     disk: &HashMap<PathBuf, (Value, Arc<FileSyms>)>,
 ) -> Option<Arc<FileSyms>> {
-    type Cache = Mutex<HashMap<PathBuf, (Stamp, Arc<FileSyms>)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<SymCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let stamp = (meta.len(), meta.modified().ok());
-    if let Some((s, f)) = cache.lock().ok().and_then(|g| g.get(path).cloned()) {
-        if s == stamp {
-            return Some(f);
-        }
+    if let Some(f) = cache.lock().ok().and_then(|mut g| g.get(path, &stamp)) {
+        return Some(f);
     }
     if let Some((s, f)) = disk.get(path) {
         if *s == stamp_json(&stamp) {
             if let Ok(mut g) = cache.lock() {
-                g.insert(path.to_path_buf(), (stamp, f.clone()));
+                g.insert(path.to_path_buf(), stamp, f.clone());
             }
             return Some(f.clone());
         }
@@ -1365,12 +1411,7 @@ fn ts_syms(
         refs: tags.refs,
     });
     if let Ok(mut g) = cache.lock() {
-        // ponytail: esvazia inteiro passados 20 mil arquivos (vários repos no
-        // mesmo processo); LRU se isso pesar.
-        if g.len() > 20_000 {
-            g.clear();
-        }
-        g.insert(path.to_path_buf(), (stamp, f.clone()));
+        g.insert(path.to_path_buf(), stamp, f.clone());
     }
     Some(f)
 }
@@ -1878,5 +1919,27 @@ mod tests {
         assert!(is_mappable_ext("Program.cs"));
         assert!(is_mappable_ext("App.vue"));
         assert!(is_mappable_ext("App.svelte"));
+    }
+
+    #[test]
+    fn sym_cache_evicts_oldest_half_without_dropping_hot_entries() {
+        let mut cache = SymCache::default();
+        let syms = Arc::new(FileSyms {
+            syms: Vec::new(),
+            refs: BTreeMap::new(),
+        });
+        let stamp: Stamp = (10, None);
+        for i in 0..4 {
+            cache.insert_with_cap(PathBuf::from(format!("f{i}.rs")), stamp, syms.clone(), 4);
+        }
+        // Touch f0 so it becomes hottest alongside f3.
+        assert!(cache.get(Path::new("f0.rs"), &stamp).is_some());
+        cache.insert_with_cap(PathBuf::from("f4.rs"), stamp, syms, 4);
+
+        assert!(cache.entries.contains_key(Path::new("f0.rs")));
+        assert!(cache.entries.contains_key(Path::new("f3.rs")));
+        assert!(cache.entries.contains_key(Path::new("f4.rs")));
+        assert!(!cache.entries.contains_key(Path::new("f1.rs")));
+        assert!(!cache.entries.contains_key(Path::new("f2.rs")));
     }
 }

@@ -91,13 +91,17 @@ impl Server {
                 .collect::<Vec<_>>()
         };
         match (&self.cfg.command, &self.cfg.url) {
-            (Some(cmd), _) => Client::connect_env(
-                &self.cfg.name,
-                cmd,
-                &self.cfg.args,
-                &pairs(&self.extra.env),
-                timeout,
-            ),
+            (Some(cmd), _) => {
+                let mut merged = self.cfg.env.clone();
+                merged.extend(self.extra.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                Client::connect_env(
+                    &self.cfg.name,
+                    cmd,
+                    &self.cfg.args,
+                    &pairs(&merged),
+                    timeout,
+                )
+            }
             (None, Some(url)) => {
                 let auth = self
                     .cfg
@@ -1179,6 +1183,7 @@ mod tests {
                 url: None,
                 timeout_ms: Some(100),
                 auth: None,
+                env: std::collections::BTreeMap::new(),
                 origin: crate::config::Origin::User,
             },
             extra: Extra::default(),

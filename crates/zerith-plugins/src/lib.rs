@@ -86,6 +86,8 @@ pub struct McpEntry {
     pub args: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// What enabled, reviewed plugins add. Paths are absolute, inside the
@@ -546,6 +548,7 @@ impl Library {
                         url: e.url.clone(),
                         timeout_ms: None,
                         auth: None,
+                        env: e.env.clone(),
                         origin: zerith_mcp::Origin::User,
                     },
                 ));
@@ -667,6 +670,7 @@ fn validate_bundle(m: &Manifest, root: &Path) -> Result<()> {
             url: e.url.clone(),
             timeout_ms: None,
             auth: None,
+            env: e.env.clone(),
             origin: zerith_mcp::Origin::User,
         };
         cfg.validate().map_err(|why| bad("mcp", why))?;

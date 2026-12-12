@@ -41,6 +41,8 @@ pub struct ServerConfig {
     /// tokens live in the OS vault, never here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(skip, default = "user")]
     pub origin: Origin,
 }
@@ -378,6 +380,7 @@ pub fn parse_add(args: &[String]) -> Result<ServerConfig, String> {
         url: None,
         timeout_ms: None,
         auth: None,
+        env: BTreeMap::new(),
         origin: Origin::User,
     };
     let mut i = 1;

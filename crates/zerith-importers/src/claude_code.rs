@@ -578,6 +578,7 @@ pub fn mcp_from_claude_json(name: &str, v: &Value, desktop: bool) -> McpCandidat
         url: s("url").filter(|u| !u.is_empty()),
         timeout_ms: None,
         auth: None,
+        env: Default::default(),
         origin: zerith_mcp::Origin::User,
     };
     let extra = Extra {
@@ -644,6 +645,7 @@ pub fn mcp_from_codex_toml(name: &str, t: &toml::Table) -> McpCandidate {
         url: s("url").filter(|u| !u.is_empty()),
         timeout_ms: timeout,
         auth: None,
+        env: Default::default(),
         origin: zerith_mcp::Origin::User,
     };
     let extra = Extra {
@@ -2552,6 +2554,7 @@ pub(crate) mod tests {
                 url: None,
                 timeout_ms: None,
                 auth: None,
+                env: Default::default(),
                 origin: zerith_mcp::Origin::User,
             },
         )

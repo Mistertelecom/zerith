@@ -51,6 +51,7 @@ fn config(url: String) -> ServerConfig {
         url: Some(url),
         timeout_ms: Some(5000),
         auth: None,
+        env: Default::default(),
         origin: Origin::User,
     }
 }

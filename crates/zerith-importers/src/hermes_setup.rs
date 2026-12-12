@@ -195,6 +195,7 @@ impl HermesMcp {
             url: self.url.clone(),
             timeout_ms: self.timeout_secs.map(|s| s * 1000),
             auth: self.oauth.then(|| "oauth".to_string()),
+            env: Default::default(),
             origin: Origin::User,
         }
     }

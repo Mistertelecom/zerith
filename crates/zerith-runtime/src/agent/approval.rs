@@ -211,12 +211,21 @@ pub fn approval_grant_key(tool: &str, args: &Value) -> String {
     format!("shell:prefix:{tok0} *")
 }
 
+const MAX_EARLY_ANSWERS: usize = 128;
+
+fn park_early(map: &mut HashMap<u64, Approval>, id: u64, approval: Approval) {
+    if !map.contains_key(&id) && map.len() >= MAX_EARLY_ANSWERS {
+        if let Some(oldest) = map.keys().min().copied() {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(id, approval);
+}
+
 impl ApprovalGate {
     /// Blocks until the answer for `id` arrives. Fails closed: a cancel, or a
     /// sender that went away, is a Deny. Several waiters may share the gate:
     /// an answer meant for another one is parked for it, not dropped.
-    // ponytail: parked answers to prompts nobody waits for anymore are never
-    // pruned; a few bytes per stale answer.
     pub(crate) fn wait(&self, id: u64, cancel: &Cancel) -> Approval {
         loop {
             if cancel.is_cancelled() {
@@ -233,7 +242,7 @@ impl ApprovalGate {
                 Ok((got, a)) => {
                     drop(rx);
                     if let Ok(mut e) = self.early.lock() {
-                        e.insert(got, a);
+                        park_early(&mut e, got, a);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -464,4 +473,22 @@ pub fn inbox_channel() -> (InboxSender, InboxReceiver) {
         InboxSender(tx),
         InboxReceiver(Mutex::new(Some(rx)), Mutex::default(), Mutex::default()),
     )
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn park_early_caps_stale_answers_evicting_oldest_ids() {
+        let mut map = HashMap::new();
+        for id in 1..=(MAX_EARLY_ANSWERS as u64 + 10) {
+            park_early(&mut map, id, Approval::AllowOnce);
+        }
+        assert_eq!(map.len(), MAX_EARLY_ANSWERS);
+        assert!(!map.contains_key(&1));
+        assert!(!map.contains_key(&10));
+        assert!(map.contains_key(&11));
+        assert!(map.contains_key(&(MAX_EARLY_ANSWERS as u64 + 10)));
+    }
 }

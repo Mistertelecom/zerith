@@ -191,10 +191,7 @@ fn read_json(p: &Path) -> Value {
 }
 
 /// `mcpServers` (inline or a file) or `.mcp.json`, with `${CLAUDE_PLUGIN_ROOT}`
-/// resolved. `env` is dropped: its values are per-user settings Claude Code
-/// asks for at install.
-// ponytail: no env passthrough; add `env` to McpEntry when a plugin's server
-// needs a variable to start at all.
+/// resolved in `command`, `args`, `url`, and `env`.
 fn mcp(v: &Value, root: &Path) -> Vec<McpEntry> {
     let servers = match &v["mcpServers"] {
         Value::Object(_) => v["mcpServers"].clone(),
@@ -219,6 +216,14 @@ fn mcp(v: &Value, root: &Path) -> Vec<McpEntry> {
                 .map(|a| a.iter().filter_map(Value::as_str).map(sub).collect())
                 .unwrap_or_default(),
             url: cfg["url"].as_str().map(sub),
+            env: cfg["env"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), sub(v.as_str()?))))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
         .collect()
 }
@@ -494,5 +499,31 @@ mod tests {
         assert_eq!(parsed[1].event, "SessionStart");
         assert_eq!(parsed[1].matcher, None);
         assert_eq!(parsed[1].timeout_ms, Some(2500));
+    }
+
+    #[test]
+    fn mcp_env_passes_through_and_expands_plugin_root() {
+        let v = json!({
+            "mcpServers": {
+                "docs": {
+                    "command": "${CLAUDE_PLUGIN_ROOT}/bin/srv",
+                    "args": ["--root", "${CLAUDE_PLUGIN_ROOT}"],
+                    "env": {
+                        "DATA_DIR": "${CLAUDE_PLUGIN_ROOT}/data",
+                        "MODE": "readonly"
+                    }
+                }
+            }
+        });
+        let entries = mcp(&v, Path::new("/plugins/docs"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].env.get("DATA_DIR").map(String::as_str),
+            Some("/plugins/docs/data")
+        );
+        assert_eq!(
+            entries[0].env.get("MODE").map(String::as_str),
+            Some("readonly")
+        );
     }
 }

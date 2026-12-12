@@ -168,6 +168,7 @@ pub async fn mcp_add(
             url: Some(url.trim().to_string()).filter(|u| !u.is_empty()),
             timeout_ms: None,
             auth: None,
+            env: std::collections::BTreeMap::new(),
             origin: Origin::User,
         };
         let extra = Extra {

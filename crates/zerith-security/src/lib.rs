@@ -452,38 +452,37 @@ impl Subject {
 
 /// Shell-style glob: `?` one char, `*` any run, `**` any run across `/`.
 /// With `path = false`, `*` also crosses `/` (a command is not a path).
-///
-/// ponytail: plain backtracking, exponential on patterns with many stars;
-/// fine for hand-written rules, swap for globset if patterns get large.
 pub fn glob_match(pattern: &str, text: &str, path: bool) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_rec(&p, &t, path)
-}
+    let pn = p.len();
+    let tn = t.len();
+    let stride = tn + 1;
+    let mut dp = vec![false; (pn + 1) * stride];
+    dp[pn * stride + tn] = true;
 
-fn glob_rec(p: &[char], t: &[char], path: bool) -> bool {
-    match p.first() {
-        None => t.is_empty(),
-        Some('*') => {
-            let double = p.get(1) == Some(&'*');
-            let rest = if double { &p[2..] } else { &p[1..] };
-            // `**/` also matches zero directories.
-            if double && rest.first() == Some(&'/') && glob_rec(&rest[1..], t, path) {
-                return true;
-            }
-            for i in 0..=t.len() {
-                if glob_rec(rest, &t[i..], path) {
-                    return true;
+    for pi in (0..pn).rev() {
+        let double = p[pi] == '*' && pi + 1 < pn && p[pi + 1] == '*';
+        for ti in (0..=tn).rev() {
+            let matched = match p[pi] {
+                '*' if double => {
+                    // `**` matches zero chars (skip 2), consumes any char,
+                    // or `**/` matches zero directories (skip 3).
+                    dp[(pi + 2) * stride + ti]
+                        || (ti < tn && dp[pi * stride + ti + 1])
+                        || (pi + 2 < pn && p[pi + 2] == '/' && dp[(pi + 3) * stride + ti])
                 }
-                if i < t.len() && path && !double && t[i] == '/' {
-                    return false;
+                '*' => {
+                    dp[(pi + 1) * stride + ti]
+                        || (ti < tn && !(path && t[ti] == '/') && dp[pi * stride + ti + 1])
                 }
-            }
-            false
+                '?' => ti < tn && !(path && t[ti] == '/') && dp[(pi + 1) * stride + ti + 1],
+                c => ti < tn && t[ti] == c && dp[(pi + 1) * stride + ti + 1],
+            };
+            dp[pi * stride + ti] = matched;
         }
-        Some('?') => !t.is_empty() && !(path && t[0] == '/') && glob_rec(&p[1..], &t[1..], path),
-        Some(c) => !t.is_empty() && *c == t[0] && glob_rec(&p[1..], &t[1..], path),
     }
+    dp[0]
 }
 
 /// The active policy: one preset, one mode, rules, one workspace root.
@@ -2559,6 +2558,13 @@ mod tests {
         assert!(glob_match("src/?.rs", "src/a.rs", true));
         assert!(glob_match("cargo test*", "cargo test -p x/y", false));
         assert!(!glob_match("cargo test*", "cargo build", false));
+        assert!(!glob_match(
+            "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b",
+            &"a".repeat(60),
+            false
+        ));
+        assert!(glob_match("a/**/b", "a/b", true));
+        assert!(!glob_match("a/*/b", "a/x/y/b", true));
     }
 
     #[test]

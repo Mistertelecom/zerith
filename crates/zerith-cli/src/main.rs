@@ -1384,6 +1384,7 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let mut announced_remote = false;
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
+    signals::install_repl();
 
     let color = ui::ColorMode::detect();
     let ws_name = workspace
@@ -1566,6 +1567,7 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                         continue;
                     };
                     let cancel = Cancel::default();
+                    let _turn_sig = signals::arm_turn(cancel.clone());
                     match zerith_runtime::compact::compact_now(
                         &store, &client, sid, &model, &cancel, None,
                     ) {
@@ -1574,6 +1576,15 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                             r.tokens_before, r.tokens_after
                         ),
                         Ok(None) => eprintln!("zerith: nada para compactar."),
+                        Err(_) if cancel.is_cancelled() => eprintln!(
+                            "{}",
+                            ui::render_status(
+                                color,
+                                "!",
+                                ui::StatusKind::Warn,
+                                "compactação cancelada (Ctrl+C)"
+                            )
+                        ),
                         Err(e) => eprintln!("zerith: falha ao compactar: {e}"),
                     }
                 }
@@ -1661,6 +1672,8 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                         eprintln!("zerith: /review precisa de uma conversa ativa.");
                         continue;
                     };
+                    let cancel = Cancel::default();
+                    let _turn_sig = signals::arm_turn(cancel.clone());
                     match zerith_runtime::review::run(
                         &store,
                         &client,
@@ -1672,9 +1685,18 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
                         sid,
                         &model,
                         focus.unwrap_or(""),
-                        &Cancel::default(),
+                        &cancel,
                     ) {
                         Ok(a) => println!("\n[revisão · {}]\n{}\n", a.model, a.text),
+                        Err(_) if cancel.is_cancelled() => eprintln!(
+                            "{}",
+                            ui::render_status(
+                                color,
+                                "!",
+                                ui::StatusKind::Warn,
+                                "revisão cancelada (Ctrl+C)"
+                            )
+                        ),
                         Err(e) => eprintln!("zerith: /review falhou: {}", redact(&e.to_string())),
                     }
                 }
@@ -1726,6 +1748,7 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
         };
 
         let cancel = Cancel::default();
+        let _turn_sig = signals::arm_turn(cancel.clone());
         let mut ctx = CliTurnCtx {
             settings: &settings,
             store: &store,
@@ -1743,10 +1766,6 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
             cancel: &cancel,
         };
         if goal.is_some() {
-            // ponytail: o REPL não instala tratador de sinal (o contador de
-            // `signals` não zera entre turnos), então Ctrl+C encerra o REPL e
-            // o objetivo junto. Cancelar só o objetivo pede um `Cancel` por
-            // turno ligado a um tratador que zere.
             let judge = zerith_runtime::goal::ClientJudge::new(Some(&settings), &client, &model);
             eprintln!("zerith: objetivo ativo (juiz: {})", judge.model);
             let out = zerith_runtime::goal::run(
@@ -1776,7 +1795,14 @@ fn repl(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error>
             effort.as_deref(),
             &mut |_| {},
         ) {
-            eprintln!("zerith: {}", redact(&e.to_string()));
+            if cancel.is_cancelled() {
+                eprintln!(
+                    "{}",
+                    ui::render_status(color, "!", ui::StatusKind::Warn, "turno cancelado (Ctrl+C)")
+                );
+            } else {
+                eprintln!("zerith: {}", redact(&e.to_string()));
+            }
         }
     }
 

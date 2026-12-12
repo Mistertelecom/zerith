@@ -6,7 +6,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use zerith_core::{Paths, Settings};
+use zerith_memory::{MemoryBackend, Scope, SqliteMemory};
 use zerith_providers::{Cancel, ChatMessage, ChatRequest, Client};
+use zerith_runtime::{run_agent_turn, AgentOptions, TurnContext};
+use zerith_security::{Mode, ModeHandle, Policy};
+use zerith_sessions::{SessionSource, Store as SessionStore};
+use zerith_tools::Registry;
 use zerith_workflows::alert::ChannelAlerts;
 use zerith_workflows::scheduler::{self, NoHooks, SchedulerState, TickOptions};
 use zerith_workflows::{AiExecutor, DaemonStatus, NextRun, Store, WorkflowError};
@@ -15,11 +20,9 @@ use crate::headless::{provider_config, resolve_model};
 
 const NO_AI: &str = "conta de IA não configurada neste servidor";
 
-/// Executor de IA do daemon: uma chamada de modelo com a conta das
-/// configurações do servidor (`settings.toml`, env, cofre).
-/// ponytail: o nó em modo "loop de agente" cai numa chamada simples (sem
-/// ferramentas, MCP nem memória); trazer o `run_agent_turn` do desktop quando
-/// algum workflow de servidor precisar de ferramentas.
+/// Executor de IA do daemon e do servidor HTTP: resolve conta/modelo de
+/// `settings.toml`, env e cofre, com suporte tanto a `complete` simples quanto
+/// ao loop completo de agente com ferramentas, MCP, skills e memória.
 pub struct DaemonAiExecutor {
     paths: Paths,
 }
@@ -31,6 +34,31 @@ impl DaemonAiExecutor {
 
     fn settings(&self) -> Settings {
         Settings::load(&self.paths, None).settings
+    }
+}
+
+fn merge_agent_system(agent: &mut zerith_core::agents::AgentDef, system: &str) {
+    let sys = system.trim();
+    if sys.is_empty() {
+        return;
+    }
+    let base = agent.instructions.trim();
+    if sys == base || (sys == "You are a helpful automation agent." && !base.is_empty()) {
+        return;
+    }
+    if let Some((prefix, custom)) = sys.split_once("\n\nInstruções adicionais do nó:\n") {
+        let custom = custom.trim();
+        if base.is_empty() {
+            agent.instructions = custom.to_string();
+        } else if prefix.trim() != base {
+            agent.instructions = sys.to_string();
+        } else if !custom.is_empty() && !base.contains(custom) {
+            agent.instructions = format!("{base}\n\nInstruções adicionais do nó:\n{custom}");
+        }
+    } else if base.is_empty() {
+        agent.instructions = sys.to_string();
+    } else if !base.contains(sys) {
+        agent.instructions = format!("{base}\n\nInstruções adicionais do nó:\n{sys}");
     }
 }
 
@@ -57,6 +85,125 @@ impl AiExecutor for DaemonAiExecutor {
             .complete(&req, &Cancel::default())
             .map(|c| c.text)
             .map_err(|e| WorkflowError::Ai(zerith_providers::explain::headline(&e)))
+    }
+
+    fn complete_agent_loop(
+        &self,
+        bot_name: Option<&str>,
+        model: Option<&str>,
+        system: &str,
+        prompt: &str,
+        max_turns: usize,
+        tool_mode: &str,
+    ) -> zerith_workflows::Result<String> {
+        let ai_err = |e: String| WorkflowError::Ai(format!("{NO_AI}: {e}"));
+        let mut settings = self.settings();
+        let root = self.paths.root();
+        let contrib = zerith_plugins::Library::open(&root.join("plugins"))
+            .and_then(|l| l.contributions())
+            .ok();
+        if let Some(c) = &contrib {
+            c.apply_hooks(&mut settings);
+        }
+
+        let cfg = provider_config(&settings).map_err(|e| ai_err(e.to_string()))?;
+        let model_name = resolve_model(model.map(str::to_string), &settings, &cfg)
+            .ok_or_else(|| WorkflowError::Ai(format!("{NO_AI} (nenhum modelo definido)")))?;
+        let client = Client::new(cfg).map_err(|e| ai_err(e.to_string()))?;
+
+        let workspace = std::env::current_dir()
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| root.to_path_buf());
+        let db_path = self.paths.db();
+        let store = SessionStore::open(&db_path).map_err(|e| WorkflowError::Ai(e.to_string()))?;
+
+        let sec_mode = if tool_mode.eq_ignore_ascii_case("bypass") {
+            settings.permissions.mode = "danger-full-access".to_string();
+            Mode::Bypass
+        } else {
+            Mode::DontAsk
+        };
+        let policy = Policy::from_settings(&settings, &workspace)
+            .map(|p| p.with_handle(ModeHandle::new(sec_mode)))
+            .ok();
+
+        let mut tools = Registry::new();
+        let mut mcp = zerith_mcp::McpRegistry::load(&self.paths, Some(&workspace));
+        if let Some(c) = &contrib {
+            mcp.extend(c.mcp.iter().map(|(_, s)| s.clone()).collect());
+        }
+        let _ = mcp.register_into(&mut tools);
+        let prompt = if mcp.is_empty() {
+            prompt.to_string()
+        } else {
+            mcp.expand_mentions(prompt).0
+        };
+
+        let skills =
+            zerith_skills::Library::open(self.paths.skills())
+                .ok()
+                .map(|l| match &contrib {
+                    Some(c) => l.with_extra(c.skill_dirs()),
+                    None => l,
+                });
+        let extra = contrib.as_ref().map(|c| c.agents.as_slice()).unwrap_or(&[]);
+        let mut agent = bot_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|n| {
+                zerith_core::agents::find_with_extra(&self.paths, Some(&workspace), extra, n)
+            });
+        if let Some(a) = agent.as_mut() {
+            merge_agent_system(a, system);
+        }
+
+        let memory = SqliteMemory::open(&db_path).ok();
+        let scope = Scope::workspace(&workspace);
+        let sess_label = match bot_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b) => format!("@{b} · Loop Workflow"),
+            None => "Workflow · Loop Agente".to_string(),
+        };
+        let session = store
+            .create_session(&sess_label, SessionSource::Subagent)
+            .map_err(|e| WorkflowError::Ai(e.to_string()))?;
+        let _ = store.set_workspace(&session.id, &workspace.display().to_string());
+
+        let full_prompt = if agent.is_none() && !system.trim().is_empty() {
+            format!("[Instruções do bloco]\n{}\n\n{}", system.trim(), prompt)
+        } else {
+            prompt
+        };
+
+        let report = run_agent_turn(
+            &store,
+            &client,
+            TurnContext {
+                memory: memory.as_ref().map(|m| m as &dyn MemoryBackend),
+                scope: Some(&scope),
+                skills: skills.as_ref(),
+                agent: agent.as_ref(),
+                settings: Some(&settings),
+                project_dir: Some(&workspace),
+                no_project_instructions: false,
+            },
+            AgentOptions {
+                tools: policy.is_some().then_some(&tools),
+                policy: policy.as_ref(),
+                max_steps: max_turns.clamp(1, 20),
+                history: 4,
+                spill_dir: Some(root.join("spill")),
+                ..AgentOptions::default()
+            },
+            &session.id,
+            &model_name,
+            &full_prompt,
+            &Cancel::default(),
+            |_| {},
+        )
+        .map_err(|e| WorkflowError::Ai(e.to_string()))?;
+
+        Ok(report.text)
     }
 
     fn resolve_bot(&self, bot_name: &str) -> Option<(Option<String>, String)> {
@@ -276,6 +423,56 @@ mod tests {
         d.cycle(t + 150);
         let status = st.daemon_status().unwrap().unwrap();
         assert_eq!(status.consecutive_failures.get("wf-ruim"), Some(&2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_agent_system_avoids_duplicate_instructions() {
+        let mut agent = zerith_core::agents::AgentDef {
+            name: "noc".into(),
+            description: String::new(),
+            model: None,
+            effort: None,
+            instructions: "Base NOC".into(),
+            path: std::path::PathBuf::new(),
+            layer: "user",
+            tools: None,
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            skills: Vec::new(),
+            isolation: zerith_core::agents::Isolation::None,
+            background: false,
+            created_by_ai: false,
+            disabled: false,
+            icon: None,
+            quick_prompts: Vec::new(),
+        };
+        merge_agent_system(&mut agent, "You are a helpful automation agent.");
+        assert_eq!(agent.instructions, "Base NOC");
+        merge_agent_system(
+            &mut agent,
+            "Base NOC\n\nInstruções adicionais do nó:\nChecar BGP",
+        );
+        assert_eq!(
+            agent.instructions,
+            "Base NOC\n\nInstruções adicionais do nó:\nChecar BGP"
+        );
+        merge_agent_system(&mut agent, "Checar BGP");
+        assert_eq!(
+            agent.instructions,
+            "Base NOC\n\nInstruções adicionais do nó:\nChecar BGP"
+        );
+    }
+
+    #[test]
+    fn complete_agent_loop_fails_cleanly_without_provider_config() {
+        let dir = temp_root("no-ai");
+        let exec = DaemonAiExecutor::new(Paths::with_root(&dir));
+        let err = exec
+            .complete_agent_loop(None, None, "sys", "hello", 3, "dont_ask")
+            .unwrap_err();
+        assert!(matches!(err, WorkflowError::Ai(_)), "got {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

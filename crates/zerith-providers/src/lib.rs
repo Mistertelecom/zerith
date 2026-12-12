@@ -291,28 +291,38 @@ pub enum StreamEvent {
 /// screenshot); the `![..](path)` text itself is a few chars.
 pub const IMAGE_TOKENS: usize = 1600;
 
-/// Zerith's token estimate for one message: a rough 4 chars per token, plus
-/// a little per message for the framing. Lives here (not in the runtime's
-/// compactor, which re-exports it) so a provider without a tokenizer (Muse)
-/// reports the same estimate.
-pub fn estimate_message_tokens(m: &ChatMessage) -> usize {
+fn estimate_message_tokens_inner(m: &ChatMessage, include_images: bool) -> usize {
     let calls: usize = m
         .tool_calls
         .iter()
         .map(|c| c.name.len() + c.arguments.len())
         .sum();
-    // ponytail: counts every `![` in a user message, file or not; local_images
-    // reads the file, too slow to run per estimate.
+    // Counts every `![` in a user message when images are eligible;
+    // `local_images` hits disk and is too slow to run per estimate.
     let images = match m.role {
-        Role::User => m.content.matches("![").count(),
+        Role::User if include_images && !m.synthetic => m.content.matches("![").count(),
         _ => 0,
     };
     (m.content.len() + calls) / 4 + 4 + images * IMAGE_TOKENS
 }
 
-/// [`estimate_message_tokens`] summed over a request.
+/// Zerith's token estimate for one message: a rough 4 chars per token, plus
+/// a little per message for the framing. Lives here (not in the runtime's
+/// compactor, which re-exports it) so a provider without a tokenizer (Muse)
+/// reports the same estimate.
+pub fn estimate_message_tokens(m: &ChatMessage) -> usize {
+    estimate_message_tokens_inner(m, true)
+}
+
+/// [`estimate_message_tokens`] summed over a request, only billing image
+/// tokens for the recent [`images::MAX_IMAGE_TURNS`] user messages that
+/// protocols actually attach.
 pub fn estimate_tokens(msgs: &[ChatMessage]) -> usize {
-    msgs.iter().map(estimate_message_tokens).sum()
+    let image_turns = images::active_image_message_indices(msgs, images::MAX_IMAGE_TURNS);
+    msgs.iter()
+        .enumerate()
+        .map(|(idx, m)| estimate_message_tokens_inner(m, image_turns.contains(&idx)))
+        .sum()
 }
 
 /// Whether a stop/finish reason means the output hit the token cap: the

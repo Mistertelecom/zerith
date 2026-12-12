@@ -23,11 +23,13 @@ const PATH: &str = "v1internal:streamGenerateContent?alt=sse";
 const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 
 pub(crate) fn body(req: &ChatRequest, project: Option<&str>) -> Value {
+    let image_turns =
+        crate::images::active_image_message_indices(&req.messages, crate::images::MAX_IMAGE_TURNS);
     let mut system = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
     // tool_call_id → name: a functionResponse must repeat the call's name
     let mut names = std::collections::HashMap::new();
-    for m in &req.messages {
+    for (idx, m) in req.messages.iter().enumerate() {
         let (role, parts) = match m.role {
             Role::System => {
                 system.push(json!({"text": m.content}));
@@ -35,7 +37,7 @@ pub(crate) fn body(req: &ChatRequest, project: Option<&str>) -> Value {
             }
             Role::User => {
                 let mut parts = vec![json!({"text": m.content})];
-                if !m.synthetic {
+                if !m.synthetic && image_turns.contains(&idx) {
                     parts.extend(
                         crate::images::local_images(&m.content)
                             .iter()

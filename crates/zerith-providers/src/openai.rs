@@ -476,13 +476,18 @@ pub(crate) fn role_str(r: Role) -> &'static str {
 /// The request body. Built as a `Value` because the optional fields differ by
 /// message role, and a struct per role would be more code than the JSON.
 pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
+    let image_turns =
+        crate::images::active_image_message_indices(&req.messages, crate::images::MAX_IMAGE_TURNS);
     let messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(idx, m)| {
             let mut v = json!({"role": role_str(m.role), "content": m.content});
             let images = match m.role {
-                Role::User if !m.synthetic => crate::images::local_images(&m.content),
+                Role::User if !m.synthetic && image_turns.contains(&idx) => {
+                    crate::images::local_images(&m.content)
+                }
                 _ => Vec::new(),
             };
             if !images.is_empty() {

@@ -15,12 +15,15 @@
 //! second signal.
 
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use zerith_providers::Cancel;
 
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static CODE: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_TURN: Mutex<Option<Cancel>> = Mutex::new(None);
+static REPL_INSTALLED: Once = Once::new();
 
 /// Records a signal. Called from the handler; atomics only.
 fn record(code: i32) {
@@ -97,16 +100,95 @@ pub fn install(cancel: Cancel) {
     });
 }
 
+/// Guard that disarms per-turn signal handling and resets counters on drop.
+pub struct TurnSignalGuard;
+
+impl Drop for TurnSignalGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        COUNT.store(0, Ordering::SeqCst);
+        CODE.store(0, Ordering::SeqCst);
+        *active = None;
+    }
+}
+
+/// Installs the handlers once and starts a REPL watcher: Ctrl+C cancels only
+/// the active turn; a second Ctrl+C during a stuck turn (or SIGTERM/SIGHUP)
+/// or Ctrl+C at an idle prompt exits the process.
+pub fn install_repl() {
+    REPL_INSTALLED.call_once(|| {
+        sys::install();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let active = ACTIVE_TURN.lock().unwrap_or_else(|p| p.into_inner());
+            let n = COUNT.load(Ordering::SeqCst);
+            if n == 0 {
+                continue;
+            }
+            let code = CODE.load(Ordering::SeqCst);
+            if let Some(ref cancel) = *active {
+                cancel.cancel();
+                if n >= 2 || code == 143 {
+                    std::process::exit(code);
+                }
+            } else {
+                std::process::exit(code);
+            }
+        });
+    });
+}
+
+/// Arms Ctrl+C cancellation for one REPL turn and resets counters when dropped.
+pub fn arm_turn(cancel: Cancel) -> TurnSignalGuard {
+    let mut active = ACTIVE_TURN.lock().unwrap_or_else(|p| p.into_inner());
+    COUNT.store(0, Ordering::SeqCst);
+    CODE.store(0, Ordering::SeqCst);
+    *active = Some(cancel);
+    TurnSignalGuard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset() {
+        let mut active = ACTIVE_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        COUNT.store(0, Ordering::SeqCst);
+        CODE.store(0, Ordering::SeqCst);
+        *active = None;
+    }
+
     #[test]
     fn the_first_signal_decides_the_exit_code() {
+        let _g = TEST_LOCK.lock().unwrap();
+        reset();
         assert_eq!(received(), None);
         record(143);
         record(130);
         assert_eq!(received(), Some(143));
         assert_eq!(COUNT.load(Ordering::SeqCst), 2);
+        reset();
+    }
+
+    #[test]
+    fn arm_turn_cancels_active_token_and_resets_on_drop() {
+        let _g = TEST_LOCK.lock().unwrap();
+        reset();
+        let cancel = Cancel::default();
+        let guard = arm_turn(cancel.clone());
+        record(130);
+        assert_eq!(received(), Some(130));
+        {
+            let active = ACTIVE_TURN.lock().unwrap();
+            let token = active.as_ref().expect("active turn token");
+            token.cancel();
+        }
+        assert!(cancel.is_cancelled());
+        drop(guard);
+        assert_eq!(received(), None);
+        assert_eq!(COUNT.load(Ordering::SeqCst), 0);
+        assert!(ACTIVE_TURN.lock().unwrap().is_none());
     }
 }

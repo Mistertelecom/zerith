@@ -151,9 +151,35 @@ pub fn sniff_mime(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// The images a user message carries, in the order it names them.
-// ponytail: replayed history re-sends its images every turn (up to the
-// history window); strip refs from older turns if that cost starts to matter.
+/// Maximum number of recent user messages whose local images are attached
+/// when replaying conversation history, keeping older turns text-only to bound
+/// token cost and base64 re-encoding overhead.
+pub const MAX_IMAGE_TURNS: usize = 2;
+
+/// Indices of the most recent `max_turns` non-synthetic user messages in
+/// `messages` that reference at least one local image markdown link.
+pub(crate) fn active_image_message_indices(
+    messages: &[crate::ChatMessage],
+    max_turns: usize,
+) -> std::collections::HashSet<usize> {
+    let mut active = std::collections::HashSet::new();
+    if max_turns == 0 {
+        return active;
+    }
+    for (idx, m) in messages.iter().enumerate().rev() {
+        if m.role == crate::Role::User && !m.synthetic && !refs(&m.content).is_empty() {
+            active.insert(idx);
+            if active.len() >= max_turns {
+                break;
+            }
+        }
+    }
+    active
+}
+
+/// The images a user message carries, in the order it names them. Callers
+/// replaying multi-turn history should gate with [`active_image_message_indices`]
+/// so older turns stay text-only.
 pub(crate) fn local_images(text: &str) -> Vec<Image> {
     refs(text).into_iter().filter_map(load).collect()
 }
@@ -273,5 +299,67 @@ mod tests {
         let decoded = image::load_from_memory(&norm).unwrap();
         assert_eq!(decoded.width(), 2000);
         assert_eq!(decoded.height(), 1000);
+    }
+
+    #[test]
+    fn only_recent_image_turns_keep_image_payloads_when_replaying_history() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/images_win");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let png = d.join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let s = png.to_string_lossy().replace('\\', "/");
+
+        let msgs = vec![
+            ChatMessage::user(format!("turn 1 ![a]({s})")),
+            ChatMessage::assistant("ok 1", vec![]),
+            ChatMessage::user(format!("turn 2 ![b]({s})")),
+            ChatMessage::assistant("ok 2", vec![]),
+            ChatMessage::user(format!("turn 3 ![c]({s})")),
+            ChatMessage::assistant("ok 3", vec![]),
+            ChatMessage::synthetic_user(format!("summary ![syn]({s})")),
+            ChatMessage::user(format!("turn 4 ![d]({s})")),
+        ];
+
+        let active = active_image_message_indices(&msgs, MAX_IMAGE_TURNS);
+        assert_eq!(active, std::collections::HashSet::from([4, 7]));
+
+        let req = ChatRequest::new("m", msgs);
+        let o = crate::openai::body(&req, false);
+        let om = o["messages"].as_array().unwrap();
+        assert_eq!(om.len(), 8);
+        assert!(om[0]["content"].is_string(), "turn 1 image stripped");
+        assert!(om[2]["content"].is_string(), "turn 2 image stripped");
+        assert!(om[4]["content"].is_array(), "turn 3 keeps image");
+        assert!(om[6]["content"].is_string(), "synthetic never attaches");
+        assert!(om[7]["content"].is_array(), "turn 4 keeps image");
+
+        let a = crate::anthropic::body(&req, false);
+        let am = a["messages"].as_array().unwrap();
+        // Anthropic merges consecutive user messages (synthetic + turn 4 -> 3 blocks, 1 image).
+        assert_eq!(am.len(), 7);
+        assert_eq!(am[0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(am[2]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(am[4]["content"].as_array().unwrap().len(), 2);
+        let merged_blocks = am[6]["content"].as_array().unwrap();
+        assert_eq!(merged_blocks.len(), 3);
+        assert_eq!(
+            merged_blocks
+                .iter()
+                .filter(|b| b["type"] == "image")
+                .count(),
+            1
+        );
+
+        let tokens = crate::estimate_tokens(&req.messages);
+        let raw_sum: usize = req
+            .messages
+            .iter()
+            .map(crate::estimate_message_tokens)
+            .sum();
+        assert!(
+            tokens < raw_sum,
+            "older image turns should not bill IMAGE_TOKENS"
+        );
     }
 }

@@ -76,9 +76,11 @@ fn claude_gen(model: &str) -> ClaudeGen {
 }
 
 pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
+    let image_turns =
+        crate::images::active_image_message_indices(&req.messages, crate::images::MAX_IMAGE_TURNS);
     let mut system = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
-    for m in &req.messages {
+    for (idx, m) in req.messages.iter().enumerate() {
         let (role, blocks) = match m.role {
             Role::System => {
                 system.push(m.content.as_str());
@@ -86,7 +88,7 @@ pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
             }
             Role::User => {
                 let mut b = vec![json!({"type": "text", "text": m.content})];
-                if !m.synthetic {
+                if !m.synthetic && image_turns.contains(&idx) {
                     b.extend(crate::images::local_images(&m.content).iter().map(|i| {
                         json!({"type": "image", "source":
                             {"type": "base64", "media_type": i.mime, "data": i.data}})

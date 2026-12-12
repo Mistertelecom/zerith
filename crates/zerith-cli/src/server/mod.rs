@@ -57,9 +57,9 @@ impl Ctx {
             paths,
             // O mesmo cofre que o motor lê (`{{secret:x}}`): arquivo no servidor.
             Box::new(zerith_core::secrets::Configured),
-            Arc::new(CliAi {
-                paths: paths.clone(),
-            }),
+            Arc::new(crate::daemon_workflows::DaemonAiExecutor::new(
+                paths.clone(),
+            )),
         )
     }
 
@@ -82,41 +82,6 @@ impl Ctx {
             limiter: auth::FailLimiter::default(),
             usage_lock: Mutex::new(()),
         })
-    }
-}
-
-/// Nós `ai_agent` no servidor: uma chamada ao provedor configurado em
-/// `<raiz>` (mesma resolução de conta/modelo do `zerith -p`). Sem loop de
-/// ferramentas — `complete_agent_loop` cai no padrão do trait.
-// ponytail: só `complete`; ligar o loop do agente com ferramentas quando o
-// daemon tiver um executor próprio (aí reaproveitar o dele).
-struct CliAi {
-    paths: Paths,
-}
-
-impl AiExecutor for CliAi {
-    fn complete(
-        &self,
-        model: Option<&str>,
-        system: &str,
-        prompt: &str,
-    ) -> zerith_workflows::Result<String> {
-        use zerith_providers::{Cancel, ChatMessage, ChatRequest, Client};
-        let err = |e: String| zerith_workflows::WorkflowError::Ai(e);
-        let settings = crate::headless::load_settings(&self.paths);
-        let cfg = crate::headless::provider_config(&settings).map_err(|e| err(e.to_string()))?;
-        let model = crate::headless::resolve_model(model.map(str::to_string), &settings, &cfg)
-            .ok_or_else(|| err("nenhum modelo configurado no servidor".into()))?;
-        let client = Client::new(cfg).map_err(|e| err(e.to_string()))?;
-        let req = ChatRequest::new(
-            &model,
-            vec![ChatMessage::system(system), ChatMessage::user(prompt)],
-        )
-        .max_tokens(4096);
-        client
-            .complete(&req, &Cancel::default())
-            .map(|c| c.text)
-            .map_err(|e| err(zerith_providers::explain::headline(&e)))
     }
 }
 

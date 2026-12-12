@@ -523,7 +523,16 @@ fn shell(command: &str) -> Command {
     c
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn shell(command: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(command);
+    c.process_group(0);
+    c
+}
+
+#[cfg(not(any(windows, unix)))]
 fn shell(command: &str) -> Command {
     let mut c = Command::new("sh");
     c.arg("-c").arg(command);
@@ -542,10 +551,26 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn kill_tree(child: &mut std::process::Child) {
-    // ponytail: kills `sh` only; a hook that backgrounds work keeps it running.
-    // Upgrade: spawn in a new process group and kill the group.
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pid) = i32::try_from(child.id()) {
+        if pid > 0 {
+            // SAFETY: `child` was spawned with `process_group(0)`, so `-pid`
+            // targets the child's entire process group (`SIGKILL = 9`).
+            unsafe {
+                kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(any(windows, unix)))]
+fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -781,5 +806,15 @@ mod tests {
         p.prompt = Some("oi".into());
         let o = run_hooks(HookEvent::UserPromptSubmit, &p, &s);
         assert_eq!(o.additional_context, vec!["lembrete", "recebido"], "{o:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_unix_hook_process_group() {
+        let s = settings("Stop", &[("", "sleep 30 & wait", 250)]);
+        let t = Instant::now();
+        let o = run_hooks(HookEvent::Stop, &payload("x"), &s);
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(o.errors[0].contains("250 ms"), "{o:?}");
     }
 }

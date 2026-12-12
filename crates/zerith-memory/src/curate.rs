@@ -12,7 +12,7 @@
 //! (`packages/core/src/plugin/home-memory.ts`: "merge duplicates, delete
 //! what's stale"; MIT). O código é do Zerith.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -132,10 +132,8 @@ struct Row {
 }
 
 /// Monta o plano sobre os fatos ativos (não apagados, não substituídos, não
-/// arquivados) de todos os escopos. Só funde dentro do mesmo escopo.
-// ponytail: comparação de todos os pares por escopo, O(n²); um índice por
-// palavra se a memória passar de alguns milhares de fatos. Sem chamada ao
-// modelo para propor textos fundidos: fica o texto mais completo do grupo.
+/// arquivados) de todos os escopos. Só funde dentro do mesmo escopo, usando
+/// índice invertido de palavras e trigramas para evitar comparação quadrática.
 pub fn plan(mem: &SqliteMemory, now: i64) -> Result<Plan> {
     let mut st = mem.conn.prepare(
         "SELECT id, scope, text, updated_at, COALESCE(last_used_at, updated_at)
@@ -169,19 +167,64 @@ pub fn plan(mem: &SqliteMemory, now: i64) -> Result<Plan> {
         }
         i
     }
-    for i in 0..rows.len() {
-        for j in i + 1..rows.len() {
-            if rows[j].scope != rows[i].scope {
-                break; // ordenado por escopo
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start + 1;
+        while end < rows.len() && rows[end].scope == rows[start].scope {
+            end += 1;
+        }
+        let len = end - start;
+        if len > 1 {
+            let mut word_idx: HashMap<&str, Vec<usize>> = HashMap::new();
+            let mut trgm_idx: HashMap<&str, Vec<usize>> = HashMap::new();
+            for local in 0..len {
+                let global = start + local;
+                for w in &sets[global] {
+                    word_idx.entry(w.as_str()).or_default().push(local);
+                }
+                for t in &trgms[global] {
+                    trgm_idx.entry(t.as_str()).or_default().push(local);
+                }
             }
-            if similarity(&sets[i], &sets[j]) >= SIMILARITY
-                || crate::trigram::trigram_set_similarity(&trgms[i], &trgms[j])
-                    >= TRIGRAM_SIMILARITY
-            {
-                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
-                parent[b] = a;
+            let mut seen = vec![0usize; len];
+            for a in 0..len {
+                let stamp = a + 1;
+                let i = start + a;
+                let mut consider = |b: usize| {
+                    if b <= a || seen[b] == stamp {
+                        return;
+                    }
+                    seen[b] = stamp;
+                    let j = start + b;
+                    let ri = root(&mut parent, i);
+                    let rj = root(&mut parent, j);
+                    if ri == rj {
+                        return;
+                    }
+                    if similarity(&sets[i], &sets[j]) >= SIMILARITY
+                        || crate::trigram::trigram_set_similarity(&trgms[i], &trgms[j])
+                            >= TRIGRAM_SIMILARITY
+                    {
+                        parent[rj] = ri;
+                    }
+                };
+                for w in &sets[i] {
+                    if let Some(postings) = word_idx.get(w.as_str()) {
+                        for &b in postings {
+                            consider(b);
+                        }
+                    }
+                }
+                for t in &trgms[i] {
+                    if let Some(postings) = trgm_idx.get(t.as_str()) {
+                        for &b in postings {
+                            consider(b);
+                        }
+                    }
+                }
             }
         }
+        start = end;
     }
     let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
     for i in 0..rows.len() {
@@ -381,5 +424,40 @@ mod tests {
         apply(&mem, &plan(&mem, now_ms()).unwrap()).unwrap();
         add(&mem, &u, "o roteador antigo era um 7200");
         assert_eq!(mem.list(&u, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn inverted_index_finds_trigram_near_duplicates_and_scales_past_1000_facts() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let u = Scope::user("scale");
+        let a = add(&mem, &u, "configurar sessao ssh persistente no mikrotik");
+        let b = add(&mem, &u, "configurar sessao ssh persistnte no mikrotik");
+
+        let tx = mem.conn.unchecked_transaction().unwrap();
+        let ts = now_ms();
+        for i in 0u64..1000 {
+            let h = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+            let text = format!(
+                "tok{:08x} blk{:08x} tag{:06x}",
+                (h >> 32) as u32,
+                h as u32,
+                i.wrapping_mul(7919).wrapping_add(104_729) & 0xff_ffff
+            );
+            tx.execute(
+                "INSERT INTO memory_facts(scope, kind, text, source, confidence, created_at, updated_at)
+                 VALUES (?1, 'fact', ?2, NULL, 'confirmed', ?3, ?3)",
+                params![u.as_str(), text, ts],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        let p = plan(&mem, now_ms()).unwrap();
+        assert_eq!(p.merges.len(), 1, "{:?}", p.lines());
+        assert_eq!(p.merges[0].keep, a);
+        assert_eq!(
+            p.merges[0].drop.iter().map(|d| d.0).collect::<Vec<_>>(),
+            vec![b]
+        );
     }
 }

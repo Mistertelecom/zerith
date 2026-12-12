@@ -14,14 +14,16 @@ use serde_json::{json, Value};
 const PATH: &str = "responses";
 
 pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
+    let image_turns =
+        crate::images::active_image_message_indices(&req.messages, crate::images::MAX_IMAGE_TURNS);
     let mut instructions = Vec::new();
     let mut input: Vec<Value> = Vec::new();
-    for m in &req.messages {
+    for (idx, m) in req.messages.iter().enumerate() {
         match m.role {
             Role::System => instructions.push(m.content.clone()),
             Role::User => {
                 let mut content = vec![json!({"type": "input_text", "text": m.content})];
-                if !m.synthetic {
+                if !m.synthetic && image_turns.contains(&idx) {
                     content.extend(
                         crate::images::local_images(&m.content)
                             .iter()

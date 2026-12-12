@@ -3584,6 +3584,38 @@ export const Transcript = memo(function Transcript(props: {
           {props.tail}
         </div>
       </div>
+      {prompts.length >= 2 ? (
+        <nav
+          className="turn-rail"
+          aria-label={tr(lang, "Navegação de turnos", "Turn navigation")}
+        >
+          {(() => {
+            const startIdx = Math.max(0, prompts.length - 16);
+            const activeIdx = pin ?? prompts.length - 1;
+            return prompts.slice(startIdx).map((txt, offset) => {
+              const idx = startIdx + offset;
+              const headline = promptHeadline(txt) || tr(lang, "(imagem)", "(image)");
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  className={"turn-rail-dot" + (idx === activeIdx ? " on" : "")}
+                  title={`#${idx + 1}: ${headline}`}
+                  aria-label={tr(lang, `Ir para pedido ${idx + 1}`, `Jump to prompt ${idx + 1}`)}
+                  onClick={() => {
+                    const el = box.current;
+                    const row = el?.querySelector<HTMLElement>(`.msg-user-row[data-uord="${idx}"]`);
+                    if (!el || !row) return;
+                    const delta =
+                      row.getBoundingClientRect().top - el.getBoundingClientRect().top - 16;
+                    el.scrollTo({ top: el.scrollTop + delta, behavior: "smooth" });
+                  }}
+                />
+              );
+            });
+          })()}
+        </nav>
+      ) : null}
       {pin != null && prompts[pin] != null ? (
         <div className="pinned-prompt-wrap">
           <button

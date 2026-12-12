@@ -66,6 +66,7 @@ import {
 } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { BackupsCenter } from "./InventoryBackups";
+import { tr, useLang, type Lang } from "../lib/i18n";
 import { Card, EmptyState, Field, Stat, Switch } from "./ui";
 import { VendorLogo, detectVendorBrand, inferVendorId, type VendorBrand } from "./VendorLogo";
 
@@ -83,16 +84,20 @@ const BRAND_FILTER_LABELS: Record<VendorBrand, string> = {
   linux: "Linux",
 };
 
-const ROLE_FILTER_LABELS: Record<string, string> = {
-  all: "Todos papéis",
-  border: "Borda",
-  core: "Core",
-  bng: "BNG",
-  olt: "OLT",
-  switch: "Switch",
-  server: "Servidor",
-  access: "Acesso",
+const ROLE_FILTER_LABELS: Record<string, [string, string]> = {
+  all: ["Todos papéis", "All roles"],
+  border: ["Borda", "Border"],
+  core: ["Core", "Core"],
+  bng: ["BNG", "BNG"],
+  olt: ["OLT", "OLT"],
+  switch: ["Switch", "Switch"],
+  server: ["Servidor", "Server"],
+  access: ["Acesso", "Access"],
 };
+function roleFilterLabel(key: string, lang: Lang): string {
+  const pair = ROLE_FILTER_LABELS[key];
+  return pair ? tr(lang, pair[0], pair[1]) : key;
+}
 
 function loadPinnedKeys(): Set<string> {
   try {
@@ -2412,6 +2417,7 @@ function DeviceLine(props: {
   onEdit: () => void;
 }) {
   const { d, menuOpen, probe, testing, connecting } = props;
+  const lang = useLang();
   const [editingPass, setEditingPass] = useState(false);
   const Icon = roleIcon(d.role);
   const brand = detectVendorBrand(d.vendor, d);
@@ -2440,12 +2446,12 @@ function DeviceLine(props: {
         ? "bad"
         : "unknown";
   const statusTip = isProbing
-    ? "Testando alcance..."
+    ? tr(lang, "Testando alcance...", "Checking reachability...")
     : reachable === true
       ? `Online${rttMs != null ? ` · ${rttMs} ms` : ""}${age ? ` (${age})` : ""}${d.detected_os ? ` · ${d.detected_os}` : ""}`
       : reachable === false
         ? `Offline${age ? ` (${age})` : ""}${detailText ? ` · ${detailText}` : ""}`
-        : detailText || "Não verificado ainda — clique em Testar";
+        : detailText || tr(lang, "Não verificado ainda — clique em Testar", "Not verified yet — click Test");
 
   const subParts = [d.detected_os, d.site, d.description].filter(Boolean);
 
@@ -2493,7 +2499,7 @@ function DeviceLine(props: {
                 </span>
               ) : null}
               {isProbing ? (
-                <span className="inv-rtt">testando…</span>
+                <span className="inv-rtt">{tr(lang, "testando…", "checking…")}</span>
               ) : reachable === true ? (
                 <span className="inv-rtt ok" title={detailText ?? undefined}>
                   {rttMs != null ? `${rttMs} ms` : "online"}
@@ -2504,7 +2510,7 @@ function DeviceLine(props: {
                 </span>
               ) : detailText ? (
                 <span className="inv-rtt warn" title={detailText}>
-                  {d.jump_host ? "via jump" : d.transport === "serial" ? "serial" : "não verificado"}
+                  {d.jump_host ? "via jump" : d.transport === "serial" ? "serial" : tr(lang, "não verificado", "unverified")}
                 </span>
               ) : null}
             </div>
@@ -2536,11 +2542,11 @@ function DeviceLine(props: {
             type="button"
             className="btn btn-sm inv-connect-btn"
             disabled={connecting}
-            title={`Abrir terminal conectado em ${d.name}`}
+            title={tr(lang, `Abrir terminal conectado em ${d.name}`, `Open terminal connected to ${d.name}`)}
             onClick={props.onConnect}
           >
             <Terminal size={13} strokeWidth={2} />
-            <span>{connecting ? "Abrindo…" : "Conectar"}</span>
+            <span>{connecting ? tr(lang, "Abrindo…", "Opening…") : tr(lang, "Conectar", "Connect")}</span>
           </button>
           {props.onTogglePin ? (
             <button
@@ -2687,6 +2693,7 @@ function DeviceLine(props: {
 }
 
 export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } = {}) {
+  const lang = useLang();
   const [groups, setGroups] = useState<ClientGroup[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -3103,7 +3110,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             onClick={() => setInvView("devices")}
           >
             <Server size={13} strokeWidth={2} />
-            <span>Equipamentos ({total})</span>
+            <span>{tr(lang, `Equipamentos (${total})`, `Devices (${total})`)}</span>
           </button>
           <button
             type="button"
@@ -3113,7 +3120,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             onClick={() => setInvView("backups")}
           >
             <Archive size={13} strokeWidth={2} />
-            <span>Central de Backups</span>
+            <span>{tr(lang, "Central de Backups", "Backups Center")}</span>
           </button>
         </div>
       </div>
@@ -3153,12 +3160,12 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
         </div>
       ) : null}
       <div className="pn-stats">
-        <Stat icon={Server} value={String(total)} label="Equipamentos" tone="accent" />
-        <Stat icon={Building2} value={String(clients)} label="Clientes" />
+        <Stat icon={Server} value={String(total)} label={tr(lang, "Equipamentos", "Devices")} tone="accent" />
+        <Stat icon={Building2} value={String(clients)} label={tr(lang, "Clientes", "Clients")} />
         <Stat
           icon={Wifi}
           value={`${onlineCount}/${total}`}
-          label="Online (checados)"
+          label={tr(lang, "Online (checados)", "Online (checked)")}
           tone={offlineCount > 0 ? undefined : onlineCount > 0 ? "ok" : undefined}
         />
       </div>
@@ -3171,18 +3178,18 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           <input
             className="input"
             value={query}
-            placeholder="Buscar cliente, nome, IP, fabricante ou OS"
-            aria-label="Buscar no inventário"
+            placeholder={tr(lang, "Buscar cliente, nome, IP, fabricante ou OS", "Search client, name, IP, vendor, or OS")}
+            aria-label={tr(lang, "Buscar no inventário", "Search inventory")}
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <div className="inv-filter-pills" role="group" aria-label="Filtrar por estado">
+        <div className="inv-filter-pills" role="group" aria-label={tr(lang, "Filtrar por estado", "Filter by status")}>
           {(
             [
-              ["all", `Todos (${total})`],
+              ["all", tr(lang, `Todos (${total})`, `All (${total})`)],
               ["online", `Online (${onlineCount})`],
               ["offline", `Offline (${offlineCount})`],
-              ...(missing > 0 ? ([["missing", `Sem senha (${missing})`]] as const) : []),
+              ...(missing > 0 ? ([["missing", tr(lang, `Sem senha (${missing})`, `No password (${missing})`)]] as const) : []),
             ] as const
           ).map(([id, label]) => (
             <button
@@ -3202,14 +3209,14 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             className="btn btn-sm"
             disabled={testingAll}
             onClick={() => void runProbe(null, null, "*")}
-            title="Testa alcance TCP/SSH de todos os equipamentos"
+            title={tr(lang, "Testa alcance TCP/SSH de todos os equipamentos", "Check TCP/SSH reachability for all devices")}
           >
             <Activity size={14} strokeWidth={2} className={testingAll ? "inv-spin" : ""} />{" "}
-            {testingAll ? "Verificando…" : "Testar tudo"}
+            {testingAll ? tr(lang, "Verificando…", "Checking…") : tr(lang, "Testar tudo", "Test all")}
           </button>
         ) : null}
         <button type="button" className="btn btn-sm" onClick={() => setImportOpen((v) => !v)}>
-          <Upload size={14} strokeWidth={2} /> Importar
+          <Upload size={14} strokeWidth={2} /> {tr(lang, "Importar", "Import")}
         </button>
         <button
           type="button"
@@ -3218,24 +3225,24 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             load();
             refreshVpnStatus(true);
           }}
-          title="Recarregar inventário e VPN"
+          title={tr(lang, "Recarregar inventário e VPN", "Reload inventory and VPN")}
         >
           <RefreshCw size={14} strokeWidth={2} />
         </button>
         <button type="button" className="btn btn-sm btn-primary" onClick={() => setEditor(emptyForm(null))}>
-          <Plus size={14} strokeWidth={2} /> Novo
+          <Plus size={14} strokeWidth={2} /> {tr(lang, "Novo", "New")}
         </button>
       </div>
 
       {availableBrands.length > 0 ? (
         <div className="inv-subfilters">
-          <div className="inv-brand-pills" role="group" aria-label="Filtrar por fabricante">
+          <div className="inv-brand-pills" role="group" aria-label={tr(lang, "Filtrar por fabricante", "Filter by vendor")}>
             <button
               type="button"
               className={"btn btn-sm " + (brandFilter === "all" ? "btn-primary" : "btn-ghost")}
               onClick={() => setBrandFilter("all")}
             >
-              Todas marcas
+              {tr(lang, "Todas marcas", "All vendors")}
             </button>
             {availableBrands.map(([b, cnt]) => (
               <button
@@ -3254,12 +3261,12 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           <select
             className="input inv-role-select"
             value={roleFilter}
-            aria-label="Filtrar por função"
+            aria-label={tr(lang, "Filtrar por função", "Filter by role")}
             onChange={(e) => setRoleFilter(e.target.value)}
           >
-            {Object.entries(ROLE_FILTER_LABELS).map(([k, lbl]) => (
+            {Object.keys(ROLE_FILTER_LABELS).map((k) => (
               <option key={k} value={k}>
-                {lbl}
+                {roleFilterLabel(k, lang)}
               </option>
             ))}
           </select>
@@ -3275,13 +3282,18 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
               </span>
               <div className="inv-group-heading">
                 <div className="inv-group-title-row">
-                  <h3>Fixados / Críticos</h3>
+                  <h3>{tr(lang, "Fixados / Críticos", "Pinned / Critical")}</h3>
                   <span className="inv-group-count">
-                    {pinnedDevices.length} {pinnedDevices.length === 1 ? "equipamento" : "equipamentos"}
+                    {pinnedDevices.length}{" "}
+                    {pinnedDevices.length === 1
+                      ? tr(lang, "equipamento", "device")
+                      : tr(lang, "equipamentos", "devices")}
                   </span>
                 </div>
                 <div className="inv-group-meta">
-                  <span className="inv-group-pill muted">acesso rápido ao topo</span>
+                  <span className="inv-group-pill muted">
+                    {tr(lang, "acesso rápido ao topo", "pinned for quick access")}
+                  </span>
                 </div>
               </div>
             </div>
@@ -3365,7 +3377,11 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           text='Peça ao agente: "cadastre no inventário o roteador X do cliente Y". Ele grava em inventory.toml e a senha vai para o cofre.'
         />
       ) : shown.length === 0 ? (
-        <EmptyState icon={SearchX} title="Nada encontrado" text="Nenhum equipamento casa com o filtro atual." />
+        <EmptyState
+          icon={SearchX}
+          title={tr(lang, "Nada encontrado", "Nothing found")}
+          text={tr(lang, "Nenhum equipamento casa com o filtro atual.", "No device matches the current filter.")}
+        />
       ) : (
         shown.map((g) => {
           const open = !closed.has(g.name) || !!query.trim() || statusFilter !== "all";
@@ -3380,7 +3396,11 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
           const groupTesting = testingKeys.has(`${g.name}::*`) || testingAll;
           const defaultsOpen = g.client !== null && defaultsClient === g.name;
           const vpn = g.vpn_status;
-          const deviceCountLabel = `${g.devices.length} ${g.devices.length === 1 ? "equipamento" : "equipamentos"}`;
+          const deviceCountLabel = `${g.devices.length} ${
+            g.devices.length === 1
+              ? tr(lang, "equipamento", "device")
+              : tr(lang, "equipamentos", "devices")
+          }`;
           return (
             <section key={g.name} className={"card inv-group" + (open || defaultsOpen ? " is-open" : "")}>
               <header className="inv-group-head">
@@ -3395,7 +3415,7 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                   </span>
                   <div className="inv-group-heading">
                     <div className="inv-group-title-row">
-                      <h3>{g.name}</h3>
+                      <h3>{g.client ? g.name : tr(lang, "Sem cliente", "No client")}</h3>
                       <span className="inv-group-count">{deviceCountLabel}</span>
                     </div>
                     <div className="inv-group-meta">
@@ -3412,12 +3432,12 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
                         </span>
                       ) : null}
                       {groupOnline === 0 && groupOffline === 0 ? (
-                        <span className="inv-group-pill muted">sem checagem</span>
+                        <span className="inv-group-pill muted">{tr(lang, "sem checagem", "unchecked")}</span>
                       ) : null}
                       {g.default_secret_set ? (
                         <span className="inv-group-pill muted">
                           <KeyRound size={11} strokeWidth={2} />
-                          senha padrão
+                          {tr(lang, "senha padrão", "default password")}
                         </span>
                       ) : null}
                     </div>

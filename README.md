@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.89" src="https://img.shields.io/badge/release-v0.4.89-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.90" src="https://img.shields.io/badge/release-v0.4.90-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.89 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.90 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,8 +129,9 @@
 
 ---
 
-## What's New in `v0.4.89`
+## What's New in `v0.4.90`
 
+- **Streaming File I/O & Stability:** Streaming line/tail reader in `read_file` for files over 10 MB, UTF-16 LE/BE BOM decoding, automatic CRLF & UTF-8 BOM preservation plus fast directory guards in `write_file`, size bounds for `ast_grep` (4 MB), RepoMap `ts_syms` (2 MB) and `/review` untracked prefixes, and an LRU encoded image cache in `zerith-providers`.
 - **Core & Runtime Hardening:** Per-turn REPL `Ctrl+C` cancellation, history-windowed local image attachments, full tool-loop parity (`complete_agent_loop`) in daemon/HTTP server workflows, Unix hook process-group termination, indexed memory curation, DP `O(P × T)` security `glob_match`, `execute_code` external taint propagation, bounded `ApprovalGate` orphan cache, and `${CLAUDE_PLUGIN_ROOT}` `env` passthrough for plugin MCP servers.
 - **Tools Reliability:** VT100 column-0 carriage-return collapsing in terminal capture, `.`/`..` URL normalization in web page fetching, partial LRU eviction in the RepoMap cache, reboot-safe wall-clock terminal session persistence, and Python `py_compile` caret column extraction.
 

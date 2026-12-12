@@ -392,10 +392,21 @@ impl Jailed {
         self._guard.terminate();
         #[cfg(unix)]
         {
-            // The child leads its own group (see `Jail::wrap`): `kill -KILL -pgid`.
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.child.id())])
-                .status();
+            // The child leads its own group (see `Jail::wrap`): kill(-pgid, SIGKILL).
+            // Guard `pid > 0` before negating so we never accidentally target pid 0 or -1.
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                if pid > 0 {
+                    // SIGKILL is 9 across Linux, macOS, and BSDs.
+                    // SAFETY: `kill(2)` takes plain integer arguments and `-pid < 0`
+                    // targets only the spawned child's process group.
+                    unsafe {
+                        kill(-pid, 9);
+                    }
+                }
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

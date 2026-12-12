@@ -1561,65 +1561,97 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
     let mut jailed = jail.spawn_wrapped(command)?;
     let started = std::time::Instant::now();
     let last_activity_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pipes_done = std::sync::Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
+    let wait_pipes_done = |gate: &std::sync::Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>,
+                           max_wait: Duration|
+     -> bool {
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut g = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *g < 2 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, res) = gate
+                .1
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if *g < 2 && res.timed_out() {
+                return false;
+            }
+        }
+        true
+    };
     // Pipes are drained on threads: a child that fills a pipe buffer would
     // otherwise block forever while we wait for it to exit.
-    let drain = |r: Option<Box<dyn Read + Send>>, sink: crate::EventSink| {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Capture::default()));
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let handoff = crate::jobs::Handoff::default();
-        let (fill, finished, activity) = (buf.clone(), done.clone(), last_activity_ms.clone());
-        let forward = handoff.clone();
-        let handle = std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            let mut pending = Vec::new();
-            let mut last_emit = std::time::Instant::now();
-            if let Some(mut r) = r {
-                while let Ok(n) = r.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    activity.store(
-                        started.elapsed().as_millis() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    {
-                        // Forwarded under the capture lock: see `Handoff`.
-                        let mut cap = fill.lock().unwrap_or_else(|e| e.into_inner());
-                        cap.push(&chunk[..n]);
-                        forward.push(&decode(&chunk[..n]));
-                    }
-                    if pending.len() < 1024 {
-                        let take = (1024 - pending.len()).min(n);
-                        pending.extend_from_slice(&chunk[..take]);
-                    }
-                    if last_emit.elapsed() >= Duration::from_millis(250) && !pending.is_empty() {
-                        sink.push(crate::HostEvent::ToolProgress {
-                            tool: "shell".into(),
-                            chunk: decode(&pending),
-                        });
-                        pending.clear();
-                        last_emit = std::time::Instant::now();
+    let drain =
+        |r: Option<Box<dyn Read + Send>>,
+         sink: crate::EventSink,
+         all_done: std::sync::Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>| {
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Capture::default()));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handoff = crate::jobs::Handoff::default();
+            let (fill, finished, activity) = (buf.clone(), done.clone(), last_activity_ms.clone());
+            let forward = handoff.clone();
+            let handle = std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                let mut pending = Vec::new();
+                let mut last_emit = std::time::Instant::now();
+                if let Some(mut r) = r {
+                    while let Ok(n) = r.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        activity.store(
+                            started.elapsed().as_millis() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        {
+                            // Forwarded under the capture lock: see `Handoff`.
+                            let mut cap = fill.lock().unwrap_or_else(|e| e.into_inner());
+                            cap.push(&chunk[..n]);
+                            forward.push(&decode(&chunk[..n]));
+                        }
+                        if pending.len() < 1024 {
+                            let take = (1024 - pending.len()).min(n);
+                            pending.extend_from_slice(&chunk[..take]);
+                        }
+                        if last_emit.elapsed() >= Duration::from_millis(250) && !pending.is_empty()
+                        {
+                            sink.push(crate::HostEvent::ToolProgress {
+                                tool: "shell".into(),
+                                chunk: decode(&pending),
+                            });
+                            pending.clear();
+                            last_emit = std::time::Instant::now();
+                        }
                     }
                 }
-            }
-            if !pending.is_empty() {
-                sink.push(crate::HostEvent::ToolProgress {
-                    tool: "shell".into(),
-                    chunk: decode(&pending),
-                });
-            }
-            finished.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        (buf, done, handle, handoff)
-    };
+                if !pending.is_empty() {
+                    sink.push(crate::HostEvent::ToolProgress {
+                        tool: "shell".into(),
+                        chunk: decode(&pending),
+                    });
+                }
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (lock, cvar) = &*all_done;
+                let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *count = count.saturating_add(1);
+                cvar.notify_all();
+            });
+            (buf, done, handle, handoff)
+        };
     let sink = exec.host.sink();
     let (out, out_done, out_reader, out_handoff) = drain(
         jailed.child.stdout.take().map(|s| Box::new(s) as _),
         sink.clone(),
+        pipes_done.clone(),
     );
     let (err, err_done, err_reader, err_handoff) = drain(
         jailed.child.stderr.take().map(|s| Box::new(s) as _),
         sink.clone(),
+        pipes_done.clone(),
     );
     let mut readers = Some(vec![
         (out_done.clone(), out_reader),
@@ -1628,9 +1660,16 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
     let text_of = |b: &std::sync::Arc<std::sync::Mutex<Capture>>| {
         decode(&b.lock().unwrap_or_else(|e| e.into_inner()).bytes())
     };
+    let tail_text_of = |b: &std::sync::Arc<std::sync::Mutex<Capture>>| {
+        let guard = b.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = guard.bytes();
+        let start = bytes.len().saturating_sub(2048);
+        decode(&bytes[start..])
+    };
     let mut last_heartbeat = started;
     let mut last_modal_check = started;
     let mut modal_seen: Option<std::time::Instant> = None;
+    let mut prompt_checked_io: Option<u64> = None;
     let has_tail_or_head_pipe = cmd.contains("| tail")
         || cmd.contains("| head")
         || cmd.contains("|tail")
@@ -1677,8 +1716,9 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
             }
             jailed.kill_tree();
             // The pipe may still hold what the command printed before it was
-            // stopped; a timeout that says nothing is not diagnosable.
-            std::thread::sleep(Duration::from_millis(150));
+            // stopped; wait briefly via Condvar for EOF instead of an
+            // unconditional sleep.
+            let _ = wait_pipes_done(&pipes_done, Duration::from_millis(150));
             return Err(match e {
                 ToolError::Timeout(d) => {
                     let (o, e) = (text_of(&out), text_of(&err));
@@ -1716,7 +1756,7 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
                 match modal_seen {
                     Some(since) if since.elapsed() >= Duration::from_millis(1_500) => {
                         jailed.kill_tree();
-                        std::thread::sleep(Duration::from_millis(150));
+                        let _ = wait_pipes_done(&pipes_done, Duration::from_millis(150));
                         let shown_title = if title.is_empty() {
                             "sem título"
                         } else {
@@ -1747,12 +1787,13 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
         // A foreground command stopped on a question nobody will answer
         // (plink's host-key "Store key in cache? (y/n)", a password prompt,
         // a "[Y/n]" confirm): said after 3 s of quiet instead of at the
-        // 60 s timeout.
-        if silent_ms >= 3_000 {
-            let tail = format!("{}{}", text_of(&out), text_of(&err));
+        // 60 s timeout. Check once per silence window using only the tail bytes.
+        if silent_ms >= 3_000 && prompt_checked_io != Some(last_io_ms) {
+            prompt_checked_io = Some(last_io_ms);
+            let tail = format!("{}{}", tail_text_of(&out), tail_text_of(&err));
             if let Some(q) = waiting_for_answer(&tail) {
                 jailed.kill_tree();
-                std::thread::sleep(Duration::from_millis(150));
+                let _ = wait_pipes_done(&pipes_done, Duration::from_millis(150));
                 return Err(ToolError::Failed(format!(
                     "parado esperando resposta: o comando perguntou `{q}` e ninguém responde a um shell em primeiro plano. Foi encerrado após {}s.\nDICA: passe a resposta por opção (plink -batch -hostkey <fingerprint>, ssh -o BatchMode=yes, apt -y), ou para um equipamento use `net_connect` (responde a senha pelo cofre).\n--- stdout (parcial)\n{}\n--- stderr (parcial)\n{}",
                     elapsed_ms / 1000,
@@ -1782,22 +1823,15 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
         std::thread::sleep(Duration::from_millis(20));
     };
     // A detached grandchild (`start /b`, a dev server) keeps the pipes open
-    // after the shell exits and `join()` used to wait for it forever. Give the
-    // readers a short grace, then stop the tree: a background process belongs
-    // to the jobs tool, not to this call.
-    let grace = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < grace {
-        use std::sync::atomic::Ordering::SeqCst;
-        if out_done.load(SeqCst) && err_done.load(SeqCst) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let killed_descendant = {
-        use std::sync::atomic::Ordering::SeqCst;
-        !(out_done.load(SeqCst) && err_done.load(SeqCst))
-    };
+    // after the shell exits and `join()` used to wait for it forever. Wait via
+    // Condvar for up to a short grace so fast commands return immediately on
+    // EOF instead of polling, then stop any lingering tree: a background
+    // process belongs to the jobs tool, not to this call.
+    let killed_descendant = !wait_pipes_done(&pipes_done, Duration::from_secs(2));
     jailed.kill_tree();
+    if killed_descendant {
+        let _ = wait_pipes_done(&pipes_done, Duration::from_millis(100));
+    }
     let stdout = text_of(&out);
     let stderr = text_of(&err);
     let code = status

@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.93" src="https://img.shields.io/badge/release-v0.4.93-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.94" src="https://img.shields.io/badge/release-v0.4.94-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.93 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.94 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,11 @@
 
 ---
 
-## What's New in `v0.4.93`
+## What's New in `v0.4.94`
+
+- **Two-Step `jump_host` + Target Password Auth in `net_connect` (`zerith-tools`):** Automatically resolves the jump host's credential (`secret_ref` / client profile) from inventory/vault, scrubs it from outputs, and answers both the jump host and target device SSH password prompts in sequence (while keeping SSH-key jump hosts and single-prompt logins seamless).
+
+### Previous (`v0.4.93`)
 
 - **`desktop_inspect` Upgrades (`zerith-tools`):** Added background window-relative `click(x, y)` and `scroll` (`WM_MOUSEWHEEL`) without stealing focus, automatic `ScrollIntoView` for off-screen controls, toggleable `Expand`/`Collapse`, empty-tree-only UIA retries, instant first pass in `wait`, `interactive_only` & `filter` options on `read`, `read_after: true` on `click`/`type`/`scroll`, and 30-shot PNG rotation in `desktop/shots/`.
 - **Content-Hash Stale-Read Checks & Post-`shell` Reminders (`zerith-tools` + `zerith-runtime`):** `ReadStamp` tracks `(mtime, FNV-1a content hash)` to prevent false stale-file blocks when bytes didn't change, appends proactive stale-file alerts after mutable `shell` commands, and reinforces `read_file` / `multi_edit` guidance.

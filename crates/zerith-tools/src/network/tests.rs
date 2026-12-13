@@ -3668,3 +3668,137 @@ fn a_stopped_transfer_reports_its_phase_and_progress() {
         folder.status()
     );
 }
+
+#[test]
+fn jump_host_password_target_parsing_handles_user_port_and_ipv6() {
+    assert_eq!(
+        parse_jump_host_target("joao72991@45.232.64.142:9090"),
+        (Some("joao72991".into()), "45.232.64.142".into(), Some(9090))
+    );
+    assert_eq!(
+        parse_jump_host_target("198.18.251.1"),
+        (None, "198.18.251.1".into(), None)
+    );
+    assert_eq!(
+        parse_jump_host_target("noc@amauri-borda-jump"),
+        (Some("noc".into()), "amauri-borda-jump".into(), None)
+    );
+    assert_eq!(
+        parse_jump_host_target("noc@[2001:db8::1]:2222"),
+        (Some("noc".into()), "2001:db8::1".into(), Some(2222))
+    );
+}
+
+#[test]
+fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
+    // 1. Distinct jump + target passwords across 2 prompts, stopping on a 3rd.
+    let (mut uj, mut ut) = (false, false);
+    assert_eq!(
+        choose_password_for_prompt(
+            "joao72991@45.232.64.142's password:",
+            "10.68.68.2",
+            Some("joao72991@45.232.64.142:9090"),
+            Some("jump_pw"),
+            Some("target_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        Some("jump_pw")
+    );
+    assert!(uj && !ut);
+    assert_eq!(
+        choose_password_for_prompt(
+            "noc@10.68.68.2's password:",
+            "10.68.68.2",
+            Some("joao72991@45.232.64.142:9090"),
+            Some("jump_pw"),
+            Some("target_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        Some("target_pw")
+    );
+    assert!(uj && ut);
+    assert_eq!(
+        choose_password_for_prompt(
+            "Password:",
+            "10.68.68.2",
+            Some("joao72991@45.232.64.142:9090"),
+            Some("jump_pw"),
+            Some("target_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        None
+    );
+
+    // 2. SSH-key jump host: first prompt already mentions target device.
+    let (mut uj, mut ut) = (false, false);
+    assert_eq!(
+        choose_password_for_prompt(
+            "cisco@10.68.68.2's password:",
+            "10.68.68.2",
+            Some("amauri-borda-jump"),
+            Some("jump_pw"),
+            Some("target_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        Some("target_pw")
+    );
+    assert!(!uj && ut);
+
+    // 3. Shared password fallback when jump_pw is absent across generic prompts.
+    let (mut uj, mut ut) = (false, false);
+    assert_eq!(
+        choose_password_for_prompt(
+            "Password:",
+            "10.68.68.2",
+            Some("45.232.64.142"),
+            None,
+            Some("shared_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        Some("shared_pw")
+    );
+    assert_eq!(
+        choose_password_for_prompt(
+            "Password:",
+            "10.68.68.2",
+            Some("45.232.64.142"),
+            None,
+            Some("shared_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        Some("shared_pw")
+    );
+
+    // 4. Direct host (no jump_host) only answers once.
+    let (mut uj, mut ut) = (false, false);
+    assert_eq!(
+        choose_password_for_prompt(
+            "Password:",
+            "10.68.68.2",
+            None,
+            Some("unused_jump"),
+            Some("target_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        Some("target_pw")
+    );
+    assert_eq!(
+        choose_password_for_prompt(
+            "Password:",
+            "10.68.68.2",
+            None,
+            Some("unused_jump"),
+            Some("target_pw"),
+            &mut uj,
+            &mut ut,
+        ),
+        None
+    );
+}

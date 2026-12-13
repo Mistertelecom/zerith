@@ -5270,6 +5270,142 @@ fn resolve_connect_passwords(
     })
 }
 
+pub(super) fn parse_jump_host_target(jump: &str) -> (Option<String>, String, Option<u16>) {
+    let raw = jump.trim();
+    let (user, rest) = match raw.split_once('@') {
+        Some((u, r)) if !u.trim().is_empty() => (Some(u.trim().to_string()), r.trim()),
+        _ => (None, raw),
+    };
+    if let Some(after_open) = rest.strip_prefix('[') {
+        if let Some((addr, tail)) = after_open.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok());
+            return (user, addr.trim().to_string(), port);
+        }
+    }
+    if rest.matches(':').count() == 1 {
+        if let Some((host, p)) = rest.split_once(':') {
+            if let Ok(port) = p.trim().parse::<u16>() {
+                return (user, host.trim().to_string(), Some(port));
+            }
+        }
+    }
+    (user, rest.to_string(), None)
+}
+
+fn resolve_jump_password(
+    dev: &DeviceEntry,
+    root: &Path,
+    client_profiles: &[ClientProfile],
+    workspace: &Path,
+) -> Option<String> {
+    let jump = dev.jump_host.as_deref()?.trim();
+    if jump.is_empty() {
+        return None;
+    }
+    let (j_user, j_host, j_port) = parse_jump_host_target(jump);
+    if j_host.is_empty() {
+        return None;
+    }
+    let inventory = load_inventory(workspace, Some(root)).ok()?;
+    let matches_endpoint = |d: &DeviceEntry| {
+        d.host.eq_ignore_ascii_case(&j_host)
+            || d.name.eq_ignore_ascii_case(&j_host)
+            || d.fallback_access
+                .iter()
+                .any(|fb| fb.host.eq_ignore_ascii_case(&j_host))
+    };
+    let jump_dev = inventory
+        .into_iter()
+        .filter(|d| matches_endpoint(d))
+        .max_by_key(|d| {
+            let same_client = match (&dev.client, &d.client) {
+                (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+                _ => false,
+            };
+            let exact_host = d.host.eq_ignore_ascii_case(&j_host);
+            let same_port = j_port.is_none_or(|p| d.port == p);
+            let same_user = j_user
+                .as_deref()
+                .is_none_or(|u| d.user.trim().eq_ignore_ascii_case(u));
+            (same_client, exact_host, same_port, same_user)
+        })?;
+    let secret_name = jump_dev
+        .secret_ref
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            jump_dev
+                .client
+                .as_deref()
+                .and_then(|c| {
+                    client_profiles
+                        .iter()
+                        .find(|p| p.name.trim().eq_ignore_ascii_case(c))
+                })
+                .and_then(|p| p.secret_ref.clone())
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    zerith_core::secrets::get_secret(&secret_name).ok()
+}
+
+pub(super) fn choose_password_for_prompt<'a>(
+    prompt_tail: &str,
+    dev_host: &str,
+    jump_host: Option<&str>,
+    jump_pw: Option<&'a str>,
+    target_pw: Option<&'a str>,
+    used_jump: &mut bool,
+    used_target: &mut bool,
+) -> Option<&'a str> {
+    let last = prompt_tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let dev_l = dev_host.trim().to_ascii_lowercase();
+    let mentions_target = !dev_l.is_empty() && last.contains(&dev_l);
+    let j_l = jump_host
+        .map(|j| parse_jump_host_target(j).1.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mentions_jump = !j_l.is_empty() && last.contains(&j_l);
+
+    if jump_host.is_some() {
+        if mentions_target && !mentions_jump {
+            if *used_target {
+                return None;
+            }
+            *used_target = true;
+            return target_pw;
+        }
+        if mentions_jump && !mentions_target {
+            if *used_jump {
+                return None;
+            }
+            *used_jump = true;
+            return jump_pw.or(target_pw);
+        }
+        if !*used_jump {
+            *used_jump = true;
+            return jump_pw.or(target_pw);
+        }
+        if !*used_target {
+            *used_target = true;
+            return target_pw;
+        }
+        None
+    } else {
+        if *used_target {
+            return None;
+        }
+        *used_target = true;
+        target_pw
+    }
+}
+
 fn connect_single_candidate(
     mut dev: DeviceEntry,
     is_primary: bool,
@@ -5301,10 +5437,14 @@ fn connect_single_candidate(
     let ConnectPasswords {
         password,
         enable_password,
-        secrets,
+        mut secrets,
         direct_password,
         direct_enable,
     } = resolve_connect_passwords(args, &dev, env.client_profiles)?;
+    let jump_password = resolve_jump_password(&dev, env.root, env.client_profiles, ctx.workspace);
+    if let Some(ref jpw) = jump_password {
+        secrets.push(jpw.clone());
+    }
 
     let secs = args["timeout_secs"].as_u64().unwrap_or(25).clamp(5, 120);
     let disable_paging = args["disable_paging"].as_bool().unwrap_or(true);
@@ -5418,14 +5558,36 @@ fn connect_single_candidate(
         }
     }
 
-    if alive && banner_requests_password(&banner) && password.is_some() {
+    let max_pw_prompts = if dev.jump_host.is_some() { 2 } else { 1 };
+    let mut used_jump_pw = false;
+    let mut used_target_pw = false;
+    for step in 0..max_pw_prompts {
+        if !alive || !banner_requests_password(&banner) {
+            break;
+        }
+        let Some(pw) = choose_password_for_prompt(
+            &banner,
+            &dev.host,
+            dev.jump_host.as_deref(),
+            jump_password.as_deref(),
+            password.as_deref(),
+            &mut used_jump_pw,
+            &mut used_target_pw,
+        ) else {
+            break;
+        };
+        let pw_expect = if dev.jump_host.is_some() && step == 0 && !used_target_pw {
+            re.as_ref()
+        } else {
+            None
+        };
         let (after_pw, pw_alive) = terminal::send_session_command(
             "net_connect",
             &id,
             None,
-            password,
+            Some(pw.to_string()),
             true,
-            None,
+            pw_expect,
             Duration::from_secs(secs),
             true,
             exec,

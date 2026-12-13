@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     SetForegroundWindow, ShowWindow, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GW_OWNER,
-    SW_RESTORE, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    SW_RESTORE, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
 use super::layout::{self, Candidate, Node, Rect, Word};
@@ -722,6 +722,7 @@ pub(crate) fn act(
     control: Option<i32>,
     index: Option<usize>,
     what: &Act<'_>,
+    cancel: &zerith_providers::Cancel,
 ) -> windows::core::Result<Acted> {
     let typing = matches!(what, Act::Type(_));
     with_uia(|u| {
@@ -745,9 +746,13 @@ pub(crate) fn act(
                 None => by_name,
             };
             // Chromium (WebView2) builds its tree on the first UIA query:
-            // an empty answer right after launch is retried briefly.
+            // an empty answer right after launch is retried briefly, but if
+            // the window already exposes children we avoid sleeping 3x400ms.
             let mut elems = Vec::new();
             for attempt in 0..4 {
+                if cancel.is_cancelled() {
+                    return Ok(Acted::Refused("cancelado".into()));
+                }
                 let found = root.FindAll(TreeScope_Descendants, &cond)?;
                 for i in 0..found.Length()?.max(0) {
                     if let Ok(e) = found.GetElement(i) {
@@ -755,6 +760,14 @@ pub(crate) fn act(
                     }
                 }
                 if !elems.is_empty() || attempt == 3 {
+                    break;
+                }
+                let tree_populated = u
+                    .auto
+                    .ControlViewWalker()
+                    .and_then(|walker| walker.GetFirstChildElement(&root))
+                    .is_ok();
+                if tree_populated {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(400));
@@ -787,9 +800,20 @@ pub(crate) fn act(
             if !c.enabled {
                 return Ok(Acted::Refused(format!("{label} está desabilitado")));
             }
+            let mut is_offscreen = c.offscreen;
+            if is_offscreen {
+                if let Ok(scroll) =
+                    e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                {
+                    if scroll.ScrollIntoView().is_ok() {
+                        std::thread::sleep(Duration::from_millis(80));
+                        is_offscreen = e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                    }
+                }
+            }
             let done = match what {
                 Act::Click => {
-                    click(e).or_else(|| (!c.offscreen).then(|| post_click(e, hwnd)).flatten())
+                    click(e).or_else(|| (!is_offscreen).then(|| post_click(e, hwnd)).flatten())
                 }
                 Act::Type(text) => set_text(e, text),
             };
@@ -830,7 +854,14 @@ fn click(e: &IUIAutomationElement) -> Option<String> {
         if let Ok(p) =
             e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
         {
-            if p.Expand().is_ok() {
+            let expanded = p
+                .CurrentExpandCollapseState()
+                .is_ok_and(|s| s == ExpandCollapseState_Expanded);
+            if expanded {
+                if p.Collapse().is_ok() {
+                    return Some("fechou".into());
+                }
+            } else if p.Expand().is_ok() {
                 return Some("abriu".into());
             }
         }
@@ -849,6 +880,18 @@ fn click(e: &IUIAutomationElement) -> Option<String> {
         }
     }
     None
+}
+
+unsafe fn post_left_click_at(root: HWND, at: POINT) -> bool {
+    let target = window_at(root, at);
+    let mut p = at;
+    if !ScreenToClient(target, &mut p).as_bool() {
+        return false;
+    }
+    let lp = LPARAM(click_lparam(p.x, p.y));
+    PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp).is_ok()
+        && PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp).is_ok()
+        && PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp).is_ok()
 }
 
 /// Last resort for a control that offers no pattern at all (a node drawn on
@@ -871,17 +914,70 @@ fn post_click(e: &IUIAutomationElement, root: isize) -> Option<String> {
             x: r.left + (r.right - r.left) / 2,
             y: r.top + (r.bottom - r.top) / 2,
         };
-        let target = window_at(h(root), at);
-        let mut p = at;
-        if !ScreenToClient(target, &mut p).as_bool() {
+        post_left_click_at(h(root), at)
+            .then(|| "clicou (mensagem de mouse na posição do controle) em".into())
+    }
+}
+
+/// Left-clicks window-relative `(x, y)` without focus or cursor movement.
+pub(crate) fn post_click_xy(root: isize, win_rect: RECT, x: i32, y: i32) -> Option<String> {
+    let w = win_rect.right - win_rect.left;
+    let ht = win_rect.bottom - win_rect.top;
+    if x < 0 || y < 0 || x >= w || y >= ht {
+        return None;
+    }
+    // SAFETY: Win32 mouse message posting on handles validated above.
+    unsafe {
+        let r = h(root);
+        if !IsWindow(Some(r)).as_bool() || IsIconic(r).as_bool() {
             return None;
         }
-        let lp = LPARAM(click_lparam(p.x, p.y));
-        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp).ok()?;
-        PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp).ok()?;
-        PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), lp).ok()?;
+        let at = POINT {
+            x: win_rect.left + x,
+            y: win_rect.top + y,
+        };
+        post_left_click_at(r, at).then(|| format!("clicou (mensagem de mouse em ({x}, {y}))"))
     }
-    Some("clicou (mensagem de mouse na posição do controle) em".into())
+}
+
+/// Sends `WM_MOUSEWHEEL` (`delta_notches * 120`) to window `root` without
+/// focus or cursor movement. Positive scrolls up, negative scrolls down.
+pub(crate) fn scroll_window(
+    root: isize,
+    win_rect: RECT,
+    delta_notches: i32,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> Option<String> {
+    if delta_notches == 0 {
+        return None;
+    }
+    let w = win_rect.right - win_rect.left;
+    let ht = win_rect.bottom - win_rect.top;
+    if w <= 2 || ht <= 2 {
+        return None;
+    }
+    let clamped = delta_notches.clamp(-20, 20);
+    let rx = x.map(|v| v.clamp(1, w - 2)).unwrap_or(w / 2);
+    let ry = y.map(|v| v.clamp(1, ht - 2)).unwrap_or(ht / 2);
+    // SAFETY: Win32 `WM_MOUSEWHEEL` requires screen coordinates in `lParam`.
+    unsafe {
+        let r = h(root);
+        if !IsWindow(Some(r)).as_bool() || IsIconic(r).as_bool() {
+            return None;
+        }
+        let at = POINT {
+            x: win_rect.left + rx,
+            y: win_rect.top + ry,
+        };
+        let target = window_at(r, at);
+        let wheel_delta = (clamped * 120) as i16 as u16 as usize;
+        let wp = WPARAM(wheel_delta << 16);
+        let lp = LPARAM(click_lparam(at.x, at.y));
+        PostMessageW(Some(target), WM_MOUSEWHEEL, wp, lp)
+            .is_ok()
+            .then(|| format!("rolou {clamped} notch(es) em ({rx}, {ry})"))
+    }
 }
 
 /// `MK_LBUTTON`: the left button is down.
@@ -1073,9 +1169,18 @@ $f.Controls.Add($t); $f.Controls.Add($b)
         });
         let result = std::panic::catch_unwind(|| {
             let hwnd = hwnd.expect("the test form opened");
-            let typed = act(hwnd, "campo de teste", None, None, &Act::Type("olá 123")).unwrap();
+            let cancel = zerith_providers::Cancel::default();
+            let typed = act(
+                hwnd,
+                "campo de teste",
+                None,
+                None,
+                &Act::Type("olá 123"),
+                &cancel,
+            )
+            .unwrap();
             assert!(matches!(typed, Acted::Done(ref s) if s.contains("7 caractere")));
-            let missing = act(hwnd, "nada assim", None, None, &Act::Click).unwrap();
+            let missing = act(hwnd, "nada assim", None, None, &Act::Click, &cancel).unwrap();
             assert!(matches!(missing, Acted::NoMatch));
             let clicked = act(
                 hwnd,
@@ -1083,6 +1188,7 @@ $f.Controls.Add($t); $f.Controls.Add($b)
                 Some(layout::ct::BUTTON),
                 None,
                 &Act::Click,
+                &cancel,
             )
             .unwrap();
             assert!(matches!(clicked, Acted::Done(ref s) if s.starts_with("clicou em [button]")));
@@ -1133,7 +1239,15 @@ $f.Controls.Add($l)
         unsafe { GetCursorPos(&mut before).unwrap() };
         let result = std::panic::catch_unwind(|| {
             let hwnd = hwnd.expect("the test form opened");
-            let clicked = act(hwnd, "no centro", None, None, &Act::Click).unwrap();
+            let clicked = act(
+                hwnd,
+                "no centro",
+                None,
+                None,
+                &Act::Click,
+                &zerith_providers::Cancel::default(),
+            )
+            .unwrap();
             let how = match clicked {
                 Acted::Done(s) => s,
                 Acted::Refused(s) => panic!("refused: {s}"),
@@ -1197,7 +1311,15 @@ $f.Controls.Add($l)
         let result = std::panic::catch_unwind(|| {
             let hwnd = hwnd.expect("the Edge window opened");
             std::thread::sleep(Duration::from_millis(800));
-            let clicked = act(hwnd, "no centro", None, None, &Act::Click).unwrap();
+            let clicked = act(
+                hwnd,
+                "no centro",
+                None,
+                None,
+                &Act::Click,
+                &zerith_providers::Cancel::default(),
+            )
+            .unwrap();
             let how = match clicked {
                 Acted::Done(s) => s,
                 Acted::Refused(s) => panic!("refused: {s}"),

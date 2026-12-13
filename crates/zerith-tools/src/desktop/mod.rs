@@ -51,7 +51,10 @@ impl Tool for DesktopInspect {
     }
 
     fn concurrency_safe(&self, args: &Value) -> bool {
-        matches!(args["action"].as_str(), Some("windows" | "read"))
+        matches!(
+            args["action"].as_str(),
+            Some("windows" | "read" | "screenshot")
+        )
     }
 }
 
@@ -60,12 +63,12 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         spec: ToolSpec {
             name: "desktop_inspect".into(),
             description: "Look at and drive desktop app windows (Windows) without a vision model and without disturbing the user, who is working on this same desktop. \
-`read` returns what a window shows as text in reading order: control names, field values, checkbox/radio state, list and table rows, dialogs, status text. It merges the accessibility tree with OCR of a capture taken behind other windows, and never brings the window forward: prefer it over screenshots. \
+`read` returns what a window shows as text in reading order: control names, field values, checkbox/radio state, list and table rows, dialogs, status text (supports `interactive_only: true` and `filter`). It merges the accessibility tree with OCR of a capture taken behind other windows, and never brings the window forward: prefer it over screenshots. \
 `windows` lists visible windows (dialogs, hung and minimized marked). \
 `launch` starts a GUI app in an interactive job (WebView2/Chromium renderers can open; shell commands keep the sandbox) and waits for its window, reporting the one already open instead of starting a second copy. \
 `wait` waits for a window or text to show up or go away. \
 `screenshot` returns a PNG of one window for a model with vision; an occluded WebView2 window can capture as one color, and the result says so — prefer `read` (or CDP for WebView2) over pixels when that happens. \
-`click` presses a control (button, link, checkbox, list item, tab) and `type` puts text in an edit box (password boxes too), found by `name` in the window given by `title`/`pid`; both go through UI Automation (a control that offers no UI Automation action, such as a node drawn on a map, gets a mouse click posted at its position), so the window needs no focus, the cursor does not move and nothing reaches the window the user has in front. This is how to fill a form or press a button in an app you are testing (Tauri/WebView2 included); check the result with `read`. \
+`click` presses a control (found by `name`, or at window-relative `x`/`y` pixels when custom-drawn without UIA), `type` puts text in an edit box (password boxes too), and `scroll` sends wheel notches (`delta`) to the window; all go through UI Automation or window messages (scroll-into-view included), so the window needs no focus, the cursor does not move and nothing reaches the user's window. Pass `read_after: true` on `click`/`type`/`scroll` to return the updated `read` in the same call. \
 `focus` and `close` only when the user asks. \
 Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt+Tab): the keys land in the user's window. Never kill all instances of an app the user may be using.".into(),
             parameters: json!({
@@ -73,11 +76,23 @@ Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["windows", "read", "launch", "wait", "screenshot", "click", "type", "focus", "close"]
+                        "enum": ["windows", "read", "launch", "wait", "screenshot", "click", "type", "scroll", "focus", "close"]
                     },
                     "name": {
                         "type": "string",
-                        "description": "click/type: the control's name (its label, placeholder or button text, as `read` shows it); case-insensitive substring, an exact match wins"
+                        "description": "click/type: the control's name (its label, placeholder or button text, as `read` shows it); case-insensitive substring, an exact match wins. Optional for `click` when `x` and `y` are given."
+                    },
+                    "x": {
+                        "type": "integer",
+                        "description": "click/scroll: window-relative X coordinate in pixels"
+                    },
+                    "y": {
+                        "type": "integer",
+                        "description": "click/scroll: window-relative Y coordinate in pixels"
+                    },
+                    "delta": {
+                        "type": "integer",
+                        "description": "scroll: mouse wheel notches (positive = up, negative = down, default -3)"
                     },
                     "control": {
                         "type": "string",
@@ -86,6 +101,18 @@ Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt
                     "index": {
                         "type": "integer",
                         "description": "click/type: which of several matching controls, from 1 (default 1)"
+                    },
+                    "interactive_only": {
+                        "type": "boolean",
+                        "description": "read: return only interactive controls (buttons, inputs, tabs, links, checkboxes, etc.)"
+                    },
+                    "filter": {
+                        "type": "string",
+                        "description": "read: keep only lines matching this case-insensitive substring"
+                    },
+                    "read_after": {
+                        "type": "boolean",
+                        "description": "click/type/scroll: wait briefly and append the updated window read in the same call"
                     },
                     "title": {
                         "type": "string",
@@ -139,7 +166,7 @@ Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt
                 },
                 "required": ["action"]
             }),
-            returns: "windows: one line per window; read: the window's text with its controls; launch/wait: the window found and its text; screenshot: PNG path and image marker; click/type: the control acted on",
+            returns: "windows: one line per window; read: the window's text with its controls; launch/wait: the window found and its text; screenshot: PNG path and image marker; click/type/scroll: the control acted on (plus updated read when read_after: true)",
             permission: Permission::Read,
             timeout: Duration::from_secs(150),
             cancellable: true,
@@ -149,8 +176,8 @@ Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt
     })]
 }
 
-/// `launch` runs a program, `close` ends someone's window, and `click` or
-/// `type` change what an app holds: they go through the policy as shell
+/// `launch` runs a program, `close` ends someone's window, and `click`, `type`
+/// or `scroll` change what an app holds: they go through the policy as shell
 /// commands; looking is free.
 fn action(args: &Value, _ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Action>> {
     Ok(match args["action"].as_str() {
@@ -161,11 +188,26 @@ fn action(args: &Value, _ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Ac
             "close window {}",
             target_label(args)
         ))),
-        Some(a @ ("click" | "type")) => Some(zerith_security::Action::Shell(format!(
-            "desktop {a} \"{}\" in window {}",
-            opt_str(args, "name").unwrap_or(""),
+        Some("scroll") => Some(zerith_security::Action::Shell(format!(
+            "desktop scroll {} in window {}",
+            args["delta"].as_i64().unwrap_or(-3),
             target_label(args)
         ))),
+        Some(a @ ("click" | "type")) => {
+            let what = match (
+                a,
+                opt_str(args, "name").filter(|s| !s.trim().is_empty()),
+                args["x"].as_i64(),
+                args["y"].as_i64(),
+            ) {
+                ("click", None, Some(x), Some(y)) => format!("({x}, {y})"),
+                (_, name, _, _) => format!("\"{}\"", name.unwrap_or("")),
+            };
+            Some(zerith_security::Action::Shell(format!(
+                "desktop {a} {what} in window {}",
+                target_label(args)
+            )))
+        }
         _ => None,
     })
 }
@@ -181,6 +223,47 @@ fn target_label(args: &Value) -> String {
 
 fn secs(args: &Value) -> std::time::Duration {
     std::time::Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(20).clamp(1, 120))
+}
+
+fn filter_read_lines(text: &str, needle: &str) -> String {
+    let want = needle.trim().to_lowercase();
+    if want.is_empty() {
+        return text.to_string();
+    }
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| line.to_lowercase().contains(&want))
+        .collect();
+    if kept.is_empty() {
+        format!("(nenhuma linha corresponde a \"{needle}\")\n")
+    } else {
+        format!("{}\n", kept.join("\n"))
+    }
+}
+
+fn prune_old_shots(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut shots: Vec<(u128, String, std::path::PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                return None;
+            }
+            let stem = p.file_stem()?.to_str()?.to_string();
+            let stamp = stem.parse::<u128>().unwrap_or(0);
+            Some((stamp, stem, p))
+        })
+        .collect();
+    if shots.len() <= keep {
+        return;
+    }
+    shots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old) in shots.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 #[cfg(not(windows))]
@@ -218,24 +301,56 @@ mod imp {
             "launch" => launch(args, ctx, exec),
             "wait" => wait(args, exec),
             "screenshot" => screenshot(args),
-            "click" | "type" => act(args, action == "type"),
+            "click" | "type" => act(args, action == "type", exec),
+            "scroll" => scroll(args, exec),
             "focus" => focus(args),
             "close" => close(args),
             other => Err(ToolError::BadArguments(format!(
-                "unknown action `{other}`: use windows, read, launch, wait, screenshot, click, type, focus or close"
+                "unknown action `{other}`: use windows, read, launch, wait, screenshot, click, type, scroll, focus or close"
             ))),
         }
     }
 
-    // ------------------------------------------------------ click / type
+    // ------------------------------------------------------ click / type / scroll
 
-    fn act(args: &Value, typing: bool) -> Result<String> {
+    fn append_read_after(mut msg: String, w: &Win, args: &Value) -> String {
+        if args["read_after"].as_bool().unwrap_or(false) {
+            std::thread::sleep(Duration::from_millis(200));
+            let r = read_window(w, "auto", None);
+            msg.push_str("\n\n--- após ação\n");
+            msg.push_str(r.text.trim_end());
+        }
+        msg
+    }
+
+    fn act(args: &Value, typing: bool, exec: &Exec<'_>) -> Result<String> {
         let w = one(args)?;
-        let want = str_arg(args, "name")?;
-        if want.trim().is_empty() {
-            return Err(ToolError::BadArguments(
-                "pass `name`: the control's label as `read` shows it".into(),
-            ));
+        let title = line(&w);
+        let title = title.trim_start_matches("- ");
+        let want = opt_str(args, "name").map(str::trim).unwrap_or("");
+        if want.is_empty() {
+            if !typing {
+                if let (Some(x), Some(y)) = (
+                    args["x"].as_i64().and_then(|v| i32::try_from(v).ok()),
+                    args["y"].as_i64().and_then(|v| i32::try_from(v).ok()),
+                ) {
+                    return match win::post_click_xy(w.hwnd, w.rect, x, y) {
+                        Some(how) => Ok(append_read_after(
+                            format!("{how}, na janela {title}."),
+                            &w,
+                            args,
+                        )),
+                        None => Err(ToolError::Failed(format!(
+                            "não foi possível clicar em ({x}, {y}) na janela {title} (fora dos limites ou minimizada)"
+                        ))),
+                    };
+                }
+            }
+            return Err(ToolError::BadArguments(if typing {
+                "pass `name`: the control's label as `read` shows it".into()
+            } else {
+                "pass `name` (the control's label as `read` shows it), or `x` and `y` for a coordinate click".into()
+            }));
         }
         let control = match opt_str(args, "control") {
             Some(c) => Some(layout::control_type(c).ok_or_else(|| {
@@ -271,16 +386,49 @@ mod imp {
         } else {
             win::Act::Click
         };
-        let title = line(&w);
-        let title = title.trim_start_matches("- ");
-        match win::act(w.hwnd, want, control, index, &what) {
-            Ok(win::Acted::Done(how)) => Ok(format!(
-                "{how}, na janela {title}. Confira o efeito com action=read."
-            )),
+        match win::act(w.hwnd, want, control, index, &what, exec.cancel) {
+            Ok(win::Acted::Done(how)) => {
+                let tail = if args["read_after"].as_bool().unwrap_or(false) {
+                    String::new()
+                } else {
+                    " Confira o efeito com action=read.".to_string()
+                };
+                Ok(append_read_after(
+                    format!("{how}, na janela {title}.{tail}"),
+                    &w,
+                    args,
+                ))
+            }
             Ok(win::Acted::Refused(why)) => Err(ToolError::Failed(format!("{why} ({title})"))),
             Ok(win::Acted::NoMatch) => Err(ToolError::Failed(no_match(&w, want, typing, index))),
             Err(e) => Err(ToolError::Failed(format!(
                 "UI Automation falhou na janela {title}: {e}"
+            ))),
+        }
+    }
+
+    fn scroll(args: &Value, exec: &Exec<'_>) -> Result<String> {
+        exec.check()?;
+        let w = one(args)?;
+        let raw_delta = args["delta"].as_i64().unwrap_or(-3);
+        if raw_delta == 0 {
+            return Err(ToolError::BadArguments(
+                "`delta` deve ser diferente de zero (positivo = cima, negativo = baixo)".into(),
+            ));
+        }
+        let delta = raw_delta.clamp(-20, 20) as i32;
+        let x = args["x"].as_i64().and_then(|v| i32::try_from(v).ok());
+        let y = args["y"].as_i64().and_then(|v| i32::try_from(v).ok());
+        let title = line(&w);
+        let title = title.trim_start_matches("- ");
+        match win::scroll_window(w.hwnd, w.rect, delta, x, y) {
+            Some(how) => Ok(append_read_after(
+                format!("{how}, na janela {title}."),
+                &w,
+                args,
+            )),
+            None => Err(ToolError::Failed(format!(
+                "não foi possível rolar a janela {title} (minimizada ou sem área visível)"
             ))),
         }
     }
@@ -481,6 +629,8 @@ mod imp {
         };
         let mode = opt_str(args, "ocr").unwrap_or("auto");
         let lang = opt_str(args, "lang");
+        let interactive_only = args["interactive_only"].as_bool().unwrap_or(false);
+        let filter = opt_str(args, "filter").filter(|s| !s.trim().is_empty());
         let started = Instant::now();
         let mut out = String::new();
         // A dialog first (it is what the app waits on), then its owner.
@@ -491,7 +641,7 @@ mod imp {
             .take(3)
         {
             exec.check()?;
-            let r = read_window(w, mode, lang);
+            let r = read_window_opts(w, mode, lang, interactive_only, filter);
             out.push_str(&format!("{}\n", line(w).trim_start_matches("- ")));
             out.push_str(&r.text);
             if !r.text.ends_with('\n') {
@@ -521,6 +671,16 @@ mod imp {
     }
 
     fn read_window(w: &Win, mode: &str, lang: Option<&str>) -> Reading {
+        read_window_opts(w, mode, lang, false, None)
+    }
+
+    fn read_window_opts(
+        w: &Win,
+        mode: &str,
+        lang: Option<&str>,
+        interactive_only: bool,
+        filter: Option<&str>,
+    ) -> Reading {
         let mut notes = Vec::new();
         if w.hung {
             notes.push("the window is NOT RESPONDING: what follows may be stale".into());
@@ -539,12 +699,24 @@ mod imp {
                 win::MAX_NODES
             ));
         }
-        let (uia, covered) = layout::nodes_to_items(&nodes);
+        let uia_nodes: Vec<layout::Node>;
+        let used_nodes = if interactive_only {
+            uia_nodes = nodes
+                .iter()
+                .filter(|n| layout::fits(n.ctype, false) || layout::fits(n.ctype, true))
+                .cloned()
+                .collect();
+            &uia_nodes
+        } else {
+            &nodes
+        };
+        let (uia, covered) = layout::nodes_to_items(used_nodes);
         let uia_count = uia.len();
 
         let want_ocr = match mode {
             "never" => false,
             "always" => true,
+            _ if interactive_only => false,
             // The tree says enough when it names most of what is on screen;
             // Tk, canvases and custom-drawn apps expose empty panes only.
             _ => !rich_tree(&nodes, uia_count),
@@ -593,6 +765,9 @@ mod imp {
         let mut items: Vec<Item> = uia;
         items.extend(ocr_items);
         let mut text = layout::render(items);
+        if let Some(needle) = filter {
+            text = super::filter_read_lines(&text, needle);
+        }
         if text.trim().is_empty() {
             text = "(no text found in the window)\n".into();
         }
@@ -864,6 +1039,7 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
         let limit = secs(args);
         let started = Instant::now();
         let mut last_read = String::new();
+        let mut first = true;
         // Some(Some(w)): seen in `w`; Some(None): gone (or cancelled).
         let hit: Option<Option<Win>> = win::wait_for(limit, || {
             if exec.cancel.is_cancelled() {
@@ -877,8 +1053,15 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
             match &text {
                 None => (!gone).then(|| Some(w.clone())),
                 Some(needle) => {
-                    // A read is ~0.3 s: poll it at most every 700 ms.
-                    std::thread::sleep(Duration::from_millis(600));
+                    // Read immediately on the first pass; only pace retries (~600 ms).
+                    if first {
+                        first = false;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(600));
+                        if exec.cancel.is_cancelled() {
+                            return Some(None);
+                        }
+                    }
                     let r = read_window(w, "auto", None);
                     let has = r.text.to_lowercase().contains(needle.as_str());
                     last_read = r.text;
@@ -987,6 +1170,7 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
         let path = dir.join(format!("{ms}.png"));
         img.save(&path)
             .map_err(|e| ToolError::Failed(format!("could not save the PNG: {e}")))?;
+        super::prune_old_shots(&dir, 30);
         let kb = std::fs::metadata(&path)?.len().div_ceil(1024);
         let shown = path.display().to_string().replace('\\', "/");
         Ok(format!(
@@ -1372,5 +1556,83 @@ for i, txt in enumerate([
 r.after(60000, r.destroy)
 r.mainloop()
 "#;
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use zerith_security::{preset, Mode, Policy};
+
+    #[test]
+    fn concurrency_safe_matches_read_only_actions() {
+        let tool = all().into_iter().next().unwrap();
+        for safe in ["windows", "read", "screenshot"] {
+            assert!(
+                tool.concurrency_safe(&json!({ "action": safe })),
+                "{safe} should be concurrency_safe"
+            );
+        }
+        for mutating in ["click", "type", "scroll", "launch", "focus", "close"] {
+            assert!(
+                !tool.concurrency_safe(&json!({ "action": mutating })),
+                "{mutating} should NOT be concurrency_safe"
+            );
+        }
+    }
+
+    #[test]
+    fn action_maps_scroll_and_coordinate_click_to_shell() {
+        let ws = std::env::current_dir().unwrap();
+        let pol = Policy::new(preset("workspace-write").unwrap(), Mode::Default, &ws);
+        let ctx = CallCtx {
+            workspace: &ws,
+            policy: &pol,
+            memory: None,
+            scope: None,
+        };
+        let scroll_act = action(
+            &json!({"action": "scroll", "title": "Zerith", "delta": -5}),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            scroll_act,
+            zerith_security::Action::Shell(s) if s.contains("desktop scroll -5") && s.contains("Zerith")
+        ));
+
+        let xy_act = action(
+            &json!({"action": "click", "title": "Zerith", "x": 120, "y": 45}),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            xy_act,
+            zerith_security::Action::Shell(s) if s.contains("(120, 45)") && s.contains("Zerith")
+        ));
+    }
+
+    #[test]
+    fn filter_read_lines_filters_case_insensitively() {
+        let sample = "[Save]\nCancel button\n[SAVE ALL]\n";
+        assert_eq!(filter_read_lines(sample, "save"), "[Save]\n[SAVE ALL]\n");
+        let miss = filter_read_lines(sample, "nonexistent");
+        assert!(miss.contains("nenhuma linha corresponde"), "{miss}");
+    }
+
+    #[test]
+    fn prune_old_shots_keeps_newest_n() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["100.png", "200.png", "300.png", "400.png", "notes.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        prune_old_shots(dir.path(), 2);
+        assert!(!dir.path().join("100.png").exists());
+        assert!(!dir.path().join("200.png").exists());
+        assert!(dir.path().join("300.png").exists());
+        assert!(dir.path().join("400.png").exists());
+        assert!(dir.path().join("notes.txt").exists());
     }
 }

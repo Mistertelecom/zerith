@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.92" src="https://img.shields.io/badge/release-v0.4.92-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.93" src="https://img.shields.io/badge/release-v0.4.93-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.92 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.93 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,12 @@
 
 ---
 
-## What's New in `v0.4.92`
+## What's New in `v0.4.93`
+
+- **`desktop_inspect` Upgrades (`zerith-tools`):** Added background window-relative `click(x, y)` and `scroll` (`WM_MOUSEWHEEL`) without stealing focus, automatic `ScrollIntoView` for off-screen controls, toggleable `Expand`/`Collapse`, empty-tree-only UIA retries, instant first pass in `wait`, `interactive_only` & `filter` options on `read`, `read_after: true` on `click`/`type`/`scroll`, `concurrency_safe` for `screenshot`, and 30-shot PNG rotation in `desktop/shots/`.
+- **Content-Hash Stale-Read Checks & Post-`shell` Reminders (`zerith-tools` + `zerith-runtime`):** `ReadStamp` tracks `(mtime, FNV-1a content hash)` to prevent false stale-file blocks when bytes didn't change, appends proactive stale-file alerts after mutable `shell` commands, and reinforces `read_file` / `multi_edit` guidance.
+
+### Previous (`v0.4.92`)
 
 - **Antigravity-Style `ask_user` Card & Custom Free-Text Replies:** Interactive question cards redesigned with hairline header/body/footer anatomy, numbered `1..N` keycaps with keyboard shortcuts, multi-question progress pill, an inline **Other / Outra resposta** free-text option (compatible with single & multi-select), direct composer-to-question routing, and reinforced runtime prompt handling.
 - **High-Throughput `shell` & Unix Process-Group Termination (`zerith-tools` + `zerith-security`):** `Condvar`-driven stdout/stderr pipe drain wakeups (removing 20 ms polling loops and fixed 150 ms teardown sleeps), silent-window prompt detection deduplication scanning only the trailing `<= 2 KB` slice, post-kill descendant pipe draining, and direct POSIX `kill(-pid, 9)` FFI on Unix instead of spawning `/bin/kill`.

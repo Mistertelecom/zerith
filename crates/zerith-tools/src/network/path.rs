@@ -92,10 +92,10 @@ pub(super) fn serial_ports(_args: &Value, _ctx: &CallCtx<'_>, _exec: &Exec<'_>) 
 
 pub(super) const SCP_ASKPASS_ENV: &str = "ZERITH_SCP_PASSWORD";
 
-pub(super) struct AskPassScript(std::path::PathBuf);
+pub struct AskPassScript(std::path::PathBuf);
 
 impl AskPassScript {
-    fn create() -> std::io::Result<Self> {
+    pub fn create() -> std::io::Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -125,7 +125,7 @@ impl AskPassScript {
         Ok(Self(path))
     }
 
-    fn apply_env(&self, cmd: &mut std::process::Command, password: &str) {
+    pub fn apply_env(&self, cmd: &mut std::process::Command, password: &str) {
         cmd.env("SSH_ASKPASS", &self.0)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env(SCP_ASKPASS_ENV, password);

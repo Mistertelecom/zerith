@@ -4,6 +4,7 @@
 //! password and whether that entry is filled, never its value.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -598,16 +599,39 @@ pub async fn inventory_set_client_defaults(
     .map_err(|e| e.to_string())?
 }
 
-fn jump_endpoint(raw: &str) -> (String, u16) {
-    let trimmed = raw.trim();
-    let without_user = trimmed.rsplit_once('@').map_or(trimmed, |(_, h)| h);
-    match without_user
-        .rsplit_once(':')
-        .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
-    {
-        Some((h, port)) => (h.trim_matches(['[', ']']).to_string(), port),
-        None => (without_user.trim_matches(['[', ']']).to_string(), 22),
+fn ssh_jump_probe_args(
+    jump: &str,
+    target: &str,
+    identity_file: Option<&str>,
+    has_askpass: bool,
+) -> (Vec<String>, String, u16) {
+    let (j_user, j_host, j_port) = zerith_tools::network::parse_jump_host_target(jump);
+    let jump_dest = match j_user {
+        Some(u) if !u.is_empty() => format!("{u}@{j_host}"),
+        _ => j_host.clone(),
+    };
+    let mut args = vec!["-o".into()];
+    if has_askpass {
+        args.push("NumberOfPasswordPrompts=1".into());
+        args.extend(["-o".into(), "ConnectTimeout=4".into()]);
+    } else {
+        args.push("BatchMode=yes".into());
+        args.extend(["-o".into(), "ConnectTimeout=3".into()]);
     }
+    args.extend(["-o".into(), "StrictHostKeyChecking=accept-new".into()]);
+    if let Some(p) = j_port {
+        args.extend(["-p".into(), p.to_string()]);
+    }
+    if let Some(id_file) = identity_file.map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend([
+            "-i".into(),
+            id_file.to_string(),
+            "-o".into(),
+            "IdentitiesOnly=yes".into(),
+        ]);
+    }
+    args.extend(["-W".into(), target.to_string(), jump_dest]);
+    (args, j_host, j_port.unwrap_or(22))
 }
 
 fn clean_probe_banner(raw: &[u8]) -> Option<String> {
@@ -680,7 +704,13 @@ fn probe_tcp_direct(
     }
 }
 
-fn probe_via_ssh_jump(dev: &zerith_tools::network::DeviceEntry, jump: &str) -> DeviceProbeResult {
+fn probe_via_ssh_jump(
+    dev: &zerith_tools::network::DeviceEntry,
+    jump: &str,
+    root: &Path,
+    workspace: &Path,
+    client_profiles: &[zerith_tools::network::ClientProfile],
+) -> DeviceProbeResult {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -691,29 +721,26 @@ fn probe_via_ssh_jump(dev: &zerith_tools::network::DeviceEntry, jump: &str) -> D
     } else {
         format!("{host}:{}", dev.port)
     };
-    let (jh, jp) = jump_endpoint(jump);
+    let jump_pw =
+        zerith_tools::network::resolve_jump_password(dev, root, client_profiles, workspace);
+    let askpass = jump_pw
+        .as_deref()
+        .and_then(|_| zerith_tools::network::AskPassScript::create().ok());
+    let (ssh_args, jh, jp) = ssh_jump_probe_args(
+        jump,
+        &target,
+        dev.identity_file.as_deref(),
+        askpass.is_some(),
+    );
 
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=2",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]);
-    if let Some(id_file) = dev
-        .identity_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cmd.args(["-i", id_file, "-o", "IdentitiesOnly=yes"]);
-    }
-    cmd.args(["-W", &target, jump])
+    cmd.args(&ssh_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let (Some(ref script), Some(ref pw)) = (&askpass, &jump_pw) {
+        script.apply_env(&mut cmd, pw);
+    }
 
     #[cfg(windows)]
     {
@@ -755,8 +782,9 @@ fn probe_via_ssh_jump(dev: &zerith_tools::network::DeviceEntry, jump: &str) -> D
         let _ = tx.send(None);
     }
 
-    let got = rx.recv_timeout(Duration::from_millis(1600));
-    match got {
+    let wait_ms = if askpass.is_some() { 4000 } else { 2200 };
+    let got = rx.recv_timeout(Duration::from_millis(wait_ms));
+    let out = match got {
         Ok(Some(bytes)) => {
             let rtt_ms = t0.elapsed().as_millis() as u64;
             let _ = child.kill();
@@ -848,10 +876,17 @@ fn probe_via_ssh_jump(dev: &zerith_tools::network::DeviceEntry, jump: &str) -> D
                 detail: format!("via jump {jh}: {host}:{} inacessível ({snippet})", dev.port),
             }
         }
-    }
+    };
+    drop(askpass);
+    out
 }
 
-fn probe_single_endpoint(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
+fn probe_single_endpoint(
+    dev: &zerith_tools::network::DeviceEntry,
+    root: &Path,
+    workspace: &Path,
+    client_profiles: &[zerith_tools::network::ClientProfile],
+) -> DeviceProbeResult {
     if dev.transport == zerith_tools::network::DeviceTransport::Serial {
         return DeviceProbeResult {
             client: dev.client.clone(),
@@ -871,7 +906,7 @@ fn probe_single_endpoint(dev: &zerith_tools::network::DeviceEntry) -> DeviceProb
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return probe_via_ssh_jump(dev, jump);
+        return probe_via_ssh_jump(dev, jump, root, workspace, client_profiles);
     }
 
     let (reachable, rtt_ms, banner, detail) = probe_tcp_direct(&dev.host, dev.port, 1200, "");
@@ -887,11 +922,16 @@ fn probe_single_endpoint(dev: &zerith_tools::network::DeviceEntry) -> DeviceProb
     }
 }
 
-fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeResult {
+fn probe_device_sync(
+    dev: &zerith_tools::network::DeviceEntry,
+    root: &Path,
+    workspace: &Path,
+    client_profiles: &[zerith_tools::network::ClientProfile],
+) -> DeviceProbeResult {
     let candidates = dev.access_candidates();
     let mut primary_res: Option<DeviceProbeResult> = None;
     for (idx, (fb_label, cand)) in candidates.into_iter().enumerate() {
-        let mut res = probe_single_endpoint(&cand);
+        let mut res = probe_single_endpoint(&cand, root, workspace, client_profiles);
         if idx == 0 {
             if res.reachable != Some(false) {
                 return res;
@@ -910,7 +950,7 @@ fn probe_device_sync(dev: &zerith_tools::network::DeviceEntry) -> DeviceProbeRes
             return res;
         }
     }
-    primary_res.unwrap_or_else(|| probe_single_endpoint(dev))
+    primary_res.unwrap_or_else(|| probe_single_endpoint(dev, root, workspace, client_profiles))
 }
 
 /// Tests TCP/SSH reachability for one device (`name` + optional `client`),
@@ -927,6 +967,8 @@ pub async fn inventory_test(
     tauri::async_runtime::spawn_blocking(move || {
         let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
         let devices = zerith_tools::network::load_inventory(&here, Some(&root))?;
+        let client_profiles =
+            zerith_tools::network::load_client_profiles(&here, Some(&root)).unwrap_or_default();
         let lower = |s: Option<&str>| s.map(|v| v.trim().to_ascii_lowercase());
         let c_want = lower(client.as_deref());
         let n_want = lower(name.as_deref());
@@ -958,8 +1000,11 @@ pub async fn inventory_test(
                     .iter()
                     .map(|dev| {
                         let app_ref = &app;
+                        let root_ref = &root;
+                        let here_ref = &here;
+                        let prof_ref = &client_profiles;
                         scope.spawn(move || {
-                            let res = probe_device_sync(dev);
+                            let res = probe_device_sync(dev, root_ref, here_ref, prof_ref);
                             let _ = app_ref.emit("inventory:probe", &res);
                             (dev, res)
                         })
@@ -1990,6 +2035,9 @@ pub async fn inventory_probe_paths(
 ) -> Result<Vec<PathProbeResult>, String> {
     let root = state.root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
+        let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let client_profiles =
+            zerith_tools::network::load_client_profiles(&here, Some(&root)).unwrap_or_default();
         let (_, dev, _) = load_device_ctx(&root, client.as_deref(), &name)?;
         let mut targets: Vec<(usize, bool, String, zerith_tools::network::DeviceEntry)> =
             Vec::with_capacity(1 + dev.fallback_access.len());
@@ -2008,8 +2056,11 @@ pub async fn inventory_probe_paths(
             let handles: Vec<_> = targets
                 .iter()
                 .map(|(index, is_primary, label, cand)| {
+                    let root_ref = &root;
+                    let here_ref = &here;
+                    let prof_ref = &client_profiles;
                     scope.spawn(move || {
-                        let p = probe_single_endpoint(cand);
+                        let p = probe_single_endpoint(cand, root_ref, here_ref, prof_ref);
                         PathProbeResult {
                             index: *index,
                             is_primary: *is_primary,
@@ -3225,5 +3276,31 @@ role = "bng"
         assert_eq!(facil.backed_up_devices, 1);
         assert_eq!(facil.devices[0].snapshot_count, 1);
         assert!(facil.devices[0].latest_path.is_some());
+    }
+
+    #[test]
+    fn ssh_jump_probe_args_separates_port_and_supports_askpass() {
+        let (args, jh, jp) =
+            ssh_jump_probe_args("joao72991@45.232.64.142:9090", "10.68.68.2:22", None, true);
+        assert_eq!(jh, "45.232.64.142");
+        assert_eq!(jp, 9090);
+        assert!(args.contains(&"NumberOfPasswordPrompts=1".to_string()));
+        assert!(!args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-p", "9090"]), "{args:?}");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["-W", "10.68.68.2:22", "joao72991@45.232.64.142"]),
+            "{args:?}"
+        );
+
+        let (alias_args, ah, ap) =
+            ssh_jump_probe_args("amauri-borda-jump", "10.68.68.2:22", None, false);
+        assert_eq!(ah, "amauri-borda-jump");
+        assert_eq!(ap, 22);
+        assert!(alias_args.contains(&"BatchMode=yes".to_string()));
+        assert!(!alias_args.contains(&"-p".to_string()));
+        assert!(alias_args
+            .windows(3)
+            .any(|w| w == ["-W", "10.68.68.2:22", "amauri-borda-jump"]));
     }
 }

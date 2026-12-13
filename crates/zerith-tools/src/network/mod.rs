@@ -5270,7 +5270,7 @@ fn resolve_connect_passwords(
     })
 }
 
-pub(super) fn parse_jump_host_target(jump: &str) -> (Option<String>, String, Option<u16>) {
+pub fn parse_jump_host_target(jump: &str) -> (Option<String>, String, Option<u16>) {
     let raw = jump.trim();
     let (user, rest) = match raw.split_once('@') {
         Some((u, r)) if !u.trim().is_empty() => (Some(u.trim().to_string()), r.trim()),
@@ -5294,7 +5294,7 @@ pub(super) fn parse_jump_host_target(jump: &str) -> (Option<String>, String, Opt
     (user, rest.to_string(), None)
 }
 
-fn resolve_jump_password(
+pub fn resolve_jump_password(
     dev: &DeviceEntry,
     root: &Path,
     client_profiles: &[ClientProfile],
@@ -6350,7 +6350,7 @@ pub use live::{
 };
 pub use path::{
     binary_search_mtu, build_scp_args, compute_rtt_jitter_stats, discover_local_serial_ports,
-    parse_ping_output, RttStats,
+    parse_ping_output, AskPassScript, RttStats,
 };
 use path::{net_path, net_transfer, serial_ports};
 pub use probe::{

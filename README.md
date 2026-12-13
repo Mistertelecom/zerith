@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.94" src="https://img.shields.io/badge/release-v0.4.94-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.95" src="https://img.shields.io/badge/release-v0.4.95-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.94 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.95 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,11 @@
 
 ---
 
-## What's New in `v0.4.94`
+## What's New in `v0.4.95`
+
+- **`jump_host` Inventory Reachability Probes (`zerith-desktop` + `zerith-tools`):** Fixed `probe_via_ssh_jump` to separate custom `:port` into `-p <port>` (instead of passing an invalid `host:port` positional destination to `ssh -W`) and authenticate password-protected jump hosts via `SSH_ASKPASS` (`AskPassScript` + `resolve_jump_password`), so devices reached through non-standard-port or passworded jump hosts accurately report online.
+
+### Previous (`v0.4.94`)
 
 - **Two-Step `jump_host` + Target Password Auth in `net_connect` (`zerith-tools`):** Automatically resolves the jump host's credential (`secret_ref` / client profile) from inventory/vault, scrubs it from outputs, and answers both the jump host and target device SSH password prompts in sequence (while keeping SSH-key jump hosts and single-prompt logins seamless).
 

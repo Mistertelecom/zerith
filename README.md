@@ -131,7 +131,7 @@
 
 ## What's New in `v0.4.93`
 
-- **`desktop_inspect` Upgrades (`zerith-tools`):** Added background window-relative `click(x, y)` and `scroll` (`WM_MOUSEWHEEL`) without stealing focus, automatic `ScrollIntoView` for off-screen controls, toggleable `Expand`/`Collapse`, empty-tree-only UIA retries, instant first pass in `wait`, `interactive_only` & `filter` options on `read`, `read_after: true` on `click`/`type`/`scroll`, `concurrency_safe` for `screenshot`, and 30-shot PNG rotation in `desktop/shots/`.
+- **`desktop_inspect` Upgrades (`zerith-tools`):** Added background window-relative `click(x, y)` and `scroll` (`WM_MOUSEWHEEL`) without stealing focus, automatic `ScrollIntoView` for off-screen controls, toggleable `Expand`/`Collapse`, empty-tree-only UIA retries, instant first pass in `wait`, `interactive_only` & `filter` options on `read`, `read_after: true` on `click`/`type`/`scroll`, and 30-shot PNG rotation in `desktop/shots/`.
 - **Content-Hash Stale-Read Checks & Post-`shell` Reminders (`zerith-tools` + `zerith-runtime`):** `ReadStamp` tracks `(mtime, FNV-1a content hash)` to prevent false stale-file blocks when bytes didn't change, appends proactive stale-file alerts after mutable `shell` commands, and reinforces `read_file` / `multi_edit` guidance.
 
 ### Previous (`v0.4.92`)

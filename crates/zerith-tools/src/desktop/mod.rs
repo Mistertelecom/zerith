@@ -51,10 +51,7 @@ impl Tool for DesktopInspect {
     }
 
     fn concurrency_safe(&self, args: &Value) -> bool {
-        matches!(
-            args["action"].as_str(),
-            Some("windows" | "read" | "screenshot")
-        )
+        matches!(args["action"].as_str(), Some("windows" | "read"))
     }
 }
 
@@ -225,6 +222,7 @@ fn secs(args: &Value) -> std::time::Duration {
     std::time::Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(20).clamp(1, 120))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn filter_read_lines(text: &str, needle: &str) -> String {
     let want = needle.trim().to_lowercase();
     if want.is_empty() {
@@ -241,6 +239,7 @@ fn filter_read_lines(text: &str, needle: &str) -> String {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn prune_old_shots(dir: &std::path::Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1567,13 +1566,21 @@ mod unit_tests {
     #[test]
     fn concurrency_safe_matches_read_only_actions() {
         let tool = all().into_iter().next().unwrap();
-        for safe in ["windows", "read", "screenshot"] {
+        for safe in ["windows", "read"] {
             assert!(
                 tool.concurrency_safe(&json!({ "action": safe })),
                 "{safe} should be concurrency_safe"
             );
         }
-        for mutating in ["click", "type", "scroll", "launch", "focus", "close"] {
+        for mutating in [
+            "screenshot",
+            "click",
+            "type",
+            "scroll",
+            "launch",
+            "focus",
+            "close",
+        ] {
             assert!(
                 !tool.concurrency_safe(&json!({ "action": mutating })),
                 "{mutating} should NOT be concurrency_safe"

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1083,8 +1083,55 @@ pub(crate) fn open_with_meta(
             )));
         }
     }
-    let (proc, input_w, mut out) = spawn(spec.command, spec.cwd)
+    let spawned = spawn(spec.command, spec.cwd)
         .map_err(|e| ToolError::Failed(format!("não abriu `{}`: {e}", spec.command)))?;
+    open_with_spawned(spec, spawned, exec)
+}
+
+pub(crate) fn open_native_ssh(
+    spec: OpenSpec<'_>,
+    native: crate::network::ssh_native::NativeSshStream,
+    exec: &Exec<'_>,
+) -> Result<(String, String, bool)> {
+    ensure_reaper();
+    reap();
+    {
+        let t = lock();
+        if t.len() >= MAX_OPEN {
+            return Err(ToolError::Failed(format!(
+                "já há {MAX_OPEN} terminais abertos; feche um com terminal_close ({})",
+                open_list(&t, exec.host.session().as_deref())
+            )));
+        }
+    }
+    let spawned: Spawned = (
+        Proc::Ssh {
+            alive: native.alive,
+            exit_code: native.exit_code,
+            shutdown: Some(native.shutdown),
+        },
+        native.writer,
+        native.reader,
+    );
+    let (id, mut text, alive) = open_with_spawned(spec, spawned, exec)?;
+    if let Some(note) = native.banner_note {
+        if !note.trim().is_empty() && !text.contains(note.trim()) {
+            text = if text.is_empty() {
+                note
+            } else {
+                format!("{note}\n{text}")
+            };
+        }
+    }
+    Ok((id, text, alive))
+}
+
+fn open_with_spawned(
+    spec: OpenSpec<'_>,
+    spawned: Spawned,
+    exec: &Exec<'_>,
+) -> Result<(String, String, bool)> {
+    let (proc, input_w, mut out) = spawned;
     let buf = Arc::new(Mutex::new(VecDeque::new()));
     let fill = buf.clone();
     let alive = Arc::new(AtomicBool::new(true));
@@ -2283,13 +2330,19 @@ enum Proc {
         alive: Arc<AtomicBool>,
         child: Mutex<std::process::Child>,
     },
+    /// Native pure-Rust SSH session (`russh`).
+    Ssh {
+        alive: Arc<AtomicBool>,
+        exit_code: Arc<AtomicI32>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    },
 }
 
 impl Proc {
     fn alive(&self) -> bool {
         match self {
             Self::Os(p) => p.alive(),
-            Self::Socket { alive, .. } => alive.load(Ordering::SeqCst),
+            Self::Socket { alive, .. } | Self::Ssh { alive, .. } => alive.load(Ordering::SeqCst),
             Self::Child { alive, child } => {
                 alive.load(Ordering::SeqCst)
                     && child
@@ -2303,6 +2356,16 @@ impl Proc {
         match self {
             Self::Os(p) => p.exit_code(),
             Self::Socket { alive, .. } => (!alive.load(Ordering::SeqCst)).then_some(-1),
+            Self::Ssh {
+                alive, exit_code, ..
+            } => (!alive.load(Ordering::SeqCst)).then(|| {
+                let c = exit_code.load(Ordering::SeqCst);
+                if c >= 0 {
+                    c
+                } else {
+                    0
+                }
+            }),
             Self::Child { child, .. } => child.lock().ok().and_then(|mut c| match c.try_wait() {
                 Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
                 _ => None,
@@ -2316,6 +2379,14 @@ impl Proc {
             Self::Socket { alive, stream } => {
                 alive.store(false, Ordering::SeqCst);
                 let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Ssh {
+                alive, shutdown, ..
+            } => {
+                alive.store(false, Ordering::SeqCst);
+                if let Some(tx) = shutdown.take() {
+                    let _ = tx.send(());
+                }
             }
             Self::Child { alive, child } => {
                 alive.store(false, Ordering::SeqCst);

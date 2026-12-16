@@ -723,6 +723,80 @@ fn probe_via_ssh_jump(
     };
     let jump_pw =
         zerith_tools::network::resolve_jump_password(dev, root, client_profiles, workspace);
+    let (_, jh, _) = zerith_tools::network::parse_jump_host_target(jump);
+
+    // Pure-Rust SSH jump probe first (eliminates ssh.exe + SSH_ASKPASS on Windows).
+    match zerith_tools::network::ssh_native::probe_tcp_via_ssh_jump(
+        jump,
+        jump_pw.clone(),
+        dev.user.trim(),
+        dev.identity_file.as_deref(),
+        host,
+        dev.port,
+        Duration::from_millis(if jump_pw.is_some() { 4500 } else { 3000 }),
+    ) {
+        zerith_tools::network::ssh_native::JumpProbeOutcome::Reachable { rtt_ms, banner } => {
+            let detail = match &banner {
+                Some(b) => format!("via jump {jh} ok ({rtt_ms} ms) · {b}"),
+                None => format!("via jump {jh} ok ({rtt_ms} ms)"),
+            };
+            return DeviceProbeResult {
+                client: dev.client.clone(),
+                name: dev.name.clone(),
+                host: dev.host.clone(),
+                port: dev.port,
+                reachable: Some(true),
+                rtt_ms: Some(rtt_ms),
+                banner,
+                detail,
+            };
+        }
+        zerith_tools::network::ssh_native::JumpProbeOutcome::AuthBlocked {
+            jump_host,
+            jump_port,
+            ..
+        } => {
+            let (jr, jrtt, _, _) = probe_tcp_direct(&jump_host, jump_port, 1000, "");
+            if jr == Some(true) {
+                return DeviceProbeResult {
+                    client: dev.client.clone(),
+                    name: dev.name.clone(),
+                    host: dev.host.clone(),
+                    port: dev.port,
+                    reachable: None,
+                    rtt_ms: jrtt,
+                    banner: None,
+                    detail: format!(
+                        "salto {jump_host}:{jump_port} online, mas jump exige senha/chave (não confirmado)"
+                    ),
+                };
+            }
+            return DeviceProbeResult {
+                client: dev.client.clone(),
+                name: dev.name.clone(),
+                host: dev.host.clone(),
+                port: dev.port,
+                reachable: Some(false),
+                rtt_ms: None,
+                banner: None,
+                detail: format!("salto {jump_host}:{jump_port} inacessível"),
+            };
+        }
+        zerith_tools::network::ssh_native::JumpProbeOutcome::Unreachable { detail } => {
+            return DeviceProbeResult {
+                client: dev.client.clone(),
+                name: dev.name.clone(),
+                host: dev.host.clone(),
+                port: dev.port,
+                reachable: Some(false),
+                rtt_ms: None,
+                banner: None,
+                detail,
+            };
+        }
+        zerith_tools::network::ssh_native::JumpProbeOutcome::FallbackToOsSsh { .. } => {}
+    }
+
     let askpass = jump_pw
         .as_deref()
         .and_then(|_| zerith_tools::network::AskPassScript::create().ok());

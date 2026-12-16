@@ -5455,27 +5455,52 @@ fn connect_single_candidate(
         Duration::from_secs(secs)
     };
 
-    let open = |cmd: &str, d: &DeviceEntry, sec: Vec<String>| {
-        terminal::open_with_meta(
-            OpenSpec {
-                command: cmd,
-                cwd: ctx.workspace,
-                expect: re.as_ref(),
-                timeout_dur: open_timeout,
-                auto_page: true,
-                secrets: sec,
-                vendor: Some(d.vendor.as_str().into()),
-                device: Some(d.display_qualified_name()),
-                host: Some(d.serial_port.clone().unwrap_or_else(|| d.host.clone())),
-                role: Some(d.role.as_str().into()),
-                client: d.client.clone(),
-                vpn: d.vpn.clone(),
-                transport: Some(d.transport.as_str().into()),
-                login_key: Some(login_key(d)),
-                ephemeral: false,
-            },
-            exec,
-        )
+    let open = |cmd: &str, d: &DeviceEntry, sec: Vec<String>| -> Result<(String, String, bool)> {
+        let spec = OpenSpec {
+            command: cmd,
+            cwd: ctx.workspace,
+            expect: re.as_ref(),
+            timeout_dur: open_timeout,
+            auto_page: true,
+            secrets: sec,
+            vendor: Some(d.vendor.as_str().into()),
+            device: Some(d.display_qualified_name()),
+            host: Some(d.serial_port.clone().unwrap_or_else(|| d.host.clone())),
+            role: Some(d.role.as_str().into()),
+            client: d.client.clone(),
+            vpn: d.vpn.clone(),
+            transport: Some(d.transport.as_str().into()),
+            login_key: Some(login_key(d)),
+            ephemeral: false,
+        };
+        if d.transport == DeviceTransport::Ssh && !d.legacy_ssh {
+            let eff_port = if d.port == 0 { 22 } else { d.port };
+            let id_file = d
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let target_hop = ssh_native::SshHop {
+                host: d.host.trim().to_string(),
+                port: eff_port,
+                user: login_user(d, d.user.trim()),
+                password: password.clone(),
+                identity_file: id_file,
+            };
+            match ssh_native::open_interactive_shell(
+                d.jump_host.as_deref(),
+                jump_password.clone(),
+                d.user.trim(),
+                target_hop,
+                open_timeout.min(Duration::from_secs(15)),
+            ) {
+                Ok(native) => return terminal::open_native_ssh(spec, native, exec),
+                Err(ssh_native::SshOpenError::FallbackToOsSsh(_)) => {}
+                Err(e) => return Err(ToolError::Failed(e.to_string())),
+            }
+        }
+        terminal::open_with_meta(spec, exec)
     };
     let (mut id, mut banner, mut alive) = open(&cmd, &dev, secrets.clone())?;
 
@@ -6332,6 +6357,7 @@ mod diff;
 pub mod live;
 mod path;
 mod probe;
+pub mod ssh_native;
 pub mod state;
 #[cfg(test)]
 mod tests;

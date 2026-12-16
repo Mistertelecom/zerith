@@ -1527,31 +1527,62 @@ fn open_ephemeral_ro_ssh<'a>(
     let re = Regex::new(LOGIN_EXPECT).ok();
     let open_cmd = build_connect_command(&work_dev).map_err(|e| format!("SSH live: {e}"))?;
 
-    let open_ephemeral = |cmd: &str, d: &DeviceEntry, sec: Vec<String>| {
-        terminal::open_with_meta(
-            OpenSpec {
-                command: cmd,
-                cwd,
-                expect: re.as_ref(),
-                timeout_dur: open_timeout,
-                auto_page: true,
-                secrets: sec,
-                vendor: Some(d.vendor.as_str().into()),
-                device: Some(d.display_qualified_name()),
-                host: Some(d.host.clone()),
-                role: Some(d.role.as_str().into()),
-                client: d.client.clone(),
-                vpn: d.vpn.clone(),
-                transport: Some(d.transport.as_str().into()),
-                login_key: None,
-                ephemeral: true,
-            },
-            &exec,
-        )
+    let open_ephemeral = |cmd: &str,
+                          d: &DeviceEntry,
+                          sec: Vec<String>|
+     -> std::result::Result<(String, String, bool), String> {
+        let spec = OpenSpec {
+            command: cmd,
+            cwd,
+            expect: re.as_ref(),
+            timeout_dur: open_timeout,
+            auto_page: true,
+            secrets: sec,
+            vendor: Some(d.vendor.as_str().into()),
+            device: Some(d.display_qualified_name()),
+            host: Some(d.host.clone()),
+            role: Some(d.role.as_str().into()),
+            client: d.client.clone(),
+            vpn: d.vpn.clone(),
+            transport: Some(d.transport.as_str().into()),
+            login_key: None,
+            ephemeral: true,
+        };
+        if d.transport == DeviceTransport::Ssh && !d.legacy_ssh {
+            let eff_port = if d.port == 0 { 22 } else { d.port };
+            let id_file = d
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let jump_pw = super::resolve_jump_password(d, &root, &client_profiles, cwd);
+            let target_hop = super::ssh_native::SshHop {
+                host: d.host.trim().to_string(),
+                port: eff_port,
+                user: login_user(d, d.user.trim()),
+                password: password.clone(),
+                identity_file: id_file,
+            };
+            match super::ssh_native::open_interactive_shell(
+                d.jump_host.as_deref(),
+                jump_pw,
+                d.user.trim(),
+                target_hop,
+                open_timeout,
+            ) {
+                Ok(native) => {
+                    return terminal::open_native_ssh(spec, native, &exec)
+                        .map_err(|e| e.to_string())
+                }
+                Err(super::ssh_native::SshOpenError::FallbackToOsSsh(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        terminal::open_with_meta(spec, &exec).map_err(|e| e.to_string())
     };
 
-    let (mut id, mut banner, mut alive) =
-        open_ephemeral(&open_cmd, &work_dev, secrets.clone()).map_err(|e| e.to_string())?;
+    let (mut id, mut banner, mut alive) = open_ephemeral(&open_cmd, &work_dev, secrets.clone())?;
     let mut guard = EphemeralSessionGuard(Some(id.clone()));
 
     if !alive

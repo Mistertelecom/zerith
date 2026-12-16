@@ -2821,25 +2821,33 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         ),
         make_with(
             "net_path",
-            "Mede o caminho até `host` (ou `device` + `client`): perda, latência e jitter (min/avg/max ms), \
-             maior MTU sem fragmentar (referências: 1500 Ethernet, 1492 PPPoE, 1420 WireGuard, 1400 IPsec) \
-             e, com `traceroute`, os saltos. Use para enlace lento, perda ou suspeita de MTU.",
+            "Mede o caminho até `host` (ou `device` + `client`, ou varredura paralela em `hosts: [...]`): \
+             perda, latência e jitter (min/avg/p95/max ms), maior MTU sem fragmentar \
+             (referências: 1500 Ethernet, 1492 PPPoE, 1420 WireGuard, 1400 IPsec) \
+             e, com `traceroute`, saltos estilo MTR (com perda e RTT por salto). No Windows usa Win32 ICMP nativo sem precisar de admin.",
             json!({"type": "object", "properties": {
                 "host": {"type": "string", "description": "IP ou hostname de destino"},
+                "hosts": {"type": "array", "items": {"type": "string"}, "description": "opcional: lista de até 32 hosts/IPs para varredura paralela comparativa (RTT, p95, jitter e perda)"},
                 "device": {"type": "string", "description": "opcional: nome do dispositivo no inventory.toml"},
                 "client": {"type": "string", "description": "opcional: cliente para resolver o dispositivo e chavear a VPN WireGuard"},
                 "count": {"type": "integer", "description": "quantidade de sondas de latência/jitter, padrão 4 (máx 10)"},
                 "discover_mtu": {"type": "boolean", "description": "testa Path MTU com bit Don't-Fragment, padrão true"},
-                "traceroute": {"type": "boolean", "description": "executa traceroute/tracert, padrão false"},
+                "traceroute": {"type": "boolean", "description": "executa traceroute MTR por salto, padrão false"},
                 "port": {"type": "integer", "description": "porta TCP fallback para medir RTT/jitter se ICMP for bloqueado, padrão 22"}
             }}),
-            "perda, latência, jitter, MTU máximo e saltos",
+            "perda, latência, p95, jitter, MTU máximo e saltos",
             Permission::Network,
             60,
             true,
             |args, _| {
                 let h = opt_str(args, "host")
                     .or_else(|| opt_str(args, "device"))
+                    .or_else(|| {
+                        args["hosts"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                    })
                     .unwrap_or("net_path");
                 Ok(Some(Action::Network(h.to_string())))
             },

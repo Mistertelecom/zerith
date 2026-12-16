@@ -863,8 +863,21 @@ pub struct RttStats {
     pub loss_pct: f64,
     pub min_ms: f64,
     pub avg_ms: f64,
+    pub p95_ms: f64,
     pub max_ms: f64,
     pub jitter_ms: f64,
+}
+
+fn percentile_95(samples_ms: &[f64]) -> f64 {
+    if samples_ms.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((0.95 * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
 }
 
 pub fn compute_rtt_jitter_stats(sent: usize, samples_ms: &[f64]) -> RttStats {
@@ -881,6 +894,7 @@ pub fn compute_rtt_jitter_stats(sent: usize, samples_ms: &[f64]) -> RttStats {
             loss_pct,
             min_ms: 0.0,
             avg_ms: 0.0,
+            p95_ms: 0.0,
             max_ms: 0.0,
             jitter_ms: 0.0,
         };
@@ -902,6 +916,7 @@ pub fn compute_rtt_jitter_stats(sent: usize, samples_ms: &[f64]) -> RttStats {
         }
     }
     let avg_ms = sum / received as f64;
+    let p95_ms = percentile_95(samples_ms);
     let jitter_ms = if received > 1 {
         diff_sum / (received - 1) as f64
     } else {
@@ -913,6 +928,7 @@ pub fn compute_rtt_jitter_stats(sent: usize, samples_ms: &[f64]) -> RttStats {
         loss_pct,
         min_ms,
         avg_ms,
+        p95_ms,
         max_ms,
         jitter_ms,
     }
@@ -1033,6 +1049,7 @@ pub fn parse_ping_output(stdout: &str, expected_count: usize) -> Option<RttStats
         loss_pct,
         min_ms,
         avg_ms,
+        p95_ms: max_ms,
         max_ms,
         jitter_ms: mdev_opt.unwrap_or_else(|| {
             if received > 1 {
@@ -1044,7 +1061,227 @@ pub fn parse_ping_output(stdout: &str, expected_count: usize) -> Option<RttStats
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct MtrHop {
+    pub ttl: u8,
+    pub ip: Option<std::net::Ipv4Addr>,
+    pub loss_pct: f64,
+    pub min_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+    pub reached_dest: bool,
+}
+
+#[cfg(windows)]
+mod win_icmp {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY, IP_FLAG_DF,
+        IP_OPTION_INFORMATION, IP_PACKET_TOO_BIG, IP_SUCCESS, IP_TTL_EXPIRED_TRANSIT,
+    };
+
+    pub fn resolve_v4(host: &str) -> Option<Ipv4Addr> {
+        if let Ok(ip) = host.trim().parse::<Ipv4Addr>() {
+            return Some(ip);
+        }
+        (host.trim(), 0)
+            .to_socket_addrs()
+            .ok()?
+            .find_map(|sa| match sa {
+                SocketAddr::V4(v4) => Some(*v4.ip()),
+                SocketAddr::V6(_) => None,
+            })
+    }
+
+    struct IcmpHandle(HANDLE);
+
+    impl IcmpHandle {
+        fn open() -> std::result::Result<Self, String> {
+            let h = unsafe { IcmpCreateFile() };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return Err("IcmpCreateFile falhou".into());
+            }
+            Ok(Self(h))
+        }
+    }
+
+    impl Drop for IcmpHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = IcmpCloseHandle(self.0);
+            }
+        }
+    }
+
+    struct RawEchoReply {
+        addr: Ipv4Addr,
+        status: u32,
+        rtt_ms: f64,
+    }
+
+    fn send_one(
+        handle: &IcmpHandle,
+        dest: Ipv4Addr,
+        payload: &[u8],
+        ttl: u8,
+        df: bool,
+        timeout_ms: u32,
+    ) -> Option<RawEchoReply> {
+        let dest_u32 = u32::from_ne_bytes(dest.octets());
+        let opts = IP_OPTION_INFORMATION {
+            Ttl: ttl,
+            Tos: 0,
+            Flags: if df { IP_FLAG_DF as u8 } else { 0 },
+            OptionsSize: 0,
+            OptionsData: std::ptr::null_mut(),
+        };
+        let buf_len = std::mem::size_of::<ICMP_ECHO_REPLY>() + payload.len() + 64;
+        let mut reply_buf = vec![0u8; buf_len.max(128)];
+
+        let started = Instant::now();
+        let count = unsafe {
+            IcmpSendEcho(
+                handle.0,
+                dest_u32,
+                payload.as_ptr().cast(),
+                payload.len() as u16,
+                &opts,
+                reply_buf.as_mut_ptr().cast(),
+                reply_buf.len() as u32,
+                timeout_ms,
+            )
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if count == 0 || reply_buf.len() < 12 {
+            return None;
+        }
+        // `Address`, `Status`, `RoundTripTime` are the leading three `u32` fields
+        // in both `ICMP_ECHO_REPLY` and `ICMP_ECHO_REPLY32`.
+        let addr_raw = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().cast::<u32>()) };
+        let status = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().add(4).cast::<u32>()) };
+        let win_rtt = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().add(8).cast::<u32>()) };
+        let rtt_ms = if win_rtt == 0 {
+            elapsed_ms.clamp(0.01, 0.99)
+        } else {
+            f64::from(win_rtt)
+        };
+        Some(RawEchoReply {
+            addr: Ipv4Addr::from(addr_raw.to_ne_bytes()),
+            status,
+            rtt_ms,
+        })
+    }
+
+    pub fn measure_rtt_v4(
+        ip: Ipv4Addr,
+        count: usize,
+        timeout_ms: u32,
+        cancel: &zerith_providers::Cancel,
+    ) -> std::result::Result<RttStats, String> {
+        let handle = IcmpHandle::open()?;
+        let payload = [0x5Au8; 32];
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            if let Some(rep) = send_one(&handle, ip, &payload, 64, false, timeout_ms) {
+                if rep.status == IP_SUCCESS {
+                    samples.push(rep.rtt_ms);
+                }
+            }
+            if i + 1 < count {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        Ok(compute_rtt_jitter_stats(count, &samples))
+    }
+
+    pub fn ping_df_mtu_v4(
+        ip: Ipv4Addr,
+        total_ip_mtu: u16,
+        timeout_ms: u32,
+    ) -> std::result::Result<bool, String> {
+        let handle = IcmpHandle::open()?;
+        let payload_len = usize::from(total_ip_mtu.saturating_sub(28));
+        let payload = vec![0x5Au8; payload_len];
+        match send_one(&handle, ip, &payload, 64, true, timeout_ms) {
+            Some(rep) if rep.status == IP_SUCCESS => Ok(true),
+            Some(rep) if rep.status == IP_PACKET_TOO_BIG => Ok(false),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn mtr_traceroute_v4(
+        ip: Ipv4Addr,
+        max_hops: u8,
+        probes_per_hop: usize,
+        timeout_ms: u32,
+        cancel: &zerith_providers::Cancel,
+    ) -> std::result::Result<Vec<MtrHop>, String> {
+        let handle = IcmpHandle::open()?;
+        let payload = [0x5Au8; 32];
+        let mut hops = Vec::new();
+        for ttl in 1..=max_hops {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let mut hop_ip: Option<Ipv4Addr> = None;
+            let mut rtts = Vec::with_capacity(probes_per_hop);
+            let mut reached = false;
+            for _ in 0..probes_per_hop {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if let Some(rep) = send_one(&handle, ip, &payload, ttl, false, timeout_ms) {
+                    if rep.status == IP_SUCCESS {
+                        hop_ip.get_or_insert(rep.addr);
+                        rtts.push(rep.rtt_ms);
+                        reached = true;
+                    } else if rep.status == IP_TTL_EXPIRED_TRANSIT {
+                        hop_ip.get_or_insert(rep.addr);
+                        rtts.push(rep.rtt_ms);
+                    }
+                }
+            }
+            let stats = compute_rtt_jitter_stats(probes_per_hop, &rtts);
+            hops.push(MtrHop {
+                ttl,
+                ip: hop_ip,
+                loss_pct: stats.loss_pct,
+                min_ms: stats.min_ms,
+                avg_ms: stats.avg_ms,
+                max_ms: stats.max_ms,
+                reached_dest: reached || hop_ip == Some(ip),
+            });
+            if reached || hop_ip == Some(ip) {
+                break;
+            }
+        }
+        Ok(hops)
+    }
+}
+
 pub(super) fn measure_icmp_rtt(
+    host: &str,
+    count: usize,
+    exec: &Exec<'_>,
+) -> Result<Option<RttStats>> {
+    exec.check()?;
+    #[cfg(windows)]
+    if let Some(ip) = win_icmp::resolve_v4(host) {
+        return match win_icmp::measure_rtt_v4(ip, count, 1200, exec.cancel) {
+            Ok(stats) => Ok(Some(stats).filter(|s| s.received > 0)),
+            Err(e) if e == "cancelled" => Err(ToolError::Cancelled),
+            Err(_) => measure_icmp_rtt_subprocess(host, count, exec),
+        };
+    }
+    measure_icmp_rtt_subprocess(host, count, exec)
+}
+
+fn measure_icmp_rtt_subprocess(
     host: &str,
     count: usize,
     exec: &Exec<'_>,
@@ -1073,6 +1310,12 @@ pub(super) fn measure_icmp_rtt(
 
 pub(super) fn ping_with_df_mtu(host: &str, total_ip_mtu: u16, exec: &Exec<'_>) -> Result<bool> {
     exec.check()?;
+    #[cfg(windows)]
+    if let Some(ip) = win_icmp::resolve_v4(host) {
+        if let Ok(ok) = win_icmp::ping_df_mtu_v4(ip, total_ip_mtu, 900) {
+            return Ok(ok);
+        }
+    }
     let payload = total_ip_mtu.saturating_sub(28);
     let payload_str = payload.to_string();
     let mut cmd = std::process::Command::new("ping");
@@ -1148,9 +1391,149 @@ pub(super) fn discover_path_mtu(
         .map(|mtu| (mtu, mtu_profile_label(mtu))))
 }
 
-pub(super) fn net_path(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+fn probe_single_host_rtt(
+    host: &str,
+    count: usize,
+    tcp_port: u16,
+    exec: &Exec<'_>,
+) -> Result<(String, RttStats)> {
     use std::net::{TcpStream, ToSocketAddrs};
-    use std::time::Instant;
+    exec.check()?;
+    if let Some(icmp) = measure_icmp_rtt(host, count, exec)? {
+        return Ok(("ICMP".to_string(), icmp));
+    }
+    let mut samples_ms = Vec::with_capacity(count);
+    if let Some(addr) = (host, tcp_port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+    {
+        for i in 0..count {
+            exec.check()?;
+            let started = Instant::now();
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).is_ok() {
+                samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            if i + 1 < count {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+    Ok((
+        format!("TCP/{tcp_port}"),
+        compute_rtt_jitter_stats(count, &samples_ms),
+    ))
+}
+
+fn net_path_sweep(
+    hosts: &[String],
+    count: usize,
+    tcp_port: u16,
+    exec: &Exec<'_>,
+) -> Result<String> {
+    let capped: Vec<String> = hosts.iter().take(32).cloned().collect();
+    for h in &capped {
+        validate_ssh_token("host", h).map_err(ToolError::BadArguments)?;
+    }
+
+    type SweepRow = (String, std::result::Result<(String, RttStats), String>);
+    let mut rows: Vec<SweepRow> = Vec::with_capacity(capped.len());
+    for chunk in capped.chunks(8) {
+        exec.check()?;
+        let part: Vec<SweepRow> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|h| {
+                    let h = h.clone();
+                    s.spawn(move || {
+                        let res = probe_single_host_rtt(&h, count, tcp_port, exec)
+                            .map_err(|e| e.to_string());
+                        (h, res)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|jh| {
+                    jh.join()
+                        .unwrap_or_else(|_| ("?".into(), Err("panic na sonda".into())))
+                })
+                .collect()
+        });
+        rows.extend(part);
+    }
+
+    let mut out = format!(
+        "## Net Path Sweep ({} host(s), {} sondas)\n\n| Host | Proto | Enviados | Recebidos | Perda | Min ms | Avg ms | P95 ms | Max ms | Jitter ms |\n|---|---|---|---|---|---|---|---|---|---|\n",
+        rows.len(),
+        count
+    );
+    for (host, res) in rows {
+        match res {
+            Ok((proto, st)) => {
+                out.push_str(&format!(
+                    "| `{}` | {} | {} | {} | {:.0}% | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+                    host,
+                    proto,
+                    st.sent,
+                    st.received,
+                    st.loss_pct,
+                    st.min_ms,
+                    st.avg_ms,
+                    st.p95_ms,
+                    st.max_ms,
+                    st.jitter_ms
+                ));
+            }
+            Err(e) => {
+                out.push_str(&format!(
+                    "| `{}` | erro | {count} | 0 | 100% | - | - | - | - | {} |\n",
+                    host,
+                    e.replace('|', "\\|")
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn format_mtr_hops(hops: &[MtrHop]) -> String {
+    let mut out = String::from(
+        "\n### Traceroute (MTR)\n\n| Hop | IP | Perda | Min ms | Avg ms | Max ms |\n|---|---|---|---|---|---|\n",
+    );
+    for h in hops {
+        let ip_s =
+            h.ip.map(|ip| format!("`{ip}`"))
+                .unwrap_or_else(|| "*".into());
+        if h.ip.is_none() || h.loss_pct >= 100.0 {
+            out.push_str(&format!("| {} | {} | 100% | - | - | - |\n", h.ttl, ip_s));
+        } else {
+            out.push_str(&format!(
+                "| {} | {} | {:.0}% | {:.1} | {:.1} | {:.1} |\n",
+                h.ttl, ip_s, h.loss_pct, h.min_ms, h.avg_ms, h.max_ms
+            ));
+        }
+    }
+    out
+}
+
+pub(super) fn net_path(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let count = args["count"].as_u64().unwrap_or(4).clamp(1, 10) as usize;
+    let tcp_port = args["port"].as_u64().unwrap_or(22).min(65535) as u16;
+    let hosts_sweep: Vec<String> = args["hosts"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !hosts_sweep.is_empty() {
+        return net_path_sweep(&hosts_sweep, count, tcp_port, exec);
+    }
 
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let (target_host, target_port, label_prefix) = if opt_str(args, "device").is_some() {
@@ -1169,48 +1552,25 @@ pub(super) fn net_path(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
         )
     } else {
         let h = str_arg(args, "host")?.trim().to_string();
-        let p = args["port"].as_u64().unwrap_or(22).min(65535) as u16;
-        (h.clone(), p, h)
+        (h.clone(), tcp_port, h)
     };
     validate_ssh_token("host", &target_host).map_err(ToolError::BadArguments)?;
 
-    let count = args["count"].as_u64().unwrap_or(4).clamp(1, 10) as usize;
     let discover_mtu = args["discover_mtu"].as_bool().unwrap_or(true);
     let run_trace = args["traceroute"].as_bool().unwrap_or(false);
 
-    // 1. Measure RTT, loss & jitter via ICMP ping first; fall back to TCP connect if ICMP fails/is blocked.
-    exec.check()?;
-    let icmp_stats = measure_icmp_rtt(&target_host, count, exec)?;
-    let (proto_label, stats) = if let Some(icmp) = icmp_stats {
-        ("ICMP".to_string(), icmp)
+    // 1. Measure RTT, loss, p95 & jitter via ICMP first; fall back to TCP connect if blocked.
+    let (proto_raw, stats) = probe_single_host_rtt(&target_host, count, target_port, exec)?;
+    let proto_label = if proto_raw == "ICMP" {
+        "ICMP".to_string()
     } else {
-        let mut samples_ms = Vec::with_capacity(count);
-        if let Some(addr) = (target_host.as_str(), target_port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        {
-            for i in 0..count {
-                exec.check()?;
-                let started = Instant::now();
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).is_ok() {
-                    samples_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-                }
-                if i + 1 < count {
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-            }
-        }
-        (
-            format!("TCP/{target_port} — fallback ICMP indisponível"),
-            compute_rtt_jitter_stats(count, &samples_ms),
-        )
+        format!("{proto_raw} — fallback ICMP indisponível")
     };
 
     let mut lines = vec![format!("## Net Path Diagnostics — `{label_prefix}`")];
     lines.push(format!(
-        "- **Latência & Jitter ({proto_label}):** enviados={}, recebidos={}, perda=`{:.0}%` · min=`{:.1} ms` · avg=`{:.1} ms` · max=`{:.1} ms` · **jitter=`{:.1} ms`**",
-        stats.sent, stats.received, stats.loss_pct, stats.min_ms, stats.avg_ms, stats.max_ms, stats.jitter_ms
+        "- **Latência & Jitter ({proto_label}):** enviados={}, recebidos={}, perda=`{:.0}%` · min=`{:.1} ms` · avg=`{:.1} ms` · **p95=`{:.1} ms`** · max=`{:.1} ms` · **jitter=`{:.1} ms`**",
+        stats.sent, stats.received, stats.loss_pct, stats.min_ms, stats.avg_ms, stats.p95_ms, stats.max_ms, stats.jitter_ms
     ));
 
     // 2. Automatic Path MTU Discovery (Binary Search 1280..=1500 with Don't-Fragment ICMP)
@@ -1231,25 +1591,70 @@ pub(super) fn net_path(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
         }
     }
 
-    // 3. Optional Traceroute
+    // 3. Optional MTR-style Traceroute
     if run_trace {
         exec.check()?;
-        let mut cmd = if cfg!(windows) {
-            let mut c = std::process::Command::new("tracert");
-            c.args(["-d", "-h", "15", "-w", "800", &target_host]);
-            c
+        #[cfg(windows)]
+        let native_hops = win_icmp::resolve_v4(&target_host)
+            .and_then(|ip| win_icmp::mtr_traceroute_v4(ip, 15, 2, 800, exec.cancel).ok())
+            .filter(|h| !h.is_empty());
+        #[cfg(not(windows))]
+        let native_hops: Option<Vec<MtrHop>> = None;
+
+        if let Some(hops) = native_hops {
+            lines.push(format_mtr_hops(&hops));
         } else {
-            let mut c = std::process::Command::new("traceroute");
-            c.args(["-n", "-m", "15", "-w", "1", &target_host]);
-            c
-        };
-        if let Ok(out) = run_command_cancellable(&mut cmd, exec) {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                lines.push(format!("\n### Traceroute\n```text\n{text}\n```"));
+            let mut cmd = if cfg!(windows) {
+                let mut c = std::process::Command::new("tracert");
+                c.args(["-d", "-h", "15", "-w", "800", &target_host]);
+                c
+            } else {
+                let mut c = std::process::Command::new("traceroute");
+                c.args(["-n", "-m", "15", "-w", "1", &target_host]);
+                c
+            };
+            if let Ok(out) = run_command_cancellable(&mut cmd, exec) {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    lines.push(format!("\n### Traceroute\n```text\n{text}\n```"));
+                }
             }
         }
     }
 
     Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod path_native_tests {
+    use super::*;
+
+    #[test]
+    fn rtt_stats_computes_p95_accurately() {
+        let samples: Vec<f64> = (1..=20).map(|n| n as f64).collect();
+        let st = compute_rtt_jitter_stats(20, &samples);
+        assert_eq!(st.sent, 20);
+        assert_eq!(st.received, 20);
+        assert!((st.p95_ms - 19.0).abs() < 1e-6, "p95={}", st.p95_ms);
+        assert!((st.min_ms - 1.0).abs() < 1e-6);
+        assert!((st.max_ms - 20.0).abs() < 1e-6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_icmp_echo_and_mtr_succeed_on_loopback() {
+        use std::net::Ipv4Addr;
+        let cancel = zerith_providers::Cancel::default();
+        let st = win_icmp::measure_rtt_v4(Ipv4Addr::LOCALHOST, 2, 1000, &cancel).unwrap();
+        assert_eq!(st.sent, 2);
+        assert!(st.received >= 1, "expected >=1 reply, got {st:?}");
+        assert!(st.loss_pct <= 50.0);
+
+        let mtu_ok = win_icmp::ping_df_mtu_v4(Ipv4Addr::LOCALHOST, 1500, 1000).unwrap();
+        assert!(mtu_ok);
+
+        let hops = win_icmp::mtr_traceroute_v4(Ipv4Addr::LOCALHOST, 3, 1, 1000, &cancel).unwrap();
+        assert!(!hops.is_empty());
+        assert!(hops.last().unwrap().reached_dest);
+    }
 }

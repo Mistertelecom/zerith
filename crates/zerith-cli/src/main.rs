@@ -9,6 +9,7 @@ mod daemon;
 mod daemon_workflows;
 mod headless;
 mod media_cmd;
+mod net_events;
 mod schema;
 mod server;
 mod signals;

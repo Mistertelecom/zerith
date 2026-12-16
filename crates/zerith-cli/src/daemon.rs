@@ -353,6 +353,8 @@ pub fn daemon_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::err
     let mut once = false;
     let mut poll_secs: u64 = 20;
     let mut timeout_secs: u64 = DEFAULT_CMD_TIMEOUT_SECS;
+    let mut syslog_bind: Option<String> = None;
+    let mut trap_bind: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -377,6 +379,20 @@ pub fn daemon_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::err
                     .parse::<u64>()
                     .map_err(|_| format!("--timeout-secs inválido: {v}"))?
                     .clamp(10, 3600);
+                i += 2;
+            }
+            "--syslog-bind" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--syslog-bind precisa de ip:porta (ex.: 0.0.0.0:514)")?;
+                syslog_bind = Some(v.clone());
+                i += 2;
+            }
+            "--trap-bind" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--trap-bind precisa de ip:porta (ex.: 0.0.0.0:162)")?;
+                trap_bind = Some(v.clone());
                 i += 2;
             }
             other => return Err(format!("opção desconhecida em daemon: {other}").into()),
@@ -407,6 +423,23 @@ pub fn daemon_cmd(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::err
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("zerith: API do servidor não subiu: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let _net_events = if !once && (syslog_bind.is_some() || trap_bind.is_some()) {
+        match crate::net_events::NetEventListener::spawn(
+            paths,
+            syslog_bind,
+            trap_bind,
+            cancel.clone(),
+        ) {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("zerith: listener Syslog/SNMP Trap não subiu: {e}");
                 None
             }
         }
@@ -603,7 +636,7 @@ fn format_alert(
     }
 }
 
-fn maybe_alert_telegram(settings: &Settings, msg: &str) {
+pub(crate) fn maybe_alert_telegram(settings: &Settings, msg: &str) {
     if !settings.gateway.telegram.enabled || settings.gateway.telegram.allowed_chats.is_empty() {
         return;
     }

@@ -69,6 +69,14 @@ textfsm-core = "0.3.1"
 # `desktop_inspect`: upscaling for OCR and PNG screenshots (already in
 # Cargo.lock through zerith-providers).
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Pure-Rust packet capture, TLS inspection, and IP/ASN/RDAP/RPKI diagnostics.
+pcap-parser = "0.17"
+etherparse = "0.21"
+x509-parser = { version = "0.18", default-features = false }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+ipnet = "2"
 
 [target.'cfg(windows)'.dependencies]
 # ConPTY for `terminal_*` (already in Cargo.lock through zerith-security).
@@ -96,13 +104,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
-pcap-parser = "0.17"
-etherparse = "0.21"
-x509-parser = { version = "0.18", default-features = false }
-tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1.0"
-ipnet = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

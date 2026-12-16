@@ -826,6 +826,7 @@ pub fn compute_hierarchical_net_diff(
     }
 
     let mut diff_sections = Vec::new();
+    let mut apply_lines = Vec::new();
     let mut rollback_lines = Vec::new();
     let mut changed_blocks = 0usize;
     let mut total_removed = 0usize;
@@ -847,6 +848,15 @@ pub fn compute_hierarchical_net_diff(
                 append_vendor_rollback(
                     vendor,
                     (stanza, &stanza_disp),
+                    &[],
+                    added_cmds,
+                    RollbackKind::WholeRemoved,
+                    &fmt_line,
+                    &mut apply_lines,
+                );
+                append_vendor_rollback(
+                    vendor,
+                    (stanza, &stanza_disp),
                     added_cmds,
                     &[],
                     RollbackKind::WholeAdded,
@@ -862,6 +872,15 @@ pub fn compute_hierarchical_net_diff(
                     block.push_str(&format!("\n  - {}", fmt_line(c)));
                 }
                 diff_sections.push(block);
+                append_vendor_rollback(
+                    vendor,
+                    (stanza, &stanza_disp),
+                    removed_cmds,
+                    &[],
+                    RollbackKind::WholeAdded,
+                    &fmt_line,
+                    &mut apply_lines,
+                );
                 append_vendor_rollback(
                     vendor,
                     (stanza, &stanza_disp),
@@ -901,6 +920,15 @@ pub fn compute_hierarchical_net_diff(
                     append_vendor_rollback(
                         vendor,
                         (stanza, &stanza_disp),
+                        &removed_vec,
+                        &added_vec,
+                        RollbackKind::Modified,
+                        &fmt_line,
+                        &mut apply_lines,
+                    );
+                    append_vendor_rollback(
+                        vendor,
+                        (stanza, &stanza_disp),
                         &added_vec,
                         &removed_vec,
                         RollbackKind::Modified,
@@ -935,6 +963,15 @@ pub fn compute_hierarchical_net_diff(
                     append_vendor_rollback(
                         vendor,
                         (stanza, &stanza_disp),
+                        &removed,
+                        &added,
+                        RollbackKind::Modified,
+                        &fmt_line,
+                        &mut apply_lines,
+                    );
+                    append_vendor_rollback(
+                        vendor,
+                        (stanza, &stanza_disp),
                         &added,
                         &removed,
                         RollbackKind::Modified,
@@ -954,15 +991,25 @@ pub fn compute_hierarchical_net_diff(
         );
     }
 
-    format!(
-        "## Net Diff (vendor: {}, blocos alterados: {}, -removidos: {}, +adicionados: {})\n\n{}\n\n### Rollback Sugerido\n```text\n{}\n```",
+    let mut out = format!(
+        "## Net Diff (vendor: {}, blocos alterados: {}, -removidos: {}, +adicionados: {})\n\n{}",
         vendor.as_str(),
         changed_blocks,
         total_removed,
         total_added,
-        diff_sections.join("\n\n"),
-        rollback_lines.join("\n")
-    )
+        diff_sections.join("\n\n")
+    );
+    if !apply_lines.is_empty() {
+        out.push_str("\n\n### Remediação Sugerida (aplicar before -> after)\n```text\n");
+        out.push_str(&apply_lines.join("\n"));
+        out.push_str("\n```");
+    }
+    if !rollback_lines.is_empty() {
+        out.push_str("\n\n### Rollback Sugerido\n```text\n");
+        out.push_str(&rollback_lines.join("\n"));
+        out.push_str("\n```");
+    }
+    out
 }
 
 pub(super) fn net_diff(args: &Value, ctx: &CallCtx<'_>, _exec: &Exec<'_>) -> Result<String> {

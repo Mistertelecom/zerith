@@ -435,6 +435,21 @@ router bgp 65001
     assert!(!sanitized.contains("SegredoBGPNovo"), "{sanitized}");
     assert!(!sanitized.contains("MinhaComunidadeNova"), "{sanitized}");
     assert!(sanitized.contains("<REDACTED>"), "{sanitized}");
+
+    // Forward remediation plan (before -> after) accompanies rollback (after -> before)
+    assert!(
+        full.contains("### Remediação Sugerida (aplicar before -> after)"),
+        "{full}"
+    );
+    let rem_pos = full.find("### Remediação Sugerida").unwrap();
+    let rb_pos = full.find("### Rollback Sugerido").unwrap();
+    let rem_slice = &full[rem_pos..rb_pos];
+    assert!(rem_slice.contains("ip mtu 1500"), "{rem_slice}");
+    assert!(
+        rem_slice.contains("no description Link-Operadora-A")
+            && rem_slice.contains("description Link-Operadora-A-Upgrade"),
+        "{rem_slice}"
+    );
 }
 
 #[test]

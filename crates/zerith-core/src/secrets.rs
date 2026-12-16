@@ -345,14 +345,27 @@ impl SecretStore for Configured {
     }
 }
 
-pub fn set_secret(name: &str, value: &str) -> Result<(), SecretError> {
-    // The mask marker read back from a log is never a password: storing it
-    // would turn every later login into a silent failure.
-    if value.trim() == "[redacted]" {
+/// Rejects masked/placeholder tokens that sometimes leak back from logs or
+/// prompt redaction so they never overwrite a real credential in the vault.
+pub fn validate_secret_value(name: &str, value: &str) -> Result<(), SecretError> {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let blocked = lower.contains("[redacted]")
+        || lower.contains(TYPED_LABEL_PREFIX)
+        || lower.contains("{{secret:")
+        || matches!(lower.as_str(), "****" | "<redacted>" | "[masked]");
+    if blocked {
         return Err(SecretError::Unavailable(format!(
-            "o valor de '{name}' é o marcador `[redacted]`, não a senha real; nada foi gravado"
+            "o valor de '{name}' contém marcador mascarado (`[redacted]`, `[credencial digitada #...]`, `{{secret:...}}` ou `****`), não a senha real; nada foi gravado"
         )));
     }
+    Ok(())
+}
+
+pub fn set_secret(name: &str, value: &str) -> Result<(), SecretError> {
+    // A masked/placeholder marker read back from a log is never a password:
+    // storing it would turn every later login into a silent failure.
+    validate_secret_value(name, value)?;
     remember_known(value);
     Configured.set(name, value)
 }
@@ -1087,5 +1100,27 @@ mod tests {
             1,
             "delete clears cached value to NotFound"
         );
+    }
+
+    #[test]
+    fn validate_secret_value_blocks_masked_placeholders_and_allows_real_values() {
+        for bad in [
+            "[redacted]",
+            "tmp-fac-[redacted]",
+            "[REDACTED]",
+            "[credencial digitada #abcde]",
+            "pw=[credencial digitada #12345]",
+            "{{secret:tmp-fac-01973}}",
+            "****",
+            "<redacted>",
+            "[masked]",
+        ] {
+            assert!(
+                validate_secret_value("tmp-fac-01973", bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(validate_secret_value("tmp-fac-01973", "01973").is_ok());
+        assert!(validate_secret_value("tmp-fac-01973", "t-real-secret-01973").is_ok());
     }
 }

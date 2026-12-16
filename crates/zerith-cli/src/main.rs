@@ -869,8 +869,13 @@ fn secret_cmd_with(
             if value.is_empty() {
                 return Err("valor vazio; nada gravado".into());
             }
+            secrets::validate_secret_value(name, &value)?;
             store.set(name, &value)?;
-            format!("{name} gravado {where_}\n")
+            format!(
+                "{name} gravado {where_} ({} caracteres, {})\n",
+                value.chars().count(),
+                secrets::mask(&value)
+            )
         }
         Some("get") => format!("{name} {}\n", secrets::mask(&store.get(name)?)),
         Some("delete") => {
@@ -2381,7 +2386,21 @@ mod tests {
             "{b}"
         );
         assert!(run(&["secret", "set", "vazio"], "\n").is_err());
+        assert!(run(&["secret", "set", "mascarado"], "tmp-fac-[redacted]\n").is_err());
+        assert!(
+            run(
+                &["secret", "set", "label"],
+                "[credencial digitada #k3f9q]\n"
+            )
+            .is_err(),
+            "typed placeholder must never enter vault"
+        );
+        let short = run(&["secret", "set", "curta"], "01973\n").unwrap();
+        assert!(short.contains("5 caracteres"), "{short}");
+        assert!(choice.backend.get("mascarado").is_err());
+        assert!(choice.backend.get("label").is_err());
         run(&["secret", "delete", "a"], "").unwrap();
+        let _ = run(&["secret", "delete", "curta"], "");
         assert_eq!(run(&["secret", "list"], "").unwrap(), "pem\n");
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1447,6 +1447,8 @@ fn is_secret_name(k: &str) -> bool {
     [
         "secret",
         "token",
+        "apitoken",
+        "pveapitoken",
         "password",
         "passwd",
         "apikey",
@@ -2006,9 +2008,29 @@ fn is_key_shaped(s: &str) -> bool {
         "sk_",
         "ghp_",
         "gho_",
+        "ghu_",
         "ghs_",
+        "ghr_",
         "github_pat_",
         "glpat-",
+        "glrt-",
+        "gldt-",
+        "gloas-",
+        "glsa_",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "gsk_",
+        "tvly-",
+        "whsec_",
+        "dop_v1_",
+        "doo_v1_",
+        "dor_v1_",
+        "sbp_",
+        "lin_api_",
+        "dckr_pat_",
+        "cfut_",
+        "cpat_",
         "xoxb-",
         "xoxp-",
         "xoxa-",
@@ -2022,6 +2044,28 @@ fn is_key_shaped(s: &str) -> bool {
     ];
     if prefixes.iter().any(|p| s.starts_with(p)) && s.len() > 12 {
         return true;
+    }
+    if s.starts_with("ASIA")
+        && s.len() == 20
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+    if s.starts_with("SG.") && s.len() >= 40 && s.split('.').count() == 3 {
+        return true;
+    }
+    if let Some((id, tok)) = s.split_once(':') {
+        if (8..=12).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && tok.len() >= 30
+            && tok.starts_with("AA")
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return true;
+        }
     }
     // A JWT: three base64url parts, the first one a JSON header.
     s.starts_with("eyJ") && s.split('.').filter(|p| !p.is_empty()).count() == 3
@@ -3060,6 +3104,45 @@ mod tests {
             r#"echo "Password: " && read -s PW"#,
         ] {
             assert_eq!(redact(line), line);
+        }
+    }
+
+    #[test]
+    fn gitleaks_tokens_and_pve_headers_are_redacted() {
+        let fake_tg = format!("{}:{}", "1234567890", "AAHfakeBotTokenValue_1234567890ab");
+        let fake_sg = format!("SG.{}.{}", "abcdef1234567890abcd", "xyz1234567890abcdefg");
+        for (line, hidden) in [
+            ("grafana glsa_abc123def456ghi789", "glsa_abc123def456ghi789"),
+            (
+                "tavily tvly-dev1234567890abcdef",
+                "tvly-dev1234567890abcdef",
+            ),
+            (&format!("telegram {fake_tg}"), fake_tg.as_str()),
+            (
+                "Authorization: PVEAPIToken=root@pam!zerith=11223344-5566-7788-99aa-bbccddeeff00",
+                "bbccddeeff00",
+            ),
+            (
+                "github ghu_AbCdEfGhIjKlMnOpQrStUv",
+                "ghu_AbCdEfGhIjKlMnOpQrStUv",
+            ),
+            (
+                "stripe whsec_1234567890abcdef1234",
+                "whsec_1234567890abcdef1234",
+            ),
+            ("aws ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"),
+            (&format!("sendgrid {fake_sg}"), fake_sg.as_str()),
+        ] {
+            let out = redact(line);
+            assert!(!out.contains(hidden), "{line} -> {out}");
+            assert!(out.contains("[redacted]"), "{line} -> {out}");
+        }
+        for safe in [
+            "port 12345678:notAToken",
+            "status SG.short",
+            "Grafana dashboard v11.2 online",
+        ] {
+            assert_eq!(redact(safe), safe);
         }
     }
 }

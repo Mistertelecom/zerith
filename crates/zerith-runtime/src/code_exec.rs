@@ -58,6 +58,7 @@ const ALLOWED: &[&str] = &[
     "net_probe",
     "net_path",
     "net_dns",
+    "net_pcap",
     "net_diff",
     "net_connect",
     "net_vpn",
@@ -603,6 +604,7 @@ mod tests {
         let expected = [
             "net_connect",
             "net_dns",
+            "net_pcap",
             "net_vpn",
             "net_backup",
             "net_broadcast",

@@ -96,6 +96,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+pcap-parser = "0.17"
+etherparse = "0.21"
 
 [dev-dependencies]
 tempfile.workspace = true

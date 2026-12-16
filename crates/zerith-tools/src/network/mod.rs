@@ -2820,6 +2820,27 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             dns::net_dns,
         ),
         make_with(
+            "net_pcap",
+            "Analisa capturas `.pcap` e `.pcapng` nativamente em Rust (sem `tshark`/`tcpdump`): \
+             resumo de protocolos, top talkers/fluxos, portas de serviço (BGP/DNS/SNMP/SSH/TLS), \
+             VLANs 802.1Q e anomalias NOC (TCP RST, retransmissões, SYN sem ACK, erros ICMP e DNS NXDOMAIN/SERVFAIL).",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "caminho do arquivo .pcap ou .pcapng"},
+                "filter_ip": {"type": "string", "description": "filtra pacotes por IP exato ou prefixo/trecho"},
+                "filter_port": {"type": "integer", "description": "filtra pacotes por porta TCP/UDP"},
+                "filter_proto": {"type": "string", "description": "filtra por protocolo (tcp|udp|icmp|arp|dns|bgp|snmp|tls|ssh|http)"},
+                "top_n": {"type": "integer", "description": "quantidade de itens nos rankings (padrão 10)"},
+                "max_packets": {"type": "integer", "description": "limite de pacotes processados (padrão 50000, máximo 500000)"},
+                "anomalies_only": {"type": "boolean", "description": "se true, exibe apenas resumo e anomalias NOC"}
+            }, "required": ["path"]}),
+            "resumo estruturado da captura (.pcap/.pcapng) e anomalias detectadas",
+            Permission::Read,
+            30,
+            true,
+            |args, ctx| Ok(Some(Action::Read(ctx.resolve(str_arg(args, "path")?)))),
+            pcap::net_pcap,
+        ),
+        make_with(
             "net_path",
             "Mede o caminho até `host` (ou `device` + `client`, ou varredura paralela em `hosts: [...]`): \
              perda, latência e jitter (min/avg/p95/max ms), maior MTU sem fragmentar \
@@ -6456,6 +6477,7 @@ mod diff;
 pub mod dns;
 pub mod live;
 mod path;
+pub mod pcap;
 mod probe;
 pub mod ssh_native;
 pub mod state;

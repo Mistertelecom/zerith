@@ -796,6 +796,124 @@ async fn connect_hop_chain(
     Ok((handles, banner))
 }
 
+const SSH_POOL_IDLE_TTL: Duration = Duration::from_secs(90);
+const SSH_POOL_MAX_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolHopKey {
+    host: String,
+    port: u16,
+    user: String,
+    identity: Option<String>,
+    pw_digest: Option<u64>,
+}
+
+type PoolKey = Vec<PoolHopKey>;
+
+struct PooledChain {
+    handles: Arc<Vec<Handle<ZerithSshHandler>>>,
+    banner: Option<String>,
+    last_used: Instant,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn make_pool_key(hops: &[SshHop]) -> PoolKey {
+    hops.iter()
+        .map(|h| PoolHopKey {
+            host: h.host.trim().to_ascii_lowercase(),
+            port: h.port,
+            user: h.user.trim().to_string(),
+            identity: h
+                .identity_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            pw_digest: h.password.as_deref().map(|p| fnv1a_64(p.as_bytes())),
+        })
+        .collect()
+}
+
+fn ssh_pool() -> &'static StdMutex<HashMap<PoolKey, PooledChain>> {
+    static POOL: OnceLock<StdMutex<HashMap<PoolKey, PooledChain>>> = OnceLock::new();
+    POOL.get_or_init(StdMutex::default)
+}
+
+fn prune_ssh_pool(map: &mut HashMap<PoolKey, PooledChain>, now: Instant) {
+    map.retain(|_, entry| {
+        now.saturating_duration_since(entry.last_used) < SSH_POOL_IDLE_TTL
+            && !entry.handles.iter().any(Handle::is_closed)
+    });
+}
+
+async fn acquire_pooled_hop_chain(
+    hops: &[SshHop],
+    connect_timeout: Duration,
+) -> std::result::Result<(Arc<Vec<Handle<ZerithSshHandler>>>, Option<String>, bool), SshOpenError> {
+    let key = make_pool_key(hops);
+    let now = Instant::now();
+    {
+        let mut guard = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
+        prune_ssh_pool(&mut guard, now);
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.last_used = now;
+            return Ok((Arc::clone(&entry.handles), entry.banner.clone(), true));
+        }
+    }
+
+    let (handles, banner) = connect_hop_chain(hops, connect_timeout).await?;
+    let handles_arc = Arc::new(handles);
+    let now_after = Instant::now();
+    {
+        let mut guard = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
+        prune_ssh_pool(&mut guard, now_after);
+        while guard.len() >= SSH_POOL_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(
+            key,
+            PooledChain {
+                handles: Arc::clone(&handles_arc),
+                banner: banner.clone(),
+                last_used: now_after,
+            },
+        );
+    }
+    Ok((handles_arc, banner, false))
+}
+
+fn evict_pooled_hop_chain(hops: &[SshHop]) {
+    let key = make_pool_key(hops);
+    let mut guard = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&key);
+}
+
+pub fn ssh_pool_size() -> usize {
+    let now = Instant::now();
+    let mut guard = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
+    prune_ssh_pool(&mut guard, now);
+    guard.len()
+}
+
+pub fn clear_ssh_pool() {
+    let mut guard = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
 fn clean_probe_banner_local(bytes: &[u8]) -> Option<String> {
     let raw = String::from_utf8_lossy(bytes);
     let cleaned: String = raw
@@ -853,50 +971,76 @@ pub fn probe_tcp_via_ssh_jump(
 
     ssh_rt().block_on(async move {
         let t0 = Instant::now();
-        let (handles, _) = match connect_hop_chain(&hops, connect_timeout).await {
-            Ok(v) => v,
-            Err(SshOpenError::FallbackToOsSsh(reason)) => {
-                return JumpProbeOutcome::FallbackToOsSsh { reason };
-            }
-            Err(SshOpenError::AuthFailed(detail)) => {
-                return JumpProbeOutcome::AuthBlocked {
-                    jump_host: last_jump_host,
-                    jump_port: last_jump_port,
-                    detail,
-                };
-            }
-            Err(SshOpenError::ConnectFailed(detail)) => {
-                return JumpProbeOutcome::Unreachable { detail };
-            }
-        };
-
-        let Some(jump_handle) = handles.last() else {
-            return JumpProbeOutcome::Unreachable {
-                detail: "sem sessão de salto ativa".into(),
+        let (mut handles, _, mut reused) =
+            match acquire_pooled_hop_chain(&hops, connect_timeout).await {
+                Ok(v) => v,
+                Err(SshOpenError::FallbackToOsSsh(reason)) => {
+                    return JumpProbeOutcome::FallbackToOsSsh { reason };
+                }
+                Err(SshOpenError::AuthFailed(detail)) => {
+                    return JumpProbeOutcome::AuthBlocked {
+                        jump_host: last_jump_host,
+                        jump_port: last_jump_port,
+                        detail,
+                    };
+                }
+                Err(SshOpenError::ConnectFailed(detail)) => {
+                    return JumpProbeOutcome::Unreachable { detail };
+                }
             };
-        };
 
-        let open_res = timeout(
-            Duration::from_millis(2500),
-            jump_handle.channel_open_direct_tcpip(&target, u32::from(eff_port), "127.0.0.1", 0),
-        )
-        .await;
+        let channel = loop {
+            let Some(jump_handle) = handles.last() else {
+                return JumpProbeOutcome::Unreachable {
+                    detail: "sem sessão de salto ativa".into(),
+                };
+            };
 
-        let channel = match open_res {
-            Ok(Ok(ch)) => ch,
-            Ok(Err(e)) => {
-                return JumpProbeOutcome::Unreachable {
-                    detail: format!(
-                        "via jump {last_jump_host}: {target}:{eff_port} inacessível ({e})"
-                    ),
-                };
-            }
-            Err(_) => {
-                return JumpProbeOutcome::Unreachable {
-                    detail: format!(
-                        "via jump {last_jump_host}: timeout TCP até {target}:{eff_port}"
-                    ),
-                };
+            let open_res = timeout(
+                Duration::from_millis(2500),
+                jump_handle.channel_open_direct_tcpip(&target, u32::from(eff_port), "127.0.0.1", 0),
+            )
+            .await;
+
+            match open_res {
+                Ok(Ok(ch)) => break ch,
+                Ok(Err(_)) | Err(_) if reused => {
+                    evict_pooled_hop_chain(&hops);
+                    reused = false;
+                    match acquire_pooled_hop_chain(&hops, connect_timeout).await {
+                        Ok((h, _, _)) => {
+                            handles = h;
+                            continue;
+                        }
+                        Err(SshOpenError::FallbackToOsSsh(reason)) => {
+                            return JumpProbeOutcome::FallbackToOsSsh { reason };
+                        }
+                        Err(SshOpenError::AuthFailed(detail)) => {
+                            return JumpProbeOutcome::AuthBlocked {
+                                jump_host: last_jump_host,
+                                jump_port: last_jump_port,
+                                detail,
+                            };
+                        }
+                        Err(SshOpenError::ConnectFailed(detail)) => {
+                            return JumpProbeOutcome::Unreachable { detail };
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    return JumpProbeOutcome::Unreachable {
+                        detail: format!(
+                            "via jump {last_jump_host}: {target}:{eff_port} inacessível ({e})"
+                        ),
+                    };
+                }
+                Err(_) => {
+                    return JumpProbeOutcome::Unreachable {
+                        detail: format!(
+                            "via jump {last_jump_host}: timeout TCP até {target}:{eff_port}"
+                        ),
+                    };
+                }
             }
         };
 
@@ -908,7 +1052,6 @@ pub fn probe_tcp_via_ssh_jump(
         };
         let rtt_ms = t0.elapsed().as_millis() as u64;
         let _ = stream.shutdown().await;
-        drop(handles);
 
         JumpProbeOutcome::Reachable { rtt_ms, banner }
     })
@@ -935,15 +1078,33 @@ pub fn open_interactive_shell(
     )?;
 
     ssh_rt().block_on(async move {
-        let (handles, auth_banner) = connect_hop_chain(&hops, connect_timeout).await?;
-        let target_handle = handles
-            .last()
-            .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
-
-        let mut channel = timeout(Duration::from_secs(5), target_handle.channel_open_session())
-            .await
-            .map_err(|_| SshOpenError::ConnectFailed("timeout abrindo canal SSH".into()))?
-            .map_err(|e| SshOpenError::ConnectFailed(format!("falha abrindo canal SSH: {e}")))?;
+        let (mut handles, mut auth_banner, mut reused) =
+            acquire_pooled_hop_chain(&hops, connect_timeout).await?;
+        let mut channel = loop {
+            let target_handle = handles
+                .last()
+                .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
+            match timeout(Duration::from_secs(5), target_handle.channel_open_session()).await {
+                Ok(Ok(ch)) => break ch,
+                Ok(Err(_)) | Err(_) if reused => {
+                    evict_pooled_hop_chain(&hops);
+                    reused = false;
+                    let (h, b, _) = acquire_pooled_hop_chain(&hops, connect_timeout).await?;
+                    handles = h;
+                    auth_banner = b;
+                }
+                Ok(Err(e)) => {
+                    return Err(SshOpenError::ConnectFailed(format!(
+                        "falha abrindo canal SSH: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(SshOpenError::ConnectFailed(
+                        "timeout abrindo canal SSH".into(),
+                    ));
+                }
+            }
+        };
 
         timeout(
             Duration::from_secs(5),
@@ -1083,18 +1244,36 @@ pub fn sftp_transfer(
     let started = Instant::now();
 
     ssh_rt().block_on(async move {
-        let (handles, _) = connect_hop_chain(&hops, connect_timeout).await?;
-        let target_handle = handles
-            .last()
-            .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
-
-        let channel = timeout(
-            Duration::from_secs(10),
-            target_handle.channel_open_session(),
-        )
-        .await
-        .map_err(|_| SshOpenError::ConnectFailed("timeout abrindo canal SFTP".into()))?
-        .map_err(|e| SshOpenError::ConnectFailed(format!("falha abrindo canal SFTP: {e}")))?;
+        let (mut handles, _, mut reused) = acquire_pooled_hop_chain(&hops, connect_timeout).await?;
+        let channel = loop {
+            let target_handle = handles
+                .last()
+                .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
+            match timeout(
+                Duration::from_secs(10),
+                target_handle.channel_open_session(),
+            )
+            .await
+            {
+                Ok(Ok(ch)) => break ch,
+                Ok(Err(_)) | Err(_) if reused => {
+                    evict_pooled_hop_chain(&hops);
+                    reused = false;
+                    let (h, _, _) = acquire_pooled_hop_chain(&hops, connect_timeout).await?;
+                    handles = h;
+                }
+                Ok(Err(e)) => {
+                    return Err(SshOpenError::ConnectFailed(format!(
+                        "falha abrindo canal SFTP: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(SshOpenError::ConnectFailed(
+                        "timeout abrindo canal SFTP".into(),
+                    ));
+                }
+            }
+        };
 
         match timeout(
             Duration::from_secs(10),
@@ -1275,7 +1454,7 @@ pub fn open_local_port_forward(
     let r_host = remote_host.trim().to_string();
 
     ssh_rt().block_on(async move {
-        let (handles, _) = connect_hop_chain(&hops, connect_timeout).await?;
+        let (handles_arc, _, _) = acquire_pooled_hop_chain(&hops, connect_timeout).await?;
         let listener = TcpListener::bind(("127.0.0.1", local_port))
             .await
             .map_err(|e| {
@@ -1291,7 +1470,6 @@ pub fn open_local_port_forward(
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let active_conns = Arc::new(AtomicUsize::new(0));
         let active_clone = Arc::clone(&active_conns);
-        let handles_arc = Arc::new(handles);
         let r_host_loop = r_host.clone();
 
         tokio::spawn(async move {
@@ -2029,5 +2207,130 @@ Host *
 
         close_local_tunnel(&info.id).unwrap();
         assert!(!list_local_tunnels().iter().any(|t| t.id == info.id));
+    }
+
+    #[test]
+    fn loopback_ssh_pool_reuses_single_connection_across_probes_and_sftp() {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (jump_port, _) = ssh_rt().block_on({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                let banner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let b_port = banner_listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    while let Ok((mut s, _)) = banner_listener.accept().await {
+                        let _ = s.write_all(b"SSH-2.0-POOLED\r\n").await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+
+                let mut fwd = HashMap::new();
+                fwd.insert("10.77.77.1:22".into(), format!("127.0.0.1:{b_port}"));
+
+                let mut cfg = russh::server::Config {
+                    auth_rejection_time: Duration::from_millis(10),
+                    inactivity_timeout: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                };
+                let key = russh::keys::ssh_key::PrivateKey::random(
+                    &mut russh::keys::key::safe_rng(),
+                    russh::keys::Algorithm::Ed25519,
+                )
+                .unwrap();
+                cfg.keys.push(key);
+                let cfg = Arc::new(cfg);
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let srv = MockSshServer {
+                    expected_user: "pool-u".into(),
+                    expected_password: "pool-pw".into(),
+                    prompt: "POOL# ".into(),
+                    forward_targets: Arc::new(TokioMutex::new(fwd)),
+                    shell_channels: Arc::default(),
+                    session_channels: Arc::default(),
+                    sftp_state: Arc::default(),
+                };
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        let c = Arc::clone(&cfg);
+                        let h = srv.clone();
+                        tokio::spawn(async move {
+                            let _ = russh::server::run_stream(c, stream, h).await;
+                        });
+                    }
+                });
+                (port, b_port)
+            }
+        });
+
+        let jump_spec = format!("pool-u@127.0.0.1:{jump_port}");
+        for _ in 0..3 {
+            match probe_tcp_via_ssh_jump(
+                &jump_spec,
+                Some("pool-pw".into()),
+                "pool-u",
+                None,
+                "10.77.77.1",
+                22,
+                Duration::from_secs(5),
+            ) {
+                JumpProbeOutcome::Reachable { banner, .. } => {
+                    assert!(banner.as_deref().is_some_and(|b| b.contains("POOLED")));
+                }
+                other => panic!("expected Reachable, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "3 probes over same jump must multiplex on 1 TCP/SSH connection"
+        );
+        assert!(ssh_pool_size() >= 1);
+
+        // Two SFTP transfers on the same target reuse that pooled SSH session too.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cfg.txt");
+        let dst = dir.path().join("cfg-copy.txt");
+        std::fs::write(&src, b"hostname R1\n").unwrap();
+        let target = || SshHop {
+            host: "127.0.0.1".into(),
+            port: jump_port,
+            user: "pool-u".into(),
+            password: Some("pool-pw".into()),
+            identity_file: None,
+        };
+        let cancel = Cancel::default();
+        sftp_transfer(
+            None,
+            None,
+            "pool-u",
+            target(),
+            &src,
+            "/tmp/cfg.txt",
+            false,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        sftp_transfer(
+            None,
+            None,
+            "pool-u",
+            target(),
+            &dst,
+            "/tmp/cfg.txt",
+            true,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hostname R1\n");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "probes + SFTP upload + SFTP download all multiplexed over 1 SSH connection"
+        );
     }
 }

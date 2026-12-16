@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.96" src="https://img.shields.io/badge/release-v0.4.96-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.97" src="https://img.shields.io/badge/release-v0.4.97-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.96 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.97 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,14 @@
 
 ---
 
-## What's New in `v0.4.96`
+## What's New in `v0.4.97`
+
+- **Native `.docx` Reading in `read_file`:** Reads Microsoft Word (`.docx`) paragraphs, headings, and tables directly as paginated Markdown without Python/COM dependencies (`zip` + `quick-xml`).
+- **SSH Connection Pool + Multi-Hop `jump_host` in Workflows:** 90s TTL `russh` session multiplexing across probes/SFTP/shells in `zerith-tools` plus native multi-hop `direct-tcpip` jump execution in `zerith-workflows`.
+- **Pure-Rust Packet & Security Inspection (`net_pcap`, `net_tls`, `net_ip_intel`):** Streaming `.pcap`/`.pcapng` analyzer with BGP/DNS/ICMP/TCP anomaly detection (`pcap-parser` + `etherparse`), `rustls`/`x509-parser` TLS & chain inspection even for expired/self-signed certs, and offline `ipnet` + RDAP/ASN/RPKI queries.
+- **Desktop Integration (`zerith-desktop`):** Fuzzy `@` file mention ranking wired to backend `nucleo-matcher`, fuzzy inventory search + live `Eventos NOC` (`net_events.jsonl`) tab with one-click chat investigation, and offline semantic memory status + backfill control.
+
+### Previous (`v0.4.96`)
 
 - **Pure-Rust Network Stack (`russh`, `russh-sftp`, `snmp2`, `hickory-resolver`, Win32 ICMP):** Replaced external `ssh`/`plink`/`SSH_ASKPASS`/`scp` and `net-snmp` CLI subprocesses with native multi-hop SSH & `jump_host` sessions, chunked SFTP transfers in `net_transfer`, persistent local SSH port forwarding (`net_tunnel`), native SNMPv3/v2c (`snmp2`), pure-Rust async DNS diagnostics with DoH/DoT & propagation `compare` (`net_dns`), and native Win32 ICMP ping, p95 RTT, DF=1 Path MTU, MTR-style hop traceroute & multi-host parallel sweep (`net_path`).
 - **5th Offline Semantic Memory Arm (`sqlite-vec` + `fastembed`):** Added local multilingual embedding + cross-encoder reranking alongside FTS5 BM25, trigram, temporal decay, and 1-hop graph recall (with `zerith memory semantic-status` and `semantic-init`).

@@ -2253,7 +2253,8 @@ fn run_plain(
 /// A device tool's arguments with each typed-password label put back as the
 /// password the person typed ([`zerith_core::secrets::typed_label`]). Only
 /// here, as the tool starts: the card, the logs and the history keep the
-/// label. Any other tool gets its arguments as they are.
+/// label. Non-device tools are refused if they carry a typed-password label
+/// so it can never be written or sent literally.
 fn typed_args(inv: &ToolInvocation) -> Result<std::borrow::Cow<'_, Value>, String> {
     use std::borrow::Cow;
     if !inv
@@ -2431,7 +2432,7 @@ mod typed_label_tests {
         assert!(why.contains("ferramentas de equipamento"), "{why}");
         let w = inv("write_file", json!({"path": "a.txt", "content": label}));
         assert!(masked_marker_misuse(&w.name, &w.args, &w.cwd).is_some());
-        assert_eq!(typed_args(&w).unwrap()["content"], label);
+        assert!(typed_args(&w).unwrap_err().contains("write_file"));
         // A bare `[redacted]` is still refused, now pointing at the label.
         let old = inv(
             "net_inventory",

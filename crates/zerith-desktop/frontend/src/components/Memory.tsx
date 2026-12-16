@@ -23,7 +23,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { api, type CuratePlan, type Fact, type FactKind, type MemoryPage } from "../lib/api";
+import { api, type CuratePlan, type Fact, type FactKind, type MemoryPage, type SemanticStatusRow } from "../lib/api";
 import { tr, useLang } from "../lib/i18n";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Row, Stat, Switch } from "./ui";
@@ -64,9 +64,12 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
   // "Revisar memória": o plano aparece aqui e só é aplicado com confirmação.
   const [plan, setPlan] = useState<CuratePlan | null>(null);
   const [curating, setCurating] = useState(false);
+  const [semantic, setSemantic] = useState<SemanticStatusRow | null>(null);
+  const [semanticBusy, setSemanticBusy] = useState(false);
 
   const load = useCallback(() => {
     setError(null);
+    void api.memorySemanticStatus().then(setSemantic).catch(() => {});
     api
       .memoryFacts()
       .then((list) => {
@@ -184,6 +187,22 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
       setError(null);
     } catch (e) {
       setError(String(e));
+    }
+  };
+
+  const initSemantic = async () => {
+    setSemanticBusy(true);
+    try {
+      const res = await api.memorySemanticInit();
+      setSemantic(res.status);
+      setNotice(
+        `Índice semântico offline atualizado: ${res.indexed_now} fato(s) indexado(s) (${res.status.indexed_facts}/${res.status.total_active_facts}).`,
+      );
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSemanticBusy(false);
     }
   };
 
@@ -552,6 +571,58 @@ export function MemoryTab(props: { paused?: boolean; onPause?: (paused: boolean)
           <Switch label="Pausar memória" checked={paused} onChange={pause} />
         </Row>
       </Card>
+
+      {semantic ? (
+        <Card
+          title={tr(lang, "Busca Semântica Offline", "Offline Semantic Search")}
+          icon={Sparkles}
+          description={
+            semantic.enabled
+              ? `${semantic.indexed_facts}/${semantic.total_active_facts} fatos vetorizados${semantic.vec_version ? ` · sqlite-vec ${semantic.vec_version}` : ""}${semantic.model ? ` · ${semantic.model}` : ""}`
+              : tr(
+                  lang,
+                  "Compilado sem suporte ONNX (`semantic-fastembed`); apenas FTS5/BM25 ativo.",
+                  "Built without ONNX (`semantic-fastembed`); only FTS5/BM25 active.",
+                )
+          }
+          actions={
+            <div className="pn-inline">
+              <span className={"badge" + (semantic.embedder_cached ? " ok" : " warn")}>
+                <span className={"dot" + (semantic.embedder_cached ? " ok" : " warn")} />
+                {semantic.embedder_cached
+                  ? tr(lang, "Modelo em cache", "Model cached")
+                  : tr(lang, "Cache pendente", "Not cached")}
+              </span>
+              {semantic.enabled ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={semanticBusy}
+                  onClick={() => void initSemantic()}
+                >
+                  <RefreshCw size={13} strokeWidth={2} className={semanticBusy ? "inv-spin" : ""} />
+                  {semanticBusy
+                    ? tr(lang, "Indexando…", "Indexing…")
+                    : tr(lang, "Inicializar / Reindexar", "Initialize / Reindex")}
+                </button>
+              ) : null}
+            </div>
+          }
+        >
+          <Row
+            label={tr(lang, "Cache local de modelos", "Local model cache")}
+            hint={semantic.cache_dir}
+          >
+            <span className="pn-hint">
+              {semantic.reranker_cached
+                ? tr(lang, "Embedder + Reranker prontos", "Embedder + Reranker ready")
+                : semantic.embedder_cached
+                  ? tr(lang, "Embedder pronto", "Embedder ready")
+                  : tr(lang, "Aguardando inicialização", "Awaiting initialization")}
+            </span>
+          </Row>
+        </Card>
+      ) : null}
 
       <div className="pn-toolbar">
         <label className="pn-affix">

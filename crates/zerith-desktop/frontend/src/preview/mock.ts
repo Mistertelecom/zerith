@@ -1310,12 +1310,64 @@ export function installMock(theme: string) {
           ];
         case "pick_folder":
           return null;
-        case "workspace_files":
-          return [
+        case "workspace_files": {
+          const allFiles = [
             "crates/zerith-providers/src/openai.rs",
             "crates/zerith-providers/src/oauth.rs",
             "README.md",
           ];
+          const q = typeof a.query === "string" ? a.query.trim().toLowerCase() : "";
+          if (!q) return allFiles;
+          return allFiles.filter((f) => f.toLowerCase().includes(q));
+        }
+        case "inventory_net_events": {
+          const evs = [
+            {
+              ts_ms: (now - 120) * 1000,
+              kind: "snmp_trap",
+              source: "10.0.10.2",
+              severity: "crit",
+              summary: "BGP peer 198.51.100.1 changed state to Idle",
+              raw: "SNMPv2-TRAP peer=198.51.100.1 state=Idle",
+              alert: true,
+            },
+            {
+              ts_ms: (now - 600) * 1000,
+              kind: "syslog",
+              source: "10.0.10.1",
+              severity: "notice",
+              summary: "SYS-5-CONFIG_I: Configured from console by noc",
+              raw: "<189>1 2026-12-16T13:00:00Z borda-01 SYS-5-CONFIG_I",
+              alert: false,
+            },
+          ];
+          return a.alertsOnly ? evs.filter((e) => e.alert) : evs;
+        }
+        case "memory_semantic_status":
+          return {
+            enabled: true,
+            embedder_cached: true,
+            reranker_cached: true,
+            cache_dir: "C:/Users/Joao/.zerith/models/fastembed",
+            total_active_facts: 12,
+            indexed_facts: 12,
+            model: "intfloat/multilingual-e5-small",
+            vec_version: "v0.1.6",
+          };
+        case "memory_semantic_init":
+          return {
+            indexed_now: 0,
+            status: {
+              enabled: true,
+              embedder_cached: true,
+              reranker_cached: true,
+              cache_dir: "C:/Users/Joao/.zerith/models/fastembed",
+              total_active_facts: 12,
+              indexed_facts: 12,
+              model: "intfloat/multilingual-e5-small",
+              vec_version: "v0.1.6",
+            },
+          };
         case "set_memory_paused":
           state.memory_paused = a.paused as boolean;
           return null;

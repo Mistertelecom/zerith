@@ -201,7 +201,7 @@ export const Composer = memo(function Composer(props: {
   hidden: string[];
   onToggleHidden: (v: string) => void;
   hint: string;
-  files: () => Promise<string[]>;
+  files: (query?: string) => Promise<string[]>;
   /** Extra pill at the head of the toolbar (the conversation's folder). */
   folder?: ReactNode;
   /** Optional ref forwarded to the underlying draft textarea. */
@@ -472,42 +472,32 @@ export const Composer = memo(function Composer(props: {
       .catch(() => setSkills([]));
   }, [trigger?.kind, skills]);
 
-  // The file list is asked once, on the first `@`; the workspace walk is
-  // cheap but not free, and the popup closes and reopens constantly.
-  const prevFilesRef = useRef(props.files);
-  const fetchingFilesRef = useRef(false);
-  useEffect(() => {
-    if (prevFilesRef.current !== props.files) {
-      prevFilesRef.current = props.files;
-      setList(null);
-    }
-  }, [props.files]);
+  const fileReqRef = useRef(0);
   useEffect(() => {
     if (trigger?.kind !== "file") {
       setList(null);
-      fetchingFilesRef.current = false;
       return;
     }
-    if (list || fetchingFilesRef.current) return;
     let live = true;
-    fetchingFilesRef.current = true;
-    void props
-      .files()
-      .then((res) => {
-        if (!live) return;
-        fetchingFilesRef.current = false;
-        setList(res);
-      })
-      .catch(() => {
-        if (!live) return;
-        fetchingFilesRef.current = false;
-        setList([]);
-      });
+    const reqId = ++fileReqRef.current;
+    const qText = trigger.text.trim();
+    const timer = window.setTimeout(() => {
+      void props
+        .files(qText || undefined)
+        .then((res) => {
+          if (!live || fileReqRef.current !== reqId) return;
+          setList(res);
+        })
+        .catch(() => {
+          if (!live || fileReqRef.current !== reqId) return;
+          setList([]);
+        });
+    }, qText ? 80 : 0);
     return () => {
       live = false;
-      fetchingFilesRef.current = false;
+      window.clearTimeout(timer);
     };
-  }, [trigger?.kind, list, props.files]);
+  }, [trigger?.kind, trigger?.text, props.files]);
 
   useEffect(() => {
     setActive(0);
@@ -528,7 +518,6 @@ export const Composer = memo(function Composer(props: {
       return [...builtins, ...fromSkills];
     }
     return (list ?? [])
-      .filter((f) => f.toLowerCase().includes(q))
       .slice(0, 40)
       .map((f) => `${f}\u0000`);
   }, [trigger, list, skills]);

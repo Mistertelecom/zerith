@@ -736,6 +736,32 @@ export interface ClientFleetCheck {
   snapshots: FleetDeviceSnapshot[];
 }
 
+export interface NetEventRow {
+  ts_ms: number;
+  kind: string;
+  source: string;
+  severity: string;
+  summary: string;
+  raw: string;
+  alert: boolean;
+}
+
+export interface SemanticStatusRow {
+  enabled: boolean;
+  embedder_cached: boolean;
+  reranker_cached: boolean;
+  cache_dir: string;
+  total_active_facts: number;
+  indexed_facts: number;
+  model: string | null;
+  vec_version: string | null;
+}
+
+export interface SemanticInitResult {
+  indexed_now: number;
+  status: SemanticStatusRow;
+}
+
 export interface DeviceLiveSummary {
   device_name: string;
   client: string | null;
@@ -1279,6 +1305,13 @@ export const api = {
     invoke<void>("inventory_promote_fallback", { client, name, fallbackIndex }),
   inventoryClientFleetCheck: (client: string | null) =>
     invoke<ClientFleetCheck>("inventory_client_fleet_check", { client }),
+  inventoryNetEvents: (limit?: number, alertsOnly?: boolean) =>
+    invoke<NetEventRow[]>("inventory_net_events", {
+      limit: limit ?? null,
+      alertsOnly: alertsOnly ?? null,
+    }),
+  memorySemanticStatus: () => invoke<SemanticStatusRow>("memory_semantic_status"),
+  memorySemanticInit: () => invoke<SemanticInitResult>("memory_semantic_init"),
   memoryFacts: () => invoke<Fact[]>("memory_facts"),
   memorySearch: (query: string) => invoke<number[]>("memory_search", { query }),
   memoryUpdate: (id: number, text: string) =>
@@ -1351,8 +1384,8 @@ export const api = {
   mcpOauthStatus: (name: string) =>
     invoke<{ connected: boolean; expiresAt: number | null }>("mcp_oauth_status", { name }),
   mcpOauthLogout: (name: string) => invoke<McpServer[]>("mcp_oauth_logout", { name }),
-  workspaceFiles: (root?: string) =>
-    invoke<string[]>("workspace_files", { root: root ?? null }),
+  workspaceFiles: (root?: string, query?: string) =>
+    invoke<string[]>("workspace_files", { root: root ?? null, query: query ?? null }),
   /** A local image from the transcript (`![](C:/x.png)`) as a data URL. */
   readImage: (path: string) => invoke<string>("read_image", { path }),
   attachDroppedPath: (path: string) =>

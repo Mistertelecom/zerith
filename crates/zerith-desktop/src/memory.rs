@@ -287,6 +287,75 @@ pub async fn memory_page_delete(state: State<'_, AppState>, id: i64) -> Result<(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SemanticStatusRow {
+    pub enabled: bool,
+    pub embedder_cached: bool,
+    pub reranker_cached: bool,
+    pub cache_dir: String,
+    pub total_active_facts: usize,
+    pub indexed_facts: usize,
+    pub model: Option<String>,
+    pub vec_version: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SemanticInitResult {
+    pub indexed_now: usize,
+    pub status: SemanticStatusRow,
+}
+
+fn build_semantic_status(
+    root: &std::path::Path,
+    stats: zerith_memory::semantic::SemanticStats,
+) -> SemanticStatusRow {
+    let cache = zerith_memory::semantic::inspect_local_cache(root);
+    SemanticStatusRow {
+        enabled: cache.enabled,
+        embedder_cached: cache.embedder_cached,
+        reranker_cached: cache.reranker_cached,
+        cache_dir: cache.cache_dir.display().to_string(),
+        total_active_facts: stats.total_active_facts,
+        indexed_facts: stats.indexed_facts,
+        model: stats.model,
+        vec_version: stats.vec_version,
+    }
+}
+
+#[tauri::command]
+pub async fn memory_semantic_status(
+    state: State<'_, AppState>,
+) -> Result<SemanticStatusRow, String> {
+    let db = state.db().to_path_buf();
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mem = open_at(&db)?;
+        let stats = mem.semantic_stats().map_err(|e| e.to_string())?;
+        Ok(build_semantic_status(&root, stats))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn memory_semantic_init(
+    state: State<'_, AppState>,
+) -> Result<SemanticInitResult, String> {
+    let db = state.db().to_path_buf();
+    let root = state.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_cache_dir, indexed_now, stats) =
+            zerith_memory::semantic::init_local_models_and_backfill(&root, &db)
+                .map_err(|e| e.to_string())?;
+        Ok(SemanticInitResult {
+            indexed_now,
+            status: build_semantic_status(&root, stats),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn open_at(db: &std::path::Path) -> Result<SqliteMemory, String> {
     SqliteMemory::open(db).map_err(|e| e.to_string())
 }

@@ -3023,6 +3023,57 @@ pub async fn inventory_open_terminal(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NetEventRow {
+    pub ts_ms: i64,
+    pub kind: String,
+    pub source: String,
+    pub severity: String,
+    pub summary: String,
+    pub raw: String,
+    pub alert: bool,
+}
+
+fn read_net_events(root: &Path, limit: usize, alerts_only: bool) -> Vec<NetEventRow> {
+    let path = root.join("net_events.jsonl");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let cap = limit.clamp(1, 500);
+    let mut rows = Vec::new();
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<NetEventRow>(trimmed) else {
+            continue;
+        };
+        if alerts_only && !ev.alert {
+            continue;
+        }
+        rows.push(ev);
+        if rows.len() >= cap {
+            break;
+        }
+    }
+    rows
+}
+
+#[tauri::command]
+pub async fn inventory_net_events(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    alerts_only: Option<bool>,
+) -> Result<Vec<NetEventRow>, String> {
+    let root = state.root().to_path_buf();
+    let lim = limit.unwrap_or(150);
+    let only_alerts = alerts_only.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || Ok(read_net_events(&root, lim, only_alerts)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3376,5 +3427,46 @@ role = "bng"
         assert!(alias_args
             .windows(3)
             .any(|w| w == ["-W", "10.68.68.2:22", "amauri-borda-jump"]));
+    }
+
+    #[test]
+    fn read_net_events_reads_newest_first_filters_alerts_and_skips_bad_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(read_net_events(tmp.path(), 50, false).is_empty());
+
+        let lines = [
+            serde_json::json!({
+                "ts_ms": 1000,
+                "kind": "syslog",
+                "source": "10.0.0.1",
+                "severity": "info",
+                "summary": "Interface ge-0/0/1 up",
+                "raw": "raw1",
+                "alert": false
+            })
+            .to_string(),
+            "not-valid-json".to_string(),
+            serde_json::json!({
+                "ts_ms": 2000,
+                "kind": "snmp_trap",
+                "source": "10.0.0.2",
+                "severity": "crit",
+                "summary": "BGP peer 198.51.100.1 down",
+                "raw": "raw2",
+                "alert": true
+            })
+            .to_string(),
+        ];
+        std::fs::write(tmp.path().join("net_events.jsonl"), lines.join("\n")).unwrap();
+
+        let all = read_net_events(tmp.path(), 50, false);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].ts_ms, 2000);
+        assert_eq!(all[1].ts_ms, 1000);
+
+        let only_alerts = read_net_events(tmp.path(), 50, true);
+        assert_eq!(only_alerts.len(), 1);
+        assert_eq!(only_alerts[0].source, "10.0.0.2");
+        assert!(only_alerts[0].alert);
     }
 }

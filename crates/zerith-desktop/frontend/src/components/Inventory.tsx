@@ -49,6 +49,7 @@ import {
   onInventoryProbe,
   type AccessEndpoint,
   type ClientFleetCheck,
+  type NetEventRow,
   type ClientGroup,
   type DeviceBackupDiffResult,
   type DeviceBackupResult,
@@ -185,6 +186,15 @@ function roleIcon(role: string) {
   }
 }
 
+function fuzzySubseq(needle: string, hay: string): boolean {
+  if (needle.length < 2) return false;
+  let i = 0;
+  for (let j = 0; j < hay.length && i < needle.length; j++) {
+    if (hay[j] === needle[i]) i++;
+  }
+  return i === needle.length;
+}
+
 function matches(d: DeviceRow, client: string, q: string): boolean {
   if (!q) return true;
   const hay = [
@@ -207,7 +217,7 @@ function matches(d: DeviceRow, client: string, q: string): boolean {
   return q
     .toLowerCase()
     .split(/\s+/)
-    .every((w) => hay.includes(w));
+    .every((w) => hay.includes(w) || fuzzySubseq(w, hay));
 }
 
 function formatAge(unixSecs: number | null | undefined): string {
@@ -2705,7 +2715,23 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
   const [fleetLoading, setFleetLoading] = useState<Set<string>>(new Set());
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
-  const [invView, setInvView] = useState<"devices" | "backups">("devices");
+  const [invView, setInvView] = useState<"devices" | "backups" | "events">("devices");
+  const [nocEvents, setNocEvents] = useState<NetEventRow[] | null>(null);
+  const [nocAlertsOnly, setNocAlertsOnly] = useState(false);
+  const [nocLoading, setNocLoading] = useState(false);
+  const loadNocEvents = useCallback((alertsOnly: boolean) => {
+    setNocLoading(true);
+    void api
+      .inventoryNetEvents(150, alertsOnly)
+      .then((res) => setNocEvents(res))
+      .catch((e) => setError(String(e)))
+      .finally(() => setNocLoading(false));
+  }, []);
+  useEffect(() => {
+    if (invView === "events") {
+      loadNocEvents(nocAlertsOnly);
+    }
+  }, [invView, nocAlertsOnly, loadNocEvents]);
   const [editor, setEditor] = useState<DeviceForm | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [defaultsClient, setDefaultsClient] = useState<string | null>(null);
@@ -3122,10 +3148,111 @@ export function InventoryTab(props: { onOpenInChat?: (prompt: string) => void } 
             <Archive size={13} strokeWidth={2} />
             <span>{tr(lang, "Central de Backups", "Backups Center")}</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={invView === "events"}
+            className={"btn btn-sm " + (invView === "events" ? "btn-primary" : "btn-ghost")}
+            onClick={() => setInvView("events")}
+          >
+            <Activity size={13} strokeWidth={2} />
+            <span>{tr(lang, "Eventos NOC", "NOC Events")}</span>
+          </button>
         </div>
       </div>
 
-      {invView === "backups" ? (
+      {invView === "events" ? (
+        <div className="pn" style={{ gap: 12 }}>
+          <div className="pn-toolbar">
+            <span className="pn-hint">
+              {tr(
+                lang,
+                "Syslog (UDP 514) e SNMP Traps (UDP 162) coletados por `zerith daemon` em net_events.jsonl.",
+                "Syslog (UDP 514) and SNMP Traps (UDP 162) captured by `zerith daemon` in net_events.jsonl.",
+              )}
+            </span>
+            <span className="pn-spacer" />
+            <button
+              type="button"
+              className={"btn btn-sm " + (nocAlertsOnly ? "btn-primary" : "btn-ghost")}
+              onClick={() => setNocAlertsOnly((v) => !v)}
+            >
+              {tr(lang, "Apenas alertas críticos", "Critical alerts only")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={nocLoading}
+              onClick={() => loadNocEvents(nocAlertsOnly)}
+            >
+              <RefreshCw size={13} strokeWidth={2} className={nocLoading ? "inv-spin" : ""} />{" "}
+              {tr(lang, "Atualizar", "Refresh")}
+            </button>
+          </div>
+          {!nocEvents && nocLoading ? (
+            <div className="pn-loading">
+              <span className="spinner" /> {tr(lang, "Lendo eventos NOC…", "Reading NOC events…")}
+            </div>
+          ) : !nocEvents || nocEvents.length === 0 ? (
+            <Card
+              title={tr(lang, "Nenhum evento NOC registrado", "No NOC events recorded")}
+              icon={Activity}
+              description={tr(
+                lang,
+                "Inicie o receptor com `zerith daemon` para capturar Syslog e SNMP Traps em tempo real.",
+                "Start the listener with `zerith daemon` to capture live Syslog and SNMP Traps.",
+              )}
+            >
+              <span className="pn-hint">
+                {tr(
+                  lang,
+                  "Os eventos chegam automaticamente em net_events.jsonl com detecção de quedas BGP/OSPF/OLT.",
+                  "Events stream into net_events.jsonl with BGP/OSPF/OLT outage detection.",
+                )}
+              </span>
+            </Card>
+          ) : (
+            <div className="pn-list">
+              {nocEvents.map((ev, i) => (
+                <Card
+                  key={`${ev.ts_ms}-${ev.source}-${i}`}
+                  title={`${ev.source} · ${ev.summary}`}
+                  icon={Activity}
+                  description={`${new Date(ev.ts_ms).toLocaleString()} · ${ev.kind}`}
+                  actions={
+                    <div className="pn-inline">
+                      <span className={"badge " + (ev.alert ? "bad" : "")}>
+                        <span className={"dot " + (ev.alert ? "bad" : "")} />
+                        {ev.severity}
+                      </span>
+                      {props.onOpenInChat ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() =>
+                            props.onOpenInChat?.(
+                              `Investigue este evento NOC (${ev.kind} de ${ev.source}, severidade ${ev.severity}): ${ev.summary}\nRaw: ${ev.raw}`,
+                            )
+                          }
+                        >
+                          <MessageSquare size={13} strokeWidth={2} />
+                          {tr(lang, "Investigar no Chat", "Investigate in Chat")}
+                        </button>
+                      ) : null}
+                    </div>
+                  }
+                >
+                  {ev.raw && ev.raw !== ev.summary ? (
+                    <pre className="mono" style={{ margin: 0, fontSize: 11.5, whiteSpace: "pre-wrap", opacity: 0.85 }}>
+                      {ev.raw}
+                    </pre>
+                  ) : null}
+                </Card>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : invView === "backups" ? (
         <BackupsCenter
           onOpenDevicePanel={(c, n) => {
             const hit = allFlatDevices.find(

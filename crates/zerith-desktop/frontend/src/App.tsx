@@ -578,7 +578,7 @@ export default function App() {
   const draftRef = useRef<HTMLTextAreaElement>(null);
   const creatingSessionRef = useRef(false);
   const fetchFiles = useCallback(
-    () => api.workspaceFiles(folder || undefined),
+    (query?: string) => api.workspaceFiles(folder || undefined, query),
     [folder],
   );
 

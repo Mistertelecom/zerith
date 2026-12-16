@@ -2820,6 +2820,47 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             dns::net_dns,
         ),
         make_with(
+            "net_tls",
+            "Inspeciona handshake TLS e cadeia X.509 de qualquer endpoint TCP em Rust puro (sem OpenSSL): \
+             versão TLS, cipher suite, Subject/Issuer, SANs, expiração (`days_remaining`), \
+             auto-assinado e status de validação `webpki-roots` + hostname (mesmo quando expirado ou inválido).",
+            json!({"type": "object", "properties": {
+                "host": {"type": "string", "description": "IP ou hostname do alvo"},
+                "port": {"type": "integer", "description": "porta TCP/TLS (padrão 443)"},
+                "sni": {"type": "string", "description": "Server Name Indication (padrão = host)"},
+                "timeout_ms": {"type": "integer", "description": "timeout em ms (padrão 8000)"}
+            }, "required": ["host"]}),
+            "relatório do handshake TLS, certificado leaf e cadeia X.509",
+            Permission::Read,
+            15,
+            true,
+            |args, _| {
+                let h = opt_str(args, "host").unwrap_or("net_tls");
+                Ok(Some(Action::Network(format!("net_tls {h}"))))
+            },
+            intel::net_tls,
+        ),
+        make_with(
+            "net_ip_intel",
+            "Inteligência de IP, prefixo CIDR ou ASN (`AS13335`): classifica offline faixas privadas/especiais \
+             (RFC 1918, CGNAT RFC 6598, loopback, link-local, ULA) sem tráfego externo e, para alvos públicos, \
+             consulta titularidade/abuse via RDAP, prefixo/ASN originador via RIPEstat e validação RPKI (ROA).",
+            json!({"type": "object", "properties": {
+                "target": {"type": "string", "description": "IPv4/IPv6, CIDR (1.1.1.0/24) ou ASN (AS13335)"},
+                "include_rpki": {"type": "boolean", "description": "consultar validação RPKI/ROA via RIPEstat (padrão true)"},
+                "timeout_ms": {"type": "integer", "description": "timeout HTTP em ms (padrão 8000)"}
+            }, "required": ["target"]}),
+            "classificação offline ou dados RDAP + BGP/ASN + RPKI do alvo",
+            Permission::Read,
+            15,
+            true,
+            |args, _| {
+                let t = opt_str(args, "target").unwrap_or("net_ip_intel");
+                Ok(Some(Action::Network(format!("net_ip_intel {t}"))))
+            },
+            intel::net_ip_intel,
+        ),
+        make_with(
             "net_pcap",
             "Analisa capturas `.pcap` e `.pcapng` nativamente em Rust (sem `tshark`/`tcpdump`): \
              resumo de protocolos, top talkers/fluxos, portas de serviço (BGP/DNS/SNMP/SSH/TLS), \
@@ -6475,6 +6516,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
 
 mod diff;
 pub mod dns;
+pub mod intel;
 pub mod live;
 mod path;
 pub mod pcap;

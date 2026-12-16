@@ -121,7 +121,7 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
     vec![
         tool(
             "read_file",
-            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê PDFs (página por página) e planilhas Excel/OpenDocument (.xlsx, .xls, .xlsb, .xlsm, .ods) em tabelas Markdown (com `sheet`, `offset` e `limit` por linha).",
+            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê PDFs (página por página), planilhas Excel/OpenDocument (.xlsx, .xls, .xlsb, .xlsm, .ods) em tabelas Markdown (com `sheet`, `offset` e `limit`) e documentos Word (.docx).",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "primeira linha (1 = início); negativo = últimas N linhas"},
@@ -707,6 +707,270 @@ fn read_spreadsheet(path: &std::path::Path, args: &Value) -> Result<String> {
     Ok(out)
 }
 
+fn is_docx_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+}
+
+fn docx_local_name(qname: &str) -> &str {
+    match qname.rsplit_once(':') {
+        Some((_, local)) => local,
+        None => qname,
+    }
+}
+
+fn docx_heading_prefix(style_val: &str) -> &'static str {
+    let low = style_val.to_ascii_lowercase();
+    if low == "title" || low == "heading1" || low == "ttulo1" {
+        "# "
+    } else if low == "subtitle" || low == "heading2" || low == "ttulo2" {
+        "## "
+    } else if low == "heading3" || low == "ttulo3" {
+        "### "
+    } else if low == "heading4" {
+        "#### "
+    } else if low == "heading5" {
+        "##### "
+    } else if low == "heading6" {
+        "###### "
+    } else {
+        ""
+    }
+}
+
+fn push_docx_xml_entity(dst: &mut String, ent: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(ch)) = ent.resolve_char_ref() {
+        dst.push(ch);
+        return;
+    }
+    match ent.as_ref() {
+        "amp" => dst.push('&'),
+        "lt" => dst.push('<'),
+        "gt" => dst.push('>'),
+        "quot" => dst.push('"'),
+        "apos" => dst.push('\''),
+        other => {
+            dst.push('&');
+            dst.push_str(other);
+            dst.push(';');
+        }
+    }
+}
+
+fn parse_docx_document_xml(xml: &[u8]) -> std::result::Result<Vec<String>, String> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_table = false;
+    let mut in_row = false;
+    let mut in_cell = false;
+    let mut in_para = false;
+    let mut in_text = false;
+    let mut para_buf = String::new();
+    let mut para_prefix = String::new();
+    let mut cell_parts: Vec<String> = Vec::new();
+    let mut row_cells: Vec<String> = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+
+    let flush_table = |rows: &mut Vec<Vec<String>>, out: &mut Vec<String>| {
+        if rows.is_empty() {
+            return;
+        }
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if cols > 0 {
+            for (r_idx, r) in rows.iter().enumerate() {
+                let mut line = String::from("|");
+                for c in 0..cols {
+                    let cell = r.get(c).map(String::as_str).unwrap_or("");
+                    line.push(' ');
+                    line.push_str(cell);
+                    line.push_str(" |");
+                }
+                out.push(line);
+                if r_idx == 0 {
+                    let mut sep = String::from("|");
+                    for _ in 0..cols {
+                        sep.push_str("---|");
+                    }
+                    out.push(sep);
+                }
+            }
+            out.push(String::new());
+        }
+        rows.clear();
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let q = e.name();
+                let name = docx_local_name(q.as_ref());
+                match name {
+                    "tbl" => in_table = true,
+                    "tr" if in_table => {
+                        in_row = true;
+                        row_cells.clear();
+                    }
+                    "tc" if in_row => {
+                        in_cell = true;
+                        cell_parts.clear();
+                    }
+                    "p" => {
+                        in_para = true;
+                        para_buf.clear();
+                        para_prefix.clear();
+                    }
+                    "t" if in_para => in_text = true,
+                    "pStyle" if in_para && !in_table => {
+                        for attr in e.attributes().flatten() {
+                            if docx_local_name(attr.key.as_ref()) == "val" {
+                                let p = docx_heading_prefix(attr.value.as_ref());
+                                if !p.is_empty() {
+                                    para_prefix = p.to_string();
+                                }
+                            }
+                        }
+                    }
+                    "br" | "cr" if in_para => para_buf.push('\n'),
+                    "tab" if in_para => para_buf.push('\t'),
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let q = e.name();
+                let name = docx_local_name(q.as_ref());
+                match name {
+                    "pStyle" if in_para && !in_table => {
+                        for attr in e.attributes().flatten() {
+                            if docx_local_name(attr.key.as_ref()) == "val" {
+                                let p = docx_heading_prefix(attr.value.as_ref());
+                                if !p.is_empty() {
+                                    para_prefix = p.to_string();
+                                }
+                            }
+                        }
+                    }
+                    "br" | "cr" if in_para => para_buf.push('\n'),
+                    "tab" if in_para => para_buf.push('\t'),
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) if in_text => {
+                para_buf.push_str(&t.xml10_content());
+            }
+            Ok(Event::GeneralRef(ent)) if in_text => {
+                push_docx_xml_entity(&mut para_buf, &ent);
+            }
+            Ok(Event::End(e)) => {
+                let q = e.name();
+                let name = docx_local_name(q.as_ref());
+                match name {
+                    "t" => in_text = false,
+                    "p" if in_para => {
+                        in_para = false;
+                        in_text = false;
+                        let txt = para_buf.trim();
+                        if in_cell {
+                            if !txt.is_empty() {
+                                cell_parts.push(sanitize_cell(txt));
+                            }
+                        } else if !txt.is_empty() {
+                            if para_prefix.is_empty() {
+                                for l in txt.lines() {
+                                    lines.push(l.to_string());
+                                }
+                            } else {
+                                lines.push(format!("{para_prefix}{}", sanitize_cell(txt)));
+                            }
+                        }
+                        para_buf.clear();
+                    }
+                    "tc" if in_cell => {
+                        in_cell = false;
+                        row_cells.push(cell_parts.join(" "));
+                        cell_parts.clear();
+                    }
+                    "tr" if in_row => {
+                        in_row = false;
+                        if row_cells.iter().any(|c| !c.is_empty()) {
+                            table_rows.push(std::mem::take(&mut row_cells));
+                        } else {
+                            row_cells.clear();
+                        }
+                    }
+                    "tbl" if in_table => {
+                        in_table = false;
+                        flush_table(&mut table_rows, &mut lines);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XML inválido no .docx: {e}")),
+            _ => {}
+        }
+    }
+    flush_table(&mut table_rows, &mut lines);
+    Ok(lines)
+}
+
+fn read_docx(path: &std::path::Path, args: &Value) -> Result<String> {
+    use std::io::Read;
+    const DOCX_CHAR_CAP: usize = 60_000;
+
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        ToolError::Failed(format!("não consegui abrir .docx {}: {e}", path.display()))
+    })?;
+    let mut doc_bytes = Vec::new();
+    {
+        let mut doc_xml = archive.by_name("word/document.xml").map_err(|e| {
+            ToolError::Failed(format!(
+                ".docx {} sem `word/document.xml` (arquivo corrompido ou protegido por senha): {e}",
+                path.display()
+            ))
+        })?;
+        doc_xml.read_to_end(&mut doc_bytes)?;
+    }
+
+    let lines = parse_docx_document_xml(&doc_bytes)
+        .map_err(|e| ToolError::Failed(format!("erro lendo {}: {e}", path.display())))?;
+    let total = lines.len();
+    if total == 0 {
+        return Ok(format!("Word {} (documento vazio)\n", path.display()));
+    }
+
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(2000).max(1) as usize;
+    if offset > total {
+        return Err(ToolError::Failed(format!(
+            "o .docx tem {total} linha(s); offset {offset} passa do fim"
+        )));
+    }
+
+    let mut out = format!("Word {} ({total} linha(s))\n\n", path.display());
+    let mut shown = offset - 1;
+    for (idx, line) in lines.iter().enumerate().skip(offset - 1).take(limit) {
+        if out.len() >= DOCX_CHAR_CAP && idx >= offset {
+            break;
+        }
+        push_formatted_line(&mut out, idx + 1, line);
+        shown = idx + 1;
+    }
+    if shown < total {
+        out.push_str(&format!(
+            "\n[mostradas linhas {offset}..={shown} de {total}; continue com offset={}]\n",
+            shown + 1
+        ));
+    }
+    Ok(out)
+}
+
 /// Characters of one line `read_file` shows before cutting it.
 const READ_LINE_CHARS: usize = 2000;
 /// Characters one `read_file` call returns, roughly (stops on a line boundary).
@@ -879,6 +1143,16 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
         }
         exec.host.note_read(&path);
         return read_spreadsheet(&path, args);
+    }
+    if is_docx_ext(&path) {
+        if file_len > 50 * 1024 * 1024 {
+            return Err(ToolError::Failed(format!(
+                "documento .docx grande demais ({}, {file_len} bytes; limite 50 MB)",
+                path.display()
+            )));
+        }
+        exec.host.note_read(&path);
+        return read_docx(&path, args);
     }
     if file_len > LARGE_READ_BYTES {
         use std::io::Read;
@@ -3969,5 +4243,56 @@ mod ondav4_tests {
         assert!(paged.contains("| 2 | borda-01 |"), "{paged}");
         assert!(!paged.contains("olt-02"), "{paged}");
         assert!(paged.contains("offset=3"), "{paged}");
+    }
+
+    #[test]
+    fn read_file_reads_docx_headings_paragraphs_and_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let docx_path = dir.path().join("memorial.docx");
+        let document_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Topologia BGP &amp; OSPF</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Link principal via AS262589.</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Equipamento</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>VLAN</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>borda-01</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+        let zip_bytes = build_store_zip(&[("word/document.xml", document_xml)]);
+        std::fs::write(&docx_path, zip_bytes).unwrap();
+
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let reg = Registry::new();
+
+        let out = reg
+            .call("read_file", &json!({"path": "memorial.docx"}), &ctx)
+            .unwrap();
+        assert!(out.contains("# Topologia BGP & OSPF"), "{out}");
+        assert!(out.contains("Link principal via AS262589."), "{out}");
+        assert!(out.contains("| Equipamento | VLAN |"), "{out}");
+        assert!(out.contains("| borda-01 | 100 |"), "{out}");
     }
 }

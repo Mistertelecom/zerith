@@ -45,6 +45,9 @@ russh = { version = "0.66", default-features = false, features = [
 pdf-extract = "0.12"
 # `read_file` on spreadsheets (.xlsx, .xls, .xlsb, .xlsm, .ods), pure Rust, MIT.
 calamine = "0.40"
+# `read_file` on Word (.docx) reusing `zip` + `quick-xml` already in Cargo.lock.
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+quick-xml = { version = "0.42", features = ["encoding"] }
 # In-process syntax check after a write (postcheck.rs), all MIT. Grammars:
 # the languages the LSP client serves.
 tree-sitter = "0.27.2"

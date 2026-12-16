@@ -22,6 +22,21 @@ toml.workspace = true
 # `insecure_tls` do nó zabbix (certificado próprio); mesma versão/feature que
 # o ureq já usa (sem crate nova na árvore).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Native pure-Rust SSH2 + multi-hop direct-tcpip execution (matching Cargo.lock).
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 # Token criptográfico para webhooks (já presente no Cargo.lock via rustls/ring/rand).
 getrandom = "0.2"
 

@@ -557,12 +557,31 @@ fn run_node(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(30)
                 .clamp(1, 300);
+            let timeout = Duration::from_secs(timeout);
+            let password = t.password_secret.as_deref().map(secret_value).transpose()?;
+            let jump_password = t
+                .jump_password_secret
+                .as_deref()
+                .and_then(|name| secret_value(name).ok());
+            if !t.legacy {
+                match ssh::exec_native(
+                    &t,
+                    password.as_deref(),
+                    jump_password.as_deref(),
+                    &cmd,
+                    timeout,
+                ) {
+                    Ok(out) => return Ok((out, None)),
+                    Err(ssh::NativeExecError::FallbackToOsSsh(_)) => {}
+                    Err(ssh::NativeExecError::Failed(msg)) => {
+                        return Err(WorkflowError::Exec(msg));
+                    }
+                }
+            }
             let args = ssh::args(&t, &cmd);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let timeout = Duration::from_secs(timeout);
-            let out = match t.password_secret.as_deref() {
-                Some(name) => {
-                    let pw = secret_value(name)?;
+            let out = match password {
+                Some(pw) => {
                     let askpass = ssh::AskPass::create()?;
                     run_direct_command("ssh", &args, &askpass.env(&pw), timeout)?
                 }

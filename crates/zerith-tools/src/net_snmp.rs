@@ -1,12 +1,11 @@
-//! Ferramenta `net_snmp`: consultas SNMPv2c puras em Rust (UDP + BER, zero crates
-//! externos), presets ISP (`if_table`, `dom_optical`, `bgp_peers`, `cpu_mem`,
-//! `gpon_onu`, `ubiquiti_rf`, `cisco_asr_health`) e suporte a SNMPv3 USM via
-//! `net-snmp` (`snmpget`/`snmpwalk`/`snmpbulkwalk`).
+//! Ferramenta `net_snmp`: consultas SNMPv2c e SNMPv3 USM 100% nativas em
+//! Rust (UDP/BER para SNMPv2c e `snmp2` com `crypto-rust` para SNMPv3, sem
+//! depender de `net-snmp`), além de presets ISP (`if_table`, `dom_optical`,
+//! `bgp_peers`, `cpu_mem`, `gpon_onu`, `ubiquiti_rf`, `cisco_asr_health`).
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -34,8 +33,8 @@ impl NetSnmpTool {
         Self {
             spec: ToolSpec {
                 name: "net_snmp".into(),
-                description: "Consulta equipamentos de rede por SNMP (SNMPv2c nativo em Rust via UDP/BER \
-                    com `get`, `walk`, `bulkwalk` e presets ISP; SNMPv3 USM via CLI `net-snmp`). \
+                description: "Consulta equipamentos de rede por SNMP (SNMPv2c e SNMPv3 USM nativos em Rust \
+                    com `get`, `walk`, `bulkwalk` e presets ISP, sem dependências externas). \
                     Suporta lookup no inventário (`device`/`client`) ou `host`+`port` (161), \
                     `community_secret_ref` no cofre e presets: `if_table`, `dom_optical`, `bgp_peers`, \
                     `cpu_mem`, `gpon_onu`, `ubiquiti_rf`, `cisco_asr_health`."
@@ -67,7 +66,7 @@ impl NetSnmpTool {
                         "version": {
                             "type": "string",
                             "enum": ["2c", "3"],
-                            "description": "versão SNMP: 2c (padrão, nativo) ou 3 (USM via net-snmp CLI)"
+                            "description": "versão SNMP: 2c (padrão, nativo) ou 3 (USM nativo em Rust)"
                         },
                         "community_secret_ref": {
                             "type": "string",
@@ -193,7 +192,7 @@ impl Tool for NetSnmpTool {
             .clamp(1, HARD_MAX_VARBINDS);
 
         if version == "3" {
-            return run_snmp_v3(args, &host, port, timeout, max_reps, exec);
+            return run_snmp_v3(args, &host, port, timeout, max_reps, max_varbinds, exec);
         }
         if version != "2c" && version != "2" {
             return Err(ToolError::BadArguments(format!(
@@ -1764,18 +1763,13 @@ fn summarize_cisco_asr_health(vbs: &[(Vec<u32>, SnmpValue)]) -> String {
     }
 }
 
-// --- SNMPv3 USM via system net-snmp CLI -------------------------------------
+// --- Native SNMPv3 USM via snmp2 (pure Rust crypto) -------------------------
 
-fn validate_cli_token(field: &str, val: &str) -> Result<String> {
+fn validate_v3_token(field: &str, val: &str) -> Result<String> {
     let t = val.trim();
     if t.is_empty() {
         return Err(ToolError::BadArguments(format!(
             "{field} não pode ficar vazio"
-        )));
-    }
-    if t.starts_with('-') {
-        return Err(ToolError::BadArguments(format!(
-            "{field} inválido (não pode começar com '-')"
         )));
     }
     if t.chars().any(char::is_control) {
@@ -1786,18 +1780,251 @@ fn validate_cli_token(field: &str, val: &str) -> Result<String> {
     Ok(t.to_string())
 }
 
+fn parse_v3_auth_proto(s: &str) -> Result<snmp2::v3::AuthProtocol> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "MD5" => Ok(snmp2::v3::AuthProtocol::Md5),
+        "SHA" | "SHA1" | "SHA-1" => Ok(snmp2::v3::AuthProtocol::Sha1),
+        "SHA224" | "SHA-224" => Ok(snmp2::v3::AuthProtocol::Sha224),
+        "SHA256" | "SHA-256" => Ok(snmp2::v3::AuthProtocol::Sha256),
+        "SHA384" | "SHA-384" => Ok(snmp2::v3::AuthProtocol::Sha384),
+        "SHA512" | "SHA-512" => Ok(snmp2::v3::AuthProtocol::Sha512),
+        other => Err(ToolError::BadArguments(format!(
+            "v3_auth_proto inválido: '{other}' (use MD5, SHA, SHA224, SHA256, SHA384 ou SHA512)"
+        ))),
+    }
+}
+
+fn parse_v3_priv_proto(s: &str) -> Result<snmp2::v3::Cipher> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "DES" => Ok(snmp2::v3::Cipher::Des),
+        "AES" | "AES128" | "AES-128" => Ok(snmp2::v3::Cipher::Aes128),
+        "AES192" | "AES-192" => Ok(snmp2::v3::Cipher::Aes192),
+        "AES256" | "AES-256" => Ok(snmp2::v3::Cipher::Aes256),
+        other => Err(ToolError::BadArguments(format!(
+            "v3_priv_proto inválido: '{other}' (use DES, AES, AES-192 ou AES-256)"
+        ))),
+    }
+}
+
+fn convert_snmp2_oid(oid: &snmp2::Oid<'_>) -> Option<Vec<u32>> {
+    let it = oid.iter()?;
+    let mut arcs = Vec::new();
+    for v in it {
+        arcs.push(u32::try_from(v).ok()?);
+    }
+    Some(arcs)
+}
+
+fn to_snmp2_oid(arcs: &[u32]) -> Result<snmp2::Oid<'static>> {
+    let u64_arcs: Vec<u64> = arcs.iter().map(|&v| u64::from(v)).collect();
+    snmp2::Oid::from(u64_arcs.as_slice())
+        .map_err(|_| ToolError::BadArguments(format!("OID inválido '{}'", format_oid(arcs))))
+}
+
+fn convert_snmp2_value(val: &snmp2::Value<'_>) -> SnmpValue {
+    match val {
+        snmp2::Value::Boolean(b) => SnmpValue::Integer(i64::from(*b)),
+        snmp2::Value::Null => SnmpValue::Null,
+        snmp2::Value::Integer(n) => SnmpValue::Integer(*n),
+        snmp2::Value::OctetString(b) => SnmpValue::OctetString(b.to_vec()),
+        snmp2::Value::ObjectIdentifier(oid) => match convert_snmp2_oid(oid) {
+            Some(arcs) => SnmpValue::Oid(arcs),
+            None => SnmpValue::Unknown {
+                tag: 0x06,
+                bytes: oid.as_bytes().to_vec(),
+            },
+        },
+        snmp2::Value::IpAddress(ip) => SnmpValue::IpAddress(*ip),
+        snmp2::Value::Counter32(n) => SnmpValue::Counter32(*n),
+        snmp2::Value::Unsigned32(n) => SnmpValue::Gauge32(*n),
+        snmp2::Value::Timeticks(n) => SnmpValue::TimeTicks(*n),
+        snmp2::Value::Opaque(b) => SnmpValue::Opaque(b.to_vec()),
+        snmp2::Value::Counter64(n) => SnmpValue::Counter64(*n),
+        snmp2::Value::EndOfMibView => SnmpValue::EndOfMibView,
+        snmp2::Value::NoSuchObject => SnmpValue::NoSuchObject,
+        snmp2::Value::NoSuchInstance => SnmpValue::NoSuchInstance,
+        _ => SnmpValue::Unknown {
+            tag: 0x00,
+            bytes: Vec::new(),
+        },
+    }
+}
+
+fn format_snmp2_err(err: snmp2::Error, secrets: &[String]) -> ToolError {
+    let mut msg = format!("SNMPv3 erro: {err}");
+    for s in secrets {
+        msg = scrub(&msg, s);
+    }
+    ToolError::Failed(msg)
+}
+
+fn snmp3_exchange_pdu<F>(
+    sess: &mut snmp2::SyncSession,
+    secrets: &[String],
+    mut op: F,
+) -> Result<Vec<(Vec<u32>, SnmpValue)>>
+where
+    F: FnMut(&mut snmp2::SyncSession) -> std::result::Result<snmp2::Pdu<'_>, snmp2::Error>,
+{
+    let pdu = match op(sess) {
+        Ok(p) => p,
+        Err(snmp2::Error::AuthUpdated) => op(sess).map_err(|e| format_snmp2_err(e, secrets))?,
+        Err(snmp2::Error::AuthFailure(snmp2::v3::AuthErrorKind::KeyExtensionRequired)) => {
+            if sess
+                .try_another_key_extension_method()
+                .map_err(|e| format_snmp2_err(e, secrets))?
+                .is_some()
+            {
+                op(sess).map_err(|e| format_snmp2_err(e, secrets))?
+            } else {
+                return Err(format_snmp2_err(
+                    snmp2::Error::AuthFailure(snmp2::v3::AuthErrorKind::KeyExtensionRequired),
+                    secrets,
+                ));
+            }
+        }
+        Err(e) => return Err(format_snmp2_err(e, secrets)),
+    };
+    if pdu.error_status != 0 {
+        return Err(ToolError::Failed(format!(
+            "erro SNMPv3 {} (código {}, índice {})",
+            snmp_error_label(pdu.error_status as i32),
+            pdu.error_status,
+            pdu.error_index
+        )));
+    }
+    let mut out = Vec::new();
+    for (oid, val) in pdu.varbinds {
+        if let Some(arcs) = convert_snmp2_oid(&oid) {
+            out.push((arcs, convert_snmp2_value(&val)));
+        }
+    }
+    let _ = secrets;
+    Ok(out)
+}
+
+fn snmp3_walk(
+    sess: &mut snmp2::SyncSession,
+    base: &[u32],
+    max_varbinds: usize,
+    secrets: &[String],
+    exec: &Exec<'_>,
+) -> Result<Vec<(Vec<u32>, SnmpValue)>> {
+    let mut out = Vec::new();
+    let mut cursor = base.to_vec();
+    while out.len() < max_varbinds {
+        exec.check()?;
+        let oid = to_snmp2_oid(&cursor)?;
+        let vbs = snmp3_exchange_pdu(sess, secrets, |s| s.getnext(&oid))?;
+        let Some((next_oid, val)) = vbs.into_iter().next() else {
+            break;
+        };
+        if val.is_end_or_missing() || !oid_in_subtree(&next_oid, base) || next_oid <= cursor {
+            break;
+        }
+        cursor = next_oid.clone();
+        out.push((next_oid, val));
+    }
+    Ok(out)
+}
+
+fn snmp3_bulkwalk(
+    sess: &mut snmp2::SyncSession,
+    base: &[u32],
+    max_reps: u32,
+    max_varbinds: usize,
+    secrets: &[String],
+    exec: &Exec<'_>,
+) -> Result<Vec<(Vec<u32>, SnmpValue)>> {
+    let mut out = Vec::new();
+    let mut cursor = base.to_vec();
+    while out.len() < max_varbinds {
+        exec.check()?;
+        let oid = to_snmp2_oid(&cursor)?;
+        let vbs = snmp3_exchange_pdu(sess, secrets, |s| s.getbulk(&[&oid], 0, max_reps))?;
+        if vbs.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for (next_oid, val) in vbs {
+            if val.is_end_or_missing() || !oid_in_subtree(&next_oid, base) || next_oid <= cursor {
+                return Ok(out);
+            }
+            cursor = next_oid.clone();
+            out.push((next_oid, val));
+            progressed = true;
+            if out.len() >= max_varbinds {
+                return Ok(out);
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn build_v3_security(
+    user: &str,
+    level: &str,
+    auth_proto: snmp2::v3::AuthProtocol,
+    auth_pass: Option<&str>,
+    priv_proto: snmp2::v3::Cipher,
+    priv_pass: Option<&str>,
+) -> Result<snmp2::v3::Security> {
+    match level {
+        "noAuthNoPriv" => {
+            Ok(snmp2::v3::Security::new(user.as_bytes(), b"")
+                .with_auth(snmp2::v3::Auth::NoAuthNoPriv))
+        }
+        "authNoPriv" => {
+            let ap = auth_pass.ok_or_else(|| {
+                ToolError::BadArguments(
+                    "SNMPv3 `authNoPriv` exige `auth_secret_ref` (senha de autenticação)".into(),
+                )
+            })?;
+            Ok(snmp2::v3::Security::new(user.as_bytes(), ap.as_bytes())
+                .with_auth_protocol(auth_proto)
+                .with_auth(snmp2::v3::Auth::AuthNoPriv))
+        }
+        "authPriv" => {
+            let ap = auth_pass.ok_or_else(|| {
+                ToolError::BadArguments(
+                    "SNMPv3 `authPriv` exige `auth_secret_ref` (senha de autenticação)".into(),
+                )
+            })?;
+            let pp = priv_pass.ok_or_else(|| {
+                ToolError::BadArguments(
+                    "SNMPv3 `authPriv` exige `priv_secret_ref` (senha de privacidade)".into(),
+                )
+            })?;
+            Ok(snmp2::v3::Security::new(user.as_bytes(), ap.as_bytes())
+                .with_auth_protocol(auth_proto)
+                .with_auth(snmp2::v3::Auth::AuthPriv {
+                    cipher: priv_proto,
+                    privacy_password: pp.as_bytes().to_vec(),
+                })
+                .with_key_extension_method(snmp2::v3::KeyExtension::Blumenthal))
+        }
+        other => Err(ToolError::BadArguments(format!(
+            "v3_level inválido: '{other}' (use noAuthNoPriv, authNoPriv ou authPriv)"
+        ))),
+    }
+}
+
 fn run_snmp_v3(
     args: &Value,
     host: &str,
     port: u16,
     timeout: Duration,
     max_reps: i32,
+    max_varbinds: usize,
     exec: &Exec<'_>,
 ) -> Result<String> {
     let user = opt_str(args, "v3_user")
         .ok_or_else(|| ToolError::BadArguments("SNMPv3 exige `v3_user` (usuário USM)".into()))?;
-    let user = validate_cli_token("v3_user", user)?;
-    let host_clean = validate_cli_token("host", host)?;
+    let user = validate_v3_token("v3_user", user)?;
+    let host_clean = validate_v3_token("host", host)?;
 
     let mut secrets_to_scrub = Vec::new();
     let auth_pass = if let Some(r) = opt_str(args, "auth_secret_ref") {
@@ -1826,134 +2053,131 @@ fn run_snmp_v3(
         (Some(_), None) => "authNoPriv",
         _ => "noAuthNoPriv",
     });
-    if !matches!(level, "noAuthNoPriv" | "authNoPriv" | "authPriv") {
-        return Err(ToolError::BadArguments(format!(
-            "v3_level inválido: '{level}' (use noAuthNoPriv, authNoPriv ou authPriv)"
+
+    let auth_proto = parse_v3_auth_proto(opt_str(args, "v3_auth_proto").unwrap_or("SHA"))?;
+    let priv_proto = parse_v3_priv_proto(opt_str(args, "v3_priv_proto").unwrap_or("AES"))?;
+
+    let security = build_v3_security(
+        &user,
+        level,
+        auth_proto,
+        auth_pass.as_deref(),
+        priv_proto,
+        priv_pass.as_deref(),
+    )?;
+
+    let seed = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        & 0x3FFF_FFFF) as i32;
+    let target_addr = if host_clean.contains(':') && !host_clean.starts_with('[') {
+        format!("[{host_clean}]:{port}")
+    } else {
+        format!("{host_clean}:{port}")
+    };
+    let mut sess =
+        snmp2::SyncSession::new_v3(target_addr.as_str(), Some(timeout), seed.max(1), security)
+            .map_err(|e| ToolError::Failed(format!("DNS/UDP SNMPv3 '{target_addr}': {e}")))?;
+
+    exec.check()?;
+    sess.init()
+        .map_err(|e| format_snmp2_err(e, &secrets_to_scrub))?;
+
+    let scrub_out = |text: String| -> String {
+        let mut s = text;
+        for sec in &secrets_to_scrub {
+            s = scrub(&s, sec);
+        }
+        s
+    };
+
+    if let Some(preset_name) = opt_str(args, "preset") {
+        let preset = resolve_preset(preset_name)?;
+        let use_walk = opt_str(args, "action") == Some("walk");
+        let mut all_vbs = Vec::new();
+        for base_str in preset.oids {
+            let base = parse_oid(base_str)?;
+            let mut vbs = if use_walk {
+                snmp3_walk(&mut sess, &base, max_varbinds, &secrets_to_scrub, exec)?
+            } else {
+                snmp3_bulkwalk(
+                    &mut sess,
+                    &base,
+                    max_reps as u32,
+                    max_varbinds,
+                    &secrets_to_scrub,
+                    exec,
+                )?
+            };
+            all_vbs.append(&mut vbs);
+        }
+        return Ok(scrub_out(format_preset_output(
+            &preset,
+            &host_clean,
+            port,
+            &all_vbs,
         )));
     }
 
-    let auth_proto = validate_cli_token(
-        "v3_auth_proto",
-        opt_str(args, "v3_auth_proto").unwrap_or("SHA"),
-    )?;
-    let priv_proto = validate_cli_token(
-        "v3_priv_proto",
-        opt_str(args, "v3_priv_proto").unwrap_or("AES"),
-    )?;
+    let action = opt_str(args, "action").unwrap_or("get");
+    let oids = collect_oids(args)?;
 
-    let action = opt_str(args, "action").unwrap_or(if opt_str(args, "preset").is_some() {
-        "bulkwalk"
-    } else {
-        "get"
-    });
-    let bin = match action {
-        "get" => "snmpget",
-        "walk" => "snmpwalk",
-        "bulkwalk" => "snmpbulkwalk",
-        other => {
-            return Err(ToolError::BadArguments(format!(
-                "ação SNMP desconhecida: '{other}'"
+    match action {
+        "get" => {
+            let snmp2_oids: Vec<snmp2::Oid<'static>> = oids
+                .iter()
+                .map(|o| to_snmp2_oid(o))
+                .collect::<Result<_>>()?;
+            let oid_refs: Vec<&snmp2::Oid<'_>> = snmp2_oids.iter().collect();
+            let vbs = snmp3_exchange_pdu(&mut sess, &secrets_to_scrub, |s| s.get_many(&oid_refs))?;
+            Ok(scrub_out(format_raw_varbinds(
+                "SNMPv3 GET",
+                &host_clean,
+                port,
+                &vbs,
             )))
         }
-    };
-
-    let target_oids: Vec<String> = if let Some(preset_name) = opt_str(args, "preset") {
-        resolve_preset(preset_name)?
-            .oids
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        collect_oids(args)?.iter().map(|o| format_oid(o)).collect()
-    };
-
-    let mut outputs = Vec::new();
-    for oid in &target_oids {
-        exec.check()?;
-        let mut cmd = Command::new(bin);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd.args([
-            "-v3",
-            "-u",
-            &user,
-            "-l",
-            level,
-            "-t",
-            &timeout.as_secs().to_string(),
-            "-On",
-        ]);
-        if let Some(ref ap) = auth_pass {
-            cmd.args(["-a", &auth_proto, "-A", ap]);
-        }
-        if let Some(ref pp) = priv_pass {
-            cmd.args(["-x", &priv_proto, "-X", pp]);
-        }
-        if bin == "snmpbulkwalk" {
-            cmd.arg(format!("-Cr{max_reps}"));
-        }
-        cmd.arg(format!("{host_clean}:{port}"));
-        cmd.arg(oid);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(ToolError::Failed(format!(
-                    "SNMPv3 requer o utilitário `{bin}` (pacote net-snmp) instalado no PATH; \
-                     para SNMPv2c use `version: \"2c\"` (nativo em Rust sem dependências externas)"
-                )));
+        "walk" => {
+            let mut all = Vec::new();
+            for base in &oids {
+                all.extend(snmp3_walk(
+                    &mut sess,
+                    base,
+                    max_varbinds,
+                    &secrets_to_scrub,
+                    exec,
+                )?);
             }
-            Err(e) => {
-                return Err(ToolError::Failed(format!(
-                    "falha ao iniciar `{bin}` para SNMPv3: {e}"
-                )));
-            }
-        };
-
-        let status = loop {
-            if let Err(err) = exec.check() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => {
-                    let _ = child.kill();
-                    return Err(ToolError::Failed(format!("erro aguardando `{bin}`: {e}")));
-                }
-            }
-        };
-
-        let out = child.wait_with_output().map_err(ToolError::Io)?;
-        let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        for s in &secrets_to_scrub {
-            stdout = scrub(&stdout, s);
-            stderr = scrub(&stderr, s);
+            Ok(scrub_out(format_raw_varbinds(
+                "SNMPv3 WALK",
+                &host_clean,
+                port,
+                &all,
+            )))
         }
-        if !status.success() {
-            return Err(ToolError::Failed(format!(
-                "`{bin}` falhou ({status}): {}",
-                stderr.trim()
-            )));
+        "bulkwalk" => {
+            let mut all = Vec::new();
+            for base in &oids {
+                all.extend(snmp3_bulkwalk(
+                    &mut sess,
+                    base,
+                    max_reps as u32,
+                    max_varbinds,
+                    &secrets_to_scrub,
+                    exec,
+                )?);
+            }
+            Ok(scrub_out(format_raw_varbinds(
+                "SNMPv3 BULKWALK",
+                &host_clean,
+                port,
+                &all,
+            )))
         }
-        if !stdout.trim().is_empty() {
-            outputs.push(stdout.trim().to_string());
-        }
-    }
-
-    if outputs.is_empty() {
-        Ok(format!(
-            "SNMPv3 ({bin}) {host_clean}:{port} — nenhum resultado retornado."
-        ))
-    } else {
-        Ok(outputs.join("\n"))
+        other => Err(ToolError::BadArguments(format!(
+            "ação SNMP desconhecida: '{other}' (use get, walk, bulkwalk)"
+        ))),
     }
 }
 
@@ -2265,5 +2489,172 @@ mod tests {
             "{preset_out}"
         );
         assert!(!seen_communities.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v3_protocol_parsers_accept_aliases_and_reject_invalid() {
+        assert_eq!(
+            parse_v3_auth_proto("md5").unwrap(),
+            snmp2::v3::AuthProtocol::Md5
+        );
+        assert_eq!(
+            parse_v3_auth_proto("SHA").unwrap(),
+            snmp2::v3::AuthProtocol::Sha1
+        );
+        assert_eq!(
+            parse_v3_auth_proto("sha-1").unwrap(),
+            snmp2::v3::AuthProtocol::Sha1
+        );
+        assert_eq!(
+            parse_v3_auth_proto("sha224").unwrap(),
+            snmp2::v3::AuthProtocol::Sha224
+        );
+        assert_eq!(
+            parse_v3_auth_proto("SHA-256").unwrap(),
+            snmp2::v3::AuthProtocol::Sha256
+        );
+        assert_eq!(
+            parse_v3_auth_proto("sha384").unwrap(),
+            snmp2::v3::AuthProtocol::Sha384
+        );
+        assert_eq!(
+            parse_v3_auth_proto("SHA512").unwrap(),
+            snmp2::v3::AuthProtocol::Sha512
+        );
+        assert!(parse_v3_auth_proto("sha999").is_err());
+
+        assert_eq!(parse_v3_priv_proto("des").unwrap(), snmp2::v3::Cipher::Des);
+        assert_eq!(
+            parse_v3_priv_proto("aes").unwrap(),
+            snmp2::v3::Cipher::Aes128
+        );
+        assert_eq!(
+            parse_v3_priv_proto("AES-128").unwrap(),
+            snmp2::v3::Cipher::Aes128
+        );
+        assert_eq!(
+            parse_v3_priv_proto("aes192").unwrap(),
+            snmp2::v3::Cipher::Aes192
+        );
+        assert_eq!(
+            parse_v3_priv_proto("AES-256").unwrap(),
+            snmp2::v3::Cipher::Aes256
+        );
+        assert!(parse_v3_priv_proto("chacha").is_err());
+    }
+
+    #[test]
+    fn snmp2_value_conversion_covers_all_types() {
+        let oid = snmp2::Oid::from(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        assert_eq!(
+            convert_snmp2_oid(&oid),
+            Some(vec![1, 3, 6, 1, 2, 1, 1, 1, 0])
+        );
+
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::Integer(-7)),
+            SnmpValue::Integer(-7)
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::OctetString(b"MikroTik")),
+            SnmpValue::OctetString(b"MikroTik".to_vec())
+        );
+        assert_eq!(convert_snmp2_value(&snmp2::Value::Null), SnmpValue::Null);
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::ObjectIdentifier(oid)),
+            SnmpValue::Oid(vec![1, 3, 6, 1, 2, 1, 1, 1, 0])
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::IpAddress([10, 0, 0, 1])),
+            SnmpValue::IpAddress([10, 0, 0, 1])
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::Counter32(42)),
+            SnmpValue::Counter32(42)
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::Unsigned32(1000)),
+            SnmpValue::Gauge32(1000)
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::Timeticks(900)),
+            SnmpValue::TimeTicks(900)
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::Opaque(b"\x01\x02")),
+            SnmpValue::Opaque(vec![1, 2])
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::Counter64(9_999_999)),
+            SnmpValue::Counter64(9_999_999)
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::EndOfMibView),
+            SnmpValue::EndOfMibView
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::NoSuchObject),
+            SnmpValue::NoSuchObject
+        );
+        assert_eq!(
+            convert_snmp2_value(&snmp2::Value::NoSuchInstance),
+            SnmpValue::NoSuchInstance
+        );
+    }
+
+    #[test]
+    fn run_snmp_v3_validates_missing_auth_or_priv_pass() {
+        assert!(build_v3_security(
+            "noc",
+            "noAuthNoPriv",
+            snmp2::v3::AuthProtocol::Sha1,
+            None,
+            snmp2::v3::Cipher::Aes128,
+            None,
+        )
+        .is_ok());
+
+        let err_auth = build_v3_security(
+            "noc",
+            "authNoPriv",
+            snmp2::v3::AuthProtocol::Sha1,
+            None,
+            snmp2::v3::Cipher::Aes128,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_auth, ToolError::BadArguments(_)));
+
+        let err_priv = build_v3_security(
+            "noc",
+            "authPriv",
+            snmp2::v3::AuthProtocol::Sha256,
+            Some("authpass123"),
+            snmp2::v3::Cipher::Aes128,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_priv, ToolError::BadArguments(_)));
+
+        let err_level = build_v3_security(
+            "noc",
+            "invalidLevel",
+            snmp2::v3::AuthProtocol::Sha1,
+            None,
+            snmp2::v3::Cipher::Aes128,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_level, ToolError::BadArguments(_)));
+
+        assert!(build_v3_security(
+            "noc",
+            "authPriv",
+            snmp2::v3::AuthProtocol::Sha256,
+            Some("authpass123"),
+            snmp2::v3::Cipher::Aes256,
+            Some("privpass123"),
+        )
+        .is_ok());
     }
 }

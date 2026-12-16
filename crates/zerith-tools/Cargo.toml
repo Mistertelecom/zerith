@@ -21,6 +21,8 @@ walkdir = "2"
 # Already in Cargo.lock (through other crates): grep patterns.
 regex = "1"
 ureq.workspace = true
+# Native SNMPv3 (USM authPriv / authNoPriv / noAuthNoPriv) in pure Rust.
+snmp2 = { version = "0.5", features = ["crypto-rust"] }
 # `read_file` on a .pdf (datasheets, manuals): text by page, pure Rust, MIT.
 pdf-extract = "0.12"
 # In-process syntax check after a write (postcheck.rs), all MIT. Grammars:

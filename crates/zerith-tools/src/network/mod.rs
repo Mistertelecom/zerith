@@ -2800,6 +2800,26 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             net_tunnel,
         ),
         make_with(
+            "net_dns",
+            "Consulta registros DNS em Rust puro via hickory-resolver (A, AAAA, PTR automático para IPs, MX, TXT com dicas SPF/DMARC/DKIM, NS, SOA, CNAME, SRV, CAA, ALL). \
+             Aceita resolver do sistema, IP/IP:PORTA customizado, DoH (`doh://cloudflare`, `doh://google`), DoT (`dot://cloudflare`, `dot://google`) ou `compare` (compara sistema vs 1.1.1.1 vs 8.8.8.8).",
+            json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "domínio ou IP para consulta (IPs fazem PTR reverso automático se record_type for omitido)"},
+                "record_type": {"type": "string", "description": "A | AAAA | PTR | MX | TXT | NS | SOA | CNAME | SRV | CAA | ALL (padrão: A para domínios, PTR para IPs)"},
+                "server": {"type": "string", "description": "system (padrão) | IP | IP:PORTA | doh://cloudflare | doh://google | dot://cloudflare | dot://google | compare"},
+                "timeout_secs": {"type": "integer", "description": "timeout da consulta em segundos (1..=30, padrão 5)"}
+            }, "required": ["name"]}),
+            "registros DNS com TTL, latência e notas/comparação",
+            Permission::Network,
+            45,
+            true,
+            |args, _| {
+                let h = opt_str(args, "name").unwrap_or("net_dns");
+                Ok(Some(Action::Network(format!("net_dns {h}"))))
+            },
+            dns::net_dns,
+        ),
+        make_with(
             "net_path",
             "Mede o caminho até `host` (ou `device` + `client`): perda, latência e jitter (min/avg/max ms), \
              maior MTU sem fragmentar (referências: 1500 Ethernet, 1492 PPPoE, 1420 WireGuard, 1400 IPsec) \
@@ -6395,6 +6415,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
 }
 
 mod diff;
+pub mod dns;
 pub mod live;
 mod path;
 mod probe;

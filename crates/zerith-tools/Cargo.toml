@@ -23,6 +23,8 @@ regex = "1"
 ureq.workspace = true
 # Native SNMPv3 (USM authPriv / authNoPriv / noAuthNoPriv) in pure Rust.
 snmp2 = { version = "0.5", features = ["crypto-rust"] }
+# Pure-Rust async DNS diagnostic resolver (A/AAAA/PTR/MX/TXT/NS/SOA/CNAME/SRV/CAA/DoH/DoT).
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio", "https-ring", "tls-ring", "webpki-roots"] }
 # Native SSH2 + multi-hop direct-tcpip jump host (pure-Rust/ring crypto, no aws-lc-rs).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "fs"] }
 russh-sftp = "4.0"

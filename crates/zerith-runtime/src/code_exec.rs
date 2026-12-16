@@ -57,6 +57,7 @@ const ALLOWED: &[&str] = &[
     "net_audit",
     "net_probe",
     "net_path",
+    "net_dns",
     "net_diff",
     "net_connect",
     "net_vpn",
@@ -601,6 +602,7 @@ mod tests {
         assert_eq!(MAX_CALLS, 64);
         let expected = [
             "net_connect",
+            "net_dns",
             "net_vpn",
             "net_backup",
             "net_broadcast",

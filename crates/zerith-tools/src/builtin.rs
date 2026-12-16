@@ -229,10 +229,11 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
         ),
         tool(
             "glob",
-            "Encontra arquivos por padrão (ex.: **/*.rs) a partir de um diretório.",
+            "Encontra arquivos por padrão (ex.: **/*.rs) a partir de um diretório. Opcionalmente ordena por correspondência fuzzy estilo Helix (`fuzzy`).",
             json!({"type": "object", "properties": {
                 "pattern": {"type": "string"},
-                "path": {"type": "string", "description": "diretório base (padrão: workspace)"}
+                "path": {"type": "string", "description": "diretório base (padrão: workspace)"},
+                "fuzzy": {"type": "string", "description": "termo opcional para ranquear os caminhos por fuzzy match (nucleo)"}
             }, "required": ["pattern"]}),
             "caminhos relativos, um por linha",
             Permission::Read,

@@ -439,20 +439,41 @@ pub(super) fn glob(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<S
     let pattern = str_arg(args, "pattern")?.replace('\\', "/");
     let bare_name = !pattern.contains('/');
     let base = ctx.resolve(args["path"].as_str().unwrap_or("."));
-    if let Some(res) = try_rg_glob(&pattern, &base, exec) {
-        return res;
-    }
-    let mut hits = Vec::new();
-    for item in walk(&base, exec) {
-        let (rel, entry) = item?;
-        let name = entry.file_name().to_string_lossy();
-        if file_glob(&pattern, &rel) || (bare_name && file_glob(&pattern, &name)) {
-            hits.push(rel);
-            if hits.len() >= MAX_MATCHES {
-                hits.push(format!("[parado em {MAX_MATCHES} resultados]"));
-                break;
+    let fuzzy_q = args["fuzzy"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut hits = if let Some(res) = try_rg_glob(&pattern, &base, exec) {
+        if fuzzy_q.is_none() {
+            return res;
+        }
+        let text = res?;
+        if text == "nenhum arquivo encontrado" {
+            return Ok(text);
+        }
+        text.lines()
+            .filter(|l| !l.starts_with("[parado em "))
+            .map(str::to_string)
+            .collect()
+    } else {
+        let mut collected = Vec::new();
+        for item in walk(&base, exec) {
+            let (rel, entry) = item?;
+            let name = entry.file_name().to_string_lossy();
+            if file_glob(&pattern, &rel) || (bare_name && file_glob(&pattern, &name)) {
+                collected.push(rel);
+                if fuzzy_q.is_none() && collected.len() >= MAX_MATCHES {
+                    collected.push(format!("[parado em {MAX_MATCHES} resultados]"));
+                    break;
+                }
             }
         }
+        collected
+    };
+
+    if let Some(fq) = fuzzy_q {
+        hits = zerith_core::fuzzy::fuzzy_rank_paths(fq, &hits, MAX_MATCHES);
     }
     if hits.is_empty() {
         return Ok("nenhum arquivo encontrado".into());

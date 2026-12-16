@@ -3554,14 +3554,44 @@ pub fn find_inventory_device(
         .collect();
 
     match matches.len() {
-        0 => Err(format!(
-            "dispositivo `{}` não encontrado no inventory.toml",
-            if let Some(c) = effective_client {
-                format!("{c}/{target_name}")
+        0 => {
+            let scoped: Vec<String> = inv
+                .iter()
+                .filter(|d| match effective_client {
+                    Some(cf) => d
+                        .client
+                        .as_deref()
+                        .is_some_and(|dc| dc.trim().eq_ignore_ascii_case(cf)),
+                    None => true,
+                })
+                .map(DeviceEntry::display_qualified_name)
+                .collect();
+            let pool: Vec<String> = if scoped.is_empty() {
+                inv.iter()
+                    .map(DeviceEntry::display_qualified_name)
+                    .collect()
             } else {
-                target_name.to_string()
-            }
-        )),
+                scoped
+            };
+            let suggestions: Vec<String> =
+                zerith_core::fuzzy::fuzzy_rank(target_name, &pool, |s| s.as_str(), 3)
+                    .into_iter()
+                    .map(|(name, _)| format!("`{name}`"))
+                    .collect();
+            let hint = if suggestions.is_empty() {
+                String::new()
+            } else {
+                format!(" — você quis dizer: {}?", suggestions.join(", "))
+            };
+            Err(format!(
+                "dispositivo `{}` não encontrado no inventory.toml{hint}",
+                if let Some(c) = effective_client {
+                    format!("{c}/{target_name}")
+                } else {
+                    target_name.to_string()
+                }
+            ))
+        }
         1 => Ok(matches[0].clone()),
         n => {
             let candidates: Vec<String> = matches

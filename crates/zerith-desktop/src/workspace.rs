@@ -59,17 +59,29 @@ fn walk(root: &Path, cap: usize) -> Vec<String> {
 }
 
 /// Files of `root` (the open conversation's folder), else of the folder a new
-/// conversation would get.
+/// conversation would get. When `query` is provided, ranks matches using
+/// Helix-style fuzzy search (`nucleo-matcher`).
 #[tauri::command]
-pub async fn workspace_files(state: State<'_, AppState>, root: Option<String>) -> Cmd<Vec<String>> {
+pub async fn workspace_files(
+    state: State<'_, AppState>,
+    root: Option<String>,
+    query: Option<String>,
+) -> Cmd<Vec<String>> {
     let db = state.db();
     let root = match root {
         Some(r) if !r.trim().is_empty() => PathBuf::from(r),
         _ => crate::turn::last_workspace(&db),
     };
-    tauri::async_runtime::spawn_blocking(move || walk(&root, FILE_CAP))
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let files = walk(&root, FILE_CAP);
+        if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            zerith_core::fuzzy::fuzzy_rank_paths(q, &files, 100)
+        } else {
+            files
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Largest image the transcript will inline. The model names the path, so the

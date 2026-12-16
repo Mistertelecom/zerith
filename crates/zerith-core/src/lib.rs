@@ -6,6 +6,7 @@
 pub mod agents;
 pub mod agents_write;
 pub mod diagnose;
+pub mod fuzzy;
 pub mod hooks;
 pub mod instructions;
 pub mod paths;

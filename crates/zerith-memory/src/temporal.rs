@@ -90,47 +90,58 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
 fn parse_explicit_iso_date(norm: &str) -> Option<TemporalWindow> {
     let bytes = norm.as_bytes();
     for i in 0..bytes.len() {
         if i + 7 > bytes.len() {
             break;
         }
+        if !bytes[i].is_ascii_digit() {
+            continue;
+        }
         if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
             continue;
         }
-        let slice = &norm[i..];
-        if slice.len() >= 10
+        if i + 10 <= bytes.len()
             && bytes[i + 4] == b'-'
             && bytes[i + 7] == b'-'
-            && slice[..4].bytes().all(|b| b.is_ascii_digit())
-            && slice[5..7].bytes().all(|b| b.is_ascii_digit())
-            && slice[8..10].bytes().all(|b| b.is_ascii_digit())
             && (i + 10 == bytes.len() || !bytes[i + 10].is_ascii_alphanumeric())
         {
-            let y: i64 = slice[..4].parse().ok()?;
-            let m: u32 = slice[5..7].parse().ok()?;
-            let d: u32 = slice[8..10].parse().ok()?;
-            let day0 = days_from_civil(y, m, d)?;
-            return Some(TemporalWindow {
-                start_ms: day0 * DAY_MS,
-                end_ms: (day0 + 1) * DAY_MS - 1,
-            });
+            if let (Some(y), Some(m), Some(d)) = (
+                parse_ascii_u32(&bytes[i..i + 4]).map(i64::from),
+                parse_ascii_u32(&bytes[i + 5..i + 7]),
+                parse_ascii_u32(&bytes[i + 8..i + 10]),
+            ) {
+                if let Some(day0) = days_from_civil(y, m, d) {
+                    return Some(TemporalWindow {
+                        start_ms: day0 * DAY_MS,
+                        end_ms: (day0 + 1) * DAY_MS - 1,
+                    });
+                }
+            }
         }
-        if bytes[i + 4] == b'-'
-            && slice[..4].bytes().all(|b| b.is_ascii_digit())
-            && slice[5..7].bytes().all(|b| b.is_ascii_digit())
-            && (i + 7 == bytes.len() || !bytes[i + 7].is_ascii_alphanumeric())
-        {
-            let y: i64 = slice[..4].parse().ok()?;
-            let m: u32 = slice[5..7].parse().ok()?;
-            let d0 = days_from_civil(y, m, 1)?;
-            let last = days_in_month(y, m);
-            let d1 = days_from_civil(y, m, last)?;
-            return Some(TemporalWindow {
-                start_ms: d0 * DAY_MS,
-                end_ms: (d1 + 1) * DAY_MS - 1,
-            });
+        if bytes[i + 4] == b'-' && (i + 7 == bytes.len() || !bytes[i + 7].is_ascii_alphanumeric()) {
+            if let (Some(y), Some(m)) = (
+                parse_ascii_u32(&bytes[i..i + 4]).map(i64::from),
+                parse_ascii_u32(&bytes[i + 5..i + 7]),
+            ) {
+                if let (Some(d0), Some(d1)) = (
+                    days_from_civil(y, m, 1),
+                    days_from_civil(y, m, days_in_month(y, m)),
+                ) {
+                    return Some(TemporalWindow {
+                        start_ms: d0 * DAY_MS,
+                        end_ms: (d1 + 1) * DAY_MS - 1,
+                    });
+                }
+            }
         }
     }
     None
@@ -334,5 +345,27 @@ mod tests {
         // Named month in the future of current year resolves to previous year.
         let nov = extract_temporal_window("o que mudou in november", now).unwrap();
         assert_eq!(format_date_ymd(nov.start_ms), "2025-11-01");
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_without_panicking() {
+        let now = days_from_civil(2026, 12, 16).unwrap() * DAY_MS;
+
+        // Exact reproducer: '—' starts at byte index 6 (bytes 6..9).
+        assert_eq!(
+            extract_temporal_window("123456—verifica o bgp da borda", now),
+            None
+        );
+
+        // Multibyte char immediately after YYYY-.
+        assert_eq!(extract_temporal_window("erro 2026-—10 sem data", now), None);
+
+        // Multibyte chars + emoji before an explicit ISO date.
+        let w = extract_temporal_window("status — 🚀 mudança de 2026-03-10", now).unwrap();
+        assert_eq!(format_date_ymd(w.start_ms), "2026-03-10");
+
+        // Invalid date-like token followed by a valid ISO date.
+        let w2 = extract_temporal_window("id 9999-99-99 em 2026-03-10", now).unwrap();
+        assert_eq!(format_date_ymd(w2.start_ms), "2026-03-10");
     }
 }

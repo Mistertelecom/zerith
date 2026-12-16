@@ -10,20 +10,21 @@
 //! encrypted keys without a passphrase, or legacy algorithm mismatches for
 //! fallback to the OS `ssh` binary.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use russh::client::{self, AuthResult, Config, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, PrivateKeyWithHashAlg};
 use russh::ChannelMsg;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, Mutex as TokioMutex};
 use tokio::time::timeout;
+use zerith_providers::Cancel;
 
 use super::parse_jump_host_target;
 
@@ -1019,6 +1020,377 @@ pub fn open_interactive_shell(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpTransferReport {
+    pub bytes: u64,
+    pub elapsed_ms: u128,
+    pub hops: usize,
+}
+
+fn sftp_remote_needs_scp_fallback(remote_path: &str) -> bool {
+    let trimmed = remote_path.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with('~')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.contains('[')
+}
+
+/// Transfers a single file over native SSH SFTP (`russh-sftp`) across zero or
+/// more jump hops. Returns [`SshOpenError::FallbackToOsSsh`] when the remote
+/// device does not expose the SFTP subsystem, when wildcards/tilde/directories
+/// require OS `scp`, or when credentials belong to the OS `ssh` agent.
+#[allow(clippy::too_many_arguments)]
+pub fn sftp_transfer(
+    jump_spec: Option<&str>,
+    jump_password: Option<String>,
+    default_jump_user: &str,
+    target: SshHop,
+    local_path: &Path,
+    remote_path: &str,
+    is_download: bool,
+    connect_timeout: Duration,
+    cancel: &Cancel,
+) -> std::result::Result<SftpTransferReport, SshOpenError> {
+    if cancel.is_cancelled() {
+        return Err(SshOpenError::ConnectFailed("cancelado pelo usuário".into()));
+    }
+    if sftp_remote_needs_scp_fallback(remote_path) {
+        return Err(SshOpenError::FallbackToOsSsh(
+            "caminho remoto com curinga ou ~ usa scp".into(),
+        ));
+    }
+    if !is_download && local_path.is_dir() {
+        return Err(SshOpenError::FallbackToOsSsh(
+            "envio de diretório usa scp -r".into(),
+        ));
+    }
+
+    let default_jump_id = target
+        .identity_file
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let hops = build_hop_chain(
+        jump_spec,
+        jump_password,
+        default_jump_user,
+        default_jump_id.as_deref(),
+        Some(target),
+    )?;
+    let hop_count = hops.len();
+    let local_buf = local_path.to_path_buf();
+    let remote = remote_path.trim().to_string();
+    let started = Instant::now();
+
+    ssh_rt().block_on(async move {
+        let (handles, _) = connect_hop_chain(&hops, connect_timeout).await?;
+        let target_handle = handles
+            .last()
+            .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
+
+        let channel = timeout(
+            Duration::from_secs(10),
+            target_handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| SshOpenError::ConnectFailed("timeout abrindo canal SFTP".into()))?
+        .map_err(|e| SshOpenError::ConnectFailed(format!("falha abrindo canal SFTP: {e}")))?;
+
+        match timeout(
+            Duration::from_secs(10),
+            channel.request_subsystem(true, "sftp"),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(SshOpenError::FallbackToOsSsh(format!(
+                    "subsistema SFTP recusado ({e})"
+                )));
+            }
+            Err(_) => {
+                return Err(SshOpenError::FallbackToOsSsh(
+                    "timeout negociando subsistema SFTP".into(),
+                ));
+            }
+        }
+        let sftp = timeout(
+            Duration::from_secs(10),
+            russh_sftp::client::SftpSession::new(channel.into_stream()),
+        )
+        .await
+        .map_err(|_| SshOpenError::FallbackToOsSsh("timeout no handshake SFTP".into()))?
+        .map_err(|e| {
+            SshOpenError::FallbackToOsSsh(format!("subsistema SFTP indisponível ({e})"))
+        })?;
+        sftp.set_timeout(30);
+
+        let mut total_bytes: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+
+        if is_download {
+            if let Ok(meta) = sftp.metadata(&remote).await {
+                if meta.is_dir() {
+                    let _ = sftp.close().await;
+                    return Err(SshOpenError::FallbackToOsSsh(
+                        "download de diretório usa scp -r".into(),
+                    ));
+                }
+            }
+            let mut rfile = sftp
+                .open(&remote)
+                .await
+                .map_err(|e| SshOpenError::ConnectFailed(format!("SFTP open `{remote}`: {e}")))?;
+            let mut lfile = tokio::fs::File::create(&local_buf).await.map_err(|e| {
+                SshOpenError::ConnectFailed(format!("falha criando `{}`: {e}", local_buf.display()))
+            })?;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(SshOpenError::ConnectFailed("cancelado pelo usuário".into()));
+                }
+                let n = rfile
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| SshOpenError::ConnectFailed(format!("SFTP read: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                lfile
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|e| SshOpenError::ConnectFailed(format!("write local: {e}")))?;
+                total_bytes += n as u64;
+            }
+            lfile
+                .flush()
+                .await
+                .map_err(|e| SshOpenError::ConnectFailed(format!("flush local: {e}")))?;
+            let _ = rfile.close().await;
+        } else {
+            let mut lfile = tokio::fs::File::open(&local_buf).await.map_err(|e| {
+                SshOpenError::ConnectFailed(format!("falha abrindo `{}`: {e}", local_buf.display()))
+            })?;
+            let mut rfile = sftp
+                .create(&remote)
+                .await
+                .map_err(|e| SshOpenError::ConnectFailed(format!("SFTP create `{remote}`: {e}")))?;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(SshOpenError::ConnectFailed("cancelado pelo usuário".into()));
+                }
+                let n = lfile
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| SshOpenError::ConnectFailed(format!("read local: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                rfile
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|e| SshOpenError::ConnectFailed(format!("SFTP write: {e}")))?;
+                total_bytes += n as u64;
+            }
+            rfile
+                .close()
+                .await
+                .map_err(|e| SshOpenError::ConnectFailed(format!("SFTP close: {e}")))?;
+        }
+
+        let _ = sftp.close().await;
+        drop(handles);
+
+        Ok(SftpTransferReport {
+            bytes: total_bytes,
+            elapsed_ms: started.elapsed().as_millis(),
+            hops: hop_count,
+        })
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTunnelInfo {
+    pub id: String,
+    pub local_addr: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub target: String,
+    pub active_connections: usize,
+}
+
+struct ActiveTunnel {
+    target: String,
+    local_addr: String,
+    remote_host: String,
+    remote_port: u16,
+    active_conns: Arc<AtomicUsize>,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+static NEXT_TUNNEL_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn tunnel_registry() -> &'static StdMutex<HashMap<String, ActiveTunnel>> {
+    static REG: OnceLock<StdMutex<HashMap<String, ActiveTunnel>>> = OnceLock::new();
+    REG.get_or_init(StdMutex::default)
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Opens a persistent local TCP port forward (`127.0.0.1:<local_port>` ->
+/// `<remote_host>:<remote_port>`) over an authenticated `russh` session (with
+/// 0 or more jump hops).
+#[allow(clippy::too_many_arguments)]
+pub fn open_local_port_forward(
+    jump_spec: Option<&str>,
+    jump_password: Option<String>,
+    default_jump_user: &str,
+    target: SshHop,
+    remote_host: &str,
+    remote_port: u16,
+    local_port: u16,
+    connect_timeout: Duration,
+) -> std::result::Result<LocalTunnelInfo, SshOpenError> {
+    if remote_host.trim().is_empty() || remote_port == 0 {
+        return Err(SshOpenError::ConnectFailed(
+            "remote_host e remote_port são obrigatórios para net_tunnel".into(),
+        ));
+    }
+    let target_label = format!("{}@{}:{}", target.user, target.host, target.port);
+    let default_jump_id = target
+        .identity_file
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let hops = build_hop_chain(
+        jump_spec,
+        jump_password,
+        default_jump_user,
+        default_jump_id.as_deref(),
+        Some(target),
+    )?;
+    let r_host = remote_host.trim().to_string();
+
+    ssh_rt().block_on(async move {
+        let (handles, _) = connect_hop_chain(&hops, connect_timeout).await?;
+        let listener = TcpListener::bind(("127.0.0.1", local_port))
+            .await
+            .map_err(|e| {
+                SshOpenError::ConnectFailed(format!(
+                    "falha ao abrir porta local 127.0.0.1:{local_port}: {e}"
+                ))
+            })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| SshOpenError::ConnectFailed(format!("local_addr: {e}")))?
+            .to_string();
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_clone = Arc::clone(&active_conns);
+        let handles_arc = Arc::new(handles);
+        let r_host_loop = r_host.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        let Ok((mut client_tcp, peer)) = res else {
+                            break;
+                        };
+                        let handles_conn = Arc::clone(&handles_arc);
+                        let rh = r_host_loop.clone();
+                        let active = Arc::clone(&active_clone);
+                        tokio::spawn(async move {
+                            active.fetch_add(1, Ordering::SeqCst);
+                            let _guard = ConnGuard(active);
+                            let Some(h) = handles_conn.last() else {
+                                return;
+                            };
+                            let peer_ip = peer.ip().to_string();
+                            let Ok(Ok(chan)) = timeout(
+                                Duration::from_secs(10),
+                                h.channel_open_direct_tcpip(
+                                    &rh,
+                                    u32::from(remote_port),
+                                    &peer_ip,
+                                    u32::from(peer.port()),
+                                ),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let mut remote_stream = chan.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut client_tcp, &mut remote_stream).await;
+                            let _ = remote_stream.shutdown().await;
+                        });
+                    }
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
+                }
+            }
+            drop(handles_arc);
+        });
+
+        let id = format!("tun-{}", NEXT_TUNNEL_ID.fetch_add(1, Ordering::Relaxed));
+        let info = LocalTunnelInfo {
+            id: id.clone(),
+            local_addr: local_addr.clone(),
+            remote_host: r_host.clone(),
+            remote_port,
+            target: target_label.clone(),
+            active_connections: 0,
+        };
+        let mut reg = tunnel_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.insert(
+            id,
+            ActiveTunnel {
+                target: target_label,
+                local_addr,
+                remote_host: r_host,
+                remote_port,
+                active_conns,
+                shutdown: Some(shutdown_tx),
+            },
+        );
+        Ok(info)
+    })
+}
+
+pub fn list_local_tunnels() -> Vec<LocalTunnelInfo> {
+    let reg = tunnel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<LocalTunnelInfo> = reg
+        .iter()
+        .map(|(id, t)| LocalTunnelInfo {
+            id: id.clone(),
+            local_addr: t.local_addr.clone(),
+            remote_host: t.remote_host.clone(),
+            remote_port: t.remote_port,
+            target: t.target.clone(),
+            active_connections: t.active_conns.load(Ordering::SeqCst),
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+pub fn close_local_tunnel(id: &str) -> std::result::Result<(), String> {
+    let key = id.trim();
+    let mut reg = tunnel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut entry) = reg.remove(key) else {
+        return Err(format!("túnel `{key}` não encontrado"));
+    };
+    if let Some(tx) = entry.shutdown.take() {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,6 +1441,129 @@ Host *
         assert_eq!(chained.port, Some(2222));
     }
 
+    #[derive(Default)]
+    struct MockSftpState {
+        files: HashMap<String, Vec<u8>>,
+        handles: HashMap<russh_sftp::protocol::SftpHandle, (String, Vec<u8>)>,
+        next_handle: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockSftpServer {
+        state: Arc<TokioMutex<MockSftpState>>,
+    }
+
+    impl russh_sftp::server::Handler for MockSftpServer {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            russh_sftp::protocol::StatusCode::OpUnsupported
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            pflags: russh_sftp::protocol::OpenFlags,
+            _attrs: russh_sftp::protocol::FileAttributes,
+        ) -> std::result::Result<russh_sftp::protocol::Handle, Self::Error> {
+            let mut st = self.state.lock().await;
+            let data = if pflags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE) {
+                st.files.insert(filename.clone(), Vec::new());
+                Vec::new()
+            } else if let Some(existing) = st.files.get(&filename) {
+                existing.clone()
+            } else if pflags.contains(russh_sftp::protocol::OpenFlags::CREATE) {
+                st.files.insert(filename.clone(), Vec::new());
+                Vec::new()
+            } else {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            };
+            st.next_handle += 1;
+            let h = russh_sftp::protocol::SftpHandle::from(format!("h{}", st.next_handle));
+            st.handles.insert(h.clone(), (filename, data));
+            Ok(russh_sftp::protocol::Handle { id, handle: h })
+        }
+
+        async fn write(
+            &mut self,
+            id: u32,
+            handle: russh_sftp::protocol::SftpHandle,
+            offset: u64,
+            data: Vec<u8>,
+        ) -> std::result::Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut st = self.state.lock().await;
+            let Some((fname, buf)) = st.handles.get_mut(&handle) else {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            };
+            let end = offset as usize + data.len();
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf[offset as usize..end].copy_from_slice(&data);
+            let fname_owned = fname.clone();
+            let snapshot = buf.clone();
+            st.files.insert(fname_owned, snapshot);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: russh_sftp::protocol::SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> std::result::Result<russh_sftp::protocol::Data, Self::Error> {
+            let st = self.state.lock().await;
+            let Some((_, buf)) = st.handles.get(&handle) else {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            };
+            let off = offset as usize;
+            if off >= buf.len() {
+                return Err(russh_sftp::protocol::StatusCode::Eof);
+            }
+            let end = (off + len as usize).min(buf.len());
+            Ok(russh_sftp::protocol::Data {
+                id,
+                data: buf[off..end].to_vec(),
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            handle: russh_sftp::protocol::SftpHandle,
+        ) -> std::result::Result<russh_sftp::protocol::Status, Self::Error> {
+            let mut st = self.state.lock().await;
+            st.handles.remove(&handle);
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: russh_sftp::protocol::StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> std::result::Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let st = self.state.lock().await;
+            let Some(buf) = st.files.get(&path) else {
+                return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
+            };
+            let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+            attrs.size = Some(buf.len() as u64);
+            Ok(russh_sftp::protocol::Attrs { id, attrs })
+        }
+    }
+
     #[derive(Clone)]
     struct MockSshServer {
         expected_user: String,
@@ -1076,6 +1571,9 @@ Host *
         prompt: String,
         forward_targets: Arc<TokioMutex<HashMap<String, String>>>,
         shell_channels: Arc<TokioMutex<HashSet<russh::ChannelId>>>,
+        session_channels:
+            Arc<TokioMutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
+        sftp_state: Arc<TokioMutex<MockSftpState>>,
     }
 
     impl russh::server::Handler for MockSshServer {
@@ -1099,7 +1597,10 @@ Host *
             reply: russh::server::ChannelOpenHandle,
             _session: &mut russh::server::Session,
         ) -> std::result::Result<(), Self::Error> {
-            self.shell_channels.lock().await.insert(channel.id());
+            self.session_channels
+                .lock()
+                .await
+                .insert(channel.id(), channel);
             reply.accept().await;
             Ok(())
         }
@@ -1115,6 +1616,7 @@ Host *
             _modes: &[(russh::Pty, u32)],
             session: &mut russh::server::Session,
         ) -> std::result::Result<(), Self::Error> {
+            self.shell_channels.lock().await.insert(channel);
             let _ = session.channel_success(channel);
             Ok(())
         }
@@ -1124,8 +1626,32 @@ Host *
             channel: russh::ChannelId,
             session: &mut russh::server::Session,
         ) -> std::result::Result<(), Self::Error> {
+            self.shell_channels.lock().await.insert(channel);
             let _ = session.channel_success(channel);
             let _ = session.data(channel, format!("\r\n{}", self.prompt));
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel: russh::ChannelId,
+            name: &str,
+            session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            if name == "sftp" {
+                self.shell_channels.lock().await.remove(&channel);
+                if let Some(ch) = self.session_channels.lock().await.remove(&channel) {
+                    let _ = session.channel_success(channel);
+                    let srv = MockSftpServer {
+                        state: Arc::clone(&self.sftp_state),
+                    };
+                    tokio::spawn(async move {
+                        russh_sftp::server::run(ch.into_stream(), srv).await;
+                    });
+                    return Ok(());
+                }
+            }
+            let _ = session.channel_failure(channel);
             Ok(())
         }
 
@@ -1234,6 +1760,8 @@ Host *
                 prompt: "R1# ".into(),
                 forward_targets: Arc::default(),
                 shell_channels: Arc::default(),
+                session_channels: Arc::default(),
+                sftp_state: Arc::default(),
             })
             .await
         });
@@ -1277,6 +1805,8 @@ Host *
                 prompt: "CONCENTRADOR> ".into(),
                 forward_targets: Arc::default(),
                 shell_channels: Arc::default(),
+                session_channels: Arc::default(),
+                sftp_state: Arc::default(),
             })
             .await;
 
@@ -1300,6 +1830,8 @@ Host *
                 prompt: "JUMP$ ".into(),
                 forward_targets: Arc::new(TokioMutex::new(fwd)),
                 shell_channels: Arc::default(),
+                session_channels: Arc::default(),
+                sftp_state: Arc::default(),
             })
             .await;
 
@@ -1377,5 +1909,125 @@ Host *
             "reply was: {reply}"
         );
         let _ = stream.shutdown.send(());
+    }
+
+    #[test]
+    fn loopback_sftp_upload_and_download() {
+        let port = ssh_rt().block_on(async {
+            spawn_mock_ssh(MockSshServer {
+                expected_user: "sftp-user".into(),
+                expected_password: "sftp-pw".into(),
+                prompt: "SFTP> ".into(),
+                forward_targets: Arc::default(),
+                shell_channels: Arc::default(),
+                session_channels: Arc::default(),
+                sftp_state: Arc::default(),
+            })
+            .await
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("export.rsc");
+        let dst_path = dir.path().join("downloaded.rsc");
+        let payload = b"/interface bridge add name=br-lan\n/ip address add address=10.0.0.1/24 interface=br-lan\n";
+        std::fs::write(&src_path, payload).unwrap();
+
+        let target = || SshHop {
+            host: "127.0.0.1".into(),
+            port,
+            user: "sftp-user".into(),
+            password: Some("sftp-pw".into()),
+            identity_file: None,
+        };
+        let cancel = Cancel::default();
+        let up = sftp_transfer(
+            None,
+            None,
+            "sftp-user",
+            target(),
+            &src_path,
+            "/flash/export.rsc",
+            false,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(up.bytes, payload.len() as u64);
+
+        let down = sftp_transfer(
+            None,
+            None,
+            "sftp-user",
+            target(),
+            &dst_path,
+            "/flash/export.rsc",
+            true,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(down.bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn loopback_local_port_forward_and_close() {
+        let ssh_port = ssh_rt().block_on(async {
+            let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo_listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = echo_listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = sock.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+
+            let mut fwd = HashMap::new();
+            fwd.insert("192.168.88.1:8080".into(), format!("127.0.0.1:{echo_port}"));
+            spawn_mock_ssh(MockSshServer {
+                expected_user: "tun-user".into(),
+                expected_password: "tun-pw".into(),
+                prompt: "GW> ".into(),
+                forward_targets: Arc::new(TokioMutex::new(fwd)),
+                shell_channels: Arc::default(),
+                session_channels: Arc::default(),
+                sftp_state: Arc::default(),
+            })
+            .await
+        });
+
+        let info = open_local_port_forward(
+            None,
+            None,
+            "tun-user",
+            SshHop {
+                host: "127.0.0.1".into(),
+                port: ssh_port,
+                user: "tun-user".into(),
+                password: Some("tun-pw".into()),
+                identity_file: None,
+            },
+            "192.168.88.1",
+            8080,
+            0,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        assert!(list_local_tunnels().iter().any(|t| t.id == info.id));
+
+        let mut tcp = std::net::TcpStream::connect(&info.local_addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.write_all(b"hello-direct-tcpip").unwrap();
+        tcp.flush().unwrap();
+        let mut buf = [0u8; 32];
+        let n = tcp.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello-direct-tcpip");
+        drop(tcp);
+
+        close_local_tunnel(&info.id).unwrap();
+        assert!(!list_local_tunnels().iter().any(|t| t.id == info.id));
     }
 }

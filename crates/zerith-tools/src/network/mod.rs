@@ -2759,6 +2759,47 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             net_transfer,
         ),
         make_with(
+            "net_tunnel",
+            "Abre, lista ou encerra túneis SSH port-forwarding local (`-L` nativo via russh, com suporte a jump_host e VPN) \
+             para acessar interfaces WebUI, Grafana, Proxmox, Winbox, IPMI ou bancos internos atrás de roteadores/firewalls sem expor portas na internet.",
+            json!({"type": "object", "properties": {
+                "action": {"type": "string", "description": "open | list | close (padrão: open)"},
+                "device": {"type": "string", "description": "dispositivo SSH/gateway no inventory.toml"},
+                "client": {"type": "string", "description": "cliente no inventory.toml"},
+                "host": {"type": "string"},
+                "port": {"type": "integer", "description": "porta SSH do gateway (padrão 22)"},
+                "user": {"type": "string"},
+                "password_secret": {"type": "string", "description": "nome do segredo no cofre se não usar device do inventário"},
+                "jump_host": {"type": "string", "description": "hop de salto opcional (user@ip:porta)"},
+                "remote_host": {"type": "string", "description": "host de destino atrás do gateway SSH (padrão 127.0.0.1)"},
+                "remote_port": {"type": "integer", "description": "porta de destino atrás do gateway (obrigatório em action=open, ex.: 8006, 443, 8291, 5432)"},
+                "local_port": {"type": "integer", "description": "porta local em 127.0.0.1 (0 ou omitida = escolha automática)"},
+                "auto_vpn": {"type": "boolean", "description": "sobe VPN do cliente antes se necessário (padrão true)"},
+                "timeout_secs": {"type": "integer", "description": "timeout da conexão SSH em segundos (padrão 20)"},
+                "id": {"type": "string", "description": "ID do túnel (ex.: tun-1) para action=close"}
+            }}),
+            "endpoint local `127.0.0.1:<porta>` e ID do túnel (ou lista de túneis ativos)",
+            Permission::Network,
+            60,
+            false,
+            |args, _| {
+                let act = opt_str(args, "action").unwrap_or("open");
+                if matches!(act, "list" | "ls") {
+                    return Ok(None);
+                }
+                let tgt = opt_str(args, "device")
+                    .or_else(|| opt_str(args, "host"))
+                    .or_else(|| opt_str(args, "id"))
+                    .unwrap_or("tunnel");
+                let rhost = opt_str(args, "remote_host").unwrap_or("127.0.0.1");
+                let rport = args["remote_port"].as_u64().unwrap_or(0);
+                Ok(Some(Action::Network(format!(
+                    "net_tunnel {act} {tgt} -> {rhost}:{rport}"
+                ))))
+            },
+            net_tunnel,
+        ),
+        make_with(
             "net_path",
             "Mede o caminho até `host` (ou `device` + `client`): perda, latência e jitter (min/avg/max ms), \
              maior MTU sem fragmentar (referências: 1500 Ethernet, 1492 PPPoE, 1420 WireGuard, 1400 IPsec) \
@@ -6378,7 +6419,7 @@ pub use path::{
     binary_search_mtu, build_scp_args, compute_rtt_jitter_stats, discover_local_serial_ports,
     parse_ping_output, AskPassScript, RttStats,
 };
-use path::{net_path, net_transfer, serial_ports};
+use path::{net_path, net_transfer, net_tunnel, serial_ports};
 pub use probe::{
     expand_subnet_or_range, fingerprint_probed_host, probe_hosts_tcp, probe_hosts_tcp_with_cancel,
     sanitize_path_component,

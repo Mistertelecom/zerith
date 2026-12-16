@@ -598,19 +598,71 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
         )));
     }
 
-    let password: Option<String> = if let Some(pw) = opt_str(args, "password") {
-        zerith_core::secrets::remember_known(pw);
-        Some(pw.to_string())
-    } else if let Some(secret_name) = dev.secret_ref.as_deref() {
-        let val = zerith_core::secrets::get_secret(secret_name).map_err(|e| {
-            ToolError::Failed(format!(
-                "segredo `{secret_name}` não encontrado no cofre ({e}); peça: zerith secret set {secret_name}"
-            ))
-        })?;
-        Some(val)
-    } else {
-        None
-    };
+    let client_profiles = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
+    let ConnectPasswords { password, .. } =
+        resolve_connect_passwords(args, &dev, &client_profiles)?;
+    let jump_password = resolve_jump_password(&dev, &root, &client_profiles, ctx.workspace);
+
+    if !dev.legacy_ssh {
+        let eff_port = if dev.port == 0 { 22 } else { dev.port };
+        let id_file = dev
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let eff_user = login_user(&dev, dev.user.trim());
+        let target_hop = ssh_native::SshHop {
+            host: dev.host.trim().to_string(),
+            port: eff_port,
+            user: eff_user.clone(),
+            password: password.clone(),
+            identity_file: id_file,
+        };
+        meter.phase("sftp (russh)");
+        match ssh_native::sftp_transfer(
+            dev.jump_host.as_deref(),
+            jump_password.clone(),
+            &eff_user,
+            target_hop,
+            &local_path,
+            remote_raw,
+            is_download,
+            Duration::from_secs(30),
+            exec.cancel,
+        ) {
+            Ok(report) => {
+                let size_bytes = if is_download {
+                    local_bytes(&local_path).max(report.bytes)
+                } else {
+                    report.bytes.max(local_bytes(&local_path))
+                };
+                let rate = meter.rate(size_bytes);
+                let hop_note = if report.hops > 1 {
+                    format!(" ({} saltos)", report.hops)
+                } else {
+                    String::new()
+                };
+                return Ok(format!(
+                    "{vpn_note}## Net Transfer ({})\n- **Dispositivo:** `{}` ({})\n- **Local:** `{}` ({} bytes)\n- **Remoto:** `{}`\n- **Protocolo:** SFTP nativo (russh-sftp{hop_note})\n- **Tempo:** {} ms ({rate})",
+                    direction.to_ascii_uppercase(),
+                    dev.display_qualified_name(),
+                    dev.host,
+                    local_path.display(),
+                    size_bytes,
+                    remote_raw,
+                    report.elapsed_ms
+                ));
+            }
+            Err(ssh_native::SshOpenError::FallbackToOsSsh(_)) => {}
+            Err(e) => {
+                return Err(ToolError::Failed(format!(
+                    "SFTP falhou ({}): {e}",
+                    dev.display_qualified_name()
+                )));
+            }
+        }
+    }
 
     let askpass = match password.as_deref() {
         Some(_) => Some(AskPassScript::create().map_err(|e| {
@@ -680,6 +732,128 @@ pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> 
         remote_raw,
         elapsed_ms
     ))
+}
+
+pub(super) fn net_tunnel(args: &Value, ctx: &CallCtx<'_>, _exec: &Exec<'_>) -> Result<String> {
+    let action = opt_str(args, "action")
+        .unwrap_or("open")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "list" | "ls" => {
+            let items = ssh_native::list_local_tunnels();
+            if items.is_empty() {
+                return Ok("Nenhum túnel SSH local ativo.".into());
+            }
+            let mut out = String::from(
+                "## Túneis SSH Locais Ativos\n\n| ID | Porta Local | Destino Remoto | Gateway SSH | Conexões |\n|---|---|---|---|---|\n",
+            );
+            for t in items {
+                out.push_str(&format!(
+                    "| `{}` | `{}` | `{}:{}` | `{}` | {} |\n",
+                    t.id,
+                    t.local_addr,
+                    t.remote_host,
+                    t.remote_port,
+                    t.target,
+                    t.active_connections
+                ));
+            }
+            Ok(out)
+        }
+        "close" | "stop" | "rm" => {
+            let id = str_arg(args, "id")?;
+            ssh_native::close_local_tunnel(id).map_err(ToolError::Failed)?;
+            Ok(format!("Túnel `{}` encerrado.", id.trim()))
+        }
+        "open" | "start" | "create" => {
+            let remote_port_u64 = args["remote_port"]
+                .as_u64()
+                .filter(|&p| (1..=65_535).contains(&p))
+                .ok_or_else(|| {
+                    ToolError::BadArguments(
+                        "informe `remote_port` (1..=65535) para `net_tunnel`".into(),
+                    )
+                })?;
+            let remote_port = remote_port_u64 as u16;
+            let remote_host = opt_str(args, "remote_host").unwrap_or("127.0.0.1");
+            let local_port = args["local_port"]
+                .as_u64()
+                .filter(|&p| p <= 65_535)
+                .unwrap_or(0) as u16;
+            let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(20).clamp(5, 120);
+
+            let mut dev = resolve_connect_device(args, ctx)?;
+            if dev.secret_ref.is_none() {
+                if let Some(ps) = opt_str(args, "password_secret") {
+                    dev.secret_ref = Some(ps.to_string());
+                }
+            }
+            let root = zerith_core::Paths::resolve().root().to_path_buf();
+            let auto_vpn = args["auto_vpn"].as_bool().unwrap_or(true);
+            let mut vpn_note = String::new();
+            if auto_vpn {
+                if let Some(vpn_name) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let profiles = super::list_wireguard_profiles(ctx.workspace, Some(&root));
+                    let tunnels = super::system_wireguard_tunnels();
+                    if super::endpoint_needs_vpn(&dev, &profiles, &tunnels).0 {
+                        let msg = ensure_exclusive_wireguard_vpn(vpn_name, ctx.workspace, &root)
+                            .map_err(ToolError::Failed)?;
+                        vpn_note = format!("[VPN: {msg}]\n");
+                    }
+                }
+            }
+
+            let client_profiles =
+                load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
+            let ConnectPasswords { password, .. } =
+                resolve_connect_passwords(args, &dev, &client_profiles)?;
+            let jump_password = resolve_jump_password(&dev, &root, &client_profiles, ctx.workspace);
+
+            let eff_port = if dev.port == 0 { 22 } else { dev.port };
+            let id_file = dev
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let eff_user = login_user(&dev, dev.user.trim());
+            let target_hop = ssh_native::SshHop {
+                host: dev.host.trim().to_string(),
+                port: eff_port,
+                user: eff_user.clone(),
+                password,
+                identity_file: id_file,
+            };
+
+            let info = ssh_native::open_local_port_forward(
+                dev.jump_host.as_deref(),
+                jump_password,
+                &eff_user,
+                target_hop,
+                remote_host,
+                remote_port,
+                local_port,
+                Duration::from_secs(timeout_secs),
+            )
+            .map_err(|e| ToolError::Failed(format!("net_tunnel falhou: {e}")))?;
+
+            Ok(format!(
+                "{vpn_note}## Túnel SSH Aberto (`{}`)\n- **Endpoint Local:** `{}`\n- **Destino Remoto (via `{}`):** `{}:{}`\n- Use `net_api` ou qualquer cliente local apontando para `http://{}` / `{}` e encerre depois com `net_tunnel(action=\"close\", id=\"{}\")`.",
+                info.id,
+                info.local_addr,
+                info.target,
+                info.remote_host,
+                info.remote_port,
+                info.local_addr,
+                info.local_addr,
+                info.id
+            ))
+        }
+        other => Err(ToolError::BadArguments(format!(
+            "action inválido `{other}` em `net_tunnel` (use `open`, `list` ou `close`)"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

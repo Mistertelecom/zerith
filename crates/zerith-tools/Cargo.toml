@@ -41,6 +41,8 @@ russh = { version = "0.66", default-features = false, features = [
 ] }
 # `read_file` on a .pdf (datasheets, manuals): text by page, pure Rust, MIT.
 pdf-extract = "0.12"
+# `read_file` on spreadsheets (.xlsx, .xls, .xlsb, .xlsm, .ods), pure Rust, MIT.
+calamine = "0.40"
 # In-process syntax check after a write (postcheck.rs), all MIT. Grammars:
 # the languages the LSP client serves.
 tree-sitter = "0.27.2"

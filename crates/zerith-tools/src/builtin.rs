@@ -121,11 +121,12 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
     vec![
         tool(
             "read_file",
-            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê o texto de PDFs (datasheet, manual), página por página: aí offset/limit contam páginas.",
+            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê PDFs (página por página) e planilhas Excel/OpenDocument (.xlsx, .xls, .xlsb, .xlsm, .ods) em tabelas Markdown (com `sheet`, `offset` e `limit` por linha).",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "primeira linha (1 = início); negativo = últimas N linhas"},
-                "limit": {"type": "integer", "description": "máximo de linhas (padrão 2000)"},
+                "limit": {"type": "integer", "description": "máximo de linhas (padrão 2000; 200 em planilhas)"},
+                "sheet": {"type": "string", "description": "opcional: nome da aba ao ler planilhas (.xlsx, .xls, .xlsb, .xlsm, .ods)"},
                 "outline": {"type": "boolean", "description": "lista só os símbolos do arquivo, com a linha"},
                 "symbol": {"type": "string", "description": "Read only this definition (function, method, class, struct...) instead of offset/limit: `name`, or `Parent.name` to pick the one inside a class/impl. Rust, Python, JS/TS, Go, C/C++."}
             }, "required": ["path"]}),
@@ -542,6 +543,169 @@ fn read_pdf(path: &std::path::Path, args: &Value, raw: &[u8]) -> Result<String> 
     Ok(out)
 }
 
+fn is_spreadsheet_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "xlsx" | "xls" | "xlsb" | "xlsm" | "ods"
+            )
+        })
+}
+
+fn col_label(mut idx: usize) -> String {
+    let mut s = String::new();
+    loop {
+        let rem = idx % 26;
+        s.push((b'A' + rem as u8) as char);
+        if idx < 26 {
+            break;
+        }
+        idx = idx / 26 - 1;
+    }
+    s.chars().rev().collect()
+}
+
+fn sanitize_cell(raw: &str) -> String {
+    raw.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|")
+}
+
+fn format_cell(cell: &calamine::Data) -> String {
+    use calamine::Data;
+    match cell {
+        Data::Empty => String::new(),
+        Data::Int(v) => v.to_string(),
+        Data::Float(v) => v.to_string(),
+        Data::String(s) => sanitize_cell(s),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTime(dt) => dt.to_string(),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => sanitize_cell(s),
+        Data::Error(e) => format!("#ERR({e:?})"),
+    }
+}
+
+fn read_spreadsheet(path: &std::path::Path, args: &Value) -> Result<String> {
+    use calamine::{open_workbook_auto, Reader};
+    const SPREADSHEET_CHAR_CAP: usize = 60_000;
+
+    let mut wb = open_workbook_auto(path).map_err(|e| {
+        ToolError::Failed(format!(
+            "não consegui abrir planilha {}: {e}",
+            path.display()
+        ))
+    })?;
+    let all_sheets = wb.sheet_names();
+    if all_sheets.is_empty() {
+        return Ok(format!("Planilha {} (0 abas)\n", path.display()));
+    }
+
+    let requested_sheet = args["sheet"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let selected_sheets: Vec<String> = match requested_sheet {
+        Some(req) => {
+            if let Some(exact) = all_sheets.iter().find(|s| s.as_str() == req) {
+                vec![exact.clone()]
+            } else if let Some(ci) = all_sheets.iter().find(|s| s.eq_ignore_ascii_case(req)) {
+                vec![ci.clone()]
+            } else {
+                return Err(ToolError::Failed(format!(
+                    "aba `{req}` não encontrada em {}; abas disponíveis: {}",
+                    path.display(),
+                    all_sheets.join(", ")
+                )));
+            }
+        }
+        None => all_sheets.clone(),
+    };
+
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(200).max(1) as usize;
+
+    let mut out = format!(
+        "Planilha {} (abas: {})\n",
+        path.display(),
+        all_sheets.join(", ")
+    );
+    let mut truncated = false;
+    let single_sheet = selected_sheets.len() == 1;
+
+    for sheet_name in &selected_sheets {
+        if out.len() >= SPREADSHEET_CHAR_CAP {
+            out.push_str(&format!(
+                "\n[saída limitada a ~{SPREADSHEET_CHAR_CAP} caracteres; passe `sheet` ou `offset`/`limit`]\n"
+            ));
+            break;
+        }
+        let range = wb
+            .worksheet_range(sheet_name)
+            .map_err(|e| ToolError::Failed(format!("erro lendo aba `{sheet_name}`: {e}")))?;
+        let (total_rows, total_cols) = range.get_size();
+        out.push_str(&format!(
+            "\n### Aba `{sheet_name}` ({total_rows} linhas x {total_cols} colunas)\n"
+        ));
+        if total_rows == 0 || total_cols == 0 {
+            out.push_str("[aba vazia]\n");
+            continue;
+        }
+        if offset > total_rows {
+            if single_sheet {
+                return Err(ToolError::Failed(format!(
+                    "aba `{sheet_name}` tem {total_rows} linhas; offset {offset} passa do fim"
+                )));
+            }
+            out.push_str(&format!(
+                "[offset {offset} além do fim desta aba ({total_rows} linhas)]\n"
+            ));
+            continue;
+        }
+
+        out.push_str("| Linha |");
+        for c in 0..total_cols {
+            out.push_str(&format!(" {} |", col_label(c)));
+        }
+        out.push('\n');
+        out.push_str("|---|");
+        for _ in 0..total_cols {
+            out.push_str("---|");
+        }
+        out.push('\n');
+
+        let mut last_shown = offset - 1;
+        for (idx, row) in range.rows().enumerate().skip(offset - 1).take(limit) {
+            if out.len() >= SPREADSHEET_CHAR_CAP {
+                truncated = true;
+                break;
+            }
+            let row_num = idx + 1;
+            out.push_str(&format!("| {row_num} |"));
+            for c in 0..total_cols {
+                let val = row.get(c).map(format_cell).unwrap_or_default();
+                out.push_str(&format!(" {val} |"));
+            }
+            out.push('\n');
+            last_shown = row_num;
+        }
+        if last_shown < total_rows {
+            let reason = if truncated {
+                "limite de caracteres"
+            } else {
+                "limit"
+            };
+            out.push_str(&format!(
+                "\n[mostradas linhas {offset}..={last_shown} de {total_rows} em `{sheet_name}` ({reason}); continue com sheet=\"{sheet_name}\", offset={}]\n",
+                last_shown + 1
+            ));
+        }
+    }
+
+    Ok(out)
+}
+
 /// Characters of one line `read_file` shows before cutting it.
 const READ_LINE_CHARS: usize = 2000;
 /// Characters one `read_file` call returns, roughly (stops on a line boundary).
@@ -705,6 +869,16 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
         )));
     }
     let file_len = std::fs::metadata(&path)?.len();
+    if is_spreadsheet_ext(&path) {
+        if file_len > 50 * 1024 * 1024 {
+            return Err(ToolError::Failed(format!(
+                "planilha grande demais ({}, {file_len} bytes; limite 50 MB)",
+                path.display()
+            )));
+        }
+        exec.host.note_read(&path);
+        return read_spreadsheet(&path, args);
+    }
     if file_len > LARGE_READ_BYTES {
         use std::io::Read;
         let mut sniff = vec![0u8; BINARY_SNIFF_BYTES];
@@ -3642,5 +3816,157 @@ mod ondav4_tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"\xEF\xBB\xBFx\r\ny\r\n");
+    }
+
+    fn build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let name_bytes = name.as_bytes();
+            let nlen = name_bytes.len() as u16;
+            let size = data.len() as u32;
+
+            // Local file header (STORE method = 0)
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&nlen.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn read_file_reads_ods_spreadsheet_with_markdown_table_and_sheet_pagination() {
+        let dir = tempfile::tempdir().unwrap();
+        let ods_path = dir.path().join("pops.ods");
+        let content_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Roteadores">
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>Host</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>IP | Porta</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>borda-01</text:p></table:table-cell>
+          <table:table-cell office:value-type="float" office:value="22"><text:p>22</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>olt-02</text:p></table:table-cell>
+          <table:table-cell office:value-type="float" office:value="2222"><text:p>2222</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+      <table:table table:name="VLANs">
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>VLAN</text:p></table:table-cell>
+          <table:table-cell office:value-type="float" office:value="100"><text:p>100</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>"#;
+        let manifest_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>"#;
+        let zip_bytes = build_store_zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            ("META-INF/manifest.xml", manifest_xml),
+            ("content.xml", content_xml),
+        ]);
+        std::fs::write(&ods_path, zip_bytes).unwrap();
+
+        let policy = zerith_security::Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::AcceptEdits,
+            dir.path(),
+        );
+        let ctx = CallCtx {
+            workspace: dir.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let reg = Registry::new();
+
+        let all_out = reg
+            .call("read_file", &json!({"path": "pops.ods"}), &ctx)
+            .unwrap();
+        assert!(all_out.contains("abas: Roteadores, VLANs"), "{all_out}");
+        assert!(all_out.contains("IP \\| Porta"), "{all_out}");
+        assert!(all_out.contains("borda-01"), "{all_out}");
+        assert!(all_out.contains("VLANs"), "{all_out}");
+
+        let paged = reg
+            .call(
+                "read_file",
+                &json!({"path": "pops.ods", "sheet": "Roteadores", "offset": 2, "limit": 1}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(paged.contains("| 2 | borda-01 |"), "{paged}");
+        assert!(!paged.contains("olt-02"), "{paged}");
+        assert!(paged.contains("offset=3"), "{paged}");
     }
 }

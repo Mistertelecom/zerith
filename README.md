@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.97" src="https://img.shields.io/badge/release-v0.4.97-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.98" src="https://img.shields.io/badge/release-v0.4.98-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.97 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.98 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,11 @@
 
 ---
 
-## What's New in `v0.4.97`
+## What's New in `v0.4.98`
+
+- **UTF-8 Safety in Temporal Memory Queries (`zerith-memory`):** Fixed a panic in `parse_explicit_iso_date` when user prompts contain un-folded multi-byte UTF-8 characters (such as em-dash `—` or emojis) by scanning raw ASCII byte slices directly without `&str` slicing.
+
+### Previous (`v0.4.97`)
 
 - **Native `.docx` Reading in `read_file`:** Reads Microsoft Word (`.docx`) paragraphs, headings, and tables directly as paginated Markdown without Python/COM dependencies (`zip` + `quick-xml`).
 - **SSH Connection Pool + Multi-Hop `jump_host` in Workflows:** 90s TTL `russh` session multiplexing across probes/SFTP/shells in `zerith-tools` plus native multi-hop `direct-tcpip` jump execution in `zerith-workflows`.

@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.95" src="https://img.shields.io/badge/release-v0.4.95-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.96" src="https://img.shields.io/badge/release-v0.4.96-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.95 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.96 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,15 @@
 
 ---
 
-## What's New in `v0.4.95`
+## What's New in `v0.4.96`
+
+- **Pure-Rust Network Stack (`russh`, `russh-sftp`, `snmp2`, `hickory-resolver`, Win32 ICMP):** Replaced external `ssh`/`plink`/`SSH_ASKPASS`/`scp` and `net-snmp` CLI subprocesses with native multi-hop SSH & `jump_host` sessions, chunked SFTP transfers in `net_transfer`, persistent local SSH port forwarding (`net_tunnel`), native SNMPv3/v2c (`snmp2`), pure-Rust async DNS diagnostics with DoH/DoT & propagation `compare` (`net_dns`), and native Win32 ICMP ping, p95 RTT, DF=1 Path MTU, MTR-style hop traceroute & multi-host parallel sweep (`net_path`).
+- **5th Offline Semantic Memory Arm (`sqlite-vec` + `fastembed`):** Added local multilingual embedding + cross-encoder reranking alongside FTS5 BM25, trigram, temporal decay, and 1-hop graph recall (with `zerith memory semantic-status` and `semantic-init`).
+- **Native Spreadsheets in `read_file` (`calamine`):** Reads `.xlsx`, `.xls`, `.xlsb`, `.xlsm`, and `.ods` spreadsheets directly as paginated Markdown tables (`sheet`, `offset`, `limit`).
+- **Helix-Style Fuzzy Matching (`nucleo-matcher`):** Shared Smith-Waterman fuzzy ranking across Desktop `@` file mentions (`workspace_files`), `glob(fuzzy=...)`, and inventory typo suggestions.
+- **Real-Time Syslog & SNMP Trap Daemon (`zerith daemon`):** Optional `--syslog-bind` (UDP 514) and `--trap-bind` (UDP 162) listeners with NOC critical alert classification, redacted `net_events.jsonl` logging, 60s deduplication cooldown, and Telegram alert dispatch.
+
+### Previous (`v0.4.95`)
 
 - **`jump_host` Inventory Reachability Probes (`zerith-desktop` + `zerith-tools`):** Fixed `probe_via_ssh_jump` to separate custom `:port` into `-p <port>` (instead of passing an invalid `host:port` positional destination to `ssh -W`) and authenticate password-protected jump hosts via `SSH_ASKPASS` (`AskPassScript` + `resolve_jump_password`), so devices reached through non-standard-port or passworded jump hosts accurately report online.
 

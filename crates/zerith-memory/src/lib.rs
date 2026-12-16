@@ -11,6 +11,7 @@ pub mod extract;
 pub mod fusion;
 pub mod graph;
 pub mod pages;
+pub mod semantic;
 pub mod sqlite;
 pub mod temporal;
 pub mod trigram;

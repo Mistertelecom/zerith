@@ -4,9 +4,12 @@
 //! storing the same sentence twice updates the timestamp instead of creating a
 //! second memory.
 
+use std::sync::Arc;
+
 use crate::backend::{
     Confidence, Fact, FactKind, MemoryBackend, MemoryError, RecallHit, Result, Scope,
 };
+use crate::semantic::{CandidateReranker, SemanticStats, TextEmbedder};
 use rusqlite::{params, Connection, OptionalExtension};
 use zerith_sessions::migrations::now_ms;
 
@@ -221,6 +224,8 @@ pub fn same_subject(a: &str, b: &str) -> bool {
 
 pub struct SqliteMemory {
     pub(crate) conn: Connection,
+    embedder: Option<Arc<dyn TextEmbedder>>,
+    reranker: Option<Arc<dyn CandidateReranker>>,
 }
 
 const COLUMNS: &str = "id, scope, kind, text, source, session_id, confidence, \
@@ -229,7 +234,35 @@ const COLUMNS: &str = "id, scope, kind, text, source, session_id, confidence, \
 impl SqliteMemory {
     /// Takes a connection whose schema `zerith-sessions` already migrated.
     pub fn new(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            embedder: None,
+            reranker: None,
+        }
+    }
+
+    /// Attaches an offline semantic embedder and optional cross-encoder reranker.
+    pub fn with_semantic(
+        mut self,
+        embedder: Option<Arc<dyn TextEmbedder>>,
+        reranker: Option<Arc<dyn CandidateReranker>>,
+    ) -> Self {
+        self.embedder = embedder;
+        self.reranker = reranker;
+        self
+    }
+
+    /// Backfills missing embeddings for up to `batch_size` active facts.
+    pub fn backfill_semantic(&self, batch_size: usize) -> Result<usize> {
+        let Some(ref emb) = self.embedder else {
+            return Ok(0);
+        };
+        crate::semantic::backfill_embeddings(&self.conn, emb.as_ref(), batch_size)
+    }
+
+    /// Returns active vs indexed semantic vector counts and loaded `sqlite-vec` version.
+    pub fn semantic_stats(&self) -> Result<SemanticStats> {
+        crate::semantic::semantic_stats(&self.conn)
     }
 
     /// Opens or creates the database, running the shared migrations. After
@@ -238,8 +271,21 @@ impl SqliteMemory {
     /// earlier import filed as preferences get their real kind
     /// ([`Self::reclassify_imported_profile`]).
     pub fn open(path: impl AsRef<std::path::Path>) -> std::result::Result<Self, MemoryError> {
-        let store = zerith_sessions::Store::open(path)?;
-        let mem = Self::new(store.into_conn());
+        let path_ref = path.as_ref();
+        let store = zerith_sessions::Store::open(path_ref)?;
+        #[allow(unused_mut)]
+        let mut mem = Self::new(store.into_conn());
+        #[cfg(feature = "semantic-fastembed")]
+        if std::env::var("ZERITH_DISABLE_SEMANTIC").as_deref() != Ok("1") {
+            if let Some(dir) = path_ref.parent() {
+                let cache_dir = crate::semantic::local::FastEmbedEngine::default_cache_dir(dir);
+                let engine = crate::semantic::local::FastEmbedEngine::new_cache_only(cache_dir);
+                mem = mem.with_semantic(
+                    Some(Arc::clone(&engine) as Arc<dyn TextEmbedder>),
+                    Some(engine as Arc<dyn CandidateReranker>),
+                );
+            }
+        }
         let _ = mem.archive_stale_zerith_facts();
         let _ = mem.reclassify_imported_profile();
         Ok(mem)
@@ -574,6 +620,22 @@ impl MemoryBackend for SqliteMemory {
         )?;
         let _ =
             crate::graph::index_fact_entities(&self.conn, id, scope.write_for(kind), text, &[], ts);
+        if let Some(ref emb) = self.embedder {
+            if emb.is_ready() {
+                if let Ok(mut vecs) = emb.embed_passages(&[text.to_string()]) {
+                    if let Some(vec) = vecs.pop() {
+                        let _ = crate::semantic::upsert_fact_embedding(
+                            &self.conn,
+                            id,
+                            emb.model_id(),
+                            text,
+                            &vec,
+                            ts,
+                        );
+                    }
+                }
+            }
+        }
         let _ = self.mark_pages_dirty(scope.write_for(kind));
         Ok(id)
     }
@@ -648,8 +710,29 @@ impl MemoryBackend for SqliteMemory {
             }
         }
 
-        // 4. Lightweight 1-hop entity/link graph arm seeded only by strong hits
-        // (avoids expanding single-word incidental BM25 overlaps across unrelated entities).
+        // 5. Offline semantic vector arm (sqlite-vec + local embedder when ready)
+        let mut semantic_facts: Vec<Fact> = Vec::new();
+        if let Some(ref emb) = self.embedder {
+            if emb.is_ready() {
+                let _ = crate::semantic::backfill_embeddings(&self.conn, emb.as_ref(), 32);
+                if let Ok(qvec) = emb.embed_query(query) {
+                    if let Ok(found) = crate::semantic::search_semantic(
+                        &self.conn,
+                        scope,
+                        &qvec,
+                        fetch,
+                        crate::semantic::DEFAULT_MIN_SIMILARITY,
+                    ) {
+                        if !found.is_empty() {
+                            semantic_facts = found.clone();
+                            arms.push((crate::fusion::Arm::Semantic, found));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Lightweight 1-hop entity/link graph arm seeded by strong lexical/semantic hits
         let q_terms: Vec<String> = crate::trigram::words(query)
             .into_iter()
             .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(&w.as_str()))
@@ -664,7 +747,11 @@ impl MemoryBackend for SqliteMemory {
             q_terms.iter().filter(|t| f_words.contains(*t)).count() >= min_seed_terms
         });
         let mut seed_ids: Vec<i64> = Vec::new();
-        for f in strong_bm25.take(5).chain(trgm_facts.iter().take(5)) {
+        for f in strong_bm25
+            .take(5)
+            .chain(trgm_facts.iter().take(5))
+            .chain(semantic_facts.iter().take(2))
+        {
             if !seed_ids.contains(&f.id) {
                 seed_ids.push(f.id);
                 if seed_ids.len() >= 8 {
@@ -688,6 +775,18 @@ impl MemoryBackend for SqliteMemory {
 
         let mut hits =
             crate::fusion::rrf_fuse(&arms, 60.0, &crate::fusion::BoostConfig::default(), now);
+        if let Some(ref rr) = self.reranker {
+            if rr.is_ready() && hits.len() > 1 {
+                let rerank_n = hits.len().min(limit.max(12));
+                let docs: Vec<String> = hits[..rerank_n]
+                    .iter()
+                    .map(|h| h.fact.text.clone())
+                    .collect();
+                if let Ok(scores) = rr.rerank(query, &docs) {
+                    hits = crate::fusion::apply_rerank(hits, &scores);
+                }
+            }
+        }
         hits.truncate(limit);
         Ok(hits)
     }
@@ -732,6 +831,27 @@ impl MemoryBackend for SqliteMemory {
         }
         if let Ok(fact) = self.get(id) {
             let _ = crate::graph::index_fact_entities(&self.conn, id, &fact.scope, text, &[], ts);
+            let mut updated_vec = false;
+            if let Some(ref emb) = self.embedder {
+                if emb.is_ready() {
+                    if let Ok(mut vecs) = emb.embed_passages(&[text.to_string()]) {
+                        if let Some(vec) = vecs.pop() {
+                            updated_vec = crate::semantic::upsert_fact_embedding(
+                                &self.conn,
+                                id,
+                                emb.model_id(),
+                                text,
+                                &vec,
+                                ts,
+                            )
+                            .is_ok();
+                        }
+                    }
+                }
+            }
+            if !updated_vec {
+                let _ = crate::semantic::invalidate_fact_meta(&self.conn, id);
+            }
             let _ = self.mark_pages_dirty(&fact.scope);
         }
         Ok(())
@@ -745,6 +865,7 @@ impl MemoryBackend for SqliteMemory {
         if n == 0 {
             return Err(MemoryError::NotFound(id));
         }
+        let _ = crate::semantic::delete_fact_embedding(&self.conn, id);
         Ok(())
     }
 
@@ -1453,5 +1574,197 @@ mod fts_tests {
         let saved = mem.get(id2).unwrap();
         assert!(saved.text.contains("Servidor Orion"));
         assert!(!saved.text.contains("sk-ant-api03"));
+    }
+
+    struct MockEmbedder {
+        ready: bool,
+    }
+
+    impl MockEmbedder {
+        fn basis(text: &str) -> Vec<f32> {
+            let mut v = vec![0.0f32; crate::semantic::EMBEDDING_DIM];
+            let t = text.to_ascii_lowercase();
+            if t.contains("fibra")
+                || t.contains("óptico")
+                || t.contains("rompimento")
+                || t.contains("onu")
+            {
+                v[0] = 1.0;
+            } else if t.contains("bgp") || t.contains("asn") || t.contains("peering") {
+                v[1] = 1.0;
+            } else if t.contains("postgres") || t.contains("database") {
+                v[2] = 1.0;
+            } else {
+                v[3] = 1.0;
+            }
+            v
+        }
+    }
+
+    impl crate::semantic::TextEmbedder for MockEmbedder {
+        fn model_id(&self) -> &str {
+            "mock-e5"
+        }
+        fn is_ready(&self) -> bool {
+            self.ready
+        }
+        fn embed_passages(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|t| Self::basis(t)).collect())
+        }
+        fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+            Ok(Self::basis(query))
+        }
+    }
+
+    struct MockReranker {
+        ready: bool,
+        prefer_substring: &'static str,
+    }
+
+    impl crate::semantic::CandidateReranker for MockReranker {
+        fn model_id(&self) -> &str {
+            "mock-reranker"
+        }
+        fn is_ready(&self) -> bool {
+            self.ready
+        }
+        fn rerank(&self, _query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
+            Ok(documents
+                .iter()
+                .enumerate()
+                .map(|(idx, d)| {
+                    let s = if d.contains(self.prefer_substring) {
+                        5.0
+                    } else {
+                        -1.0
+                    };
+                    (idx, s)
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn fifth_semantic_arm_recalls_zero_lexical_overlap_facts() {
+        let mem = SqliteMemory::open_in_memory()
+            .unwrap()
+            .with_semantic(Some(Arc::new(MockEmbedder { ready: true })), None);
+        let s = Scope::user("u");
+        let target_id = mem
+            .remember(
+                &s,
+                FactKind::Fact,
+                "rompimento recorrente na caixa óptica da avenida central",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Fact,
+            "postgres usa porta padrão 5432 no billing",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
+
+        // Query has ZERO lexical/trigram overlap with `target_id` (only "ONU"),
+        // yet semantic embedding lands cleanly on dimension 0.
+        let hits = mem.recall(&s, "ONU", 5).unwrap();
+        assert_eq!(hits.len(), 1, "expected only the semantic hit: {hits:?}");
+        assert_eq!(hits[0].fact.id, target_id);
+        assert!(hits[0].hybrid_match);
+    }
+
+    #[test]
+    fn reranker_reorders_fused_candidates_and_preserves_negative_scores() {
+        let mem = SqliteMemory::open_in_memory().unwrap().with_semantic(
+            Some(Arc::new(MockEmbedder { ready: true })),
+            Some(Arc::new(MockReranker {
+                ready: true,
+                prefer_substring: "backup ASN269000",
+            })),
+        );
+        let s = Scope::user("u");
+        // Both match "bgp"; id1 has more lexical repetition, id2 is what the cross-encoder prefers.
+        mem.remember(
+            &s,
+            FactKind::Fact,
+            "bgp bgp peering bgp geral de testes",
+            Confidence::Confirmed,
+            None,
+        )
+        .unwrap();
+        let preferred_id = mem
+            .remember(
+                &s,
+                FactKind::Fact,
+                "peering bgp backup ASN269000 ativo na borda",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+
+        let hits = mem.recall(&s, "bgp", 5).unwrap();
+        assert!(hits.len() >= 2);
+        assert_eq!(hits[0].fact.id, preferred_id);
+        assert!(hits[0].score < 0.0 && hits[0].score < hits[1].score);
+    }
+
+    #[test]
+    fn update_and_forget_sync_vec_facts_and_backfill_catches_existing_facts() {
+        // Save facts BEFORE attaching semantic embedder (simulates existing database).
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("u");
+        let id = mem
+            .remember(
+                &s,
+                FactKind::Fact,
+                "banco postgres antigo na porta 5432",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        assert_eq!(mem.semantic_stats().unwrap().indexed_facts, 0);
+
+        let mem = mem.with_semantic(Some(Arc::new(MockEmbedder { ready: true })), None);
+        let filled = mem.backfill_semantic(10).unwrap();
+        assert_eq!(filled, 1);
+        assert_eq!(mem.semantic_stats().unwrap().indexed_facts, 1);
+
+        // Update moves fact semantics from database (dim 2) to BGP/ASN (dim 1)
+        mem.update(id, "sessão BGP ASN principal no núcleo")
+            .unwrap();
+        let bgp_hits = mem.recall(&s, "peering", 5).unwrap();
+        assert_eq!(bgp_hits.first().map(|h| h.fact.id), Some(id));
+
+        // Forget removes vector row too
+        mem.forget(id).unwrap();
+        assert_eq!(mem.semantic_stats().unwrap().indexed_facts, 0);
+        assert!(mem.recall(&s, "peering", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recall_degrades_gracefully_when_embedder_not_ready() {
+        let mem = SqliteMemory::open_in_memory().unwrap().with_semantic(
+            Some(Arc::new(MockEmbedder { ready: false })),
+            Some(Arc::new(MockReranker {
+                ready: false,
+                prefer_substring: "never",
+            })),
+        );
+        let s = Scope::user("u");
+        let id = mem
+            .remember(
+                &s,
+                FactKind::Fact,
+                "MikroTik RouterOS 7 na borda",
+                Confidence::Confirmed,
+                None,
+            )
+            .unwrap();
+        assert_eq!(mem.backfill_semantic(10).unwrap(), 0);
+        let hits = mem.recall(&s, "RouterOS", 5).unwrap();
+        assert_eq!(hits.first().map(|h| h.fact.id), Some(id));
     }
 }

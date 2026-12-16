@@ -9,7 +9,7 @@ use rusqlite::Connection;
 /// Highest version this build knows. Migrations are applied by version number,
 /// not by "everything above the maximum", so a gap (v6 present, v5 not yet) is
 /// filled in later instead of being skipped forever.
-pub const CURRENT_VERSION: i32 = 13;
+pub const CURRENT_VERSION: i32 = 14;
 
 /// Sequential migrations. Index 0 is version 1.
 const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
@@ -18,7 +18,7 @@ const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 /// Task list owns v5, checkpoints v6, usage/cooldowns v7, session folder v8,
 /// prompt cache & TTFT metrics v9, scheduled cron tasks v10, memory curation v11,
 /// memory proof_count/occurred_at and lightweight entity/link graph v12,
-/// living memory pages (Mental Models) v13.
+/// living memory pages (Mental Models) v13, sqlite-vec semantic index v14.
 const VERSIONED: &[(i32, &str)] = &[
     (5, V5),
     (6, V6),
@@ -29,7 +29,23 @@ const VERSIONED: &[(i32, &str)] = &[
     (11, V11),
     (12, V12),
     (13, V13),
+    (14, V14),
 ];
+
+const V14: &str = r#"
+-- Offline semantic vector index (sqlite-vec) + metadata for incremental backfill.
+CREATE VIRTUAL TABLE IF NOT EXISTS vec_facts USING vec0(
+    fact_id INTEGER PRIMARY KEY,
+    embedding float[384] distance_metric=cosine
+);
+CREATE TABLE IF NOT EXISTS memory_vec_meta (
+    fact_id    INTEGER PRIMARY KEY REFERENCES memory_facts(id) ON DELETE CASCADE,
+    model      TEXT NOT NULL,
+    text_hash  TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_vec_meta_by_model ON memory_vec_meta(model);
+"#;
 
 const V13: &str = r#"
 -- Living memory pages (Mental Models): synthesized per-scope summaries read

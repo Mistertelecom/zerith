@@ -189,6 +189,8 @@ pub enum MemoryError {
     Import { line: usize, message: String },
     #[error("supersede would form a cycle")]
     Cycle,
+    #[error("semantic: {0}")]
+    Semantic(String),
 }
 
 pub type Result<T> = std::result::Result<T, MemoryError>;

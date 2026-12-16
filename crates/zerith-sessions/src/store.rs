@@ -34,14 +34,37 @@ pub struct Rewritten {
     pub events: usize,
 }
 
+/// Registers the compiled `sqlite-vec` C extension once per process so every
+/// newly opened SQLite connection (including read-only or in-memory ones)
+/// natively supports `vec0` virtual tables and `vec_version()`.
+pub fn ensure_sqlite_vec() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: `sqlite3_vec_init` matches SQLite's `sqlite3_auto_extension` entry point ABI.
+        unsafe {
+            type AutoExtFn = unsafe extern "C" fn(
+                *mut rusqlite::ffi::sqlite3,
+                *mut *mut std::ffi::c_char,
+                *const rusqlite::ffi::sqlite3_api_routines,
+            ) -> std::ffi::c_int;
+            let init_fn: AutoExtFn = std::mem::transmute::<*const (), AutoExtFn>(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            );
+            rusqlite::ffi::sqlite3_auto_extension(Some(init_fn));
+        }
+    });
+}
+
 impl Store {
     /// Opens (creating if needed) the database and runs migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        ensure_sqlite_vec();
         let conn = Connection::open(path)?;
         Self::prepare(conn)
     }
 
     pub fn open_in_memory() -> Result<Self> {
+        ensure_sqlite_vec();
         Self::prepare(Connection::open_in_memory()?)
     }
 

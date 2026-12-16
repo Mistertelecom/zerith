@@ -13,6 +13,7 @@ use crate::backend::{Fact, RecallHit};
 pub enum Arm {
     Bm25,
     Trigram,
+    Semantic,
     Graph,
     Temporal,
 }
@@ -25,6 +26,8 @@ pub struct BoostConfig {
     pub temporal_rank_divisor: f64,
     /// Rank divisor for 1-hop graph neighbors.
     pub graph_rank_divisor: f64,
+    /// Rank divisor for the offline semantic vector arm.
+    pub semantic_rank_divisor: f64,
 }
 
 impl Default for BoostConfig {
@@ -33,6 +36,7 @@ impl Default for BoostConfig {
             project_rank_divisor: 1.5,
             temporal_rank_divisor: 2.0,
             graph_rank_divisor: 1.25,
+            semantic_rank_divisor: 1.35,
         }
     }
 }
@@ -60,6 +64,7 @@ pub fn rrf_fuse(
     for (arm, facts) in arms {
         let arm_divisor = match arm {
             Arm::Bm25 | Arm::Trigram => 1.0,
+            Arm::Semantic => boosts.semantic_rank_divisor.max(1.0),
             Arm::Temporal => boosts.temporal_rank_divisor.max(1.0),
             Arm::Graph => boosts.graph_rank_divisor.max(1.0),
         };
@@ -104,6 +109,55 @@ pub fn rrf_fuse(
 
     out.sort_by(|a, b| a.score.total_cmp(&b.score));
     out
+}
+
+/// Blends cross-encoder reranker order (65%) with the existing RRF order (35%)
+/// on the reranked prefix while keeping Zerith's negative-is-better score
+/// convention and leaving any un-reranked tail items ordered afterwards.
+pub fn apply_rerank(mut hits: Vec<RecallHit>, rerank_scores: &[(usize, f32)]) -> Vec<RecallHit> {
+    if hits.len() <= 1 || rerank_scores.is_empty() {
+        return hits;
+    }
+
+    let mut ranked: Vec<(usize, f32)> = rerank_scores
+        .iter()
+        .copied()
+        .filter(|&(idx, score)| idx < hits.len() && score.is_finite())
+        .collect();
+    if ranked.is_empty() {
+        return hits;
+    }
+
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut rerank_pos: HashMap<usize, f64> = HashMap::new();
+    for (pos, &(idx, _)) in ranked.iter().enumerate() {
+        rerank_pos.entry(idx).or_insert((pos + 1) as f64);
+    }
+
+    let mut min_blended_neg = 0.0f64;
+    for (idx, hit) in hits.iter_mut().enumerate() {
+        if let Some(&r_rank) = rerank_pos.get(&idx) {
+            let rrf_rank = (idx + 1) as f64;
+            let blended = 0.65 * (100.0 / (60.0 + r_rank)) + 0.35 * (100.0 / (60.0 + rrf_rank));
+            hit.score = -blended;
+            if hit.score < min_blended_neg {
+                min_blended_neg = hit.score;
+            }
+        }
+    }
+
+    // Push un-reranked tail below any reranked item while preserving tail order.
+    let mut tail_offset = 0.001f64;
+    for (idx, hit) in hits.iter_mut().enumerate() {
+        if !rerank_pos.contains_key(&idx) {
+            hit.score = 0.0f64.max(min_blended_neg.abs()) + tail_offset;
+            tail_offset += 0.001;
+        }
+    }
+
+    hits.sort_by(|a, b| a.score.total_cmp(&b.score));
+    hits
 }
 
 /// Round-robin interleave fusion across retrieval arms: `#1` of each arm, then
@@ -183,5 +237,34 @@ mod tests {
         let merged = interleave_fuse(&[vec![f1, f2], vec![f3], vec![f4]], 3);
         let ids: Vec<i64> = merged.iter().map(|f| f.id).collect();
         assert_eq!(ids, vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn apply_rerank_lifts_cross_encoder_winner_and_preserves_negative_scores() {
+        let initial = vec![
+            RecallHit {
+                fact: fact(10, "u", "first"),
+                score: -2.0,
+                hybrid_match: false,
+            },
+            RecallHit {
+                fact: fact(20, "u", "second"),
+                score: -1.8,
+                hybrid_match: true,
+            },
+            RecallHit {
+                fact: fact(30, "u", "tail"),
+                score: -0.5,
+                hybrid_match: false,
+            },
+        ];
+        // Cross-encoder strongly prefers index 1 ("second") over index 0 ("first").
+        let out = apply_rerank(initial, &[(1, 0.95), (0, -0.20)]);
+        assert_eq!(out[0].fact.id, 20);
+        assert_eq!(out[1].fact.id, 10);
+        assert_eq!(out[2].fact.id, 30);
+        assert!(out[0].score < out[1].score);
+        assert!(out[1].score < out[2].score);
+        assert!(out[0].score < 0.0);
     }
 }

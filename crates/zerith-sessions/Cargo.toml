@@ -9,6 +9,7 @@ zerith-core = { path = "../zerith-core" }
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+sqlite-vec = "0.1"
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -729,6 +729,60 @@ fn memory(paths: &Paths, args: &[String], sub: &str) -> Result<(), Box<dyn std::
             let facts = mem.export(&scope)?;
             println!("{}", serde_json::to_string_pretty(&facts)?);
         }
+        "semantic-status" => {
+            let stats = mem.semantic_stats()?;
+            println!(
+                "sqlite-vec  {}",
+                stats.vec_version.as_deref().unwrap_or("indisponível")
+            );
+            println!(
+                "fatos       {}/{} indexados",
+                stats.indexed_facts, stats.total_active_facts
+            );
+            println!(
+                "modelo DB   {}",
+                stats.model.as_deref().unwrap_or("(nenhum vetor gravado)")
+            );
+            let local = zerith_memory::semantic::inspect_local_cache(paths.root());
+            if local.enabled {
+                println!("cache dir   {}", local.cache_dir.display());
+                println!(
+                    "embedder    {} ({})",
+                    zerith_memory::semantic::DEFAULT_MODEL_ID,
+                    if local.embedder_cached {
+                        "em cache (offline)"
+                    } else {
+                        "não baixado — rode `zerith memory semantic-init`"
+                    }
+                );
+                println!(
+                    "reranker    {} ({})",
+                    zerith_memory::semantic::DEFAULT_RERANKER_ID,
+                    if local.reranker_cached {
+                        "em cache (offline)"
+                    } else {
+                        "não baixado — rode `zerith memory semantic-init`"
+                    }
+                );
+            } else {
+                println!("fastembed   desativado na compilação");
+            }
+        }
+        "semantic-init" => {
+            let local = zerith_memory::semantic::inspect_local_cache(paths.root());
+            println!(
+                "Baixando modelos ONNX offline em {}...",
+                local.cache_dir.display()
+            );
+            let (cache_dir, total_indexed, stats) =
+                zerith_memory::semantic::init_local_models_and_backfill(paths.root(), &paths.db())?;
+            println!(
+                "Pronto ({}): {total_indexed} novos vetores gravados ({}/{} ativos indexados).",
+                cache_dir.display(),
+                stats.indexed_facts,
+                stats.total_active_facts
+            );
+        }
         _ => return Err(format!("unknown memory command: {sub}").into()),
     }
     Ok(())

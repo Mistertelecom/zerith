@@ -240,11 +240,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       const unsub = client.subscribeTurn(turnId, {
         onEvent: (ev: TurnEvent) => {
           if (!aliveRef.current) return;
-          if ((window as any).__zerithDebug) console.debug('[zdbg ev]', ev.seq, ev.type, ev.data && typeof ev.data.text === 'string' ? JSON.stringify(ev.data.text.slice(0, 16)) : '');
-          applyLive((prev) => {
-            if ((window as any).__zerithDebug) console.debug('[zdbg upd]', ev.seq, ev.type, 'prev=', prev ? prev.turnId.slice(0, 8) : null, prev ? prev.parts.length : null);
-            return prev && prev.turnId === turnId ? applyTurnEvent(prev, ev) : prev;
-          });
+          applyLive((prev) => (prev && prev.turnId === turnId ? applyTurnEvent(prev, ev) : prev));
           if (TERMINAL.has(ev.type)) setStreamStatus(null);
         },
         onStatus: (status: StreamStatus) => {

@@ -113,15 +113,28 @@ export function createLiveTurn(turnId: string, sessionId: string, at: number = D
   };
 }
 
-function mapLastPart(parts: ChatPart[], fn: (part: ChatPart) => ChatPart | null): ChatPart[] {
-  if (!parts.length) return parts;
-  const last = parts[parts.length - 1];
-  const next = fn(last);
-  if (next === last) return parts;
-  const copy = parts.slice();
-  if (next === null) copy.pop();
-  else copy[copy.length - 1] = next;
-  return copy;
+/**
+ * Estende a última parte se ela for do tipo esperado; caso contrário, ANEXA
+ * uma nova parte (nunca substitui a última). É o que garante que
+ * raciocínio → ferramenta → raciocínio → texto fiquem na ordem cronológica.
+ */
+function appendOrExtend<T extends ChatPart['kind']>(
+  parts: ChatPart[],
+  kind: T,
+  extend: (last: Extract<ChatPart, { kind: T }>, prev: ChatPart) => ChatPart,
+  create: () => ChatPart,
+): ChatPart[] {
+  if (parts.length) {
+    const last = parts[parts.length - 1];
+    if (last.kind === kind) {
+      const next = extend(last as Extract<ChatPart, { kind: T }>, last);
+      if (next === last) return parts;
+      const copy = parts.slice();
+      copy[copy.length - 1] = next;
+      return copy;
+    }
+  }
+  return [...parts, create()];
 }
 
 function markReasoningDone(parts: ChatPart[]): ChatPart[] {
@@ -192,10 +205,11 @@ export function applyTurnEvent(live: LiveTurn, ev: TurnEvent): LiveTurn {
       if (!text) return live;
       return {
         ...live,
-        parts: mapLastPart(live.parts, (last) =>
-          last.kind === 'reasoning' && last.state === 'streaming'
-            ? { ...last, text: last.text + text }
-            : ({ kind: 'reasoning', id: pid(), text, state: 'streaming' } as ChatPart),
+        parts: appendOrExtend(
+          live.parts,
+          'reasoning',
+          (last) => (last.state === 'streaming' ? { ...last, text: last.text + text } : last),
+          () => ({ kind: 'reasoning', id: pid(), text, state: 'streaming' }),
         ),
       };
     }
@@ -205,8 +219,11 @@ export function applyTurnEvent(live: LiveTurn, ev: TurnEvent): LiveTurn {
       const parts = markReasoningDone(live.parts);
       return {
         ...live,
-        parts: mapLastPart(parts, (last) =>
-          last.kind === 'text' ? { ...last, text: last.text + text } : ({ kind: 'text', id: pid(), text } as ChatPart),
+        parts: appendOrExtend(
+          parts,
+          'text',
+          (last) => ({ ...last, text: last.text + text }),
+          () => ({ kind: 'text', id: pid(), text }),
         ),
       };
     }

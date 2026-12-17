@@ -61,6 +61,10 @@ porta em casa.
 
 - Chat em streaming, sessões reais, ferramentas, **aprovações e perguntas do
   agente no iPhone**, cancelar turno, reconexão com replay de eventos.
+- Mesmo contrato visual do Desktop (`DESIGN.md`): preto puro, acento
+  monocromático, hairlines, cor só para estado/chat, marca Z monocromática,
+  chat no padrão Abyss e Ajustes no padrão OpenHuman; ver
+  [`docs/mobile-design.md`](docs/mobile-design.md).
 - Pareamento por QR/deep link `zerith://pair?…` ou código de uso único; token
   do dispositivo no Keychain e segredo do agente só no PC/VPS.
 - Preview ao vivo: <http://127.0.0.1:8795/?demo=1> · capturas em

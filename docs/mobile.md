@@ -32,6 +32,12 @@ na sua máquina, com suas contas, ferramentas, memória, permissões e sessões.
 - **App iOS nativo (SwiftUI + WKWebView)** com UI móvel própria em React/TS,
   embutida no bundle (`zerith-app://localhost/index.html`), ícone, splash,
   Keychain, hápticos, compartilhar, abrir links e leitor de QR Code nativo.
+- **Mesmo contrato visual do Zerith Desktop** (`crates/zerith-desktop/DESIGN.md`):
+  preto puro `#08090c` / branco puro no tema claro, acento monocromático,
+  hairlines no lugar de vidro/glow, cor só para estado e para a transcrição do
+  chat, marca Z do desktop, listas agrupadas por data, chat no padrão Abyss e
+  Ajustes no padrão OpenHuman. O ícone e o splash também são monocromáticos.
+  Diagnóstico e checklist de aceite: [`mobile-design.md`](mobile-design.md).
 - **Pareamento seguro** por QR Code / deep link `zerith://pair?d=…` ou
   URL + código `XXXX-XXXX` (8 caracteres, uso único, expira em 5 min).
 - **Sessões reais do PC**: lista, busca, filtros, nova conversa, escolha de
@@ -66,7 +72,11 @@ Contrato completo entre app, gateway e backend: [mobile-protocol.md](mobile-prot
 
 O preview é servido localmente pelo Vite (`npm run preview -- --host 127.0.0.1 --port 8795`
 dentro de `apps/ios/web`). No app nativo, os mesmos arquivos de `dist/` são
-embutidos no IPA.
+embutidos no IPA. As capturas oficiais da UI redesenhada (v2) estão em
+[`apps/ios/web/previews/`](../apps/ios/web/previews/): `01-onboarding.png`,
+`02-home.png`, `03-chat.png`, `04-chat-streaming.png`, `05-aprovacao.png`,
+`06-pergunta.png`, `07-ajustes.png`, `09-tema-claro.png`, além de variações
+SE 375 / Pro Max.
 
 ### Iniciar o backend no PC
 
@@ -334,6 +344,8 @@ node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code $
 | `scripts/mobile-e2e.mjs` | smoke ponta a ponta (pareamento → turno → SSE → aprovação/pergunta → persistência) |
 | `scripts/mobile-mock-provider.mjs` | provedor fake para o E2E determinístico |
 | `docs/mobile-protocol.md` | contrato HTTP/SSE/pareamento (fonte única) |
+| `docs/mobile-design.md` | auditoria de design v1 → v2 contra o `DESIGN.md` do desktop, checklist por tela e follow-ups |
+| `apps/ios/web/previews/` | capturas oficiais da UI (dark/light, SE/Pro Max, aprovação/perguntas/ajustes, fluxo E2E) |
 
 ## Limitações conhecidas e próximos passos
 

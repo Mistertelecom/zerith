@@ -188,7 +188,7 @@ test('CORS: OPTIONS → 204 com cabeçalhos exatos; respostas de erro também t�
     assert.equal(res.status, 204, pathname);
     assert.equal(await res.text(), '');
     assert.equal(res.headers.get('access-control-allow-origin'), '*');
-    assert.equal(res.headers.get('access-control-allow-headers'), 'Authorization, Content-Type, Last-Event-ID, Accept');
+  assert.equal(res.headers.get('access-control-allow-headers'), 'Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control');
     assert.equal(res.headers.get('access-control-allow-methods'), 'GET,POST,PATCH,DELETE,OPTIONS');
     assert.equal(res.headers.get('access-control-expose-headers'), 'Content-Type');
   }

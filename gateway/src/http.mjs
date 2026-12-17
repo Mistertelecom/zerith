@@ -4,7 +4,7 @@ import { timingSafeEqualBuffers, sha256DigestOfBuffer } from './util.mjs';
 /** Cabeçalhos CORS exigidos pelo contrato (docs/mobile-protocol.md §Rotas do gateway). */
 export const CORS_HEADERS = Object.freeze({
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Authorization, Content-Type, Last-Event-ID, Accept',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control',
   'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
   'Access-Control-Expose-Headers': 'Content-Type',
 });

@@ -813,6 +813,8 @@ extension AppModel: WKNavigationDelegate {
 extension AppModel: WKUIDelegate {
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = UIAlertController(title: "Zerith", message: message, preferredStyle: .alert)
+        // Acento monocromático (branco) também nos alerts nativos do iOS.
+        alert.view.tintColor = UIColor.white
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
         if let presenter = topPresenter() {
             presenter.present(alert, animated: true, completion: nil)
@@ -823,6 +825,7 @@ extension AppModel: WKUIDelegate {
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         let alert = UIAlertController(title: "Zerith", message: message, preferredStyle: .alert)
+        alert.view.tintColor = UIColor.white
         alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(false) })
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
         if let presenter = topPresenter() {
@@ -834,6 +837,7 @@ extension AppModel: WKUIDelegate {
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
         let alert = UIAlertController(title: "Zerith", message: prompt, preferredStyle: .alert)
+        alert.view.tintColor = UIColor.white
         alert.addTextField { field in
             field.text = defaultText
             field.autocapitalizationType = .none

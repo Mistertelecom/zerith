@@ -3,13 +3,20 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Cores da marca usadas no chrome nativo (o restante vem do bundle web).
+/// Cores do chrome nativo, alinhadas ao design system do **Zerith Desktop**
+/// (`tokens.css`, dark): superfícies em obsidiana `#08090C`, tinta branca e
+/// acento monocromático — sem azul, gradiente ou glow decorativo. O restante
+/// do visual vem do bundle web.
 enum ZerithPalette {
     /// Obsidiana: `--bg-base` do design system (#08090C).
     static let obsidian = Color(red: 8.0 / 255.0, green: 9.0 / 255.0, blue: 12.0 / 255.0)
     static let obsidianUI = UIColor(red: 8.0 / 255.0, green: 9.0 / 255.0, blue: 12.0 / 255.0, alpha: 1.0)
+    /// `--label-primary` (#F1F3F7): tinta principal / ícones do chrome nativo.
+    static let labelPrimary = Color(red: 241.0 / 255.0, green: 243.0 / 255.0, blue: 247.0 / 255.0)
+    /// `--label-secondary` (#A4ACB9): texto de apoio.
     static let labelSecondary = Color(red: 164.0 / 255.0, green: 172.0 / 255.0, blue: 185.0 / 255.0)
-    static let sapphire = Color(red: 107.0 / 255.0, green: 158.0 / 255.0, blue: 255.0 / 255.0)
+    /// `--accent` no dark: branco puro (monocromático).
+    static let accent = Color.white
 }
 
 /// Raiz visual do app: fundo obsidiana → WKWebView em tela cheia → splash nativo
@@ -43,6 +50,7 @@ struct AppShellView: View {
         }
         .background(ZerithPalette.obsidian.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .tint(ZerithPalette.accent)
         .onAppear {
             model.loadWebApp()
         }
@@ -116,7 +124,7 @@ struct LoadErrorView: View {
                         .frame(width: 84, height: 84)
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 30, weight: .semibold))
-                        .foregroundColor(ZerithPalette.sapphire)
+                        .foregroundColor(ZerithPalette.labelPrimary)
                 }
                 .accessibilityHidden(true)
 

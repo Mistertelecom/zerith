@@ -76,7 +76,9 @@ struct QRScannerView: View {
                     .stroke(Color.white.opacity(0.94), lineWidth: 2)
                     .frame(width: side, height: side)
                     .position(center)
-                    .shadow(color: Color(red: 0.42, green: 0.62, blue: 1.0).opacity(0.55), radius: 18)
+                    // Sombra neutra (preta) só para destacar a mira sobre a câmera;
+                    // nenhum tint azul/glow decorativo — chrome monocromático.
+                    .shadow(color: Color.black.opacity(0.55), radius: 14)
 
                 if !reduceMotion {
                     Rectangle()
@@ -84,7 +86,7 @@ struct QRScannerView: View {
                             LinearGradient(
                                 colors: [
                                     Color.clear,
-                                    Color(red: 0.62, green: 0.78, blue: 1.0).opacity(0.95),
+                                    Color.white.opacity(0.92),
                                     Color.clear
                                 ],
                                 startPoint: .leading,
@@ -92,7 +94,7 @@ struct QRScannerView: View {
                             )
                         )
                         .frame(width: side - 56, height: 2)
-                        .shadow(color: Color(red: 0.42, green: 0.62, blue: 1.0).opacity(0.9), radius: 8)
+                        .shadow(color: Color.black.opacity(0.5), radius: 6)
                         .position(x: center.x, y: center.y + scanOffset)
                         .onAppear {
                             scanOffset = -92
@@ -203,7 +205,7 @@ struct QRScannerView: View {
                         .frame(width: 88, height: 88)
                     Image(systemName: info.symbol)
                         .font(.system(size: 32, weight: .semibold))
-                        .foregroundColor(ZerithPalette.sapphire)
+                        .foregroundColor(ZerithPalette.labelPrimary)
                 }
                 .accessibilityHidden(true)
 

@@ -5,7 +5,8 @@ O que é verificado:
   - Info.plist (plistlib): identidade, ATS, câmera, URL scheme, launch screen,
     orientação, status bar, criptografia.
   - Assets.xcassets: JSONs, PNGs do AppIcon (tamanhos e RGB opaco sem alpha),
-    LaunchLogo (RGBA), color sets (AccentColor, LaunchBackground).
+    LaunchLogo (RGB opaco, fundo #08090C), color sets (AccentColor branco,
+    LaunchBackground #08090C) e checagem monocromática (sem tint azul).
   - project.yml e .github/workflows/ios.yml (YAML via PyYAML, se instalado):
     alvos, bundle id, iOS 16, sources, jobs, steps, artefatos, branches.
   - Fontes Swift: presença das APIs/contrato do bridge, balanceamento
@@ -23,6 +24,7 @@ Uso:
 """
 from __future__ import annotations
 
+import ast
 import json
 import plistlib
 import re
@@ -209,6 +211,24 @@ def check_assets() -> None:
                         fail("Pillow: AppIcon 1024 contém transparência")
                     else:
                         ok("Pillow: AppIcon 1024 sem transparência/alpha")
+                    if im.mode == "RGB":
+                        rgb = im.convert("RGB")
+                        corner = rgb.getpixel((0, 0))
+                        tile_px = rgb.getpixel((int(1024 * 0.24), 512))
+                        center_min = min(
+                            sum(rgb.getpixel((512 + dx, 512 + dy))[:3]) / 3.0 for dx in (-2, 0, 2) for dy in (-2, 0, 2)
+                        )
+                        small = rgb.resize((64, 64), Image.Resampling.BILINEAR)
+                        worst_blue = max(
+                            small.getpixel((x, y))[2] - small.getpixel((x, y))[0]
+                            for y in range(small.height)
+                            for x in range(small.width)
+                        )
+                        check(
+                            corner == (8, 9, 12) and min(tile_px) > 245 and center_min < 70 and worst_blue <= 12,
+                            "Pillow: AppIcon 1024 monocromático — fundo #08090C, tile branco, Z preto, sem tint azul",
+                            f"canto={corner} tile={tile_px} centro_min={center_min:.0f} B-R_max={worst_blue}",
+                        )
             except ImportError:
                 warn("Pillow ausente: verificação de alpha do AppIcon limitada ao cabeçalho PNG")
 
@@ -231,19 +251,27 @@ def check_assets() -> None:
             width, height, depth, color_type = png_header(path)
             if (width, height) != (expected_by_scale.get(scale, -1), expected_by_scale.get(scale, -1)):
                 problems.append(f"{filename}: {width}x{height} inesperado para {scale}")
-            if color_type != 6:
-                problems.append(f"{filename}: color_type={color_type} (esperado 6=RGBA)")
-        check(not problems and len(images) == 3, "LaunchLogo: 1x/2x/3x em RGBA (220/440/660)", "; ".join(problems))
+            if color_type != 2:
+                problems.append(f"{filename}: color_type={color_type} (esperado 2=RGB opaco; fundo #08090C)")
+        check(not problems and len(images) == 3, "LaunchLogo: 1x/2x/3x em RGB opaco (220/440/660) com fundo obsidiana", "; ".join(problems))
         try:
             from PIL import Image  # type: ignore
 
             with Image.open(launch_dir / "LaunchLogo@3x.png") as im:
-                alpha = im.getchannel("A")
-                corners = [alpha.getpixel((0, 0)), alpha.getpixel((im.width - 1, im.height - 1))]
-                extrema = alpha.getextrema()
-                check(im.mode == "RGBA" and corners == [0, 0] and extrema[1] >= 250, "Pillow: LaunchLogo RGBA, cantos transparentes e centro opaco")
+                rgb = im.convert("RGB")
+                size = rgb.width
+                corner = rgb.getpixel((0, 0))
+                tile_px = rgb.getpixel((int(size * 0.2036), size // 2))
+                center_min = min(
+                    sum(rgb.getpixel((size // 2 + dx, size // 2 + dy))[:3]) / 3.0 for dx in (-2, 0, 2) for dy in (-2, 0, 2)
+                )
+                check(
+                    im.mode == "RGB" and corner == (8, 9, 12) and min(tile_px) > 245 and center_min < 70,
+                    "Pillow: LaunchLogo RGB opaco, fundo #08090C, tile branco e Z preto",
+                    f"modo={im.mode} canto={corner} tile={tile_px} centro_min={center_min:.0f}",
+                )
         except ImportError:
-            warn("Pillow ausente: verificação de alpha do LaunchLogo limitada ao cabeçalho PNG")
+            warn("Pillow ausente: verificação de pixels do LaunchLogo limitada ao cabeçalho PNG")
 
     # Color sets.
     for name in ("AccentColor", "LaunchBackground"):
@@ -256,6 +284,13 @@ def check_assets() -> None:
         check(rgb == (8, 9, 12), "LaunchBackground = #08090C (obsidiana, --bg-base)", repr(rgb))
     except Exception as exc:  # noqa: BLE001
         fail(f"LaunchBackground inválido: {exc}")
+    try:
+        accent = json.loads((ASSETS / "AccentColor.colorset" / "Contents.json").read_text(encoding="utf-8"))
+        comps = accent["colors"][0]["color"]["components"]
+        rgb = tuple(round(float(comps[channel]) * 255) for channel in ("red", "green", "blue"))
+        check(rgb == (255, 255, 255), "AccentColor = #FFFFFF (acento monocromático do desktop no dark)", repr(rgb))
+    except Exception as exc:  # noqa: BLE001
+        fail(f"AccentColor inválido: {exc}")
 
 
 # --------------------------------------------------------------------------- #
@@ -398,7 +433,10 @@ def check_workflow(yaml_mod) -> None:
     check('"name": "zerith-ios-screenshots"' in shot_blob and "docs/screenshots/ios/*.png" in shot_blob, "screenshots: upload artifact zerith-ios-screenshots")
     check('"if-no-files-found": "warn"' in shot_blob, "screenshots: upload tolerante (if-no-files-found: warn)")
     check("::warning::" in shot_blob, "screenshots: registra aviso quando não captura")
-    check("needs:" not in text, "screenshots: job independente do build-ipa (falha do simulador não derruba o IPA)")
+    shot_needs = shots.get("needs")
+    check(shot_needs == "build-ipa" or shot_needs == ["build-ipa"], "screenshots: roda DEPOIS do build-ipa (needs: build-ipa) — o IPA tem prioridade no runner macOS", repr(shot_needs))
+    job_order = list(jobs.keys())
+    check("build-ipa" in job_order and "screenshots" in job_order and job_order.index("build-ipa") < job_order.index("screenshots"), "workflow: job build-ipa declarado antes de screenshots")
     check("simctl" in shot_blob or "capture_screenshots.sh" in shot_blob, "screenshots: usa simctl (via script)")
 
     # Scripts referenciados existem.
@@ -473,7 +511,9 @@ def check_swift() -> None:
         ("AppShellView.swift", "QRScannerView"),
         ("AppShellView.swift", "model.completeScan"),
         ("AppShellView.swift", "LaunchLogo"),
-        ("AppShellView.swift", "ZerithPalette"),
+        ("AppShellView.swift", "static let accent = Color.white"),
+        ("AppShellView.swift", "static let labelPrimary"),
+        ("AppShellView.swift", ".tint(ZerithPalette.accent)"),
         ("AppShellView.swift", "didBecomeActiveNotification"),
         ("AppModel.swift", "WKScriptMessageHandler"),
         ("AppModel.swift", "WKNavigationDelegate"),
@@ -509,6 +549,7 @@ def check_swift() -> None:
         ("AppModel.swift", "ZERITH_DEMO"),
         ("AppModel.swift", "unknown_action"),
         ("AppModel.swift", "forMainFrameOnly: true"),
+        ("AppModel.swift", "alert.view.tintColor = UIColor.white"),
         ("AppModel.swift", "allowsLinkPreview = false"),
         ("AppModel.swift", "scrollView.bounces = true"),
         ("AppModel.swift", "alwaysBounceVertical = true"),
@@ -574,6 +615,21 @@ def check_swift() -> None:
     # Câmera só em QRScannerView; AppModel não inicia sessão na main.
     check("startRunning" not in model_src, "AppModel: não chama startRunning (fica no scanner, em sessionQueue)")
 
+    # Chrome nativo monocromático (idioma do Zerith Desktop): sem azul/glow.
+    chrome_blue_ok = True
+    for name in ("AppShellView.swift", "QRScannerView.swift", "AppModel.swift", "ZerithApp.swift", "BundleSchemeHandler.swift", "KeychainStore.swift"):
+        source = sources.get(name, "")
+        if "sapphire" in source.lower():
+            chrome_blue_ok = False
+        # Nenhuma cor RGB com canal azul dominante hardcoded (ex.: Color(red: 0.42, green: 0.62, blue: 1.0)).
+        for match in re.finditer(r"Color\(red:\s*([0-9.]+)\s*,\s*green:\s*([0-9.]+)\s*,\s*blue:\s*([0-9.]+)\)", source):
+            r, g, b = (float(match.group(i)) for i in (1, 2, 3))
+            if b > r + 0.02 or b > g + 0.02:
+                chrome_blue_ok = False
+    check(chrome_blue_ok, "Chrome nativo monocromático: sem 'sapphire' e sem cores RGB com azul dominante no Swift")
+    check("ZerithPalette.obsidian" in sources.get("AppShellView.swift", "") and "8.0 / 255.0" in sources.get("AppShellView.swift", ""), "Chrome nativo: fundo obsidiana #08090C")
+    check("ZerithPalette.obsidianUI" in model_src, "WKWebView/scroll usam fundo obsidiana (#08090C)")
+
     # Bônus opcional: parser real de Swift (tree-sitter-swift), se instalado.
     #   pip install tree_sitter tree_sitter_swift
     # Pega erros de SINTAXE (não faz type-check; isso só o swiftc no macOS).
@@ -619,14 +675,25 @@ def check_scripts() -> None:
             # Git Bash no Windows não entende barras invertidas em caminhos absolutos.
             result = run([bash, "-n", path.as_posix()])
             check(result.returncode == 0, f"bash -n {name}", (result.stderr or "").strip()[:300])
+        # Checagem de sintaxe em memória (ast.parse): não grava __pycache__ nos scripts.
         for name in ("make_icon.py", "sync_web.py", "select_simulator.py", "validate.py"):
             path = IOS / "scripts" / name
-            result = run([PYTHON, "-m", "py_compile", str(path)])
-            check(result.returncode == 0, f"py_compile {name}", (result.stderr or "").strip()[:300])
+            try:
+                ast.parse(path.read_text(encoding="utf-8"), filename=name)
+                ok(f"ast.parse {name}")
+            except SyntaxError as exc:
+                fail(f"ast.parse {name}: {exc}")
 
     # make_icon.py existe e é reprodutível (as imagens versionadas foram geradas por ele).
     make_icon = (IOS / "scripts" / "make_icon.py").read_text(encoding="utf-8")
-    check("render_app_icon" in make_icon and "render_launch_logo" in make_icon and "Image.Resampling.LANCZOS" in make_icon, "make_icon.py: gera AppIcon RGB + LaunchLogo RGBA com LANCZOS")
+    check(
+        "render_app_icon" in make_icon
+        and "render_launch_logo" in make_icon
+        and "Image.Resampling.LANCZOS" in make_icon
+        and "OBSIDIAN = (8, 9, 12)" in make_icon
+        and "import numpy" not in make_icon,
+        "make_icon.py: gera AppIcon RGB + LaunchLogo RGB (obsidiana) monocromáticos com LANCZOS, só com Pillow",
+    )
 
     # Teste funcional de sync_web.py com um dist falso contendo caminhos absolutos.
     with tempfile.TemporaryDirectory(prefix="zerith-sync-") as tmp:

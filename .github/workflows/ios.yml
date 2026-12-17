@@ -7,8 +7,11 @@
 #      (Sideloadly/AltStore/Feather/Xcode — ver apps/ios/README.md).
 #   2. job `screenshots` → `zerith-ios-screenshots` (docs/screenshots/ios/*.png):
 #      screenshots reais tirados de um iPhone no Simulador iOS (onboarding e
-#      home em modo demo). É best-effort: se o simulador/build do simulador
-#      falhar, o job fica verde com aviso e o IPA NÃO é afetado (jobs separados).
+#      home em modo demo). Roda DEPOIS do `build-ipa` (`needs: build-ipa`):
+#      o runner macOS atende primeiro o IPA; só quando ele termina (e o
+#      artefato já foi enviado) o simulador é construído. É best-effort: se o
+#      simulador/build do simulador falhar, o job fica verde com aviso e o IPA
+#      NÃO é afetado (o artefato `zerith-ios-ipa` já foi publicado).
 #
 # Não usa segredos, certificados nem provisioning profiles. Nada é publicado.
 #
@@ -237,11 +240,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Job 2 — Screenshots reais no Simulador iOS (best-effort, não derruba o IPA)
+  # Job 2 — Screenshots reais no Simulador iOS (roda após o IPA; best-effort).
+  # `needs: build-ipa` garante prioridade ao IPA no runner macOS: se o runner
+  # for limitado a 1 job por vez, o IPA termina e é publicado antes de o
+  # simulador começar; se o build-ipa falhar, este job é pulado.
   # ───────────────────────────────────────────────────────────────────────────
   screenshots:
     name: Screenshots no Simulador iOS
     runs-on: macos-15
+    needs: build-ipa
     timeout-minutes: 40
     steps:
       - name: Checkout

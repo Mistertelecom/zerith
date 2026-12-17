@@ -78,8 +78,11 @@ O que é **nativo** (fica no shell):
 - **Splash/launch screen** nativos: `UILaunchScreen` (fundo `LaunchBackground`
   #08090C + `LaunchLogo`), seguido de um `SplashView` idêntico que some (fade)
   no `didFinish` — sem flash branco e sem bloquear o carregamento.
-- **Ícone** 1024×1024 opaco (RGB, sem alpha), gerado por `scripts/make_icon.py`
-  (obsidiana + brilho safira + tile de vidro + Z da marca + órbita).
+- **Ícone** 1024×1024 opaco (RGB, sem alpha) no idioma do **Zerith Desktop**:
+  fundo obsidiana `#08090C`, hairline sutil, tile branco arredondado (~68% do
+  canvas) e o Z escuro (#08090C) da marca; sem gradiente, glow ou azul decorativo. Gerado
+  por `scripts/make_icon.py` (só Pillow). O `LaunchLogo` repete o tile/Z em RGB
+  opaco sobre `#08090C` (casa com o `LaunchBackground`).
 - **Tratamento de falhas**: processo de conteúdo morto →
   `webViewWebContentProcessDidTerminate` recarrega o bundle; falha de carga →
   `LoadErrorView` com "Tentar novamente"; `alert/confirm/prompt` de JS →
@@ -200,7 +203,7 @@ apps/ios/
 ├── BRIDGE.md                        # contrato JS ⇄ Swift (congelado)
 ├── .gitignore                       # ignora Web/, xcodeproj, build, dist…
 ├── scripts/
-│   ├── make_icon.py                 # gera AppIcon (RGB opaco) + LaunchLogo (RGBA) + Contents.json
+│   ├── make_icon.py                 # gera AppIcon (RGB opaco) + LaunchLogo (RGB, fundo #08090C) + Contents.json — monocromático
 │   ├── sync_web.py                  # copia web/dist → Zerith/Web (valida/normaliza caminhos)
 │   ├── select_simulator.py          # escolhe o melhor iPhone disponível (simctl JSON → UDID)
 │   ├── capture_screenshots.sh       # macOS: boot/install/launch/screenshot (onboarding, demo, deep link)
@@ -218,8 +221,8 @@ apps/ios/
     ├── Info.plist                   # ATS, câmera, URL scheme, launch screen, orientação, status bar
     ├── Assets.xcassets/
     │   ├── AppIcon.appiconset/      # 18 PNGs (20…1024, iPhone/iPad/marketing) + Contents.json — RGB sem alpha
-    │   ├── LaunchLogo.imageset/     # 220/440/660 px RGBA (marca Z com glow) + Contents.json
-    │   ├── AccentColor.colorset/    # safira #6B9EFF
+│   ├── LaunchLogo.imageset/     # 220/440/660 px RGB opaco: fundo #08090C + tile branco/Z escuro (#08090C)
+│   ├── AccentColor.colorset/    # branco #FFFFFF (acento monocromático no dark)
     │   └── LaunchBackground.colorset/  # obsidiana #08090C
     └── Web/                         # GERADO: cópia de web/dist (não versionado; criado no build)
 ```
@@ -308,8 +311,11 @@ tamanho e SHA-256.
 - **Nome exibido**: `CFBundleDisplayName` no `Info.plist` (e `PRODUCT_NAME`/nome
   do target em `project.yml`, se quiser renomear o app/binário).
 - **Cores nativas**: `ZerithPalette.obsidian` em `AppShellView.swift`,
-  `LaunchBackground.colorset` e `scripts/make_icon.py` para a arte. O
-  `LaunchBackground` deve continuar #08090C para casar com o `SplashView`.
+  `LaunchBackground.colorset` e `scripts/make_icon.py` para a arte. O chrome
+  nativo segue o desktop no dark: obsidiana `#08090C`, tinta `#F1F3F7`/
+  `#A4ACB9` e acento branco (`ZerithPalette.accent`, `AccentColor`), com sombras
+  neutras no scanner — **sem azul hardcoded**. O `LaunchBackground` deve
+  continuar #08090C para casar com o `SplashView`.
 - **Mensagens nativas** (splash/erro/scanner): textos em `AppShellView.swift` e
   `QRScannerView.swift` (pt-BR; o app web é o app em si).
 
@@ -358,10 +364,15 @@ tamanho e SHA-256.
    SHA-256, tamanho) e instruções de assinatura (Sideloadly, AltStore, Feather,
    Xcode).
 
-### Job `screenshots` (macOS 15, independente e best-effort)
+### Job `screenshots` (macOS 15, roda DEPOIS do IPA, best-effort)
 
-Roda em paralelo ao `build-ipa` (sem `needs`) com o mesmo checkout/build web/
-XcodeGen. Depois:
+Roda **depois** do `build-ipa` (`needs: build-ipa`): o runner macOS atende
+primeiro o IPA, que é compilado, validado, empacotado e enviado como artefato;
+só então o job de screenshots começa (com o mesmo checkout/build web/XcodeGen).
+Assim o IPA nunca fica preso na fila atrás do simulador (em contas com limite
+de runners macOS, o `build-ipa` é o primeiro a rodar). Se o `build-ipa` falhar,
+o job de screenshots é pulado — o contrário não acontece: falha no simulador
+**não** afeta o IPA já publicado. Passos:
 
 1. Build Debug `iphonesimulator`, `-destination 'generic/platform=iOS Simulator'`.
    Tenta primeiro assinatura ad-hoc padrão do simulador; se falhar, repete com
@@ -577,40 +588,50 @@ time), troque nos dois lugares e rode o workflow.
 
 ### Ícone, launch logo e cores
 
-A arte é gerada por `apps/ios/scripts/make_icon.py` (Pillow + numpy; 100%
-vetorial no script, sem fontes externas):
+A arte é gerada por `apps/ios/scripts/make_icon.py` (**só Pillow**; desenho
+vetorial no script, supersampling + LANCZOS, sem fontes externas). O visual
+segue o **Zerith Desktop** (`tokens.css`/`logo-white.svg`/`icons/icon.png`):
+dark = obsidiana/preto `#08090C` com tinta branca e acento monocromático, sem
+gradientes, glow ou azul decorativo.
 
-- Paleta: obsidiana `#08090C`, safira `#6B9EFF`/`#1A3A86`, branco; Z da marca
-  (`crates/zerith-desktop/icons/logo-white.svg`: `M10 10.5h12L10 21.5h12`,
-  traço 2.6, pontas/junções redondas) em branco luminoso; tile de vidro, órbita
-  fina com satélite; grão leve para evitar banding.
+- **AppIcon**: fundo `#08090C`; hairline rounded-square discreta (~branco 12%)
+  em volta do tile; tile branco `#FFFFFF` arredondado com ~68% do canvas (lado
+  700/1024; raio 197 = 9/32 do lado, o mesmo do logo do desktop); Z em tinta obsidiana
+  `#08090C` (`--mark-fg`; ~preto) com as proporções do ícone do desktop (Z externo ~54% do tile,
+  traço ~10% do tile, miolo quadrado), centrado. Tudo chapado/monocromático.
+- **LaunchLogo**: RGB opaco com fundo `#08090C` + o mesmo tile branco/Z escuro (#08090C)
+  (tile 164/220 ≈ 75% do canvas). É opaco de propósito: casa exatamente com o
+  `LaunchBackground` (#08090C), sem franja de alpha e sem "glow"; no
+  `UILaunchScreen` aparece centralizado sobre a mesma cor e no `SplashView` é a
+  mesma imagem 220×220 sobre `ZerithPalette.obsidian` — transição contínua.
 - `AppIcon.appiconset`: 18 PNGs — iPhone 20@2x/3x, 29@2x/3x, 40@2x/3x,
   60@2x/3x; iPad 20@1x/2x, 29@1x/2x, 40@1x/2x, 76@1x/2x, 83.5@2x; `ios-marketing`
   1024@1x (`AppIcon-1024.png`). **Todos RGB opaco (sem canal alpha)** — a App
   Store rejeita alpha; o script verifica modo/tamanho e falha se algo divergir.
   A arte é full-bleed (o iOS aplica a máscara arredondada).
-- `LaunchLogo.imageset`: 1x/2x/3x (220/440/660 px) RGBA, tile + Z + glow, fundo
-  transparente; usado no `UILaunchScreen` e no `SplashView`.
+- `LaunchLogo.imageset`: 1x/2x/3x (220/440/660 px) RGB opaco, fundo #08090C,
+  tile branco + Z escuro (#08090C); usado no `UILaunchScreen` e no `SplashView`.
 - `LaunchBackground.colorset`: #08090C (precisa casar com `ZerithPalette.obsidian`).
-- `AccentColor.colorset`: safira #6B9EFF.
+- `AccentColor.colorset`: branco `#FFFFFF` (acento monocromático no dark, como
+  `--accent` do desktop).
 
 Para regenerar depois de editar o script:
 
 ```bash
-# requer Pillow + numpy; neste workspace o Python empacotado tem ambos:
+# requer apenas Pillow (pip install pillow); neste workspace C:\Python315 tem Pillow 13:
 python apps/ios/scripts/make_icon.py      # ou: python3 apps/ios/scripts/make_icon.py
-# o script reescreve os PNGs + Contents.json e valida tamanhos/alpha; commite o resultado
+# o script reescreve os PNGs + Contents.json e valida tamanho/alpha/monocromaticidade; commite o resultado
 ```
 
 Os PNGs são versionados — o CI **não** roda `make_icon.py` (não precisa de
-Pillow/numpy no runner). Para trocar o ícone por arte própria, mantenha os
+Pillow no runner). Para trocar o ícone por arte própria, mantenha os
 mesmos nomes/tamanhos e o formato RGB sem alpha (ou adapte `ICON_ENTRIES` e o
 `Contents.json` em `make_icon.py`); para trocar apenas o desenho, edite
 `render_app_icon`/`render_launch_logo`. Requisitos da App Store para o ícone:
 1024×1024, PNG opaco sem alpha, sem transparência nem cantos arredondados
 pré-aplicados (o iOS aplica a máscara). O `validate.py` confere os cabeçalhos
-PNG (dimensões, `color_type=2` = RGB sem alpha) e, com Pillow, a ausência de
-transparência.
+PNG (dimensões, `color_type=2` = RGB sem alpha) e, com Pillow, fundo #08090C,
+tile branco, Z escuro (#08090C) e ausência de tint azul.
 
 ---
 
@@ -639,8 +660,10 @@ O que o `validate.py` verifica:
 - **Assets**: todos os `Contents.json` são JSON válidos; 18 ícones do AppIcon
   com arquivo existente, dimensões corretas por `idiom`/`size`/`scale`,
   bit depth 8 e `color_type=2` (RGB sem alpha), 1024/ios-marketing presente;
-  `LaunchLogo` 1x/2x/3x RGBA com cantos transparentes; `LaunchBackground`
-  exatamente #08090C; `AccentColor`.
+  com Pillow: AppIcon 1024 monocromático (fundo #08090C, tile branco, Z escuro (#08090C),
+  sem tint azul); `LaunchLogo` 1x/2x/3x RGB opaco (220/440/660) com fundo
+  #08090C, tile branco e Z escuro (#08090C); `LaunchBackground` exatamente #08090C;
+  `AccentColor` branco #FFFFFF.
 - **`project.yml`** (YAML): nome, deployment target 16.0, bundle id
   `com.zerith.mobile`, `INFOPLIST_FILE`, `AppIcon`, `TARGETED_DEVICE_FAMILY
   "1,2"`, `SWIFT_VERSION 5.0`, source `Zerith/Web` como folder reference
@@ -652,8 +675,9 @@ O que o `validate.py` verifica:
   web/sync/XcodeGen (brew + fallback)/`xcodegen generate`/`xcodebuild` Release
   iphoneos sem assinatura/`package_ipa.sh`/artefatos `zerith-ios-ipa` e
   `zerith-ios-screenshots` (30 dias)/Step Summary com SHA-256 e instruções de
-  assinatura; `continue-on-error` e avisos no job de screenshots; ausência de
-  `${{ secrets.… }}`.
+  assinatura; `screenshots` com `needs: build-ipa` (o IPA roda primeiro no
+  runner; falha do simulador não derruba o IPA), `continue-on-error` e avisos;
+  ausência de `${{ secrets.… }}`.
 - **Swift** (heurística, não é compilação): presença de ~95 marcadores de
   API/contrato nos 6 arquivos (`BundleSchemeHandler`/`WKURLSchemeHandler`/
   `setURLSchemeHandler`/`webView.load(URLRequest:)` e ausência de
@@ -661,7 +685,8 @@ O que o `validate.py` verifica:
   + `weak delegate`, todas as 11 ações do bridge, `window.__ZERITH_NATIVE__`,
   `__zerithBridgeResolve`, `__zerithDeepLink`, `__zerithNativeLifecycle`,
   `AVCaptureSession`/`sessionQueue`/`startRunning`, Keychain com as constantes
-  certas…), ausência de `print(`/`UserDefaults`/`startRunning` no `AppModel`, e
+  certas, chrome monocromático sem `sapphire`/azul hardcoded, `alert.view.tintColor
+  = UIColor.white`…), ausência de `print(`/`UserDefaults`/`startRunning` no `AppModel`, e
   balanceamento de `{}`/`()`/`[]` ignorando comentários/strings (heurística).
   Opcionalmente, se `tree_sitter` + `tree_sitter_swift` estiverem instalados
   (`pip install tree_sitter tree_sitter_swift`), o `validate.py` também faz o
@@ -701,7 +726,7 @@ Comandos de apoio:
 "C:/Program Files/Git/bin/bash.exe" -n apps/ios/scripts/package_ipa.sh
 "C:/Program Files/Git/bin/bash.exe" -n apps/ios/scripts/capture_screenshots.sh
 
-# regenera e valida a arte (requer Pillow + numpy)
+# regenera e valida a arte (requer apenas Pillow)
 python apps/ios/scripts/make_icon.py
 
 # validação estática (PyYAML e tree-sitter são opcionais; sem eles roda com avisos)

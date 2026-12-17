@@ -12,4 +12,6 @@ dist/
 *.dSYM.zip
 *.mobileprovision
 *.p12
+__pycache__/
+*.pyc
 .DS_Store

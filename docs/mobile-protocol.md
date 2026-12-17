@@ -88,7 +88,7 @@ códigos ativos por agente. Tentativas inválidas: limite por IP (10/min → 429
   {ok:true, seq}`. O gateway atribui `seq` crescente por stream.
 - `OPTIONS *` → `204` com CORS (`Access-Control-Allow-Origin: *`,
   `Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID,
-  Accept`, `Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS`,
+  Accept, Cache-Control`, `Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS`,
   `Access-Control-Expose-Headers: Content-Type`). Respostas incluem CORS.
 
 O gateway encaminha ao PC todas as outras rotas `/v1/*` (exceto as acima),

@@ -66,12 +66,8 @@ pub enum ExecOutcome {
 /// `cancelled`; it returns the outcome and the hub publishes the terminal
 /// event exactly once.
 pub trait TurnExecutor: Send + Sync {
-    fn execute(
-        &self,
-        job: &TurnJob,
-        io: &TurnIo,
-        emit: &mut dyn FnMut(&str, Value),
-    ) -> ExecOutcome;
+    fn execute(&self, job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value))
+        -> ExecOutcome;
 }
 
 /// The production executor: the real Zerith runtime with tools, providers and
@@ -331,19 +327,13 @@ fn memory_paused(db: &std::path::Path) -> bool {
 
 /// Runs the real turn. Every failure becomes a readable [`ExecOutcome`]; this
 /// function never unwinds on an expected error.
-fn run_runtime_turn(
-    job: &TurnJob,
-    io: &TurnIo,
-    emit: &mut dyn FnMut(&str, Value),
-) -> ExecOutcome {
+fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value)) -> ExecOutcome {
     let db = job.root.join("zerith.db");
     let paths = zerith_core::Paths::with_root(&job.root);
     let store = match Store::open(&db) {
         Ok(s) => s,
         Err(e) => {
-            return ExecOutcome::Failed(format!(
-                "Não foi possível abrir o banco de sessões: {e}"
-            ))
+            return ExecOutcome::Failed(format!("Não foi possível abrir o banco de sessões: {e}"))
         }
     };
     let (workspace, gone) = session_workspace(&store, &job.session_id, &job.default_workspace);
@@ -394,9 +384,7 @@ fn run_runtime_turn(
                 emit("delta", json!({ "text": report.text }));
                 finish_done(&store, &settings, job, report)
             }
-            Err(e) => ExecOutcome::Failed(format!(
-                "Não foi possível salvar na memória: {e}"
-            )),
+            Err(e) => ExecOutcome::Failed(format!("Não foi possível salvar na memória: {e}")),
         };
     }
 
@@ -472,9 +460,9 @@ fn run_runtime_turn(
     };
     let prompt = zerith_tools::expand_file_mentions(&prompt, &workspace);
 
-    let guards = policy.as_mut().map(|p| {
-        zerith_runtime::guards::Guards::new(settings.clone(), p, job.session_id.clone())
-    });
+    let guards = policy
+        .as_mut()
+        .map(|p| zerith_runtime::guards::Guards::new(settings.clone(), p, job.session_id.clone()));
     if let Some(g) = &guards {
         tools.register(g.enter_plan_mode_tool());
         tools.register(g.exit_plan_mode_tool());
@@ -614,7 +602,12 @@ fn finish_done(
         .as_deref()
         .and_then(|id| settings.account(id))
         .map(|a| a.provider.clone());
-    if let Some(used) = report.model_used.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(used) = report
+        .model_used
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         let canonical = match report.account_id.as_deref().filter(|a| !a.is_empty()) {
             Some(acc) if !used.starts_with(&format!("{acc}:")) => format!("{acc}:{used}"),
             _ => used.to_string(),
@@ -622,7 +615,8 @@ fn finish_done(
         let provider = account_provider
             .clone()
             .or_else(|| crate::wire::provider_for_model(settings, &canonical));
-        if let Err(e) = store.set_session_model(&job.session_id, Some(&canonical), provider.as_deref())
+        if let Err(e) =
+            store.set_session_model(&job.session_id, Some(&canonical), provider.as_deref())
         {
             eprintln!("zerith mobile: não foi possível registrar o modelo da sessão: {e}");
         }
@@ -650,10 +644,23 @@ mod tests {
 
     #[test]
     fn app_modes_allow_only_default_accept_edits_and_plan() {
-        assert_eq!(resolve_mode(Some("default"), Mode::Bypass), Ok(Mode::Default));
-        assert_eq!(resolve_mode(Some("acceptEdits"), Mode::Plan), Ok(Mode::AcceptEdits));
+        assert_eq!(
+            resolve_mode(Some("default"), Mode::Bypass),
+            Ok(Mode::Default)
+        );
+        assert_eq!(
+            resolve_mode(Some("acceptEdits"), Mode::Plan),
+            Ok(Mode::AcceptEdits)
+        );
         assert_eq!(resolve_mode(Some("plan"), Mode::Default), Ok(Mode::Plan));
-        for bad in ["bypass", "bypassPermissions", "dontAsk", "accept-edits", "auto", ""] {
+        for bad in [
+            "bypass",
+            "bypassPermissions",
+            "dontAsk",
+            "accept-edits",
+            "auto",
+            "",
+        ] {
             assert!(resolve_mode(Some(bad), Mode::Default).is_err(), "{bad}");
         }
     }
@@ -672,7 +679,10 @@ mod tests {
         assert_eq!(validate_reasoning_effort(None), Ok(None));
         assert_eq!(validate_reasoning_effort(Some("  ")), Ok(None));
         for ok in ["low", "medium", "high"] {
-            assert_eq!(validate_reasoning_effort(Some(ok)), Ok(Some(ok.to_string())));
+            assert_eq!(
+                validate_reasoning_effort(Some(ok)),
+                Ok(Some(ok.to_string()))
+            );
         }
         assert!(validate_reasoning_effort(Some("extreme")).is_err());
     }
@@ -681,56 +691,122 @@ mod tests {
     fn runtime_events_map_to_the_contract_shapes() {
         let cases: Vec<(RunEvent, &str, Value)> = vec![
             (RunEvent::Delta("oi".into()), "delta", json!({"text": "oi"})),
-            (RunEvent::Reasoning("penso".into()), "reasoning", json!({"text": "penso"})),
+            (
+                RunEvent::Reasoning("penso".into()),
+                "reasoning",
+                json!({"text": "penso"}),
+            ),
             (RunEvent::Step { n: 2 }, "step", json!({"n": 2})),
             (
-                RunEvent::ToolCall { id: "c1".into(), name: "shell".into(), args: "{\"cmd\":\"ls\"}".into() },
+                RunEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    args: "{\"cmd\":\"ls\"}".into(),
+                },
                 "tool_call",
                 json!({"id": "c1", "name": "shell", "args": "{\"cmd\":\"ls\"}"}),
             ),
             (
-                RunEvent::ToolResult { id: "c1".into(), name: "shell".into(), ok: true, output_preview: "ok".into() },
+                RunEvent::ToolResult {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    ok: true,
+                    output_preview: "ok".into(),
+                },
                 "tool_result",
                 json!({"id": "c1", "name": "shell", "ok": true, "preview": "ok"}),
             ),
             (
-                RunEvent::ApprovalNeeded { id: 9, tool: "shell".into(), summary: "rm -rf x".into(), always: Some("shell(rm *)".into()) },
+                RunEvent::ApprovalNeeded {
+                    id: 9,
+                    tool: "shell".into(),
+                    summary: "rm -rf x".into(),
+                    always: Some("shell(rm *)".into()),
+                },
                 "approval",
                 json!({"id": 9, "tool": "shell", "summary": "rm -rf x", "always": "shell(rm *)"}),
             ),
             (
-                RunEvent::Notice { text: "regra salva".into() },
+                RunEvent::Notice {
+                    text: "regra salva".into(),
+                },
                 "notice",
                 json!({"text": "regra salva"}),
             ),
             (
-                RunEvent::Usage { input: 100, output: 20, cache_read: 3, cache_write: 4, ttft_ms: 250, window: 200000 },
+                RunEvent::Usage {
+                    input: 100,
+                    output: 20,
+                    cache_read: 3,
+                    cache_write: 4,
+                    ttft_ms: 250,
+                    window: 200000,
+                },
                 "usage",
                 json!({"input": 100, "output": 20, "cacheRead": 3, "cacheWrite": 4, "ttftMs": 250, "window": 200000}),
             ),
-            (RunEvent::Compacted { before: 9000, after: 1200 }, "compacted", json!({"before": 9000, "after": 1200})),
             (
-                RunEvent::Subagent { id: "a1".into(), name: "pesquisa".into(), state: "running".into(), summary: "lendo".into(), model: "m".into() },
+                RunEvent::Compacted {
+                    before: 9000,
+                    after: 1200,
+                },
+                "compacted",
+                json!({"before": 9000, "after": 1200}),
+            ),
+            (
+                RunEvent::Subagent {
+                    id: "a1".into(),
+                    name: "pesquisa".into(),
+                    state: "running".into(),
+                    summary: "lendo".into(),
+                    model: "m".into(),
+                },
                 "subagent",
                 json!({"id": "a1", "name": "pesquisa", "state": "running", "summary": "lendo", "model": "m"}),
             ),
             (
-                RunEvent::Route { account_id: "claude".into(), provider: "anthropic".into(), model: "claude-opus-5-5".into(), attempts: 1 },
+                RunEvent::Route {
+                    account_id: "claude".into(),
+                    provider: "anthropic".into(),
+                    model: "claude-opus-5-5".into(),
+                    attempts: 1,
+                },
                 "route",
                 json!({"accountId": "claude", "provider": "anthropic", "model": "claude-opus-5-5", "attempts": 1}),
             ),
             (
-                RunEvent::TokenSaved { tool: "shell".into(), before_bytes: 5000, after_bytes: 800, filter: Some("rtk".into()) },
+                RunEvent::TokenSaved {
+                    tool: "shell".into(),
+                    before_bytes: 5000,
+                    after_bytes: 800,
+                    filter: Some("rtk".into()),
+                },
                 "token_saved",
                 json!({"tool": "shell", "beforeBytes": 5000, "afterBytes": 800}),
             ),
             (
-                RunEvent::ToolProgress { tool_call_id: Some("c1".into()), tool: "shell".into(), chunk: "linha\n".into() },
+                RunEvent::ToolProgress {
+                    tool_call_id: Some("c1".into()),
+                    tool: "shell".into(),
+                    chunk: "linha\n".into(),
+                },
                 "tool_progress",
                 json!({"toolCallId": "c1", "tool": "shell", "chunk": "linha\n"}),
             ),
-            (RunEvent::Steered { text: "pare".into() }, "steered", json!({"text": "pare"})),
-            (RunEvent::SkillsLoaded { names: vec!["deploy".into()] }, "skills_loaded", json!({"names": ["deploy"]})),
+            (
+                RunEvent::Steered {
+                    text: "pare".into(),
+                },
+                "steered",
+                json!({"text": "pare"}),
+            ),
+            (
+                RunEvent::SkillsLoaded {
+                    names: vec!["deploy".into()],
+                },
+                "skills_loaded",
+                json!({"names": ["deploy"]}),
+            ),
         ];
         for (ev, kind, data) in cases {
             let (got_kind, got_data) = run_event_to_mobile(ev).expect("evento deveria virar SSE");
@@ -738,7 +814,13 @@ mod tests {
             assert_eq!(got_data, data);
         }
         assert!(run_event_to_mobile(RunEvent::Done { stored: Some(1) }).is_none());
-        assert!(run_event_to_mobile(RunEvent::SubagentUsage { input: 1, output: 2, cache_read: 0, cache_write: 0 }).is_none());
+        assert!(run_event_to_mobile(RunEvent::SubagentUsage {
+            input: 1,
+            output: 2,
+            cache_read: 0,
+            cache_write: 0
+        })
+        .is_none());
     }
 
     #[test]
@@ -747,12 +829,22 @@ mod tests {
             question: "Qual banco?".into(),
             header: "Banco".into(),
             options: vec![
-                zerith_tools::QuestionOption { label: "SQLite".into(), description: "local".into() },
-                zerith_tools::QuestionOption { label: "Postgres".into(), description: "servidor".into() },
+                zerith_tools::QuestionOption {
+                    label: "SQLite".into(),
+                    description: "local".into(),
+                },
+                zerith_tools::QuestionOption {
+                    label: "Postgres".into(),
+                    description: "servidor".into(),
+                },
             ],
             multi_select: true,
         };
-        let (kind, data) = run_event_to_mobile(RunEvent::Question { id: 3, questions: vec![q] }).unwrap();
+        let (kind, data) = run_event_to_mobile(RunEvent::Question {
+            id: 3,
+            questions: vec![q],
+        })
+        .unwrap();
         assert_eq!(kind, "question");
         assert_eq!(
             data,

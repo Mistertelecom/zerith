@@ -124,7 +124,9 @@ impl ApiError {
     }
 
     pub fn with_extra(mut self, key: &str, value: Value) -> Self {
-        self.extra.get_or_insert_with(Map::new).insert(key.to_string(), value);
+        self.extra
+            .get_or_insert_with(Map::new)
+            .insert(key.to_string(), value);
         self
     }
 

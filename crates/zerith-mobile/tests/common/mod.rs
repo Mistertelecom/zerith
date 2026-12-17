@@ -52,7 +52,12 @@ where
 }
 
 /// A `done` report shaped like the real engine's, with deterministic numbers.
-pub fn report(job: &TurnJob, text: &str, message_id: i64, user_message_id: Option<i64>) -> DoneReport {
+pub fn report(
+    job: &TurnJob,
+    text: &str,
+    message_id: i64,
+    user_message_id: Option<i64>,
+) -> DoneReport {
     DoneReport {
         turn_id: job.turn_id.clone(),
         session_id: job.session_id.clone(),
@@ -188,7 +193,10 @@ impl TestEnv {
     /// Sends one JSON request and returns `(status, parsed JSON or Null)`.
     pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         let url = format!("{}{}", self.base, path);
-        let req = self.agent.request(method, &url).set("Accept", "application/json");
+        let req = self
+            .agent
+            .request(method, &url)
+            .set("Accept", "application/json");
         let response = match body {
             Some(b) => req
                 .set("Content-Type", "application/json")
@@ -204,8 +212,9 @@ impl TestEnv {
         let parsed = if text.trim().is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&text)
-                .unwrap_or_else(|e| panic!("resposta não-JSON em {method} {path} ({status}): {e}: {text}"))
+            serde_json::from_str(&text).unwrap_or_else(|e| {
+                panic!("resposta não-JSON em {method} {path} ({status}): {e}: {text}")
+            })
         };
         (status, parsed)
     }
@@ -227,7 +236,8 @@ impl TestEnv {
         let parsed = if text.trim().is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&text).unwrap_or_else(|e| panic!("resposta não-JSON ({status}): {e}: {text}"))
+            serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("resposta não-JSON ({status}): {e}: {text}"))
         };
         (status, parsed)
     }
@@ -313,7 +323,9 @@ impl TestEnv {
     /// response as text (used for parser limits and `OPTIONS *`).
     pub fn raw(&self, raw: &str) -> String {
         let mut stream = TcpStream::connect(self.raw_addr).expect("connect raw");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         stream.write_all(raw.as_bytes()).unwrap();
         stream.flush().unwrap();
         let mut out = String::new();
@@ -425,12 +437,20 @@ impl SseStream {
 pub fn assert_stream_shape(frames: &[SseFrame], expected_events: &[&str]) {
     let ids: Vec<u64> = frames.iter().map(|f| f.id).collect();
     let expected_ids: Vec<u64> = (1..=frames.len() as u64).collect();
-    assert_eq!(ids, expected_ids, "ids devem ser 1..=n: {:?}", frames.iter().map(|f| (&f.event, f.id)).collect::<Vec<_>>());
+    assert_eq!(
+        ids,
+        expected_ids,
+        "ids devem ser 1..=n: {:?}",
+        frames.iter().map(|f| (&f.event, f.id)).collect::<Vec<_>>()
+    );
     let kinds: Vec<&str> = frames.iter().map(|f| f.event.as_str()).collect();
     assert_eq!(kinds, expected_events);
     let terminals = frames.iter().filter(|f| f.is_terminal()).count();
     assert_eq!(terminals, 1, "exatamente um evento terminal: {kinds:?}");
-    assert!(frames.last().is_some_and(|f| f.is_terminal()), "o terminal é o último");
+    assert!(
+        frames.last().is_some_and(|f| f.is_terminal()),
+        "o terminal é o último"
+    );
 }
 
 /// JSON assertion helper: body is the contract error envelope.

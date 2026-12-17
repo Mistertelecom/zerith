@@ -94,7 +94,11 @@ impl EventOutbox {
             return;
         }
         if g.queue.len() >= MAX_OUTBOX_EVENTS {
-            if let Some(pos) = g.queue.iter().position(|e| !is_critical_kind(&e.event.kind)) {
+            if let Some(pos) = g
+                .queue
+                .iter()
+                .position(|e| !is_critical_kind(&e.event.kind))
+            {
                 g.queue.remove(pos);
             } else {
                 g.queue.pop_front();
@@ -129,10 +133,7 @@ impl EventOutbox {
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|g| g.queue.len())
-            .unwrap_or(0)
+        self.inner.lock().map(|g| g.queue.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -438,23 +439,31 @@ impl MobileHub {
     pub fn start_turn(&self, session_id: &str, input: StartTurnInput) -> Result<Value, ApiError> {
         let text = input.text.trim().to_string();
         if text.is_empty() {
-            return Err(ApiError::bad_request("text é obrigatório e não pode ser vazio."));
+            return Err(ApiError::bad_request(
+                "text é obrigatório e não pode ser vazio.",
+            ));
         }
         if text.chars().count() > 100_000 {
             return Err(ApiError::bad_request(
                 "text excede o limite de 100 000 caracteres.",
             ));
         }
-        let reasoning_effort =
-            validate_reasoning_effort(input.reasoning_effort.as_deref()).map_err(ApiError::bad_request)?;
+        let reasoning_effort = validate_reasoning_effort(input.reasoning_effort.as_deref())
+            .map_err(ApiError::bad_request)?;
 
         let loaded = zerith_core::Settings::load(&self.paths, Some(&self.default_workspace));
         let settings = loaded.settings;
         let configured_mode = Policy::from_settings(&settings, &self.default_workspace)
             .map(|p| p.mode())
             .unwrap_or(Mode::Default);
-        let mode = resolve_mode(input.mode.as_deref(), configured_mode).map_err(ApiError::bad_request)?;
-        let model = match input.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        let mode =
+            resolve_mode(input.mode.as_deref(), configured_mode).map_err(ApiError::bad_request)?;
+        let model = match input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
             Some(m) => m.to_string(),
             None => crate::wire::default_model(&settings).unwrap_or_default(),
         };
@@ -572,7 +581,11 @@ impl MobileHub {
             "zerith mobile: turno {} iniciado (sessão {}, modelo {})",
             job.turn_id,
             job.session_id,
-            if job.model.is_empty() { "(padrão do provedor)" } else { job.model.as_str() }
+            if job.model.is_empty() {
+                "(padrão do provedor)"
+            } else {
+                job.model.as_str()
+            }
         );
         let outcome = {
             let rec_ref = &rec;
@@ -582,9 +595,7 @@ impl MobileHub {
             let executor = self.executor.clone();
             // A panicking executor must not leave a turn "running" forever:
             // catch it and turn it into a readable `failed` terminal event.
-            std::panic::catch_unwind(AssertUnwindSafe(|| {
-                executor.execute(&job, &io, &mut emit)
-            }))
+            std::panic::catch_unwind(AssertUnwindSafe(|| executor.execute(&job, &io, &mut emit)))
         };
         // Drop the gates before publishing the terminal state so a late
         // answer/steer sees a closed channel instead of a silent success.
@@ -593,7 +604,10 @@ impl MobileHub {
             Ok(o) => o,
             Err(payload) => {
                 let msg = panic_text(payload.as_ref());
-                eprintln!("zerith mobile: turno {} falhou internamente: {msg}", job.turn_id);
+                eprintln!(
+                    "zerith mobile: turno {} falhou internamente: {msg}",
+                    job.turn_id
+                );
                 ExecOutcome::Failed(format!("Erro interno ao executar o turno: {msg}"))
             }
         };
@@ -658,11 +672,7 @@ impl MobileHub {
             let victim = map
                 .order
                 .iter()
-                .find(|id| {
-                    map.by_id
-                        .get(*id)
-                        .is_some_and(|r| r.state().is_terminal())
-                })
+                .find(|id| map.by_id.get(*id).is_some_and(|r| r.state().is_terminal()))
                 .cloned();
             let Some(victim) = victim else { break };
             map.order.retain(|id| id != &victim);
@@ -776,8 +786,7 @@ impl MobileHub {
                 )))
             }
         };
-        let ok = rec.state() == TurnState::Running
-            && rec.approval_tx.answer(approval_id, approval);
+        let ok = rec.state() == TurnState::Running && rec.approval_tx.answer(approval_id, approval);
         if ok {
             if let Some(obs) = &self.observer {
                 obs.approval(&rec.turn_id, approval_id, decision);
@@ -812,7 +821,9 @@ impl MobileHub {
     pub fn steer_turn(&self, turn_id: &str, text: &str) -> Result<Value, ApiError> {
         let text = text.trim();
         if text.is_empty() {
-            return Err(ApiError::bad_request("text é obrigatório e não pode ser vazio."));
+            return Err(ApiError::bad_request(
+                "text é obrigatório e não pode ser vazio.",
+            ));
         }
         if text.chars().count() > 100_000 {
             return Err(ApiError::bad_request(
@@ -931,7 +942,11 @@ mod tests {
         for i in 0..5u64 {
             outbox.push(PublishedEvent {
                 turn_id: "t".into(),
-                event: Event { seq: i + 1, kind: "delta".into(), data: json!({"text": i.to_string()}) },
+                event: Event {
+                    seq: i + 1,
+                    kind: "delta".into(),
+                    data: json!({"text": i.to_string()}),
+                },
                 at_ms: 0,
             });
         }
@@ -939,7 +954,14 @@ mod tests {
         let first = outbox.front_wait(Duration::from_millis(1)).unwrap();
         assert_eq!(first.event.seq, 1);
         outbox.pop();
-        assert_eq!(outbox.front_wait(Duration::from_millis(1)).unwrap().event.seq, 2);
+        assert_eq!(
+            outbox
+                .front_wait(Duration::from_millis(1))
+                .unwrap()
+                .event
+                .seq,
+            2
+        );
         outbox.close();
         assert!(outbox.front_wait(Duration::from_millis(1)).is_none());
     }
@@ -998,7 +1020,10 @@ mod tests {
         assert_eq!(seen, vec!["delta", "reasoning", "cancelled"]);
         assert_eq!(after, 3);
         // after beyond the last seq of a finished turn: ended immediately.
-        assert!(matches!(rec.next_events(99, Duration::from_millis(1)), SseStep::Ended));
+        assert!(matches!(
+            rec.next_events(99, Duration::from_millis(1)),
+            SseStep::Ended
+        ));
     }
 
     #[test]
@@ -1016,7 +1041,10 @@ mod tests {
             itx,
             None,
         ));
-        assert!(matches!(rec.next_events(0, Duration::from_millis(5)), SseStep::Heartbeat));
+        assert!(matches!(
+            rec.next_events(0, Duration::from_millis(5)),
+            SseStep::Heartbeat
+        ));
         let writer = rec.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));

@@ -3,13 +3,18 @@
 //! API, answers each with `/agent/respond`, and publishes every turn event (in
 //! order, with the terminal guaranteed) to `/agent/events`. Also covers
 //! reconnect/backoff, 409-on-terminal, bad token handling and pairing.
+//!
+//! NOTE: `FakeGateway::state()` returns a `MutexGuard`. Never hold one across
+//! another `fake.state()` / `response_json()` call or across `conn.stop()`:
+//! the fake gateway's handler threads need the same mutex to answer the
+//! connector, and the connector threads must be able to finish before joining.
 
 mod common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::fake_gateway::FakeGateway;
+use common::fake_gateway::{FakeGateway, FakeState};
 use common::*;
 use serde_json::{json, Value};
 use zerith_mobile::engine::ExecOutcome;
@@ -25,11 +30,24 @@ fn connector_script() -> Arc<dyn zerith_mobile::TurnExecutor> {
     mock(|job, _io, emit| {
         emit("delta", json!({"text": "Olá "}));
         emit("delta", json!({"text": "do conector"}));
-        emit("tool_call", json!({"id": "tc1", "name": "echo", "args": "{\"texto\":\"oi\"}"}));
-        emit("tool_result", json!({"id": "tc1", "name": "echo", "ok": true, "preview": "oi"}));
+        emit(
+            "tool_call",
+            json!({"id": "tc1", "name": "echo", "args": "{\"texto\":\"oi\"}"}),
+        );
+        emit(
+            "tool_result",
+            json!({"id": "tc1", "name": "echo", "ok": true, "preview": "oi"}),
+        );
         let st = Store::open(job.root.join("zerith.db")).unwrap();
-        let uid = st.append(&job.session_id, &NewMessage::new(Role::User, &job.text)).unwrap();
-        let mid = st.append(&job.session_id, &NewMessage::new(Role::Assistant, "Olá do conector")).unwrap();
+        let uid = st
+            .append(&job.session_id, &NewMessage::new(Role::User, &job.text))
+            .unwrap();
+        let mid = st
+            .append(
+                &job.session_id,
+                &NewMessage::new(Role::Assistant, "Olá do conector"),
+            )
+            .unwrap();
         ExecOutcome::Done(report(job, "Olá do conector", mid, Some(uid)))
     })
 }
@@ -68,11 +86,28 @@ fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// Locks the fake state, runs `f`, releases the lock. Keeps guards scoped.
+fn with_state<T>(fake: &FakeGateway, f: impl FnOnce(&FakeState) -> T) -> T {
+    let g = fake.state();
+    f(&g)
+}
+
 fn response_json(fake: &FakeGateway, id: &str) -> (u16, Value) {
-    let st = fake.state();
-    let r = st.responds.get(id).unwrap_or_else(|| panic!("comando {id} não foi respondido; respondidos: {:?}", st.responds.keys().collect::<Vec<_>>()));
-    let body = if r.body.trim().is_empty() { Value::Null } else { serde_json::from_str(&r.body).unwrap_or(Value::Null) };
-    (r.status, body)
+    let (status, body) = with_state(fake, |st| {
+        let r = st.responds.get(id).unwrap_or_else(|| {
+            panic!(
+                "comando {id} não foi respondido; respondidos: {:?}",
+                st.responds.keys().collect::<Vec<_>>()
+            )
+        });
+        (r.status, r.body.clone())
+    });
+    let parsed = if body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&body).unwrap_or(Value::Null)
+    };
+    (status, parsed)
 }
 
 fn base64url_decode(input: &str) -> Vec<u8> {
@@ -103,19 +138,29 @@ fn base64url_decode(input: &str) -> Vec<u8> {
     out
 }
 
+fn bearer(token: &str) -> Option<String> {
+    Some(format!("Bearer {token}"))
+}
+
 fn command_ids(fake: &FakeGateway) -> Vec<String> {
-    let st = fake.state();
-    let expected = [
-        "c-health", "c-create", "c-start", "c-get-turn", "c-get-session", "c-list",
-        "c-steer-late", "c-patch", "c-delete",
-    ];
-    let mut out = Vec::new();
-    for id in expected {
-        if st.responds.contains_key(id) {
-            out.push(id.to_string());
-        }
-    }
-    out
+    with_state(fake, |st| {
+        let expected = [
+            "c-health",
+            "c-create",
+            "c-start",
+            "c-get-turn",
+            "c-get-session",
+            "c-list",
+            "c-steer-late",
+            "c-patch",
+            "c-delete",
+        ];
+        expected
+            .iter()
+            .filter(|id| st.responds.contains_key(**id))
+            .map(|id| id.to_string())
+            .collect()
+    })
 }
 
 #[test]
@@ -138,37 +183,81 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
 
     // The whole scripted flow: health + create -> start turn -> events incl.
     // terminal -> get turn/session/list + late steer -> patch -> delete.
-    wait_until("o fluxo completo do conector", Duration::from_secs(25), || {
-        let st = fake.state();
-        st.responds.contains_key("c-delete") && st.terminals.values().any(|k| k == "done")
-    });
+    wait_until(
+        "o fluxo completo do conector",
+        Duration::from_secs(25),
+        || {
+            with_state(&fake, |st| {
+                st.responds.contains_key("c-delete") && st.terminals.values().any(|k| k == "done")
+            })
+        },
+    );
     // Let the connector settle one more successful poll so `online` is true and
     // pending events were drained.
-    wait_until("o conector ficar online com a outbox vazia", Duration::from_secs(10), || {
-        let info = env.hub.connector.snapshot();
-        info.online && env.hub.outbox.as_ref().is_some_and(|o| o.is_empty())
-    });
+    wait_until(
+        "o conector ficar online com a outbox vazia",
+        Duration::from_secs(10),
+        || {
+            let info = env.hub.connector.snapshot();
+            info.online && env.hub.outbox.as_ref().is_some_and(|o| o.is_empty())
+        },
+    );
     let info = env.hub.connector.snapshot();
     assert!(info.configured);
     assert!(info.online, "conector deveria estar online: {info:?}");
     assert_eq!(info.gateway.as_deref(), Some(fake.url.as_str()));
     assert_eq!(info.agent_name, "PC-Conector");
-    assert_eq!(info.last_error, None, "erro deveria ter sido limpo ao reconectar: {info:?}");
+    assert_eq!(
+        info.last_error, None,
+        "erro deveria ter sido limpo ao reconectar: {info:?}"
+    );
     assert!(info.last_ok_at.is_some());
-    assert!(info.events_sent >= 5, "eventos entregues: {}", info.events_sent);
+    assert!(
+        info.events_sent >= 5,
+        "eventos entregues: {}",
+        info.events_sent
+    );
     assert!(info.reconnects >= 1, "houve offline -> online: {info:?}");
 
-    let st = fake.state();
     // ---- Authentication: every agent route used the Bearer token, nothing failed auth.
-    assert_eq!(st.auth_failures, 0);
-    assert!(st.polls >= 5, "polls: {}", st.polls);
-    assert!(st.poll_auths.iter().all(|a| a.as_deref() == Some(format!("Bearer {TOKEN}").as_str())));
-    assert!(st.respond_auths.iter().all(|a| a.as_deref() == Some(format!("Bearer {TOKEN}").as_str())));
-    assert!(!st.event_auths.is_empty());
-    assert!(st.event_auths.iter().all(|a| a.as_deref() == Some(format!("Bearer {TOKEN}").as_str())));
+    let (auth_failures, polls, poll_auths, respond_auths, event_auths) = with_state(&fake, |st| {
+        (
+            st.auth_failures,
+            st.polls,
+            st.poll_auths.clone(),
+            st.respond_auths.clone(),
+            st.event_auths.clone(),
+        )
+    });
+    assert_eq!(auth_failures, 0);
+    assert!(polls >= 5, "polls: {polls}");
+    assert!(poll_auths
+        .iter()
+        .all(|a| a.as_deref() == bearer(TOKEN).as_deref()));
+    assert!(!respond_auths.is_empty());
+    assert!(respond_auths
+        .iter()
+        .all(|a| a.as_deref() == bearer(TOKEN).as_deref()));
+    assert!(!event_auths.is_empty());
+    assert!(event_auths
+        .iter()
+        .all(|a| a.as_deref() == bearer(TOKEN).as_deref()));
 
     // ---- Every scripted command was answered through /agent/respond.
-    assert_eq!(command_ids(&fake), vec!["c-health", "c-create", "c-start", "c-get-turn", "c-get-session", "c-list", "c-steer-late", "c-patch", "c-delete"]);
+    assert_eq!(
+        command_ids(&fake),
+        vec![
+            "c-health",
+            "c-create",
+            "c-start",
+            "c-get-turn",
+            "c-get-session",
+            "c-list",
+            "c-steer-late",
+            "c-patch",
+            "c-delete"
+        ]
+    );
 
     // c-health: GET /v1/health relayed as JSON with 200.
     let (status, health) = response_json(&fake, "c-health");
@@ -176,13 +265,28 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     assert_eq!(health["ok"], true);
     assert_eq!(health["name"], "Zerith");
     assert_eq!(health["protocol"], 1);
-    let headers = st.responds["c-health"].headers.clone();
-    assert!(headers.as_object().unwrap().contains_key("content-type"), "headers: {headers}");
-    assert!(headers["content-type"].as_str().unwrap().contains("application/json"), "{headers}");
+    let headers = with_state(&fake, |st| st.responds["c-health"].headers.clone());
+    assert!(
+        headers.as_object().unwrap().contains_key("content-type"),
+        "headers: {headers}"
+    );
+    assert!(
+        headers["content-type"]
+            .as_str()
+            .unwrap()
+            .contains("application/json"),
+        "{headers}"
+    );
     for k in headers.as_object().unwrap().keys() {
-        assert!(k == "content-type" || k == "cache-control" || k.starts_with("x-zerith-"), "header não permitido no respond: {k}");
+        assert!(
+            k == "content-type" || k == "cache-control" || k.starts_with("x-zerith-"),
+            "header não permitido no respond: {k}"
+        );
     }
-    assert!(headers.get("authorization").is_none(), "o respond nunca leva Authorization: {headers}");
+    assert!(
+        headers.get("authorization").is_none(),
+        "o respond nunca leva Authorization: {headers}"
+    );
 
     // c-create: POST /v1/sessions created the session in the real local DB.
     let (status, created) = response_json(&fake, "c-create");
@@ -191,10 +295,16 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     let sid = session["id"].as_str().expect("session.id").to_string();
     assert_eq!(session["title"], "Sessão via gateway");
     assert_eq!(session["source"], "native");
-    assert_eq!(session["workspace"], env.workspace.to_string_lossy().as_ref());
+    assert_eq!(
+        session["workspace"],
+        env.workspace.to_string_lossy().as_ref()
+    );
     assert_eq!(session["running"], false);
     assert_eq!(session["messageCount"], 0);
-    assert_eq!(st.created_session_id.as_deref(), Some(sid.as_str()));
+    assert_eq!(
+        with_state(&fake, |st| st.created_session_id.clone()).as_deref(),
+        Some(sid.as_str())
+    );
 
     // c-start: POST turns answered 202 immediately with a hex turn id.
     let (status, accepted) = response_json(&fake, "c-start");
@@ -203,7 +313,10 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     assert_eq!(accepted["sessionId"], sid);
     assert!(accepted["userMessageId"].is_null());
     assert_eq!(tid.len(), 32);
-    assert_eq!(st.started_turn_id.as_deref(), Some(tid.as_str()));
+    assert_eq!(
+        with_state(&fake, |st| st.started_turn_id.clone()).as_deref(),
+        Some(tid.as_str())
+    );
 
     // c-get-turn: the report is the real done payload.
     let (status, view) = response_json(&fake, "c-get-turn");
@@ -265,38 +378,97 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
 
     // ---- Events: every local event reached /agent/events in seq order, exactly
     // once as accepted, with the terminal guaranteed last.
-    let events: Vec<(String, u64, Value)> = st
-        .events
+    let (events, attempts, terminal_marker) = with_state(&fake, |st| {
+        (
+            st.events
+                .iter()
+                .map(|e| {
+                    (
+                        e.turn_id.clone(),
+                        e.kind.clone(),
+                        e.seq,
+                        e.data.clone(),
+                        e.auth.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            st.event_attempts
+                .iter()
+                .map(|a| (a.kind.clone(), a.accepted))
+                .collect::<Vec<_>>(),
+            st.terminals.get(&tid).cloned(),
+        )
+    });
+    let kinds: Vec<&str> = events.iter().map(|(_, k, _, _, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["delta", "delta", "tool_call", "tool_result", "done"],
+        "{events:?}"
+    );
+    let seqs: Vec<u64> = events.iter().map(|(_, _, s, _, _)| *s).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4, 5],
+        "seq do gateway é crescente e começa em 1"
+    );
+    assert!(
+        events.iter().all(|(turn, _, _, _, _)| turn == &tid),
+        "todos os eventos são do turno"
+    );
+    assert!(events
         .iter()
-        .map(|e| (e.kind.clone(), e.seq, e.data.clone()))
-        .collect();
-    let kinds: Vec<&str> = events.iter().map(|(k, _, _)| k.as_str()).collect();
-    assert_eq!(kinds, vec!["delta", "delta", "tool_call", "tool_result", "done"], "{events:?}");
-    let seqs: Vec<u64> = events.iter().map(|(_, s, _)| *s).collect();
-    assert_eq!(seqs, vec![1, 2, 3, 4, 5], "seq do gateway é crescente e começa em 1");
-    assert!(st.events.iter().all(|e| e.turn_id == tid), "todos os eventos são do turno");
-    assert!(st.events.iter().all(|e| e.auth.as_deref() == Some(format!("Bearer {TOKEN}").as_str())));
-    assert_eq!(events[0].2, json!({"text": "Olá "}));
-    assert_eq!(events[1].2, json!({"text": "do conector"}));
-    assert_eq!(events[2].2, json!({"id": "tc1", "name": "echo", "args": "{\"texto\":\"oi\"}"}));
-    assert_eq!(events[3].2, json!({"id": "tc1", "name": "echo", "ok": true, "preview": "oi"}));
-    let done = &events[4].2;
+        .all(|(_, _, _, _, auth)| auth.as_deref() == bearer(TOKEN).as_deref()));
+    assert_eq!(events[0].3, json!({"text": "Olá "}));
+    assert_eq!(events[1].3, json!({"text": "do conector"}));
+    assert_eq!(
+        events[2].3,
+        json!({"id": "tc1", "name": "echo", "args": "{\"texto\":\"oi\"}"})
+    );
+    assert_eq!(
+        events[3].3,
+        json!({"id": "tc1", "name": "echo", "ok": true, "preview": "oi"})
+    );
+    let done = &events[4].3;
     assert_eq!(done["turnId"], tid);
     assert_eq!(done["sessionId"], sid);
     assert_eq!(done["text"], "Olá do conector");
     assert_eq!(done["messageId"], message_id);
     assert_eq!(done["userMessageId"], user_message_id);
-    for key in ["promptTokens", "completionTokens", "cacheReadTokens", "cacheWriteTokens", "savedTokens", "modelUsed", "accountId", "stopReason"] {
+    for key in [
+        "promptTokens",
+        "completionTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "savedTokens",
+        "modelUsed",
+        "accountId",
+        "stopReason",
+    ] {
         assert!(done.get(key).is_some(), "done sem {key}: {done}");
     }
     // The two injected 503s appear as rejected attempts; nothing accepted twice.
-    let rejected: Vec<&str> = st.event_attempts.iter().filter(|a| !a.accepted).map(|a| a.kind.as_str()).collect();
-    assert_eq!(rejected, vec!["delta", "delta"], "os dois primeiros envios falharam e foram repetidos: {:?}", st.event_attempts);
-    let accepted: Vec<&str> = st.event_attempts.iter().filter(|a| a.accepted).map(|a| a.kind.as_str()).collect();
-    assert_eq!(accepted, vec!["delta", "delta", "tool_call", "tool_result", "done"]);
-    assert_eq!(st.terminals.get(&tid).map(String::as_str), Some("done"));
-    // No terminal was ever retried or sent after the terminal.
-    assert_eq!(st.event_attempts.iter().filter(|a| a.kind == "done").count(), 1);
+    let rejected: Vec<&str> = attempts
+        .iter()
+        .filter(|(_, ok)| !*ok)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        rejected,
+        vec!["delta", "delta"],
+        "os dois primeiros envios falharam e foram repetidos: {attempts:?}"
+    );
+    let accepted: Vec<&str> = attempts
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        accepted,
+        vec!["delta", "delta", "tool_call", "tool_result", "done"]
+    );
+    assert_eq!(terminal_marker.as_deref(), Some("done"));
+    // The terminal was never retried or sent after itself.
+    assert_eq!(attempts.iter().filter(|(k, _)| k == "done").count(), 1);
 
     // ---- Local diagnostics say the same and never leak the token.
     let (s, conn_view) = env.get("/v1/connector");
@@ -311,9 +483,21 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     assert!(conn_view["lastError"].is_null(), "lastError: {conn_view}");
     assert!(conn_view["lastOkAt"].as_i64().unwrap() > 0);
     let view_text = conn_view.to_string();
-    assert!(!view_text.contains(TOKEN), "o token vazou em /v1/connector: {view_text}");
-    for (_, r) in st.responds.iter() {
-        assert!(!r.body.contains(TOKEN), "token vazou num corpo de resposta: {}", r.body);
+    assert!(
+        !view_text.contains(TOKEN),
+        "o token vazou em /v1/connector: {view_text}"
+    );
+    let bodies = with_state(&fake, |st| {
+        st.responds
+            .values()
+            .map(|r| r.body.clone())
+            .collect::<Vec<_>>()
+    });
+    for body in bodies {
+        assert!(
+            !body.contains(TOKEN),
+            "token vazou num corpo de resposta: {body}"
+        );
     }
 
     // ---- Pairing: local POST /v1/pairing calls the gateway's
@@ -325,20 +509,40 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     assert_eq!(pair["expiresIn"], 300);
     assert!(pair["expiresAt"].as_i64().unwrap() > 0);
     let deep_link = pair["deepLink"].as_str().unwrap();
-    let encoded = deep_link.strip_prefix("zerith://pair?d=").expect("deep link zerith://pair?d=");
-    assert!(encoded.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "base64url sem padding: {encoded}");
+    let encoded = deep_link
+        .strip_prefix("zerith://pair?d=")
+        .expect("deep link zerith://pair?d=");
+    assert!(
+        encoded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "base64url sem padding: {encoded}"
+    );
     let payload = String::from_utf8(base64url_decode(encoded)).unwrap();
-    assert_eq!(payload, format!("{{\"v\":1,\"url\":\"{}\",\"code\":\"WXYZ-2345\"}}", fake.url));
+    assert_eq!(
+        payload,
+        format!(
+            "{{\"v\":1,\"url\":\"{}\",\"code\":\"WXYZ-2345\"}}",
+            fake.url
+        )
+    );
     let pv: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(pv["v"], 1);
     assert_eq!(pv["url"], fake.url);
     assert_eq!(pv["code"], "WXYZ-2345");
-    let st = fake.state();
-    assert_eq!(st.pairing_request_auths.last().and_then(|a| a.as_deref()), Some(format!("Bearer {TOKEN}").as_str()));
-    assert_eq!(st.pairing_requests.last(), Some(&json!({})), "pairing-codes recebe body {{}}");
-    drop(st);
+    let (last_auth, last_body) = with_state(&fake, |st| {
+        (
+            st.pairing_request_auths.last().cloned().flatten(),
+            st.pairing_requests.last().cloned(),
+        )
+    });
+    assert_eq!(last_auth.as_deref(), bearer(TOKEN).as_deref());
+    assert_eq!(last_body, Some(json!({})), "pairing-codes recebe body {{}}");
     let pair_text = pair.to_string();
-    assert!(!pair_text.contains(TOKEN), "o token vazou no pareamento: {pair_text}");
+    assert!(
+        !pair_text.contains(TOKEN),
+        "o token vazou no pareamento: {pair_text}"
+    );
 
     // Gateway refuses pairing -> local 503 gateway_unavailable, token stays out.
     fake.state().pairing_fail = true;
@@ -350,6 +554,8 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     // ---- Stop: threads end and the process would exit cleanly.
     conn.stop();
     assert!(!conn.is_running());
+    // No state guard is alive here, so the connector threads were able to finish.
+    assert!(with_state(&fake, |st| st.polls >= 5));
 }
 
 #[test]
@@ -362,30 +568,61 @@ fn connector_treats_409_on_events_as_already_terminal_and_never_retries_it() {
         st.conflict_on_done = true;
     }
     let mut conn = start_connector(&env.hub, &env.base, fast_options()).expect("iniciar conector");
-    wait_until("o fluxo completo com 409 no terminal", Duration::from_secs(25), || {
-        let st = fake.state();
-        st.responds.contains_key("c-delete") && st.terminals.values().any(|k| k == "done")
+    wait_until(
+        "o fluxo completo com 409 no terminal",
+        Duration::from_secs(25),
+        || {
+            with_state(&fake, |st| {
+                st.responds.contains_key("c-delete") && st.terminals.values().any(|k| k == "done")
+            })
+        },
+    );
+    wait_until("a outbox esvaziar", Duration::from_secs(10), || {
+        env.hub.outbox.as_ref().is_some_and(|o| o.is_empty())
     });
-    wait_until("a outbox esvaziar", Duration::from_secs(10), || env.hub.outbox.as_ref().is_some_and(|o| o.is_empty()));
-    let st = fake.state();
-    let tid = st.started_turn_id.clone().expect("turno iniciado");
-    // delta was accepted; done got 409 and was treated as finalized (popped).
-    let accepted: Vec<&str> = st.events.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(accepted, vec!["delta", "delta", "tool_call", "tool_result"], "o done não entra no stream quando o gateway responde 409");
-    let done_attempts = st.event_attempts.iter().filter(|a| a.kind == "done").count();
-    assert_eq!(done_attempts, 1, "409 não pode ser repetido: {:?}", st.event_attempts);
-    assert_eq!(st.terminals.get(&tid).map(String::as_str), Some("done"));
+    let (_tid, accepted, attempts, terminal_marker) = with_state(&fake, |st| {
+        (
+            st.started_turn_id.clone().expect("turno iniciado"),
+            st.events.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
+            st.event_attempts
+                .iter()
+                .map(|a| a.kind.clone())
+                .collect::<Vec<_>>(),
+            st.terminals
+                .get(st.started_turn_id.as_deref().unwrap_or(""))
+                .cloned(),
+        )
+    });
+    // delta/delta/tool_call/tool_result were accepted; done got 409 and was
+    // treated as finalized (popped, not stored as a new event in the fake).
+    assert_eq!(
+        accepted,
+        vec!["delta", "delta", "tool_call", "tool_result"],
+        "o done não entra no stream quando o gateway responde 409"
+    );
+    assert_eq!(
+        attempts.iter().filter(|k| k.as_str() == "done").count(),
+        1,
+        "409 não pode ser repetido: {attempts:?}"
+    );
+    assert_eq!(terminal_marker.as_deref(), Some("done"));
     let info = env.hub.connector.snapshot();
     // The done 409 was a definitive answer from the gateway, not a retry loop:
     // only the four accepted events count as delivered.
     assert_eq!(info.events_sent, 4, "{info:?}");
     assert_eq!(env.hub.outbox.as_ref().map(|o| o.len()), Some(0));
+    assert!(info.online);
     // The rest of the flow still worked: the turn is done locally.
     let (status, view) = response_json(&fake, "c-get-turn");
     assert_eq!(status, 200);
     assert_eq!(view["state"], "done");
     assert_eq!(view["report"]["text"], "Olá do conector");
-    assert!(env.hub.connector.snapshot().online);
+    // The connector kept working after the 409: later commands were answered.
+    assert_eq!(
+        command_ids(&fake).len(),
+        9,
+        "o 409 no terminal não pode travar o conector"
+    );
     conn.stop();
 }
 
@@ -397,18 +634,26 @@ fn connector_with_a_bad_token_stays_offline_backs_off_and_never_leaks_the_token(
     let mut conn = start_connector(&env.hub, &env.base, fast_options()).expect("iniciar conector");
     // Poll gets 401 each time; the connector marks itself offline and retries
     // with backoff (never a hot loop, never a crash).
-    wait_until("pelo menos 3 tentativas com token inválido", Duration::from_secs(15), || {
-        fake.state().auth_failures >= 3
-    });
+    wait_until(
+        "pelo menos 3 tentativas com token inválido",
+        Duration::from_secs(15),
+        || with_state(&fake, |st| st.auth_failures >= 3),
+    );
     let info = env.hub.connector.snapshot();
     assert!(info.configured);
-    assert!(!info.online, "token inválido não pode aparecer como online: {info:?}");
+    assert!(
+        !info.online,
+        "token inválido não pode aparecer como online: {info:?}"
+    );
     let err = info.last_error.clone().expect("lastError preenchido");
-    assert!(err.contains("401") || err.to_ascii_lowercase().contains("autorizado"), "lastError: {err}");
+    assert!(
+        err.contains("401") || err.to_ascii_lowercase().contains("autorizado"),
+        "lastError: {err}"
+    );
     assert!(!err.contains(wrong), "o token vazou no lastError: {err}");
     assert!(!info.gateway.as_deref().unwrap_or("").contains(wrong));
-    // Backoff actually grows: with max 200 ms, 3 failures take at least ~180 ms.
-    assert!(fake.state().polls >= 3);
+    let (auth_failures, polls) = with_state(&fake, |st| (st.auth_failures, st.polls));
+    assert!(polls >= 3 && auth_failures >= 3);
     // Local view never contains the token.
     let (s, view) = env.get("/v1/connector");
     assert_eq!(s, 200);
@@ -420,11 +665,20 @@ fn connector_with_a_bad_token_stays_offline_backs_off_and_never_leaks_the_token(
     assert_error(s, &e, 503, "gateway_unavailable");
     let text = e.to_string();
     assert!(!text.contains(wrong), "token vazou: {text}");
-    assert!(text.contains("401") || text.to_ascii_lowercase().contains("autorizado"), "{text}");
+    assert!(
+        text.contains("401") || text.to_ascii_lowercase().contains("autorizado"),
+        "{text}"
+    );
     // Nothing was accepted as an event or command response.
-    let st = fake.state();
-    assert!(st.events.is_empty() && st.responds.is_empty());
-    assert_eq!(st.pairing_request_auths.last().and_then(|a| a.as_deref()), Some(format!("Bearer {wrong}").as_str()));
+    let (events_empty, responds_empty, last_pair_auth) = with_state(&fake, |st| {
+        (
+            st.events.is_empty(),
+            st.responds.is_empty(),
+            st.pairing_request_auths.last().cloned().flatten(),
+        )
+    });
+    assert!(events_empty && responds_empty);
+    assert_eq!(last_pair_auth.as_deref(), bearer(wrong).as_deref());
     conn.stop();
     assert!(!conn.is_running());
 }

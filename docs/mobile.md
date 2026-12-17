@@ -289,7 +289,7 @@ equivalente a uma senha temporária.
 | Camada | Comando | Resultado |
 | --- | --- | --- |
 | Gateway | `node --test gateway/test/` | 75 testes, 74 passam, 1 skipped (permissão POSIX 0600 no Windows) |
-| Backend Rust | `cargo test -p zerith-mobile` | ver relatório abaixo / CI |
+| Backend Rust | `cargo test -p zerith-mobile` | 65 passam, 0 falham, 0 ignorados (45 unit + 17 API/SSE + 3 conector); `cargo build -p zerith-cli` ok, sem warnings |
 | Backend real (API local + connector) | `zerith mobile status` | conector online, eventos entregues sem pendências |
 | E2E mock determinístico | `node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code <código> --text "Teste de aprovacao movel" --mode default` | aprovou `shell: mkdir zerith-mobile-aprovado` no app/SSE e concluiu |
 | E2E pergunta | idem com `--text "Teste de pergunta para o agente"` | `question` respondida (`Laboratório`, `Diagnóstico`), turno concluído |
@@ -383,4 +383,3 @@ node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code $
 | App instalado fecha ao abrir | IPA não assinado ou assinatura/provisioning inválido; re-assine para o UDID do iPhone. Veja `apps/ios/README.md`. |
 | Tela branca no app nativo | O bundle `Zerith/Web` não foi copiado no build; o app usa `WKURLSchemeHandler` (`zerith-app://`), não `file://`. Rode `apps/ios/scripts/sync_web.py` ou o CI. |
 | `cargo` não encontrado | Neste Windows o toolchain está em `%USERPROFILE%\.rustup\toolchains\1.99.1-x86_64-pc-windows-msvc\bin\cargo.exe`; adicione ao PATH ou use o caminho completo. |
-

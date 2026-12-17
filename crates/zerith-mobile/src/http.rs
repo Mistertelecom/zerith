@@ -118,8 +118,7 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<Request, Option<HttpError>> {
         return Err(Some(err(505, "só HTTP/1.1")));
     }
     // `OPTIONS *` (asterisk-form) is allowed; every other target is origin-form.
-    if target != "*"
-        && (!target.starts_with('/') || target.bytes().any(|b| b <= b' ' || b == 0x7f))
+    if target != "*" && (!target.starts_with('/') || target.bytes().any(|b| b <= b' ' || b == 0x7f))
     {
         return Err(Some(err(400, "alvo inválido")));
     }
@@ -219,7 +218,8 @@ pub fn reason(status: u16) -> &'static str {
 /// Writes a complete JSON response (CORS included) and flushes. The caller
 /// closes the connection afterwards.
 pub fn write_json<W: Write>(w: &mut W, status: u16, body: &Value) -> std::io::Result<()> {
-    let text = serde_json::to_string(body).unwrap_or_else(|_| "{\"error\":\"erro interno\",\"code\":\"internal_error\"}".to_string());
+    let text = serde_json::to_string(body)
+        .unwrap_or_else(|_| "{\"error\":\"erro interno\",\"code\":\"internal_error\"}".to_string());
     write!(
         w,
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\n\
@@ -274,7 +274,10 @@ mod tests {
             b"PATCH /v1/sessions/abc?limit=5&query=ol%C3%A1+mundo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
-        assert_eq!((r.method.as_str(), r.path.as_str()), ("PATCH", "/v1/sessions/abc"));
+        assert_eq!(
+            (r.method.as_str(), r.path.as_str()),
+            ("PATCH", "/v1/sessions/abc")
+        );
         assert_eq!(r.query_param("limit").as_deref(), Some("5"));
         assert_eq!(r.query_param("query").as_deref(), Some("olá mundo"));
         assert_eq!(r.query_param("missing"), None);
@@ -287,7 +290,10 @@ mod tests {
         let r = parse(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         assert_eq!((r.method.as_str(), r.path.as_str()), ("OPTIONS", "*"));
         let r = parse(b"OPTIONS /v1/sessions HTTP/1.1\r\n\r\n").unwrap();
-        assert_eq!((r.method.as_str(), r.path.as_str()), ("OPTIONS", "/v1/sessions"));
+        assert_eq!(
+            (r.method.as_str(), r.path.as_str()),
+            ("OPTIONS", "/v1/sessions")
+        );
     }
 
     #[test]
@@ -297,7 +303,10 @@ mod tests {
         big.extend_from_slice(b"\r\n\r\n");
         assert_eq!(status(&big), 431);
         assert_eq!(status(&big[..MAX_HEADER_BYTES + 5]), 431);
-        let over = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
+        let over = format!(
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
         assert_eq!(status(over.as_bytes()), 413);
         assert_eq!(
             status(b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n"),
@@ -338,7 +347,9 @@ mod tests {
         assert!(s.contains("Content-Length: 11\r\n"));
         assert!(s.contains("Connection: close"));
         assert!(s.contains("Access-Control-Allow-Origin: *\r\n"));
-        assert!(s.contains("Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, Accept\r\n"));
+        assert!(s.contains(
+            "Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, Accept\r\n"
+        ));
         assert!(s.contains("Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS\r\n"));
         assert!(s.contains("Access-Control-Expose-Headers: Content-Type\r\n"));
         assert!(s.ends_with("\r\n\r\n{\"ok\":true}"));

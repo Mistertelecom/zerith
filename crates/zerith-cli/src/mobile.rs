@@ -12,9 +12,9 @@ use std::error::Error;
 
 use zerith_core::Paths;
 use zerith_mobile::config::{MobileConfig, DEFAULT_BIND};
+use zerith_mobile::pairing::pairing_display;
 use zerith_mobile::server::{error_from_body, local_request};
 use zerith_mobile::util::{format_pair_code, pairing_deep_link};
-use zerith_mobile::pairing::pairing_display;
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -85,7 +85,11 @@ fn parse_flags(args: &[String], allowed: &[&str]) -> Result<Vec<(String, String)
 }
 
 fn flag<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    flags.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    flags
+        .iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
 }
 
 fn print_help_if(flags: &[(String, String)]) -> bool {
@@ -131,7 +135,10 @@ fn server_base(paths: &Paths, args: &[String]) -> Result<String, String> {
     if print_help_if(&flags) {
         return Ok(String::new());
     }
-    let base = match flag(&flags, "--server").map(str::to_string).or_else(|| env_nonempty("ZERITH_MOBILE_SERVER")) {
+    let base = match flag(&flags, "--server")
+        .map(str::to_string)
+        .or_else(|| env_nonempty("ZERITH_MOBILE_SERVER"))
+    {
         Some(b) => b,
         None => {
             // Follow the bind of mobile.toml when there is one; a malformed
@@ -180,8 +187,9 @@ fn pair_cmd(paths: &Paths, args: &[String]) -> Res {
         )
         .into());
     }
-    let v: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| -> Box<dyn Error> { format!("resposta inválida da API local: {e}").into() })?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| -> Box<dyn Error> {
+        format!("resposta inválida da API local: {e}").into()
+    })?;
     let code = v
         .get("code")
         .and_then(|c| c.as_str())
@@ -210,7 +218,10 @@ fn print_pairing(code: &str, gateway_url: &str, deep_link: &str, expires_in: u64
     println!("Gateway:              {gateway_url}");
     let expires = if expires_in > 0 {
         let mins = expires_in as f64 / 60.0;
-        format!("{mins:.0} min ({expires_in} s) — até {}", format_utc(expires_at))
+        format!(
+            "{mins:.0} min ({expires_in} s) — até {}",
+            format_utc(expires_at)
+        )
     } else if expires_at > 0 {
         format!("até {}", format_utc(expires_at))
     } else {
@@ -285,8 +296,9 @@ fn status_cmd(paths: &Paths, args: &[String]) -> Res {
         )
         .into());
     }
-    let health: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| -> Box<dyn Error> { format!("resposta inválida de /v1/health: {e}").into() })?;
+    let health: serde_json::Value = serde_json::from_str(&body).map_err(|e| -> Box<dyn Error> {
+        format!("resposta inválida de /v1/health: {e}").into()
+    })?;
     let s = |v: &serde_json::Value, k: &str| -> String {
         match v.get(k) {
             Some(serde_json::Value::String(x)) => x.clone(),
@@ -298,7 +310,11 @@ fn status_cmd(paths: &Paths, args: &[String]) -> Res {
     println!("API local:      {base}");
     println!(
         "Saúde:          {} — {} {} (protocolo {})",
-        if health.get("ok").and_then(|v| v.as_bool()) == Some(true) { "ok" } else { "degradada" },
+        if health.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            "ok"
+        } else {
+            "degradada"
+        },
         s(&health, "name"),
         s(&health, "version"),
         s(&health, "protocol"),
@@ -309,7 +325,10 @@ fn status_cmd(paths: &Paths, args: &[String]) -> Res {
         s(&health, "os")
     );
     println!("Workspace:      {}", s(&health, "workspace"));
-    println!("Hora do serve:  {}", format_utc(health.get("time").and_then(|v| v.as_i64()).unwrap_or(0)));
+    println!(
+        "Hora do serve:  {}",
+        format_utc(health.get("time").and_then(|v| v.as_i64()).unwrap_or(0))
+    );
 
     let conn_url = format!("{base}/v1/connector");
     match local_request("GET", &conn_url, None) {
@@ -321,7 +340,10 @@ fn status_cmd(paths: &Paths, args: &[String]) -> Res {
             println!("Conector:       (resposta inválida da API local)");
         }
         Ok((st, b)) => {
-            println!("Conector:       (não foi possível consultar: {})", error_from_body(st, &b));
+            println!(
+                "Conector:       (não foi possível consultar: {})",
+                error_from_body(st, &b)
+            );
         }
         Err(e) => {
             println!("Conector:       (não foi possível consultar: {e})");
@@ -339,7 +361,10 @@ fn print_connector(c: &serde_json::Value) {
             _ => "-".to_string(),
         }
     };
-    let configured = c.get("configured").and_then(|v| v.as_bool()).unwrap_or(false);
+    let configured = c
+        .get("configured")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if !configured {
         println!("Conector:       não configurado");
         println!("                defina gateway e token em mobile.toml ou nas flags do serve (--gateway/--token)");
@@ -353,16 +378,31 @@ fn print_connector(c: &serde_json::Value) {
     );
     println!("  agente:       {}", s("agentName"));
     let last_ok = c.get("lastOkAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    println!("  último poll:  {}", if last_ok > 0 { format_utc(last_ok) } else { "—".into() });
+    println!(
+        "  último poll:  {}",
+        if last_ok > 0 {
+            format_utc(last_ok)
+        } else {
+            "—".into()
+        }
+    );
     let last_event = c.get("lastEventAt").and_then(|v| v.as_i64()).unwrap_or(0);
     println!(
         "  eventos:      {} enviados, {} pendentes{}",
         s("eventsSent"),
         s("pendingEvents"),
-        if last_event > 0 { format!(" (último em {})", format_utc(last_event)) } else { String::new() }
+        if last_event > 0 {
+            format!(" (último em {})", format_utc(last_event))
+        } else {
+            String::new()
+        }
     );
     println!("  reconexões:   {}", s("reconnects"));
-    if let Some(err) = c.get("lastError").and_then(|v| v.as_str()).filter(|e| !e.is_empty()) {
+    if let Some(err) = c
+        .get("lastError")
+        .and_then(|v| v.as_str())
+        .filter(|e| !e.is_empty())
+    {
         println!("  último erro:  {err}");
     }
 }
@@ -374,7 +414,11 @@ mod tests {
     #[test]
     fn flags_parse_both_spellings_and_reject_unknown() {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let f = parse_flags(&v(&["--bind", "127.0.0.1:9000", "--name=PC-Teste"]), &["--bind", "--name"]).unwrap();
+        let f = parse_flags(
+            &v(&["--bind", "127.0.0.1:9000", "--name=PC-Teste"]),
+            &["--bind", "--name"],
+        )
+        .unwrap();
         assert_eq!(flag(&f, "--bind"), Some("127.0.0.1:9000"));
         assert_eq!(flag(&f, "--name"), Some("PC-Teste"));
         assert!(parse_flags(&v(&["--nope", "x"]), &["--bind"]).is_err());

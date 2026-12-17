@@ -4,14 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use zerith_core::{Paths, Settings};
-use rusqlite::{params, OptionalExtension};
 use zerith_sessions::{Message, Session, SessionFilter, SessionSource, Store};
 
-use crate::hub::{replay_after, MobileHub, StartTurnInput};
 use crate::http::Request;
+use crate::hub::{replay_after, MobileHub, StartTurnInput};
 use crate::types::{ApiError, Event, TurnState, PROTOCOL_VERSION, SERVER_NAME};
 use crate::util::{is_placeholder_title, now_ms, session_preview, truncate_chars};
 use crate::wire;
@@ -38,7 +38,10 @@ impl RouteOutcome {
         RouteOutcome::Json { status: 202, body }
     }
     fn error(e: ApiError) -> Self {
-        RouteOutcome::Json { status: e.status, body: e.to_json() }
+        RouteOutcome::Json {
+            status: e.status,
+            body: e.to_json(),
+        }
     }
 }
 
@@ -246,20 +249,23 @@ fn opt_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, Api
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(ApiError::bad_request(format!("campo {key} deve ser string."))),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "campo {key} deve ser string."
+        ))),
     }
 }
 
 fn req_string(map: &Map<String, Value>, key: &str) -> Result<String, ApiError> {
-    opt_string(map, key)?.ok_or_else(|| ApiError::bad_request(format!("campo {key} é obrigatório.")))
+    opt_string(map, key)?
+        .ok_or_else(|| ApiError::bad_request(format!("campo {key} é obrigatório.")))
 }
 
 /// Required non-negative integer; a numeric string is accepted too.
 fn req_u64(map: &Map<String, Value>, key: &str) -> Result<u64, ApiError> {
     match map.get(key) {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .ok_or_else(|| ApiError::bad_request(format!("campo {key} deve ser um inteiro não negativo."))),
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
+            ApiError::bad_request(format!("campo {key} deve ser um inteiro não negativo."))
+        }),
         Some(Value::String(s)) => s.trim().parse::<u64>().map_err(|_| {
             ApiError::bad_request(format!("campo {key} deve ser um inteiro não negativo."))
         }),
@@ -359,7 +365,12 @@ fn known_path(seg: &[&str]) -> bool {
             | ["v1", "sessions", _]
             | ["v1", "sessions", _, "turns"]
             | ["v1", "turns", _]
-            | ["v1", "turns", _, "events" | "cancel" | "approvals" | "questions" | "steer"]
+            | [
+                "v1",
+                "turns",
+                _,
+                "events" | "cancel" | "approvals" | "questions" | "steer"
+            ]
     )
 }
 
@@ -491,7 +502,9 @@ fn list_sessions(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErro
             for s in &sessions {
                 let (_, last) = session_stats(&st, &s.id);
                 let in_title = s.title.to_lowercase().contains(q);
-                let in_last = last.as_deref().is_some_and(|t| t.to_lowercase().contains(q));
+                let in_last = last
+                    .as_deref()
+                    .is_some_and(|t| t.to_lowercase().contains(q));
                 if in_title || in_last {
                     matched.push((s, last));
                 }
@@ -533,7 +546,10 @@ fn create_session(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErr
         let t = if t.is_empty() { "Nova conversa" } else { t };
         truncate_chars(t, 120).trim_end().to_string()
     };
-    let workspace = match opt_string(&map, "workspace")?.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) {
+    let workspace = match opt_string(&map, "workspace")?
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty())
+    {
         Some(raw) => {
             let p = PathBuf::from(&raw);
             if !p.is_dir() {
@@ -580,11 +596,7 @@ fn create_session(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErr
             ));
         }
     }
-    let fresh = st
-        .session(&session.id)
-        .ok()
-        .flatten()
-        .unwrap_or(session);
+    let fresh = st.session(&session.id).ok().flatten().unwrap_or(session);
     let summary = summary_of(hub, &st, &settings, &fresh, None, 0);
     Ok(RouteOutcome::created(json!({"session": summary})))
 }
@@ -606,7 +618,9 @@ fn get_session(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcome,
         .map(MessageView::from)
         .collect();
     let summary = summary_for(hub, &st, &session);
-    Ok(RouteOutcome::ok(json!({"session": summary, "messages": messages})))
+    Ok(RouteOutcome::ok(
+        json!({"session": summary, "messages": messages}),
+    ))
 }
 
 fn patch_session(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcome, ApiError> {
@@ -695,7 +709,11 @@ fn events_stream(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcom
     })
 }
 
-fn answer_approval(hub: &MobileHub, turn_id: &str, req: &Request) -> Result<RouteOutcome, ApiError> {
+fn answer_approval(
+    hub: &MobileHub,
+    turn_id: &str,
+    req: &Request,
+) -> Result<RouteOutcome, ApiError> {
     let map = body_object(req, false)?;
     let approval_id = req_u64(&map, "approvalId")?;
     let decision = req_string(&map, "decision")?;
@@ -703,7 +721,11 @@ fn answer_approval(hub: &MobileHub, turn_id: &str, req: &Request) -> Result<Rout
     Ok(RouteOutcome::ok(body))
 }
 
-fn answer_question(hub: &MobileHub, turn_id: &str, req: &Request) -> Result<RouteOutcome, ApiError> {
+fn answer_question(
+    hub: &MobileHub,
+    turn_id: &str,
+    req: &Request,
+) -> Result<RouteOutcome, ApiError> {
     let map = body_object(req, false)?;
     let question_id = req_u64(&map, "questionId")?;
     let answers = match map.get("answers") {

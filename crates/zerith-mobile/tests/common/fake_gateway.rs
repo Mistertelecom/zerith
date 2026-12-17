@@ -187,7 +187,11 @@ fn handle_conn(state: &Arc<Mutex<FakeState>>, mut stream: TcpStream) {
     let req = match http::read_request(&mut stream) {
         Ok(r) => r,
         Err(Some(e)) => {
-            write_response(&mut stream, e.status, &json!({"error": e.msg, "code": "bad_request"}));
+            write_response(
+                &mut stream,
+                e.status,
+                &json!({"error": e.msg, "code": "bad_request"}),
+            );
             return;
         }
         Err(None) => return,
@@ -196,7 +200,14 @@ fn handle_conn(state: &Arc<Mutex<FakeState>>, mut stream: TcpStream) {
     write_response(&mut stream, status, &body);
 }
 
-fn issue(state: &mut FakeState, out: &mut Vec<Value>, id: &str, method: &str, path: &str, body: Option<&Value>) {
+fn issue(
+    state: &mut FakeState,
+    out: &mut Vec<Value>,
+    id: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) {
     if state.issued.insert(id.to_string()) {
         out.push(cmd(id, method, path, body));
     }
@@ -213,7 +224,14 @@ fn next_commands(state: &mut FakeState) -> Vec<Value> {
             issue(state, &mut out, "c-health", "GET", "/v1/health", None);
             let ws = state.workspace.clone();
             let create_body = json!({"title": "Sessão via gateway", "workspace": ws});
-            issue(state, &mut out, "c-create", "POST", "/v1/sessions", Some(&create_body));
+            issue(
+                state,
+                &mut out,
+                "c-create",
+                "POST",
+                "/v1/sessions",
+                Some(&create_body),
+            );
         }
         (Some(sid), None) => {
             let path = format!("/v1/sessions/{sid}/turns");
@@ -223,11 +241,39 @@ fn next_commands(state: &mut FakeState) -> Vec<Value> {
         (Some(sid), Some(tid)) => {
             if !state.issued.contains("c-get-turn") {
                 if state.terminals.contains_key(&tid) {
-                    issue(state, &mut out, "c-get-turn", "GET", &format!("/v1/turns/{tid}"), None);
-                    issue(state, &mut out, "c-get-session", "GET", &format!("/v1/sessions/{sid}?limit=10"), None);
-                    issue(state, &mut out, "c-list", "GET", "/v1/sessions?limit=50", None);
+                    issue(
+                        state,
+                        &mut out,
+                        "c-get-turn",
+                        "GET",
+                        &format!("/v1/turns/{tid}"),
+                        None,
+                    );
+                    issue(
+                        state,
+                        &mut out,
+                        "c-get-session",
+                        "GET",
+                        &format!("/v1/sessions/{sid}?limit=10"),
+                        None,
+                    );
+                    issue(
+                        state,
+                        &mut out,
+                        "c-list",
+                        "GET",
+                        "/v1/sessions?limit=50",
+                        None,
+                    );
                     let steer_body = json!({"text": "tarde demais"});
-                    issue(state, &mut out, "c-steer-late", "POST", &format!("/v1/turns/{tid}/steer"), Some(&steer_body));
+                    issue(
+                        state,
+                        &mut out,
+                        "c-steer-late",
+                        "POST",
+                        &format!("/v1/turns/{tid}/steer"),
+                        Some(&steer_body),
+                    );
                 }
             } else if !state.issued.contains("c-patch") {
                 let all_done = ["c-get-turn", "c-get-session", "c-list", "c-steer-late"]
@@ -235,10 +281,24 @@ fn next_commands(state: &mut FakeState) -> Vec<Value> {
                     .all(|id| state.responds.contains_key(*id));
                 if all_done {
                     let patch_body = json!({"title": "Renomeada pelo gateway"});
-                    issue(state, &mut out, "c-patch", "PATCH", &format!("/v1/sessions/{sid}"), Some(&patch_body));
+                    issue(
+                        state,
+                        &mut out,
+                        "c-patch",
+                        "PATCH",
+                        &format!("/v1/sessions/{sid}"),
+                        Some(&patch_body),
+                    );
                 }
             } else if state.responds.contains_key("c-patch") && !state.issued.contains("c-delete") {
-                issue(state, &mut out, "c-delete", "DELETE", &format!("/v1/sessions/{sid}"), None);
+                issue(
+                    state,
+                    &mut out,
+                    "c-delete",
+                    "DELETE",
+                    &format!("/v1/sessions/{sid}"),
+                    None,
+                );
             }
         }
     }
@@ -247,7 +307,10 @@ fn next_commands(state: &mut FakeState) -> Vec<Value> {
 
 fn route(state: &Arc<Mutex<FakeState>>, req: &Request) -> (u16, Value) {
     let Some(path) = Some(req.path.as_str()) else {
-        return (404, json!({"error": "rota desconhecida", "code": "not_found"}));
+        return (
+            404,
+            json!({"error": "rota desconhecida", "code": "not_found"}),
+        );
     };
     let auth = req.header("authorization").map(str::to_string);
     match (req.method.as_str(), path) {
@@ -257,15 +320,24 @@ fn route(state: &Arc<Mutex<FakeState>>, req: &Request) -> (u16, Value) {
             st.poll_auths.push(auth.clone());
             if !st.authorized(&auth) {
                 st.auth_failures += 1;
-                return (401, json!({"error": "não autorizado", "code": "unauthorized"}));
+                return (
+                    401,
+                    json!({"error": "não autorizado", "code": "unauthorized"}),
+                );
             }
             if st.fail_first_polls > 0 {
                 st.fail_first_polls -= 1;
-                return (503, json!({"error": "gateway ocupado", "code": "gateway_unavailable"}));
+                return (
+                    503,
+                    json!({"error": "gateway ocupado", "code": "gateway_unavailable"}),
+                );
             }
             if st.polls_ok >= 1 && st.fail_after_connect > 0 {
                 st.fail_after_connect -= 1;
-                return (503, json!({"error": "gateway reiniciando", "code": "gateway_unavailable"}));
+                return (
+                    503,
+                    json!({"error": "gateway reiniciando", "code": "gateway_unavailable"}),
+                );
             }
             st.polls_ok += 1;
             let commands = next_commands(&mut st);
@@ -279,7 +351,10 @@ fn route(state: &Arc<Mutex<FakeState>>, req: &Request) -> (u16, Value) {
             st.respond_auths.push(auth.clone());
             if !st.authorized(&auth) {
                 st.auth_failures += 1;
-                return (401, json!({"error": "não autorizado", "code": "unauthorized"}));
+                return (
+                    401,
+                    json!({"error": "não autorizado", "code": "unauthorized"}),
+                );
             }
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let id = body["id"].as_str().unwrap_or("").to_string();
@@ -310,7 +385,10 @@ fn route(state: &Arc<Mutex<FakeState>>, req: &Request) -> (u16, Value) {
             st.event_auths.push(auth.clone());
             if !st.authorized(&auth) {
                 st.auth_failures += 1;
-                return (401, json!({"error": "não autorizado", "code": "unauthorized"}));
+                return (
+                    401,
+                    json!({"error": "não autorizado", "code": "unauthorized"}),
+                );
             }
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let turn_id = body["turnId"].as_str().unwrap_or("").to_string();
@@ -319,25 +397,56 @@ fn route(state: &Arc<Mutex<FakeState>>, req: &Request) -> (u16, Value) {
             let terminal = matches!(kind.as_str(), "done" | "failed" | "cancelled");
             if st.fail_event_attempts > 0 {
                 st.fail_event_attempts -= 1;
-                st.event_attempts.push(FakeAttempt { turn_id, kind, accepted: false });
-                return (503, json!({"error": "temporariamente indisponível", "code": "gateway_unavailable"}));
+                st.event_attempts.push(FakeAttempt {
+                    turn_id,
+                    kind,
+                    accepted: false,
+                });
+                return (
+                    503,
+                    json!({"error": "temporariamente indisponível", "code": "gateway_unavailable"}),
+                );
             }
             if st.terminals.contains_key(&turn_id) {
-                st.event_attempts.push(FakeAttempt { turn_id, kind, accepted: false });
-                return (409, json!({"error": "turno já finalizado", "code": "turn_already_terminal"}));
+                st.event_attempts.push(FakeAttempt {
+                    turn_id,
+                    kind,
+                    accepted: false,
+                });
+                return (
+                    409,
+                    json!({"error": "turno já finalizado", "code": "turn_already_terminal"}),
+                );
             }
             if terminal && st.conflict_on_done {
                 // Simulates a terminal the gateway had already recorded: it
                 // answers 409 and the PC must not retry it.
-                st.event_attempts.push(FakeAttempt { turn_id: turn_id.clone(), kind: kind.clone(), accepted: false });
+                st.event_attempts.push(FakeAttempt {
+                    turn_id: turn_id.clone(),
+                    kind: kind.clone(),
+                    accepted: false,
+                });
                 st.terminals.insert(turn_id, kind);
-                return (409, json!({"error": "turno já finalizado", "code": "turn_already_terminal"}));
+                return (
+                    409,
+                    json!({"error": "turno já finalizado", "code": "turn_already_terminal"}),
+                );
             }
             let seq = st.event_seq.entry(turn_id.clone()).or_insert(0);
             *seq += 1;
             let seq = *seq;
-            st.event_attempts.push(FakeAttempt { turn_id: turn_id.clone(), kind: kind.clone(), accepted: true });
-            st.events.push(FakeEvent { turn_id: turn_id.clone(), kind: kind.clone(), data, seq, auth });
+            st.event_attempts.push(FakeAttempt {
+                turn_id: turn_id.clone(),
+                kind: kind.clone(),
+                accepted: true,
+            });
+            st.events.push(FakeEvent {
+                turn_id: turn_id.clone(),
+                kind: kind.clone(),
+                data,
+                seq,
+                auth,
+            });
             if terminal {
                 st.terminals.insert(turn_id, kind);
             }
@@ -349,15 +458,24 @@ fn route(state: &Arc<Mutex<FakeState>>, req: &Request) -> (u16, Value) {
             st.pairing_request_auths.push(auth.clone());
             if !st.authorized(&auth) {
                 st.auth_failures += 1;
-                return (401, json!({"error": "não autorizado", "code": "unauthorized"}));
+                return (
+                    401,
+                    json!({"error": "não autorizado", "code": "unauthorized"}),
+                );
             }
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             st.pairing_requests.push(body);
             if st.pairing_fail {
-                return (503, json!({"error": "gateway indisponível para pareamento", "code": "gateway_unavailable"}));
+                return (
+                    503,
+                    json!({"error": "gateway indisponível para pareamento", "code": "gateway_unavailable"}),
+                );
             }
             (200, st.pairing_code.clone())
         }
-        _ => (404, json!({"error": "rota desconhecida", "code": "not_found"})),
+        _ => (
+            404,
+            json!({"error": "rota desconhecida", "code": "not_found"}),
+        ),
     }
 }

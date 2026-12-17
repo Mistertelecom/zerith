@@ -49,7 +49,11 @@ fn dedup_accounts(accounts: &[settings::AccountEntry]) -> Vec<settings::AccountE
     rev
 }
 
-fn apply_account_defaults(c: &mut ProviderConfig, acc: &settings::AccountEntry, allow_url_override: bool) {
+fn apply_account_defaults(
+    c: &mut ProviderConfig,
+    acc: &settings::AccountEntry,
+    allow_url_override: bool,
+) {
     if let Some(p) = acc.protocol {
         c.protocol = wire_to_protocol(p);
     }
@@ -228,7 +232,13 @@ pub fn configured_providers_from(st: &Settings) -> Vec<ProviderConfig> {
 /// module keeps the same imports as the desktop one and future syncs are
 /// mechanical (they are used by the desktop's save/login helpers, not here).
 #[allow(dead_code)]
-fn _same_types_as_desktop(_: Option<AuthModeSettings>, _: Option<&ProviderEntry>, _: Option<AuthMode>, _: Option<OAuthTool>) {}
+fn _same_types_as_desktop(
+    _: Option<AuthModeSettings>,
+    _: Option<&ProviderEntry>,
+    _: Option<AuthMode>,
+    _: Option<OAuthTool>,
+) {
+}
 
 // ---------------------------------------------------------------------------
 // Model list for `GET /v1/bootstrap`
@@ -301,7 +311,12 @@ pub fn provider_for_model(settings: &Settings, model: &str) -> Option<String> {
             return Some(canonical_provider(t));
         }
     }
-    if let Some(p) = settings.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = settings
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return Some(canonical_provider(p));
     }
     None
@@ -311,7 +326,11 @@ pub fn provider_for_model(settings: &Settings, model: &str) -> Option<String> {
 /// `ZERITH_MODEL`, else the first enabled account's default, else the first
 /// configured provider entry's default. `None` when nothing is configured.
 pub fn default_model(settings: &Settings) -> Option<String> {
-    let non_empty = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let non_empty = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     if let Some(m) = non_empty(settings.routing.main_model.as_deref()) {
         return Some(m);
     }
@@ -328,8 +347,14 @@ pub fn default_model(settings: &Settings) -> Option<String> {
         .filter(|a| a.enabled && !a.id.trim().is_empty())
     {
         let id = acc.id.trim();
-        let model = non_empty(acc.default_model.as_deref())
-            .or_else(|| non_empty(acc.enabled_models.iter().map(|s| s.as_str()).find(|s| !s.trim().is_empty())));
+        let model = non_empty(acc.default_model.as_deref()).or_else(|| {
+            non_empty(
+                acc.enabled_models
+                    .iter()
+                    .map(|s| s.as_str())
+                    .find(|s| !s.trim().is_empty()),
+            )
+        });
         if let Some(m) = model {
             return Some(if m.starts_with(&format!("{id}:")) {
                 m
@@ -400,7 +425,8 @@ pub fn pretty_model_label(raw: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut last_numeric = false;
     for tok in base.split('-').filter(|t| !t.is_empty()) {
-        let is_version = tok.chars().all(|c| c.is_ascii_digit() || c == '.') && tok.chars().any(|c| c.is_ascii_digit());
+        let is_version = tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && tok.chars().any(|c| c.is_ascii_digit());
         if is_version {
             // `5-5` is a dotted version (`5.5`); a long numeric run such as a
             // date suffix (`4-5-20251001`) stays a separate word.
@@ -515,7 +541,13 @@ pub fn build_models(settings: &Settings) -> (Vec<ModelEntry>, Option<String>) {
             let provider = provider_for_model(settings, d)
                 .map(|p| provider_display(&p))
                 .unwrap_or_else(|| "Zerith".to_string());
-            push(entry(d.clone(), pretty_model_label(&part), provider, account, true));
+            push(entry(
+                d.clone(),
+                pretty_model_label(&part),
+                provider,
+                account,
+                true,
+            ));
         }
     }
 
@@ -550,7 +582,13 @@ pub fn build_models(settings: &Settings) -> (Vec<ModelEntry>, Option<String>) {
                 format!("{acc_id}:{m}")
             };
             let label = pretty_model_label(&m);
-            push(entry(id.clone(), label, provider.clone(), Some(acc_id.to_string()), is_default(&id)));
+            push(entry(
+                id.clone(),
+                label,
+                provider.clone(),
+                Some(acc_id.to_string()),
+                is_default(&id),
+            ));
         }
     }
 
@@ -659,7 +697,15 @@ mod tests {
         assert_eq!(models[0].label, "Claude Opus 5.5");
         assert_eq!(models[0].provider, "Anthropic");
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude-opus-5-5", "claude:claude-sonnet-5-5", "deepseek:deepseek-chat", "combo-fast"]);
+        assert_eq!(
+            ids,
+            vec![
+                "claude-opus-5-5",
+                "claude:claude-sonnet-5-5",
+                "deepseek:deepseek-chat",
+                "combo-fast"
+            ]
+        );
         assert!(models[0].is_default);
     }
 
@@ -678,7 +724,11 @@ mod tests {
         }];
         let (models, default) = build_models(&s);
         assert_eq!(default.as_deref(), Some("combo-fast"));
-        assert_eq!(models.len(), 1, "default e combo com o mesmo id não duplicam: {models:?}");
+        assert_eq!(
+            models.len(),
+            1,
+            "default e combo com o mesmo id não duplicam: {models:?}"
+        );
         assert_eq!(models[0].id, "combo-fast");
         assert_eq!(models[0].label, "combo-fast");
         assert_eq!(models[0].provider, "Combo");
@@ -688,12 +738,21 @@ mod tests {
     #[test]
     fn provider_and_label_helpers() {
         assert_eq!(pretty_model_label("claude-opus-5-5"), "Claude Opus 5.5");
-        assert_eq!(pretty_model_label("claude-haiku-4-5-20251001"), "Claude Haiku 4.5 20251001");
+        assert_eq!(
+            pretty_model_label("claude-haiku-4-5-20251001"),
+            "Claude Haiku 4.5 20251001"
+        );
         assert_eq!(pretty_model_label("gpt-5.4-mini"), "GPT 5.4 Mini");
         assert_eq!(pretty_model_label("deepseek-chat"), "DeepSeek Chat");
-        assert_eq!(pretty_model_label("gemini-3.1-pro-preview"), "Gemini 3.1 Pro Preview");
+        assert_eq!(
+            pretty_model_label("gemini-3.1-pro-preview"),
+            "Gemini 3.1 Pro Preview"
+        );
         assert_eq!(pretty_model_label("qwen3:8b"), "qwen3:8b");
-        assert_eq!(pretty_model_label("openrouter/anthropic/claude-opus-4.7"), "Claude Opus 4.7");
+        assert_eq!(
+            pretty_model_label("openrouter/anthropic/claude-opus-4.7"),
+            "Claude Opus 4.7"
+        );
         assert_eq!(pretty_model_label(""), "");
         assert_eq!(provider_display("anthropic"), "Anthropic");
         assert_eq!(provider_display("openai"), "OpenAI");
@@ -704,10 +763,22 @@ mod tests {
     #[test]
     fn provider_for_model_resolves_accounts_and_bare_names() {
         let s = settings_with_accounts();
-        assert_eq!(provider_for_model(&s, "claude:claude-opus-5-5").as_deref(), Some("anthropic"));
-        assert_eq!(provider_for_model(&s, "deepseek:deepseek-chat").as_deref(), Some("deepseek"));
-        assert_eq!(provider_for_model(&s, "openai/gpt-5.4").as_deref(), Some("openai"));
-        assert_eq!(provider_for_model(&s, "claude-sonnet-4-6").as_deref(), Some("anthropic"));
+        assert_eq!(
+            provider_for_model(&s, "claude:claude-opus-5-5").as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            provider_for_model(&s, "deepseek:deepseek-chat").as_deref(),
+            Some("deepseek")
+        );
+        assert_eq!(
+            provider_for_model(&s, "openai/gpt-5.4").as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            provider_for_model(&s, "claude-sonnet-4-6").as_deref(),
+            Some("anthropic")
+        );
         assert_eq!(provider_for_model(&s, "gpt-5.4").as_deref(), Some("openai"));
     }
 

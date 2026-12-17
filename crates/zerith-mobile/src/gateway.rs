@@ -177,7 +177,12 @@ impl GatewayClient {
     /// or the token is missing.
     pub fn new(config: &MobileConfig) -> Option<Self> {
         let base = config.gateway_url()?;
-        let token = config.token.as_deref().map(str::trim).filter(|t| !t.is_empty())?.to_string();
+        let token = config
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())?
+            .to_string();
         Some(Self::with(base, token))
     }
 
@@ -250,7 +255,10 @@ impl GatewayClient {
         match self.post(&self.poll_agent, "/agent/poll", &body) {
             HttpResult::Ok { status, body } if (200..300).contains(&status) => {
                 let parsed: PollResponse = serde_json::from_str(&body).map_err(|e| {
-                    fail(Some(status), format!("resposta inválida do gateway em /agent/poll: {e}"))
+                    fail(
+                        Some(status),
+                        format!("resposta inválida do gateway em /agent/poll: {e}"),
+                    )
                 })?;
                 Ok(parsed)
             }
@@ -262,7 +270,9 @@ impl GatewayClient {
                 Some(status),
                 format!("gateway respondeu {}", gateway_error_text(status, &body)),
             )),
-            HttpResult::Transport(t) => Err(fail(None, format!("falha de rede: {}", ellipsize(&t, 200)))),
+            HttpResult::Transport(t) => {
+                Err(fail(None, format!("falha de rede: {}", ellipsize(&t, 200))))
+            }
         }
     }
 
@@ -305,11 +315,17 @@ impl GatewayClient {
         map.insert("body".into(), Value::String(body.to_string()));
         let payload = Value::Object(map);
         match self.post(&self.event_agent, "/agent/respond", &payload) {
-            HttpResult::Ok { status, .. } | HttpResult::Status { status, .. } if (200..300).contains(&status) => Ok(()),
-            HttpResult::Ok { status, body } | HttpResult::Status { status, body } => Err(safe_message(
-                &format!("gateway respondeu {}", gateway_error_text(status, &body)),
-                &self.token,
-            )),
+            HttpResult::Ok { status, .. } | HttpResult::Status { status, .. }
+                if (200..300).contains(&status) =>
+            {
+                Ok(())
+            }
+            HttpResult::Ok { status, body } | HttpResult::Status { status, body } => {
+                Err(safe_message(
+                    &format!("gateway respondeu {}", gateway_error_text(status, &body)),
+                    &self.token,
+                ))
+            }
             HttpResult::Transport(t) => Err(safe_message(
                 &format!("falha de rede: {}", ellipsize(&t, 200)),
                 &self.token,
@@ -323,8 +339,9 @@ impl GatewayClient {
             HttpResult::Ok { status, body } | HttpResult::Status { status, body }
                 if (200..300).contains(&status) =>
             {
-                let mut p: PairingCode = serde_json::from_str(&body)
-                    .map_err(|e| format!("resposta inválida do gateway em /v1/pairing-codes: {e}"))?;
+                let mut p: PairingCode = serde_json::from_str(&body).map_err(|e| {
+                    format!("resposta inválida do gateway em /v1/pairing-codes: {e}")
+                })?;
                 if p.gateway_url.trim().is_empty() {
                     p.gateway_url = self.base.clone();
                 }
@@ -460,14 +477,18 @@ impl LocalForwarder {
     }
 
     fn forward(&self, cmd: &AgentCommand) -> (u16, Vec<(String, String)>, String) {
-        let json_error = |status: u16, code: &str, error: &str| -> (u16, Vec<(String, String)>, String) {
-            let body = json!({"error": error, "code": code}).to_string();
-            (
-                status,
-                vec![("content-type".to_string(), "application/json; charset=utf-8".to_string())],
-                body,
-            )
-        };
+        let json_error =
+            |status: u16, code: &str, error: &str| -> (u16, Vec<(String, String)>, String) {
+                let body = json!({"error": error, "code": code}).to_string();
+                (
+                    status,
+                    vec![(
+                        "content-type".to_string(),
+                        "application/json; charset=utf-8".to_string(),
+                    )],
+                    body,
+                )
+            };
         // Only /v1/* paths on the local API are forwarded; nothing else.
         if !cmd.path.starts_with("/v1/") || cmd.path.contains(['\r', '\n', ' ']) {
             return json_error(400, "bad_request", "comando do gateway com path inválido");
@@ -478,10 +499,17 @@ impl LocalForwarder {
             cmd.method.trim().to_ascii_uppercase()
         };
         if !matches!(method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
-            return json_error(405, "method_not_allowed", "método não permitido na API local");
+            return json_error(
+                405,
+                "method_not_allowed",
+                "método não permitido na API local",
+            );
         }
         let url = format!("{}{}", self.base, cmd.path);
-        let mut req = self.agent.request(&method, &url).set("Accept", "application/json");
+        let mut req = self
+            .agent
+            .request(&method, &url)
+            .set("Accept", "application/json");
         for (k, v) in &cmd.headers {
             let lk = k.to_ascii_lowercase();
             if lk == "content-type" || lk == "accept" || lk.starts_with("x-zerith-") {
@@ -489,14 +517,19 @@ impl LocalForwarder {
             }
         }
         let body = cmd.body.clone().unwrap_or_default();
-        let response = if matches!(method.as_str(), "GET") || (method == "DELETE" && body.is_empty()) {
-            req.call()
-        } else {
-            if !cmd.headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
-                req = req.set("Content-Type", "application/json");
-            }
-            req.send_string(&body)
-        };
+        let response =
+            if matches!(method.as_str(), "GET") || (method == "DELETE" && body.is_empty()) {
+                req.call()
+            } else {
+                if !cmd
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-type"))
+                {
+                    req = req.set("Content-Type", "application/json");
+                }
+                req.send_string(&body)
+            };
         let finish = |resp: ureq::Response| -> (u16, Vec<(String, String)>, String) {
             let status = resp.status();
             let mut headers = Vec::new();
@@ -515,13 +548,20 @@ impl LocalForwarder {
             Err(ureq::Error::Transport(t)) => json_error(
                 502,
                 "local_backend_unavailable",
-                &format!("falha ao chamar a API local: {}", ellipsize(&t.to_string(), 160)),
+                &format!(
+                    "falha ao chamar a API local: {}",
+                    ellipsize(&t.to_string(), 160)
+                ),
             ),
         }
     }
 }
 
-fn dispatch_command(client: Arc<GatewayClient>, forwarder: Arc<LocalForwarder>, cmd: AgentCommand) -> bool {
+fn dispatch_command(
+    client: Arc<GatewayClient>,
+    forwarder: Arc<LocalForwarder>,
+    cmd: AgentCommand,
+) -> bool {
     let id = cmd.id.clone();
     let method = cmd.method.to_ascii_uppercase();
     let path: String = cmd.path.chars().take(200).collect();
@@ -838,14 +878,32 @@ mod tests {
 
     #[test]
     fn publish_answers_are_classified_per_the_contract() {
-        assert!(matches!(classify_publish(202, "", "t"), PublishOutcome::Delivered));
-        assert!(matches!(classify_publish(200, "", "t"), PublishOutcome::Delivered));
-        assert!(matches!(classify_publish(409, r#"{"code":"turn_already_terminal"}"#, "t"), PublishOutcome::AlreadyTerminal));
+        assert!(matches!(
+            classify_publish(202, "", "t"),
+            PublishOutcome::Delivered
+        ));
+        assert!(matches!(
+            classify_publish(200, "", "t"),
+            PublishOutcome::Delivered
+        ));
+        assert!(matches!(
+            classify_publish(409, r#"{"code":"turn_already_terminal"}"#, "t"),
+            PublishOutcome::AlreadyTerminal
+        ));
         for retry in [401, 403, 408, 429, 500, 502, 503] {
-            assert!(matches!(classify_publish(retry, "x", "t"), PublishOutcome::Retry(_)), "{retry}");
+            assert!(
+                matches!(classify_publish(retry, "x", "t"), PublishOutcome::Retry(_)),
+                "{retry}"
+            );
         }
         for rejected in [400, 404, 413, 422] {
-            assert!(matches!(classify_publish(rejected, "x", "t"), PublishOutcome::Rejected(_)), "{rejected}");
+            assert!(
+                matches!(
+                    classify_publish(rejected, "x", "t"),
+                    PublishOutcome::Rejected(_)
+                ),
+                "{rejected}"
+            );
         }
     }
 
@@ -858,7 +916,13 @@ mod tests {
         let huge = "x".repeat(5000);
         let msg = safe_message(&huge, token);
         assert!(msg.chars().count() <= 300);
-        assert_eq!(gateway_error_text(503, r#"{"error":"Computador offline","code":"agent_offline"}"#), "HTTP 503: Computador offline (agent_offline)");
+        assert_eq!(
+            gateway_error_text(
+                503,
+                r#"{"error":"Computador offline","code":"agent_offline"}"#
+            ),
+            "HTTP 503: Computador offline (agent_offline)"
+        );
         assert_eq!(gateway_error_text(500, "não é json"), "HTTP 500");
     }
 
@@ -939,11 +1003,15 @@ mod tests {
         assert_eq!(r.commands[0].id, "c1");
         assert_eq!(r.commands[0].method, "GET");
         assert_eq!(r.commands[0].path, "/v1/health");
-        assert_eq!(r.commands[0].headers.get("accept").map(String::as_str), Some("application/json"));
+        assert_eq!(
+            r.commands[0].headers.get("accept").map(String::as_str),
+            Some("application/json")
+        );
         assert_eq!(r.commands[1].method, "");
         assert!(r.commands[1].body.is_none());
         assert_eq!(r.server_time, Some(1797537573211));
-        let empty: PollResponse = serde_json::from_value(json!({"commands": [], "serverTime": 1})).unwrap();
+        let empty: PollResponse =
+            serde_json::from_value(json!({"commands": [], "serverTime": 1})).unwrap();
         assert!(empty.commands.is_empty());
     }
 

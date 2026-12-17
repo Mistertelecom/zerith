@@ -123,7 +123,10 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
 
 /// First non-empty line of `text`, trimmed.
 pub fn first_nonempty_line(text: &str) -> &str {
-    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 /// Session preview: first non-empty line, at most 160 chars, `…` when cut.
@@ -217,7 +220,9 @@ mod tests {
     fn deep_link_embeds_the_exact_json_payload() {
         let link = pairing_deep_link("https://pc.example:8443", "ABCD-EFGH");
         let d = link.strip_prefix("zerith://pair?d=").unwrap();
-        assert!(d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(d
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_eq!(
             pairing_payload("https://pc.example:8443", "ABCD-EFGH"),
             r#"{"v":1,"url":"https://pc.example:8443","code":"ABCD-EFGH"}"#
@@ -273,13 +278,19 @@ mod tests {
 
     #[test]
     fn previews_use_the_first_nonempty_line_and_ellipsize() {
-        assert_eq!(session_preview("\n  \n  primeira linha  \nsegunda"), "primeira linha");
+        assert_eq!(
+            session_preview("\n  \n  primeira linha  \nsegunda"),
+            "primeira linha"
+        );
         let long = "á".repeat(200);
         let p = session_preview(&long);
         assert_eq!(p.chars().count(), 160);
         assert!(p.ends_with('…'));
         assert_eq!(session_preview("curta"), "curta");
-        assert_eq!(auto_title("  \n  Corrija o bug da API agora  \nmais", 60), "Corrija o bug da API agora");
+        assert_eq!(
+            auto_title("  \n  Corrija o bug da API agora  \nmais", 60),
+            "Corrija o bug da API agora"
+        );
         let t = auto_title(&"x".repeat(100), 60);
         assert_eq!(t.chars().count(), 60);
         assert!(is_placeholder_title("Nova conversa"));
@@ -300,7 +311,9 @@ mod tests {
         let a = new_turn_id();
         let b = new_turn_id();
         assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_ne!(a, b);
     }
 }

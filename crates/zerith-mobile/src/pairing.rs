@@ -46,11 +46,19 @@ mod tests {
     fn qr_is_rendered_as_block_graphics_with_quiet_zone() {
         let link = crate::util::pairing_deep_link("https://pc.example:8443", "ABCD-EFGH");
         let qr = qr_ascii(&link).unwrap();
-        assert!(qr.chars().any(|c| matches!(c, '▀' | '▄' | '█')), "sem blocos: {qr}");
+        assert!(
+            qr.chars().any(|c| matches!(c, '▀' | '▄' | '█')),
+            "sem blocos: {qr}"
+        );
         let lines: Vec<&str> = qr.lines().collect();
         assert!(lines.len() >= 10, "QR pequeno demais: {}", lines.len());
         // Quiet zone: the first column is blank on every line.
-        assert!(lines.iter().all(|l| l.starts_with(' ') || l.starts_with('　') || l.starts_with('\u{3000}')), "sem margem: {lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with(' ') || l.starts_with('　') || l.starts_with('\u{3000}')),
+            "sem margem: {lines:?}"
+        );
         // Every line has the same width (terminal cells).
         let width = lines[0].chars().count();
         assert!(lines.iter().all(|l| l.chars().count() == width));

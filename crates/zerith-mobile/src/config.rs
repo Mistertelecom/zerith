@@ -62,8 +62,13 @@ impl MobileConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("não foi possível ler {}: {e}", path.display())),
         };
-        let parsed: FileConfig = toml::from_str(&text)
-            .map_err(|e| format!("{} inválido: {}", path.display(), first_line(&e.to_string())))?;
+        let parsed: FileConfig = toml::from_str(&text).map_err(|e| {
+            format!(
+                "{} inválido: {}",
+                path.display(),
+                first_line(&e.to_string())
+            )
+        })?;
         Ok(Self {
             gateway: clean(parsed.gateway),
             token: clean(parsed.token),
@@ -87,13 +92,35 @@ impl MobileConfig {
                 .or_else(|| clean(file.cloned()))
         };
         Ok(Self {
-            gateway: pick(flags.gateway.as_ref(), "ZERITH_MOBILE_GATEWAY", file.gateway.as_ref()),
-            token: pick(flags.token.as_ref(), "ZERITH_MOBILE_TOKEN", file.token.as_ref()),
-            name: pick(flags.name.as_ref(), "ZERITH_MOBILE_NAME", file.name.as_ref()),
-            bind: pick(flags.bind.as_ref(), "ZERITH_MOBILE_BIND", file.bind.as_ref()),
+            gateway: pick(
+                flags.gateway.as_ref(),
+                "ZERITH_MOBILE_GATEWAY",
+                file.gateway.as_ref(),
+            ),
+            token: pick(
+                flags.token.as_ref(),
+                "ZERITH_MOBILE_TOKEN",
+                file.token.as_ref(),
+            ),
+            name: pick(
+                flags.name.as_ref(),
+                "ZERITH_MOBILE_NAME",
+                file.name.as_ref(),
+            ),
+            bind: pick(
+                flags.bind.as_ref(),
+                "ZERITH_MOBILE_BIND",
+                file.bind.as_ref(),
+            ),
             workspace: {
-                let flag = flags.workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
-                let from_file = file.workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let flag = flags
+                    .workspace
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let from_file = file
+                    .workspace
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
                 clean(flag)
                     .or_else(|| clean(env("ZERITH_MOBILE_WORKSPACE")))
                     .or_else(|| clean(from_file))
@@ -124,7 +151,11 @@ impl MobileConfig {
 }
 
 fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("erro de sintaxe").trim().to_string()
+    s.lines()
+        .next()
+        .unwrap_or("erro de sintaxe")
+        .trim()
+        .to_string()
 }
 
 /// Parses a listen address and enforces the protocol's hard rule: the local
@@ -216,11 +247,7 @@ pub fn default_workspace(explicit: Option<&Path>, db: &Path) -> PathBuf {
     if db.is_file() {
         if let Ok(store) = zerith_sessions::Store::open(db) {
             if let Ok(folders) = store.recent_workspaces(10) {
-                if let Some(found) = folders
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .find(|p| p.is_dir())
-                {
+                if let Some(found) = folders.into_iter().map(PathBuf::from).find(|p| p.is_dir()) {
                     return found;
                 }
             }
@@ -282,7 +309,10 @@ mod tests {
             _ => None,
         };
         let file_only = MobileConfig::load(&d.0, &MobileConfig::default(), no_env).unwrap();
-        assert_eq!(file_only.gateway_url().as_deref(), Some("https://file.example"));
+        assert_eq!(
+            file_only.gateway_url().as_deref(),
+            Some("https://file.example")
+        );
         assert_eq!(file_only.token.as_deref(), Some("file-token"));
         assert_eq!(file_only.bind_text(), "127.0.0.1:9001");
         assert_eq!(file_only.workspace, Some(PathBuf::from("/file/ws")));
@@ -295,11 +325,18 @@ mod tests {
             workspace: Some(PathBuf::from("/flag/ws")),
         };
         let merged = MobileConfig::load(&d.0, &flags, env).unwrap();
-        assert_eq!(merged.gateway_url().as_deref(), Some("https://flag.example"));
+        assert_eq!(
+            merged.gateway_url().as_deref(),
+            Some("https://flag.example")
+        );
         assert_eq!(merged.token.as_deref(), Some("flag-token"));
         assert_eq!(merged.agent_name(), "PC-Env", "env vence o arquivo");
         assert_eq!(merged.workspace, Some(PathBuf::from("/flag/ws")));
-        assert_eq!(merged.bind_text(), "127.0.0.1:9001", "arquivo preenche o resto");
+        assert_eq!(
+            merged.bind_text(),
+            "127.0.0.1:9001",
+            "arquivo preenche o resto"
+        );
         assert!(merged.connector_configured());
     }
 
@@ -333,11 +370,23 @@ mod tests {
         assert!(parse_loopback_bind("127.0.0.1:0").is_ok());
         assert!(parse_loopback_bind("localhost:8787").is_ok());
         assert!(parse_loopback_bind("[::1]:8787").is_ok());
-        for bad in ["0.0.0.0:8787", "192.168.0.10:8787", "::", "example.com:80", "sem-porta"] {
-            assert!(parse_loopback_bind(bad).is_err(), "{bad} deveria ser recusado");
+        for bad in [
+            "0.0.0.0:8787",
+            "192.168.0.10:8787",
+            "::",
+            "example.com:80",
+            "sem-porta",
+        ] {
+            assert!(
+                parse_loopback_bind(bad).is_err(),
+                "{bad} deveria ser recusado"
+            );
         }
         let v6 = parse_loopback_bind("[::1]:8787").unwrap();
         assert_eq!(local_url(&v6), "http://[::1]:8787");
-        assert_eq!(local_url(&parse_loopback_bind("127.0.0.1:8787").unwrap()), "http://127.0.0.1:8787");
+        assert_eq!(
+            local_url(&parse_loopback_bind("127.0.0.1:8787").unwrap()),
+            "http://127.0.0.1:8787"
+        );
     }
 }

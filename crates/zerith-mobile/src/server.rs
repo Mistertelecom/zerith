@@ -19,8 +19,8 @@ use crate::api::{self, RouteOutcome};
 use crate::config::{local_url, parse_loopback_bind};
 use crate::engine::RuntimeExecutor;
 use crate::gateway::{start_connector, ConnectorHandle, ConnectorOptions};
-use crate::hub::{MobileHub, SseStep};
 use crate::http::{self, Request};
+use crate::hub::{MobileHub, SseStep};
 use crate::types::is_terminal_kind;
 
 /// Heartbeat of the local SSE stream (`: ping`). The gateway adds its own
@@ -139,8 +139,16 @@ fn handle_conn(hub: &MobileHub, mut stream: TcpStream) {
     let req = match http::read_request(&mut stream) {
         Ok(r) => r,
         Err(Some(e)) => {
-            let code = if e.status == 413 { "bad_request" } else { "bad_request" };
-            let _ = http::write_json(&mut stream, e.status, &json!({"error": e.msg, "code": code}));
+            let code = if e.status == 413 {
+                "bad_request"
+            } else {
+                "bad_request"
+            };
+            let _ = http::write_json(
+                &mut stream,
+                e.status,
+                &json!({"error": e.msg, "code": code}),
+            );
             finish(stream);
             return;
         }
@@ -281,7 +289,11 @@ pub fn serve(paths: zerith_core::Paths, config: crate::config::MobileConfig) -> 
 /// Blocking one-shot HTTP helper used by `pair`/`status`: sends a request to
 /// the local API and returns `(status, body)`; non-2xx statuses are returned,
 /// transport failures are `Err`.
-pub fn local_request(method: &str, url: &str, body: Option<&serde_json::Value>) -> Result<(u16, String), String> {
+pub fn local_request(
+    method: &str,
+    url: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, String), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
         .timeout_read(Duration::from_secs(20))

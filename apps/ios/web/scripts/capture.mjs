@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 /**
  * Captura screenshots reais do app (demo) com Edge headless via playwright-core.
  *
@@ -251,7 +251,7 @@ if (want('07-ajustes') || want('08-nova-conversa') || want('09-tema-claro') || w
   if (want('07-ajustes')) {
     await page.goto(`${BASE}/?demo=1#/home`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('.session-card', { timeout: 10000 });
-    await page.locator('.home-top-actions .icon-btn').click();
+    await page.locator('.home-top-actions .icon-btn[aria-label="Abrir ajustes"]').click();
     await page.waitForSelector('.settings-screen .conn-card', { timeout: 10000 });
     await page.waitForTimeout(500);
     await shot(page, '07-ajustes', { settle: 250 });

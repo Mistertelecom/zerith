@@ -1,4 +1,4 @@
-import { Check, ChevronRight, FolderClosed, Sparkles } from 'lucide-react';
+import { Check, ChevronRight, Cpu, FolderClosed } from 'lucide-react';
 import { useApp } from '../app-context';
 import { MODEL_HINTS } from '../lib/demoData';
 import { basename, modelLabelFor, providerLabel } from '../lib/format';
@@ -129,7 +129,7 @@ export function ModelPickerSheet({
               }}
             >
               <span className="picker-item-icon picker-item-icon--model" aria-hidden="true">
-                <Sparkles size={17} />
+                <Cpu size={17} />
               </span>
               <span className="picker-item-text">
                 <strong>

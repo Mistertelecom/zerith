@@ -4,15 +4,15 @@ import {
   ChevronRight,
   CloudOff,
   FolderClosed,
-  Laptop,
   Loader2,
+  Laptop,
   MessageSquare,
-  Plus,
   RefreshCw,
   Search,
   SearchX,
-  Settings2,
+  Settings,
   Sparkles,
+  SquarePen,
   TriangleAlert,
   WifiOff,
   X,
@@ -32,12 +32,7 @@ import {
   shortModelLabel,
 } from '../lib/format';
 import { onNativeLifecycle } from '../lib/bridge';
-import {
-  cacheBootstrap,
-  cacheSessions,
-  readCachedBootstrap,
-  readCachedSessions,
-} from '../lib/storage';
+import { cacheBootstrap, cacheSessions, readCachedBootstrap, readCachedSessions } from '../lib/storage';
 import type { Bootstrap, MeResponse, SessionSummary } from '../lib/types';
 
 type FilterKey = 'all' | 'running' | 'archived';
@@ -50,6 +45,29 @@ const FILTERS: Array<{ key: FilterKey; label: string }> = [
 
 const CARD_SKELETONS = [0, 1, 2, 3];
 
+type DateGroupKey = 'today' | 'yesterday' | 'week' | 'older';
+const GROUP_ORDER: Array<{ key: DateGroupKey; label: string }> = [
+  { key: 'today', label: 'Hoje' },
+  { key: 'yesterday', label: 'Ontem' },
+  { key: 'week', label: '7 dias' },
+  { key: 'older', label: 'Mais antigas' },
+];
+
+function dateGroup(ts: number, now: number): DateGroupKey {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const today = start.getTime();
+  if (ts >= today) return 'today';
+  if (ts >= today - 86400000) return 'yesterday';
+  if (ts >= now - 7 * 86400000) return 'week';
+  return 'older';
+}
+
+/**
+ * Home — espelha a sidebar do Desktop no celular: marca + SquarePen/Settings,
+ * saudação curta, linha do PC, botão "Nova conversa" hairline, busca, chips
+ * segmentados monocromáticos e lista em linhas agrupadas por data.
+ */
 export function Home() {
   const app = useApp();
   const client = app.client;
@@ -81,11 +99,7 @@ export function Home() {
         rtt = performance.now() - t0;
         return m;
       });
-      const [meRes, listRes, bootRes] = await Promise.allSettled([
-        meP,
-        client.listSessions({ limit: 100 }),
-        client.bootstrap(),
-      ]);
+      const [meRes, listRes, bootRes] = await Promise.allSettled([meP, client.listSessions({ limit: 100 }), client.bootstrap()]);
       if (!aliveRef.current) return;
       setNow(Date.now());
       if (meRes.status === 'fulfilled') {
@@ -128,8 +142,8 @@ export function Home() {
     aliveRef.current = true;
     void load(false);
     const nowIv = window.setInterval(() => setNow(Date.now()), 30_000);
-    // Atualização automática enquanto a Home está visível (indicador de turno
-    // rodando, novas sessões concluídas no PC, status do agente).
+    // Atualização automática enquanto a Home está visível (turno rodando,
+    // sessões concluídas no PC, status do agente).
     const pollIv = window.setInterval(() => {
       if (document.visibilityState === 'visible') void load(true);
     }, client.mode === 'demo' ? 4500 : 9000);
@@ -190,6 +204,16 @@ export function Home() {
     });
   }, [sessions, filter, query, models]);
 
+  const groups = useMemo(() => {
+    const buckets = new Map<DateGroupKey, SessionSummary[]>();
+    for (const s of filtered) {
+      const key = dateGroup(s.updatedAt || 0, now);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key)!.push(s);
+    }
+    return GROUP_ORDER.filter((g) => buckets.has(g.key)).map((g) => ({ ...g, items: buckets.get(g.key)! }));
+  }, [filtered, now]);
+
   const online = me ? me.agent.online : errorCode === 'agent_offline' ? false : error ? null : true;
   const agentName = me?.agent.name || 'Seu PC';
   const lastSeen = me?.agent.lastSeenAt ? lastSeenLabel(me.agent.lastSeenAt, now) : '';
@@ -202,7 +226,7 @@ export function Home() {
           ? 'Gateway indisponível'
           : 'Online'
     : me.agent.online
-      ? `Online${latencyMs ? ` · ${latencyMs} ms de latência` : ''}`
+      ? `Online${latencyMs ? ` · ${latencyMs} ms` : ''}`
       : `Offline${lastSeen ? ` · visto ${lastSeen}` : ''}`;
 
   const openSession = (session: SessionSummary) => {
@@ -221,7 +245,7 @@ export function Home() {
   };
 
   const openNew = () => {
-    app.haptic('medium');
+    app.haptic('light');
     app.navigate('/new');
   };
 
@@ -231,24 +255,17 @@ export function Home() {
 
   return (
     <div className="screen home-screen">
-      <div className="screen-ambient" aria-hidden="true" />
       <div className="scroll home-scroll" id="home-scroll">
         <header className="home-top">
-          <button type="button" className="brand-button" onClick={() => searchRef.current?.blur()} aria-label="Zerith — início">
-            <BrandMark size={32} />
+          <div className="brand-button" aria-label="Zerith">
+            <BrandMark size={26} />
             <Wordmark />
-          </button>
+          </div>
           <div className="home-top-actions">
             {app.demo ? (
-              <button
-                type="button"
-                className="demo-chip"
-                onClick={() => app.navigate('/settings')}
-                aria-label="Modo demonstração — abrir ajustes"
-              >
-                <Sparkles size={12} aria-hidden="true" />
+              <span className="demo-chip" aria-label="Modo demonstração">
                 demo
-              </button>
+              </span>
             ) : null}
             <button
               type="button"
@@ -259,17 +276,16 @@ export function Home() {
               }}
               aria-label="Abrir ajustes"
             >
-              <Settings2 size={19} />
+              <Settings size={18} strokeWidth={1.75} />
             </button>
           </div>
         </header>
 
         <section className="home-hero" aria-labelledby="home-greeting">
-          <p className="eyebrow home-date">{greeting.dateLabel}</p>
+          <p className="home-date">{greeting.dateLabel}</p>
           <h1 id="home-greeting" className="home-greeting">
             {greeting.saudacao}
-            {greeting.name ? <span className="home-greeting-name">, {greeting.name}</span> : null}
-            <span className="home-greeting-dot">.</span>
+            {greeting.name ? <span className="home-greeting-name">, {greeting.name}</span> : null}.
           </h1>
           <p className="home-sub">
             {loading && !me
@@ -286,7 +302,7 @@ export function Home() {
 
         <button
           type="button"
-          className={`agent-bar glass ${online === false ? 'agent-bar--offline' : ''} ${online === null ? 'agent-bar--unknown' : ''}`}
+          className={`agent-bar ${online === false ? 'agent-bar--offline' : ''} ${online === null ? 'agent-bar--unknown' : ''}`}
           onClick={() => {
             app.haptic('light');
             app.navigate('/settings');
@@ -294,42 +310,39 @@ export function Home() {
           aria-label={`Status do computador: ${agentName}, ${agentSubtitle}. Abrir ajustes de conexão.`}
         >
           <span className="agent-bar-avatar" aria-hidden="true">
-            <Laptop size={19} />
-            <span className={`agent-bar-presence ${online === false ? 'is-offline' : online === null ? 'is-unknown' : 'is-online'}`} />
+            <Laptop size={16} strokeWidth={1.75} />
           </span>
           <span className="agent-bar-text">
-            <span className="agent-bar-name">
-              {me ? agentName : loading ? <span className="skeleton skeleton--line" style={{ width: 92, height: 13 }} /> : 'Seu PC'}
-            </span>
+            <span className="agent-bar-name">{me ? agentName : loading ? <span className="skeleton skeleton--line" style={{ width: 92, height: 12 }} /> : 'Seu PC'}</span>
             <span className="agent-bar-status">
-              {online === true ? <span className="live-dot live-dot--green" aria-hidden="true" /> : null}
-              {online === false ? <WifiOff size={12} aria-hidden="true" /> : null}
-              {online === null ? <CloudOff size={12} aria-hidden="true" /> : null}
-              {agentSubtitle}
+              <span
+                className={`live-dot ${online === false ? 'live-dot--amber' : online === null ? 'live-dot--muted' : 'live-dot--green'}`}
+                aria-hidden="true"
+              />
+              <span>{agentSubtitle}</span>
             </span>
           </span>
-          <span className={`agent-signal ${online === true ? 'is-on' : online === false ? 'is-off' : 'is-unknown'}`} aria-hidden="true">
-            <i />
-            <i />
-            <i />
-            <i />
-          </span>
-          <ChevronRight size={17} className="agent-bar-chevron" aria-hidden="true" />
+          <ChevronRight size={16} strokeWidth={1.75} className="agent-bar-chevron" aria-hidden="true" />
+        </button>
+
+        <button type="button" className="fab" onClick={openNew} aria-label="Nova conversa">
+          <SquarePen size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span className="fab-label">Nova conversa</span>
+          <span className="fab-spacer" aria-hidden="true" />
+          <ChevronRight size={16} strokeWidth={1.75} className="fab-arrow" aria-hidden="true" />
         </button>
 
         <div className="home-toolbar">
           <div className="section-head">
             <h2 className="section-title">Conversas</h2>
             <span className="section-count" aria-live="polite">
-              {refreshing ? (
-                <Loader2 size={13} className="spin" aria-hidden="true" />
-              ) : null}
+              {refreshing ? <Loader2 size={12} className="spin" aria-hidden="true" /> : null}
               {loading && !loadedOnceRef.current ? 'carregando…' : plural(total || sessions.length, 'conversa', 'conversas')}
             </span>
           </div>
 
           <div className={`search-field ${query ? 'has-query' : ''}`}>
-            <Search size={17} className="search-icon" aria-hidden="true" />
+            <Search size={16} strokeWidth={1.75} className="search-icon" aria-hidden="true" />
             <input
               ref={searchRef}
               type="search"
@@ -351,7 +364,7 @@ export function Home() {
             />
             {query ? (
               <button type="button" className="search-clear" onClick={clearSearch} aria-label="Limpar busca">
-                <X size={15} />
+                <X size={14} strokeWidth={1.75} />
               </button>
             ) : null}
           </div>
@@ -371,7 +384,7 @@ export function Home() {
                   }}
                 >
                   {f.key === 'running' ? <span className="chip-live" aria-hidden="true" /> : null}
-                  {f.key === 'archived' ? <Archive size={13} aria-hidden="true" /> : null}
+                  {f.key === 'archived' ? <Archive size={12} strokeWidth={1.75} aria-hidden="true" /> : null}
                   <span>{f.label}</span>
                   <span className="chip-count">{counts[f.key]}</span>
                 </button>
@@ -383,7 +396,7 @@ export function Home() {
         {showErrorBanner ? (
           <div className={`offline-banner ${errorCode === 'agent_offline' ? 'offline-banner--amber' : ''}`} role="status">
             <span className="offline-banner-icon" aria-hidden="true">
-              {errorCode === 'agent_offline' ? <WifiOff size={16} /> : <CloudOff size={16} />}
+              {errorCode === 'agent_offline' ? <WifiOff size={16} strokeWidth={1.75} /> : <CloudOff size={16} strokeWidth={1.75} />}
             </span>
             <div className="offline-banner-text">
               <strong>{errorCode === 'agent_offline' ? 'Seu PC está offline' : 'Sem conexão com o gateway'}</strong>
@@ -392,23 +405,22 @@ export function Home() {
               </span>
             </div>
             <button type="button" className="offline-banner-btn" onClick={retry} disabled={refreshing} aria-label="Tentar atualizar agora">
-              <RefreshCw size={15} className={refreshing ? 'spin' : ''} aria-hidden="true" />
+              <RefreshCw size={14} strokeWidth={1.75} className={refreshing ? 'spin' : ''} aria-hidden="true" />
               <span>Atualizar</span>
             </button>
           </div>
         ) : null}
 
         {loading && !loadedOnceRef.current ? (
-          <div className="session-list" aria-busy="true" aria-label="Carregando conversas">
+          <div className="session-list session-list--skeleton" aria-busy="true" aria-label="Carregando conversas">
             {CARD_SKELETONS.map((i) => (
               <div className="session-card session-card--skeleton" key={i} aria-hidden="true">
-                <div className="skeleton skeleton--line" style={{ width: `${62 - i * 6}%`, height: 16 }} />
-                <div className="skeleton skeleton--line" style={{ width: '94%', height: 12, marginTop: 12 }} />
-                <div className="skeleton skeleton--line" style={{ width: '72%', height: 12, marginTop: 7 }} />
-                <div className="skeleton-row">
-                  <div className="skeleton skeleton--pill" style={{ width: 88, height: 24 }} />
-                  <div className="skeleton skeleton--pill" style={{ width: 78, height: 24 }} />
-                  <div className="skeleton skeleton--line" style={{ width: 48, height: 10, marginLeft: 'auto' }} />
+                <div className="skeleton skeleton--line" style={{ width: `${62 - i * 6}%`, height: 14 }} />
+                <div className="skeleton skeleton--line" style={{ width: '92%', height: 11, marginTop: 10 }} />
+                <div className="skeleton skeleton--line" style={{ width: '68%', height: 11, marginTop: 6 }} />
+                <div className="session-foot">
+                  <div className="skeleton skeleton--line" style={{ width: 154, height: 10 }} />
+                  <div className="skeleton skeleton--line" style={{ width: 44, height: 10 }} />
                 </div>
               </div>
             ))}
@@ -416,7 +428,7 @@ export function Home() {
         ) : showErrorState ? (
           <div className="state-card glass" role="alert">
             <div className={`state-icon ${errorCode === 'agent_offline' ? 'state-icon--amber' : errorCode === 'unauthorized' ? 'state-icon--red' : 'state-icon--sapphire'}`} aria-hidden="true">
-              {errorCode === 'agent_offline' ? <WifiOff size={28} /> : errorCode === 'unauthorized' ? <TriangleAlert size={28} /> : <CloudOff size={28} />}
+              {errorCode === 'agent_offline' ? <WifiOff size={20} strokeWidth={1.75} /> : errorCode === 'unauthorized' ? <TriangleAlert size={20} strokeWidth={1.75} /> : <CloudOff size={20} strokeWidth={1.75} />}
             </div>
             <h3 className="state-title">
               {errorCode === 'agent_offline'
@@ -428,8 +440,8 @@ export function Home() {
             <p className="state-desc">
               {errorCode === 'agent_offline' ? (
                 <>
-                  O Zerith precisa do computador ligado e do <code className="mono-inline">zerith mobile serve</code> rodando. Assim que
-                  ele voltar, suas conversas aparecem aqui automaticamente.
+                  O Zerith precisa do computador ligado e do <code className="mono-inline">zerith mobile serve</code> rodando. Assim que ele
+                  voltar, suas conversas aparecem aqui automaticamente.
                 </>
               ) : errorCode === 'unauthorized' ? (
                 'O gateway não reconhece mais este dispositivo. Pareie o iPhone novamente para continuar.'
@@ -440,11 +452,11 @@ export function Home() {
             <div className="state-actions">
               {errorCode === 'unauthorized' ? (
                 <button type="button" className="btn btn--primary" onClick={() => void app.logout({ notice: 'Sua sessão expirou. Pareie o iPhone novamente para continuar.' })}>
-                  <RefreshCw size={16} aria-hidden="true" /> Parear novamente
+                  <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" /> Parear novamente
                 </button>
               ) : (
                 <button type="button" className="btn btn--primary" onClick={retry} disabled={refreshing}>
-                  <RefreshCw size={16} className={refreshing ? 'spin' : ''} aria-hidden="true" /> {refreshing ? 'Tentando…' : 'Tentar novamente'}
+                  <RefreshCw size={16} strokeWidth={1.75} className={refreshing ? 'spin' : ''} aria-hidden="true" /> {refreshing ? 'Tentando…' : 'Tentar novamente'}
                 </button>
               )}
               <button type="button" className="btn btn--ghost" onClick={() => app.navigate('/settings')}>
@@ -460,8 +472,8 @@ export function Home() {
           </div>
         ) : filtered.length === 0 ? (
           <div className="state-card state-card--empty glass" role="status">
-            <div className="state-icon state-icon--sapphire" aria-hidden="true">
-              {query.trim() ? <SearchX size={28} /> : filter === 'archived' ? <Archive size={28} /> : filter === 'running' ? <Sparkles size={28} /> : <MessageSquare size={28} />}
+            <div className="state-icon" aria-hidden="true">
+              {query.trim() ? <SearchX size={20} strokeWidth={1.75} /> : filter === 'archived' ? <Archive size={20} strokeWidth={1.75} /> : filter === 'running' ? <Sparkles size={20} strokeWidth={1.75} /> : <MessageSquare size={20} strokeWidth={1.75} />}
             </div>
             <h3 className="state-title">
               {query.trim()
@@ -484,7 +496,7 @@ export function Home() {
             <div className="state-actions">
               {query.trim() ? (
                 <button type="button" className="btn btn--primary" onClick={clearSearch}>
-                  <X size={16} aria-hidden="true" /> Limpar busca
+                  <X size={16} strokeWidth={1.75} aria-hidden="true" /> Limpar busca
                 </button>
               ) : filter !== 'all' ? (
                 <button type="button" className="btn btn--primary" onClick={() => setFilter('all')}>
@@ -492,73 +504,67 @@ export function Home() {
                 </button>
               ) : (
                 <button type="button" className="btn btn--primary" onClick={openNew}>
-                  <Plus size={17} aria-hidden="true" /> Nova conversa
+                  <SquarePen size={16} strokeWidth={1.75} aria-hidden="true" /> Nova conversa
                 </button>
               )}
             </div>
           </div>
         ) : (
-          <div className="session-list" role="list" aria-label={`Conversas — ${filterLabel}`}>
-            {filtered.map((s, index) => {
-              const modelLabel = shortModelLabel(modelLabelFor(s.model, models));
-              const provider = s.provider || providerKey(null, s.model);
-              const ws = basename(s.workspace) || 'workspace';
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  role="listitem"
-                  className={`session-card ${s.running ? 'session-card--running' : ''} ${s.archived ? 'session-card--archived' : ''}`}
-                  style={{ animationDelay: `${Math.min(index, 6) * 36}ms` }}
-                  onClick={() => openSession(s)}
-                  aria-label={`${s.title}. ${s.preview}. ${s.running ? 'Respondendo agora.' : ''} ${s.archived ? 'Arquivada.' : ''} ${modelLabel}, workspace ${ws}, ${relativeTime(s.updatedAt, now)}.`}
-                >
-                  <div className="session-card-glow" aria-hidden="true" />
-                  <div className="session-top">
-                    <h3 className="session-title">{s.title}</h3>
-                    {s.running ? (
-                      <span className="running-badge">
-                        <span className="running-bars" aria-hidden="true">
-                          <i />
-                          <i />
-                          <i />
-                        </span>
-                        Respondendo
-                      </span>
-                    ) : s.archived ? (
-                      <span className="archived-chip">
-                        <Archive size={11} aria-hidden="true" /> Arquivada
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="session-preview">{s.preview || 'Sem mensagens ainda.'}</p>
-                  <div className="session-foot">
-                    <div className="session-tags">
-                      <span className="meta-pill" title={s.workspace || ''}>
-                        <FolderClosed size={12} aria-hidden="true" />
-                        <span className="meta-pill-text">{ws}</span>
-                      </span>
-                      <span className={`model-tag model-tag--${provider}`} title={modelLabelFor(s.model, models)}>
-                        <ProviderDot provider={s.provider} modelId={s.model} />
-                        <span>{modelLabel}</span>
-                      </span>
-                    </div>
-                    <span className="session-time">
-                      {s.messageCount > 1 ? (
-                        <>
-                          <span className="session-msgcount">{formatNumber(s.messageCount)}</span>
-                          <span className="session-dot" aria-hidden="true">·</span>
-                        </>
-                      ) : null}
-                      {relativeTime(s.updatedAt, now)}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
+          <div className="session-groups" role="list" aria-label={`Conversas — ${filterLabel}`}>
+            {groups.map((group) => (
+              <section className="session-group" key={group.key} aria-label={group.label}>
+                <h3 className="session-group-label">{group.label}</h3>
+                <div className="session-list">
+                  {group.items.map((s) => {
+                    const modelLabel = shortModelLabel(modelLabelFor(s.model, models));
+                    const provider = s.provider || providerKey(null, s.model);
+                    const ws = basename(s.workspace) || 'workspace';
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        role="listitem"
+                        className={`session-card ${s.running ? 'session-card--running' : ''} ${s.archived ? 'session-card--archived' : ''}`}
+                        onClick={() => openSession(s)}
+                        aria-label={`${s.title}. ${s.preview}. ${s.running ? 'Respondendo agora.' : ''} ${s.archived ? 'Arquivada.' : ''} ${modelLabel}, workspace ${ws}, ${relativeTime(s.updatedAt, now)}.`}
+                      >
+                        <div className="session-top">
+                          <h3 className="session-title">
+                            {s.running ? <span className="session-running-dot" aria-hidden="true" /> : null}
+                            {s.title}
+                          </h3>
+                          {s.running ? (
+                            <span className="session-running-label">Respondendo</span>
+                          ) : (
+                            <span className="session-time">{relativeTime(s.updatedAt, now)}</span>
+                          )}
+                        </div>
+                        <div className="session-foot">
+                          <div className="session-tags">
+                            <span className="meta-pill" title={s.workspace || ''}>
+                              <FolderClosed size={12} strokeWidth={1.75} aria-hidden="true" />
+                              <span className="meta-pill-text">{ws}</span>
+                            </span>
+                            <span className={`model-tag model-tag--${provider}`} title={modelLabelFor(s.model, models)}>
+                              <ProviderDot provider={s.provider} modelId={s.model} />
+                              <span>{modelLabel}</span>
+                            </span>
+                            {s.archived && !s.running ? (
+                              <span className="archived-label">
+                                <Archive size={11} strokeWidth={1.75} aria-hidden="true" /> Arquivada
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
             {!query && filter === 'all' && total > sessions.length ? (
               <p className="list-footnote">
-                Mostrando {formatNumber(sessions.length)} de {formatNumber(total)} conversas · role para ver as mais recentes ou use a busca.
+                Mostrando {formatNumber(sessions.length)} de {formatNumber(total)} conversas · use a busca para encontrar as demais.
               </p>
             ) : null}
           </div>
@@ -566,14 +572,6 @@ export function Home() {
 
         <div className="home-bottom-space" aria-hidden="true" />
       </div>
-      <div className="home-fade" aria-hidden="true" />
-      <button type="button" className="fab" onClick={openNew} aria-label="Nova conversa">
-        <span className="fab-icon" aria-hidden="true">
-          <Plus size={19} strokeWidth={2.7} />
-        </span>
-        <span className="fab-label">Nova conversa</span>
-      </button>
-      <div className="toast-anchor" aria-hidden="true" />
       {app.demo ? <span className="sr-only" role="status">Modo demonstração ativo. Nenhum dado real é enviado.</span> : null}
     </div>
   );

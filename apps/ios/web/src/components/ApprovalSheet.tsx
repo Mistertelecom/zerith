@@ -3,12 +3,10 @@ import {
   CheckCircle2,
   Clock3,
   FolderCheck,
-  Hand,
   Loader2,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
-  Square,
   TriangleAlert,
   Wrench,
 } from 'lucide-react';
@@ -130,33 +128,36 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
         description={<span id="approval-desc">O turno está pausado esperando a sua decisão. Revise com calma.</span>}
       />
 
-      <div className="approval-card">
-        <div className="approval-card-top">
-          <span className="approval-tool">
-            <span className="approval-tool-icon" aria-hidden="true">
-              <Wrench size={13} />
-            </span>
+      <div className="ask-panel">
+        <div className="ask-meta">
+          <span className="ask-tool">
+            <Wrench size={13} aria-hidden="true" />
             {toolLabel}
-            <span className="approval-tool-name mono-inline">{pending.tool}</span>
+            <span className="approval-tool-name mono">{pending.tool}</span>
           </span>
           <span className={`risk-badge risk-badge--${risk.tone}`}>
             <span className="risk-badge-dot" aria-hidden="true" />
             {risk.tone === 'warn' ? 'Atenção' : 'Informativo'}
           </span>
         </div>
-        <p className="approval-summary">{pending.summary}</p>
+        <pre className="ask-body" tabIndex={0}>{pending.summary}</pre>
         <div className={`approval-risk approval-risk--${risk.tone}`}>
           {risk.tone === 'warn' ? <TriangleAlert size={15} aria-hidden="true" /> : <ShieldAlert size={15} aria-hidden="true" />}
           <span>
             <strong>{risk.title}.</strong> {risk.detail}
           </span>
         </div>
+        {phase === 'idle' ? (
+          <p className="approval-hint-line">
+            <Clock3 size={12} aria-hidden="true" /> {remaining}s restantes · o turno fica pausado até você decidir.
+          </p>
+        ) : null}
       </div>
 
       {phase === 'sent' ? (
         <div className="sheet-result sheet-result--ok" role="status" aria-live="assertive">
           <span className="sheet-result-icon" aria-hidden="true">
-            <CheckCircle2 size={24} />
+            <CheckCircle2 size={20} />
           </span>
           <div>
             <strong>Decisão enviada</strong>
@@ -166,7 +167,7 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
       ) : phase === 'expired' ? (
         <div className="sheet-result sheet-result--warn" role="alert" aria-live="assertive">
           <span className="sheet-result-icon" aria-hidden="true">
-            <Clock3 size={24} />
+            <Clock3 size={20} />
           </span>
           <div>
             <strong>Esta solicitação expirou</strong>
@@ -190,14 +191,12 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
               disabled={disabled}
               data-autofocus
             >
-              <span className="approval-option-icon" aria-hidden="true">
-                {phase === 'sending' && selected === 'allow' ? <Loader2 size={18} className="spin" /> : <Hand size={18} />}
-              </span>
-              <span className="approval-option-text">
-                <strong>Permitir uma vez</strong>
-                <small>{phase === 'sending' && selected === 'allow' ? 'Enviando decisão…' : DECISION_HINT.allow}</small>
-              </span>
-              <span className="approval-option-key" aria-hidden="true">1</span>
+              {phase === 'sending' && selected === 'allow' ? (
+                <Loader2 size={16} className="spin" aria-hidden="true" />
+              ) : (
+                <ShieldCheck size={16} aria-hidden="true" />
+              )}
+              <span className="approval-option-label">Permitir uma vez</span>
             </button>
 
             <button
@@ -206,14 +205,12 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
               onClick={() => void decide('allow_session')}
               disabled={disabled}
             >
-              <span className="approval-option-icon" aria-hidden="true">
-                {phase === 'sending' && selected === 'allow_session' ? <Loader2 size={18} className="spin" /> : <Clock3 size={18} />}
-              </span>
-              <span className="approval-option-text">
-                <strong>Permitir nesta sessão</strong>
-                <small>{phase === 'sending' && selected === 'allow_session' ? 'Enviando decisão…' : DECISION_HINT.allow_session}</small>
-              </span>
-              <span className="approval-option-key" aria-hidden="true">2</span>
+              {phase === 'sending' && selected === 'allow_session' ? (
+                <Loader2 size={16} className="spin" aria-hidden="true" />
+              ) : (
+                <Clock3 size={16} aria-hidden="true" />
+              )}
+              <span className="approval-option-label">Permitir nesta sessão</span>
             </button>
 
             {pending.always ? (
@@ -223,14 +220,12 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
                 onClick={() => void decide('allow_project')}
                 disabled={disabled}
               >
-                <span className="approval-option-icon" aria-hidden="true">
-                  {phase === 'sending' && selected === 'allow_project' ? <Loader2 size={18} className="spin" /> : <FolderCheck size={18} />}
-                </span>
-                <span className="approval-option-text">
-                  <strong>{alwaysScopeLabel(pending.always)}</strong>
-                  <small>{phase === 'sending' && selected === 'allow_project' ? 'Enviando decisão…' : DECISION_HINT.allow_project}</small>
-                </span>
-                <span className="approval-option-key" aria-hidden="true">3</span>
+                {phase === 'sending' && selected === 'allow_project' ? (
+                  <Loader2 size={16} className="spin" aria-hidden="true" />
+                ) : (
+                  <FolderCheck size={16} aria-hidden="true" />
+                )}
+                <span className="approval-option-label">{alwaysScopeLabel(pending.always)}</span>
               </button>
             ) : null}
 
@@ -240,14 +235,12 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
               onClick={() => void decide('deny')}
               disabled={disabled}
             >
-              <span className="approval-option-icon" aria-hidden="true">
-                {phase === 'sending' && selected === 'deny' ? <Loader2 size={18} className="spin" /> : <ShieldX size={18} />}
-              </span>
-              <span className="approval-option-text">
-                <strong>Negar</strong>
-                <small>{phase === 'sending' && selected === 'deny' ? 'Enviando decisão…' : DECISION_HINT.deny}</small>
-              </span>
-              <span className="approval-option-key" aria-hidden="true">4</span>
+              {phase === 'sending' && selected === 'deny' ? (
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <ShieldX size={14} aria-hidden="true" />
+              )}
+              <span className="approval-option-label">Negar</span>
             </button>
           </div>
 
@@ -257,7 +250,7 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
               Você decide. O agente só age depois da sua resposta.
             </span>
             <button type="button" className="sheet-quiet-btn" onClick={() => void cancelTurn()} disabled={disabled && !cancelling}>
-              {cancelling ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Square size={11} fill="currentColor" aria-hidden="true" />}
+              {cancelling ? <Loader2 size={13} className="spin" aria-hidden="true" /> : null}
               {cancelling ? 'Interrompendo…' : 'Interromper o turno'}
             </button>
           </div>

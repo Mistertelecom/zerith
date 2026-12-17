@@ -554,7 +554,7 @@ await step('Excluir: confirmação, cancelar mantém, confirmar remove e volta �
 
 // ── 7. Ajustes, tema, demo, onboarding, deep link ──────────────────────────
 await step('Ajustes: cartão de conexão, tema claro/escuro e hápticos', async () => {
-  await page.locator('.home-top-actions .icon-btn').click();
+  await page.locator('.home-top-actions .icon-btn[aria-label="Abrir ajustes"]').click();
   await page.waitForSelector('.settings-screen .conn-card', { timeout: 10000 });
   await sleep(500);
   const conn = await txt('.conn-card');
@@ -623,7 +623,7 @@ await step('Sair da demonstração → onboarding com aviso → voltar à demo',
   await page.goto(`${BASE}/?demo=0&onboarding=1`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.onboarding-screen .pair-card', { timeout: 10000 });
   await sleep(500);
-  assert((await page.locator('.ob-top-badge').textContent()).includes('Acesso seguro'), 'badge deveria indicar modo real');
+  assert((await page.locator('.ob-top-badge').textContent()).includes('Conexão protegida'), 'badge deveria indicar modo real');
   // validação: campos vazios
   await page.locator('.pair-submit').click();
   await sleep(300);

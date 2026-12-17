@@ -596,7 +596,6 @@ class TurnStream {
     const headers: Record<string, string> = {
       Accept: 'text/event-stream',
       Authorization: `Bearer ${token}`,
-      'Cache-Control': 'no-cache',
     };
     // after e Last-Event-ID coerentes; o gateway prioriza Last-Event-ID quando presente.
     if (this.lastSeq > 0) headers['Last-Event-ID'] = String(this.lastSeq);

@@ -53,25 +53,17 @@ interface ToastState {
 const DEFAULT_GATEWAY = 'https://gateway.local';
 
 function Background() {
-  return (
-    <div className="app-bg" aria-hidden="true">
-      <span className="aurora aurora--a" />
-      <span className="aurora aurora--b" />
-      <span className="aurora aurora--c" />
-      <span className="bg-vignette" />
-      <span className="grain" />
-    </div>
-  );
+  // Desktop: fundo chapado — preto puro no dark, branco no light. Sem auroras/glow.
+  return <div className="app-bg" aria-hidden="true" />;
 }
 
 function Splash() {
   return (
     <div className="splash" role="status" aria-label="Abrindo o Zerith">
       <div className="splash-mark">
-        <BrandMark size={64} glow />
+        <BrandMark size={40} />
       </div>
       <Wordmark className="splash-word" />
-      <p className="splash-tag">Seu agente no bolso.</p>
       <div className="splash-dots" aria-hidden="true">
         <i />
         <i />

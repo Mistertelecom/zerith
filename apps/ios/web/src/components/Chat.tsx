@@ -933,12 +933,10 @@ export function Chat({ sessionId, handoff }: ChatProps) {
 
         {streaming || remoteRunning ? (
           <div className={`live-strip ${pendingApproval || pendingQuestion ? 'live-strip--waiting' : ''}`} role="status" aria-live="polite">
-            <span className="live-strip-bars" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-              <i />
-            </span>
+            <span
+              className={`live-dot ${pendingApproval || pendingQuestion ? 'live-dot--amber' : 'live-dot--green'}`}
+              aria-hidden="true"
+            />
             <span className="live-strip-label">{activityLabel}</span>
             {streamNote && activityLabel !== streamNote && (streamStatus === 'reconnecting' || streamStatus === 'fallback') ? (
               <span className="live-strip-note">{streamNote}</span>
@@ -1014,7 +1012,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             <div className="transcript" aria-label="Histórico da conversa">
               {messages.length === 0 && !live && !remoteRunning ? (
                 <div className="chat-empty">
-                  <BrandMark size={40} glow />
+                  <BrandMark size={40} />
                   <h2>Comece a conversa</h2>
                   <p>Peça um diagnóstico, uma revisão de código ou uma automação. O Zerith usa as ferramentas do seu PC e pede sua aprovação antes de agir.</p>
                   <div className="chat-empty-chips">
@@ -1068,7 +1066,6 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                     </div>
                     <footer className="assistant-foot">
                       <span className="assistant-meta">
-                        <Sparkles size={12} aria-hidden="true" />
                         <span>{historyMetaBits.join(' · ')}</span>
                       </span>
                       {m.content.trim() ? (
@@ -1118,7 +1115,6 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                   {live.status === 'done' ? (
                     <footer className="assistant-foot">
                       <span className="assistant-meta">
-                        <Sparkles size={12} aria-hidden="true" />
                         <span>{liveMetaBits.join(' · ')}</span>
                       </span>
                       {liveText.trim() ? (

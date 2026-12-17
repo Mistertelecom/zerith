@@ -7,21 +7,15 @@ import {
   Info,
   KeyRound,
   Link2,
-  LoaderCircle,
+  Loader2,
   Lock,
-  QrCode,
+  MonitorPlay,
   ShieldCheck,
-  Sparkles,
-  TriangleAlert,
   SquareTerminal,
-  Wifi,
+  TriangleAlert,
 } from 'lucide-react';
 import { useApp, type PairPrefill } from '../app-context';
-import {
-  hasNativeBridge,
-  nativeDeviceName,
-  nativeScanQR,
-} from '../lib/bridge';
+import { hasNativeBridge, nativeDeviceName, nativeScanQR } from '../lib/bridge';
 import { readClipboardText } from '../lib/clipboard';
 import { isCompleteCode, parsePairingInput, type ParsedDeepLink } from '../lib/deepLink';
 import { friendlyError, GatewayError } from '../lib/errors';
@@ -29,8 +23,6 @@ import {
   formatPairCode,
   GatewayClient,
   normalizeBaseUrl,
-  normalizePairCode,
-  PAIR_CODE_ALPHABET,
   validatePairCode,
 } from '../lib/gatewayClient';
 import { getPref, PREF_KEYS } from '../lib/storage';
@@ -43,6 +35,11 @@ interface OnboardingProps {
 
 type Busy = 'pair' | 'scan' | null;
 
+/**
+ * Onboarding (padrão Zerith Desktop): finito e direto — "Conectar ao seu
+ * computador". Sem hero de marketing, sem eyebrow, sem gradiente: marca,
+ * status discreto, cartão hairline com os dois campos, CTA branco/preto.
+ */
 export function Onboarding({ prefill, notice }: OnboardingProps) {
   const app = useApp();
   const [url, setUrl] = useState<string>(() => getPref(PREF_KEYS.lastGateway) || '');
@@ -89,11 +86,9 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       const result = validate(rawUrl, rawCode);
       if (!result.ok) {
         if (overrides?.auto) setInfo('Deep link recebido. Confira os campos e toque em “Conectar e parear”.');
-        if (!overrides?.auto) {
-          if (fieldErrors.url === undefined) {
-            const firstInvalid = rawUrl.trim() && normalizeBaseUrl(rawUrl) ? codeRef.current : urlRef.current;
-            firstInvalid?.focus();
-          }
+        else if (fieldErrors.url === undefined) {
+          const firstInvalid = rawUrl.trim() && normalizeBaseUrl(rawUrl) ? codeRef.current : urlRef.current;
+          firstInvalid?.focus();
         }
         return;
       }
@@ -117,11 +112,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
           gatewayUrl: res.gateway?.url,
         });
       } catch (err) {
-        const message =
-          err instanceof GatewayError && err.code === 'rate_limited'
-            ? friendlyError(err, 'pair')
-            : friendlyError(err, 'pair');
-        setError(message);
+        setError(friendlyError(err, 'pair'));
         app.haptic('error');
         if (err instanceof GatewayError && (err.code === 'pair_invalid' || err.code === 'pair_expired')) {
           setCode('');
@@ -131,11 +122,12 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
         setBusy(null);
       }
     },
-    [app, validate],
+    [app, fieldErrors.url, validate],
   );
 
   const applyParsed = useCallback(
     (parsed: ParsedDeepLink, opts: { auto?: boolean } = {}) => {
+      void opts;
       if (parsed.error) {
         setError(parsed.error);
         return false;
@@ -154,10 +146,10 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       setError(null);
       if (parsed.kind === 'deeplink') {
         if (nextUrl && isCompleteCode(nextCode)) {
-          setInfo('Deep link reconhecido. Conectando ao seu PC…');
+          setInfo('Link reconhecido. Conectando ao seu computador…');
           void connect({ url: nextUrl, code: nextCode, auto: true });
         } else {
-          setInfo('Deep link reconhecido. Confira a URL do gateway e toque em “Conectar e parear”.');
+          setInfo(nextUrl ? 'Link reconhecido. Confira o código e toque em “Conectar e parear”.' : 'Código preenchido. Informe também a URL do gateway.');
           window.setTimeout(() => (nextUrl ? codeRef : urlRef).current?.focus(), 60);
         }
       } else if (parsed.kind === 'code') {
@@ -169,7 +161,6 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
     [connect],
   );
 
-  // Deep link vindo do nativo ou de "Colar código"
   useEffect(() => {
     if (!prefill) return;
     if (prefill.nonce === lastNonceRef.current) return;
@@ -181,10 +172,10 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
     setFieldErrors({});
     setError(null);
     if (prefill.autoConnect && nextUrl && isCompleteCode(nextCode)) {
-      setInfo('Deep link reconhecido. Conectando ao seu PC…');
+      setInfo('Link reconhecido. Conectando ao seu computador…');
       void connect({ url: nextUrl, code: nextCode, auto: true });
     } else {
-      setInfo('Deep link reconhecido. Confira os dados e toque em “Conectar e parear”.');
+      setInfo('Link reconhecido. Confira os dados e toque em “Conectar e parear”.');
       window.setTimeout(() => (nextUrl ? codeRef : urlRef).current?.focus(), 80);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -214,7 +205,6 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       applyParsed(parsed, { auto: true });
       return;
     }
-    // Se colarem um código com espaços/hífens, normaliza e formata XXXX-XXXX
     setCode(formatPairCode(value));
     if (fieldErrors.code) setFieldErrors((prev) => ({ ...prev, code: undefined }));
   };
@@ -227,7 +217,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       return;
     }
     if (!hasNativeBridge()) {
-      setInfo('A câmera está disponível apenas no app para iPhone. Cole o deep link ou digite o código.');
+      setInfo('A câmera está disponível apenas no app para iPhone. Cole o link ou digite o código.');
       return;
     }
     setBusy('scan');
@@ -251,7 +241,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
         setError('Permissão de câmera negada. Ative em Ajustes › Zerith › Câmera ou digite o código manualmente.');
         break;
       case 'unavailable':
-        setInfo('O leitor de QR não está disponível neste aparelho. Digite o código ou cole o deep link.');
+        setInfo('O leitor de QR não está disponível neste aparelho. Digite o código ou cole o link.');
         break;
       default:
         setError('Não foi possível ler o QR. Tente novamente ou digite o código.');
@@ -267,12 +257,12 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       return;
     }
     if (!text.trim()) {
-      setInfo('A área de transferência está vazia. Copie o código ou o deep link gerado no PC.');
+      setInfo('A área de transferência está vazia. Copie o código ou o link gerado no PC.');
       return;
     }
     const parsed = parsePairingInput(text);
     if (parsed.kind === 'unknown') {
-      setError(parsed.error || 'A área de transferência não contém um código ou deep link do Zerith.');
+      setError(parsed.error || 'A área de transferência não contém um código ou link do Zerith.');
       return;
     }
     if (parsed.kind === 'code' && !isCompleteCode(parsed.code)) {
@@ -281,7 +271,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       codeRef.current?.focus();
       return;
     }
-    setInfo(parsed.kind === 'code' ? 'Código colado. Confira a URL do gateway.' : 'Deep link colado. Conferindo…');
+    setInfo(parsed.kind === 'code' ? 'Código colado. Confira a URL do gateway.' : 'Link colado. Conferindo…');
     applyParsed(parsed, { auto: true });
   };
 
@@ -300,57 +290,24 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
       <div className="onboarding-scroll scroll">
         <header className="ob-top">
           <div className="ob-brand">
-            <BrandMark size={34} glow />
+            <BrandMark size={28} />
             <Wordmark />
           </div>
           <span className="ob-top-badge">
-            <span className="ob-top-badge-dot" aria-hidden="true" />
-            {app.demo ? 'Demonstração' : 'Acesso seguro'}
+            {app.demo ? <MonitorPlay size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}
+            {app.demo ? 'Demonstração' : 'Conexão protegida'}
           </span>
         </header>
 
         <main className="ob-main">
-          <section className="ob-hero" aria-labelledby="ob-title">
-            <p className="eyebrow ob-eyebrow">
-              <span className="eyebrow-line" aria-hidden="true" />
-              Seu agente, sempre por perto
-            </p>
-            <h1 id="ob-title" className="ob-title">
-              Seu agente no computador,{' '}
-              <span className="ob-title-accent">
-                no seu bolso
-                <svg className="ob-title-swoosh" viewBox="0 0 220 12" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M3 8.5C46 3.5 132 2.5 217 6.5" fill="none" stroke="url(#ob-swoosh)" strokeWidth="3" strokeLinecap="round" />
-                  <defs>
-                    <linearGradient id="ob-swoosh" x1="0" y1="0" x2="220" y2="0" gradientUnits="userSpaceOnUse">
-                      <stop offset="0" stopColor="#93b4f5" stopOpacity="0" />
-                      <stop offset="0.28" stopColor="#93b4f5" stopOpacity="0.9" />
-                      <stop offset="1" stopColor="#d8e5ff" stopOpacity="0.95" />
-                    </linearGradient>
-                  </defs>
-                </svg>
-              </span>
-              .
-            </h1>
+          <div className="ob-intro">
+            <h1 className="ob-title">Conectar ao seu computador</h1>
             <p className="ob-lede">
-              O Zerith trabalha no seu PC. Aqui você acompanha cada passo, aprova ações e direciona o trabalho — de onde estiver.
+              Informe o endereço do gateway e o código de pareamento gerado no PC. Leva menos de um minuto — e só precisa ser feito uma vez.
             </p>
-          </section>
+          </div>
 
-          <section className="pair-card glass" aria-labelledby="pair-title">
-            <div className="pair-head">
-              <div className="pair-head-icon" aria-hidden="true">
-                <Link2 size={19} strokeWidth={2} />
-              </div>
-              <div className="pair-head-text">
-                <h2 id="pair-title">Conectar ao seu PC</h2>
-                <p>URL do gateway + código gerado no PC.</p>
-              </div>
-              <span className="pair-secure" title="Conexão HTTPS" aria-label="Conexão protegida por HTTPS">
-                <ShieldCheck size={15} />
-              </span>
-            </div>
-
+          <section className="pair-card" aria-label="Pareamento">
             <form className="pair-form" onSubmit={onSubmit} noValidate>
               <div className={`field ${fieldErrors.url ? 'field--error' : ''}`}>
                 <label className="field-label" htmlFor="pair-url">
@@ -358,7 +315,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
                 </label>
                 <div className="field-control">
                   <span className="field-icon" aria-hidden="true">
-                    <Wifi size={17} />
+                    <Link2 size={16} strokeWidth={1.75} />
                   </span>
                   <input
                     ref={urlRef}
@@ -397,12 +354,12 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
                     Código de pareamento
                   </label>
                   <span className="field-label-aside">
-                    <KeyRound size={11} aria-hidden="true" /> expira em 5 min
+                    <KeyRound size={12} strokeWidth={1.75} aria-hidden="true" /> expira em 5 min
                   </span>
                 </div>
                 <div className="field-control field-control--code">
                   <span className="field-icon" aria-hidden="true">
-                    <QrCode size={17} />
+                    <KeyRound size={16} strokeWidth={1.75} />
                   </span>
                   <input
                     ref={codeRef}
@@ -426,7 +383,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
                   />
                   {scannedOk && !fieldErrors.code ? (
                     <span className="field-ok" aria-label="QR lido">
-                      <Check size={16} />
+                      <Check size={15} strokeWidth={2} />
                     </span>
                   ) : null}
                 </div>
@@ -436,14 +393,14 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
                   </p>
                 ) : (
                   <p className="field-hint" id="pair-code-hint">
-                    Também funciona colar o deep link <span className="mono-inline">zerith://pair?…</span>.
+                    Também funciona colar o link <span className="mono-inline">zerith://pair?…</span>.
                   </p>
                 )}
               </div>
 
               {alertMessage ? (
                 <div className="ob-alert ob-alert--error" role="alert">
-                  <TriangleAlert size={17} aria-hidden="true" />
+                  <TriangleAlert size={16} strokeWidth={1.75} aria-hidden="true" />
                   <div>
                     <strong>Não foi possível conectar</strong>
                     <p>{alertMessage}</p>
@@ -452,7 +409,7 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
               ) : null}
               {!alertMessage && infoMessage ? (
                 <div className="ob-alert ob-alert--info" role="status">
-                  <Info size={17} aria-hidden="true" />
+                  <Info size={16} strokeWidth={1.75} aria-hidden="true" />
                   <div>
                     <p>{infoMessage}</p>
                   </div>
@@ -462,36 +419,29 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
               <button type="submit" className="btn btn--primary btn--lg pair-submit" disabled={busyPair || busyScan}>
                 {busyPair ? (
                   <>
-                    <LoaderCircle size={19} className="spin" aria-hidden="true" />
+                    <Loader2 size={16} className="spin" aria-hidden="true" />
                     <span>Pareando com o PC…</span>
                   </>
                 ) : (
                   <>
                     <span>Conectar e parear</span>
-                    <ArrowRight size={19} aria-hidden="true" />
+                    <ArrowRight size={16} strokeWidth={1.75} aria-hidden="true" />
                   </>
                 )}
               </button>
 
               <div className="pair-secondary">
                 <button type="button" className="btn btn--ghost" onClick={handleScan} disabled={busyPair || busyScan}>
-                  {busyScan ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Camera size={16} aria-hidden="true" />}
+                  {busyScan ? <Loader2 size={16} className="spin" aria-hidden="true" /> : <Camera size={16} strokeWidth={1.75} aria-hidden="true" />}
                   <span>{busyScan ? 'Abrindo câmera…' : 'Escanear QR'}</span>
                 </button>
-                <span className="pair-secondary-sep" aria-hidden="true" />
                 <button type="button" className="btn btn--ghost" onClick={handlePaste} disabled={busyPair || busyScan}>
-                  <ClipboardPaste size={16} aria-hidden="true" />
+                  <ClipboardPaste size={16} strokeWidth={1.75} aria-hidden="true" />
                   <span>Colar código</span>
                 </button>
               </div>
             </form>
           </section>
-
-          <div className="ob-divider" role="separator" aria-label="ou">
-            <span />
-            <em>ou</em>
-            <span />
-          </div>
 
           <button
             type="button"
@@ -501,28 +451,26 @@ export function Onboarding({ prefill, notice }: OnboardingProps) {
               app.enterDemo();
             }}
           >
-            <span className="demo-entry-icon" aria-hidden="true">
-              <Sparkles size={18} />
-            </span>
+            <MonitorPlay size={16} strokeWidth={1.75} aria-hidden="true" />
             <span className="demo-entry-text">
               <strong>Explorar demonstração</strong>
-              <small>Veja o app funcionando com um PC de exemplo, sem conectar.</small>
+              <small>Ver o app com dados de exemplo, sem conectar</small>
             </span>
-            <ArrowRight size={18} className="demo-entry-arrow" aria-hidden="true" />
+            <ArrowRight size={16} strokeWidth={1.75} className="demo-entry-arrow" aria-hidden="true" />
           </button>
 
           <p className="ob-hint">
-            <SquareTerminal size={14} aria-hidden="true" />
+            <SquareTerminal size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>
               No PC, rode <code>zerith mobile pair</code> para gerar o código e o QR.
             </span>
           </p>
-        </main>
 
-        <footer className="ob-foot">
-          <Lock size={12} aria-hidden="true" />
-          <span>Conexão HTTPS · token guardado no Keychain deste iPhone · nada de portas abertas no PC.</span>
-        </footer>
+          <footer className="ob-foot">
+            <Lock size={12} strokeWidth={1.75} aria-hidden="true" />
+            <span>O token fica guardado neste iPhone e nunca é enviado ao PC.</span>
+          </footer>
+        </main>
       </div>
     </div>
   );

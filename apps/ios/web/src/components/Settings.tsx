@@ -15,13 +15,14 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Megaphone,
   Moon,
   Monitor,
+  MonitorPlay,
   RefreshCw,
   Share2,
   ShieldCheck,
   Smartphone,
-  Sparkles,
   Sun,
   TriangleAlert,
   Vibrate,
@@ -213,25 +214,6 @@ export function Settings() {
       </header>
 
       <div className="scroll settings-scroll">
-        <section className="settings-hero" aria-labelledby="settings-heading">
-          <p className="eyebrow">
-            <span className="eyebrow-line" aria-hidden="true" />
-            Seu espaço
-          </p>
-          <h1 id="settings-heading" className="settings-title">
-            Ajustes<span className="settings-title-dot">.</span>
-          </h1>
-          <p className="settings-lede">Conexão com o seu PC, aparência e segurança — tudo em um só lugar.</p>
-          {app.demo ? (
-            <div className="settings-demo-note">
-              <Sparkles size={14} aria-hidden="true" />
-              <span>
-                Você está na <strong>demonstração</strong>. Nada aqui conecta a um PC real ou envia dados.
-              </span>
-            </div>
-          ) : null}
-        </section>
-
         {/* ── Conexão ─────────────────────────────────────────────────────── */}
         <section className="settings-section" aria-labelledby="sec-connection">
           <div className="settings-section-head">
@@ -423,7 +405,7 @@ export function Settings() {
               {app.demo ? (
                 <div className="conn-demo-actions">
                   <p>
-                    <Sparkles size={13} aria-hidden="true" /> Você está no modo demonstração.
+                    <MonitorPlay size={13} aria-hidden="true" /> Você está no modo demonstração.
                   </p>
                   <button type="button" className="btn btn--ghost conn-demo-exit" onClick={() => void exitDemo()}>
                     <LogOut size={15} aria-hidden="true" /> Sair da demonstração
@@ -550,14 +532,13 @@ export function Settings() {
           </div>
           <div className="settings-card glass">
             <div className="about-brand">
-              <BrandMark size={46} glow />
+              <BrandMark size={32} />
               <div className="about-brand-text">
                 <strong>Zerith para iPhone</strong>
                 <span>
                   Versão {appVersion} · build {build}
                 </span>
               </div>
-              <span className="about-badge">obsidiana &amp; safira</span>
             </div>
             <div className="about-rows">
               <button type="button" className="about-row" onClick={() => void shareApp()}>
@@ -566,7 +547,7 @@ export function Settings() {
                 </span>
                 <span className="about-row-text">
                   <strong>Compartilhar o Zerith</strong>
-                  <small>Convide alguém para ter o agente no bolso.</small>
+                  <small>Convide alguém para usar o Zerith no iPhone.</small>
                 </span>
                 <ChevronRight size={16} className="about-chev" aria-hidden="true" />
               </button>
@@ -595,8 +576,8 @@ export function Settings() {
                   void app.openLink(RELEASES_URL);
                 }}
               >
-                <span className="about-row-icon about-row-icon--green" aria-hidden="true">
-                  <Sparkles size={16} />
+                <span className="about-row-icon" aria-hidden="true">
+                  <Megaphone size={16} />
                 </span>
                 <span className="about-row-text">
                   <strong>Novidades</strong>
@@ -626,7 +607,7 @@ export function Settings() {
             {!app.demo ? (
               <button type="button" className="demo-entry demo-entry--compact" onClick={enterDemo}>
                 <span className="demo-entry-icon" aria-hidden="true">
-                  <Sparkles size={17} />
+                  <MonitorPlay size={17} />
                 </span>
                 <span className="demo-entry-text">
                   <strong>Explorar demonstração</strong>
@@ -662,7 +643,7 @@ export function Settings() {
               </span>
               <div>
                 <strong>Seus dados ficam com você</strong>
-                <p>O Zerith foi desenhado para que o controle continue no seu bolso.</p>
+                <p>O Zerith foi desenhado para que o controle continue com você.</p>
               </div>
             </div>
             <ul className="security-list">
@@ -704,7 +685,7 @@ export function Settings() {
           <BrandMark size={26} />
           <div>
             <strong>Zerith</strong>
-            <span>Seu agente no computador, no seu bolso.</span>
+            <span>Seu agente no computador, onde você estiver.</span>
           </div>
           <span className="settings-foot-meta">
             <span>{client.mode === 'demo' ? 'Demo' : 'v' + appVersion}</span>

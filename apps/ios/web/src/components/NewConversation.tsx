@@ -4,11 +4,11 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   FolderClosed,
   Info,
   Loader2,
   RefreshCw,
-  Sparkles,
   TriangleAlert,
   WifiOff,
 } from 'lucide-react';
@@ -298,7 +298,6 @@ export function NewConversation() {
                     }}
                     disabled={sending}
                   >
-                    <Sparkles size={12} aria-hidden="true" />
                     {s.label}
                   </button>
                 ))}
@@ -337,7 +336,7 @@ export function NewConversation() {
                   aria-label={`Modelo: ${modelLabel}. Toque para trocar.`}
                 >
                   <span className="context-icon context-icon--model" aria-hidden="true">
-                    <Sparkles size={18} />
+                    <Cpu size={18} />
                   </span>
                   <span className="context-text">
                     <span className="context-label">Modelo</span>

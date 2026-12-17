@@ -1,7 +1,7 @@
 {
-  "name": "Zerith — seu agente no bolso",
+  "name": "Zerith — seu agente no computador",
   "short_name": "Zerith",
-  "description": "Seu agente no computador, no seu bolso. Acompanhe, aprove e direcione o trabalho do Zerith de onde estiver.",
+  "description": "Seu agente no computador. Acompanhe, aprove e direcione o trabalho do Zerith de onde estiver.",
   "id": "./",
   "start_url": "./",
   "scope": "./",
@@ -10,8 +10,8 @@
   "orientation": "portrait",
   "lang": "pt-BR",
   "dir": "ltr",
-  "background_color": "#05070c",
-  "theme_color": "#05070c",
+  "background_color": "#08090c",
+  "theme_color": "#08090c",
   "categories": ["productivity", "utilities"],
   "icons": [
     {

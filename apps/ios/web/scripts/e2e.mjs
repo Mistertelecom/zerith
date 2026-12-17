@@ -29,6 +29,7 @@ fs.mkdirSync(SCREEN_DIR, { recursive: true });
 const passed = [];
 const failed = [];
 const consoleErrors = [];
+const expectedNetworkNoise = [];
 let stepIndex = 0;
 let current = '';
 const pageErrors = [];
@@ -72,7 +73,15 @@ const ctx = await browser.newContext({
 await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
 const page = await ctx.newPage();
 page.on('console', (m) => {
-  if (m.type() === 'error') consoleErrors.push(`[console] ${m.text()}`);
+  if (m.type() !== 'error') return;
+  const t = m.text();
+  // Falhas de rede deliberadas no teste (gateway inalcançável): o browser
+  // registra "Failed to load resource"; o app trata e mostra erro amigável.
+  if (/Failed to load resource: net::ERR_CONNECTION_REFUSED/.test(t)) {
+    expectedNetworkNoise.push(t);
+    return;
+  }
+  consoleErrors.push(`[console] ${t}`);
 });
 page.on('pageerror', (e) => pageErrors.push(`[pageerror] ${e.message}`));
 
@@ -588,7 +597,7 @@ await step('Ajustes: cartão de conexão, tema claro/escuro e hápticos', async 
   // reload cai em #/settings (hash preservado) ou home — ambos devem respeitar light
   assert((await page.evaluate(() => document.documentElement.dataset.theme)) === 'light', 'tema claro não persistiu após reload');
   await page.evaluate(() => localStorage.setItem('zerith.theme', 'dark'));
-  await page.goto(`${BASE}/?demo=1#/settings`, { waitUntil: 'domcontentloaded' });
+  await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.settings-screen .conn-card', { timeout: 10000 });
   await sleep(450);
   assert((await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark', 'tema escuro não aplicado');
@@ -603,14 +612,12 @@ await step('Sair da demonstração → onboarding com aviso → voltar à demo',
   assert(info.includes('saiu da demonstração'), `aviso de saída da demo ausente: ${info}`);
   // deep link (modo demonstração): pré-preenche e avisa
   await page.evaluate(() => {
-    const payload = { v: 1, url: 'https://gateway.exemplo.dev', code: 'K7M4-P9QX' };
-    const b64 = btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    window.__zerithDeepLink(`zerith://pair?d=${b64}`);
+    window.__zerithDeepLink('zerith://pair?code=K7M4-P9QX');
   });
   await sleep(600);
   const urlVal = await page.locator('#pair-url').inputValue();
   const codeVal = await page.locator('#pair-code').inputValue();
-  assert(urlVal === 'https://gateway.exemplo.dev', `deep link não preencheu URL (${urlVal})`);
+  assert(urlVal === '', `deep link só com código não deveria inventar URL (${urlVal})`);
   assert(codeVal === 'K7M4-P9QX', `deep link não preencheu código (${codeVal})`);
   // onboarding em modo real (demo=0) para testar validação e deep link url+code
   await page.goto(`${BASE}/?demo=0&onboarding=1`, { waitUntil: 'domcontentloaded' });
@@ -623,7 +630,7 @@ await step('Sair da demonstração → onboarding com aviso → voltar à demo',
   assert((await page.locator('.field-error').count()) === 2, 'validação deveria acusar URL e código');
   assert((await page.locator('#pair-url').getAttribute('aria-invalid')) === 'true', 'aria-invalid ausente na URL');
   // URL inválida + código incompleto
-  await page.locator('#pair-url').fill('nao-e-url');
+  await page.locator('#pair-url').fill('ftp://servidor-invalido');
   await page.locator('#pair-code').fill('ab');
   await page.locator('.pair-submit').click();
   await sleep(300);
@@ -638,12 +645,12 @@ await step('Sair da demonstração → onboarding com aviso → voltar à demo',
   await page.locator('#pair-code').fill('');
   await page.locator('#pair-url').fill('');
   await page.evaluate(() => {
-    window.__zerithDeepLink('zerith://pair?url=http%3A%2F%2F127.0.0.1%3A9%2F&code=K7M4-P9QX');
+    window.__zerithDeepLink('zerith://pair?url=http%3A%2F%2F127.0.0.1%3A8799%2F&code=K7M4-P9QX');
   });
   await page.waitForSelector('.ob-alert--error', { timeout: 12000 });
   await sleep(300);
   const url2 = await page.locator('#pair-url').inputValue();
-  assert(url2 === 'http://127.0.0.1:9', `deep link url+code não preencheu URL (${url2})`);
+  assert(url2 === 'http://127.0.0.1:8799', `deep link url+code não preencheu URL (${url2})`);
   const errText = await txt('.ob-alert--error');
   assert(/Não foi possível|não foi possível|alcançar|conexão/i.test(errText), `erro amigável de rede ausente: ${errText}`);
   await page.screenshot({ path: path.join(SCREEN_DIR, 'onboarding-erro-rede.png') });
@@ -662,7 +669,7 @@ await step('Sem erros de console ou pageerror durante todo o fluxo', async () =>
 
 await browser.close();
 
-const report = { at: new Date().toISOString(), base: BASE, passed: passed.length, failed, consoleErrors, pageErrors };
+const report = { at: new Date().toISOString(), base: BASE, passed: passed.length, failed, consoleErrors, pageErrors, expectedNetworkNoise };
 fs.writeFileSync(path.join(ROOT, 'previews', 'e2e-report.json'), JSON.stringify(report, null, 2));
 console.log(`\n${failed.length ? '❌' : '✅'} E2E demo: ${passed.length} passos OK, ${failed.length} falha(s).`);
 if (failed.length) console.log(failed.map((f) => ` - ${f.name}: ${f.error}`).join('\n'));

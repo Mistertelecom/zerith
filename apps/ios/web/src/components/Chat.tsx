@@ -183,6 +183,11 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   const prevPendingRef = useRef<string | null>(null);
   const lastApprovalIdRef = useRef<number | null>(null);
   const lastQuestionIdRef = useRef<number | null>(null);
+  // Decisões já aceitas pelo gateway, por id: se o turno terminar antes do
+  // feedback visual do sheet (ex.: "Negar" conclui o roteiro na hora), o card
+  // inline precisa continuar mostrando "Negada"/"Permitida" e não "expirada".
+  const approvalDecisionsRef = useRef<Map<number, ApprovalDecision>>(new Map());
+  const questionAnswersRef = useRef<Map<number, string[]>>(new Map());
   const lastSentRef = useRef<string>(initialHandoff?.text || '');
   const composerErrorRef = useRef<string | null>(null);
   composerErrorRef.current = composerError;
@@ -193,6 +198,20 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       liveRef.current = next;
       return next;
     });
+  }, []);
+
+  /** Reaplica decisões já aceitas que o evento terminal marcou como expiradas
+   *  (corrida entre o feedback do sheet e o fim do turno). */
+  const reconcileDecisions = useCallback((turn: LiveTurn): LiveTurn => {
+    let next = turn;
+    for (const p of turn.parts) {
+      if (p.kind === 'approval' && p.state === 'expired' && approvalDecisionsRef.current.has(p.approvalId)) {
+        next = resolveApproval(next, p.approvalId, approvalDecisionsRef.current.get(p.approvalId)!);
+      } else if (p.kind === 'question' && p.state === 'expired' && questionAnswersRef.current.has(p.questionId)) {
+        next = resolveQuestion(next, p.questionId, questionAnswersRef.current.get(p.questionId)!);
+      }
+    }
+    return next;
   }, []);
 
   const loadSession = useCallback(async () => {
@@ -240,7 +259,12 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       const unsub = client.subscribeTurn(turnId, {
         onEvent: (ev: TurnEvent) => {
           if (!aliveRef.current) return;
-          applyLive((prev) => (prev && prev.turnId === turnId ? applyTurnEvent(prev, ev) : prev));
+          applyLive((prev) => {
+            if (!prev || prev.turnId !== turnId) return prev;
+            let next = applyTurnEvent(prev, ev);
+            if (TERMINAL.has(ev.type)) next = reconcileDecisions(next);
+            return next;
+          });
           if (TERMINAL.has(ev.type)) setStreamStatus(null);
         },
         onStatus: (status: StreamStatus) => {
@@ -257,7 +281,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       });
       subRef.current = unsub;
     },
-    [applyLive, client, sessionId],
+    [applyLive, client, reconcileDecisions, sessionId],
   );
 
   // Montagem: handoff (nova conversa) ou carregamento do histórico.
@@ -588,6 +612,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       try {
         const res = await client.answerApproval(liveNow.turnId, pending.id, decision);
         handledRef.current.add(`a:${pending.id}`);
+        if (res.ok) approvalDecisionsRef.current.set(pending.id, decision);
         return res.ok ? 'ok' : 'expired';
       } catch {
         return 'error';
@@ -617,6 +642,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       try {
         const res = await client.answerQuestion(liveNow.turnId, pending.id, answers);
         handledRef.current.add(`q:${pending.id}`);
+        if (res.ok) questionAnswersRef.current.set(pending.id, answers);
         return res.ok ? 'ok' : 'expired';
       } catch {
         return 'error';
@@ -1045,14 +1071,16 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                         <Sparkles size={12} aria-hidden="true" />
                         <span>{historyMetaBits.join(' · ')}</span>
                       </span>
-                      <button
-                        type="button"
-                        className="copy-answer-btn"
-                        onClick={() => void copyAnswer(m.content)}
-                        aria-label="Copiar resposta"
-                      >
-                        <Copy size={13} aria-hidden="true" /> Copiar
-                      </button>
+                      {m.content.trim() ? (
+                        <button
+                          type="button"
+                          className="copy-answer-btn"
+                          onClick={() => void copyAnswer(m.content)}
+                          aria-label="Copiar resposta"
+                        >
+                          <Copy size={13} aria-hidden="true" /> Copiar
+                        </button>
+                      ) : null}
                     </footer>
                   </article>
                 ),

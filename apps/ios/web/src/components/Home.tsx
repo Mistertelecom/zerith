@@ -168,11 +168,13 @@ export function Home() {
   const runningCount = useMemo(() => sessions.filter((s) => s.running).length, [sessions]);
   const counts = useMemo(
     () => ({
-      all: sessions.length,
+      // "Todas" reflete o total informado pelo PC (pode haver mais sessões do
+      // que as 100 carregadas); os demais filtros contam a janela carregada.
+      all: Math.max(total, sessions.length),
       running: runningCount,
       archived: sessions.filter((s) => s.archived).length,
     }),
-    [sessions, runningCount],
+    [sessions, runningCount, total],
   );
 
   const filtered = useMemo(() => {
@@ -554,8 +556,10 @@ export function Home() {
                 </button>
               );
             })}
-            {total > filtered.length && !query ? (
-              <p className="list-footnote">Mostrando {filtered.length} de {formatNumber(total)} conversas.</p>
+            {!query && filter === 'all' && total > sessions.length ? (
+              <p className="list-footnote">
+                Mostrando {formatNumber(sessions.length)} de {formatNumber(total)} conversas · role para ver as mais recentes ou use a busca.
+              </p>
             ) : null}
           </div>
         )}

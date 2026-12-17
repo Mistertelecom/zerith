@@ -1,0 +1,11 @@
+{
+  "at": "2026-12-17T21:47:11.199Z",
+  "base": "http://127.0.0.1:8795",
+  "passed": 17,
+  "failed": [],
+  "consoleErrors": [],
+  "pageErrors": [],
+  "expectedNetworkNoise": [
+    "Failed to load resource: net::ERR_CONNECTION_REFUSED"
+  ]
+}

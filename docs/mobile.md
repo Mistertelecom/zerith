@@ -143,6 +143,29 @@ neste Windows. O workflow gera:
   Xcode etc.).
 - **`zerith-ios-screenshots`** (best-effort) → capturas reais no Simulador iOS.
 
+### Build atual (v2.1 — identidade visual do Desktop)
+
+| Item | Valor |
+| --- | --- |
+| Arquivo | [`dist/Zerith-unsigned.ipa`](../dist/Zerith-unsigned.ipa) (cópia do artefato `zerith-ios-ipa`) |
+| Tamanho / SHA-256 | 786.690 bytes · `43592658b7655609515f7610da9b71c9412084e15e1b846294f5daf35f6b15ef` |
+| Commit | `3407600` (código) + `c2388b1` (docs/previews) na branch `feat/ios-app` |
+| Run do CI | `50170885684` — job `Build IPA não assinado` **success** (22:16–22:17 UTC) |
+| Bundle | `com.zerith.mobile` · display `Zerith` · versão `1.0.0` (build `1`) · iOS 16.0+ · arm64 (`MH_MAGIC_64`, CPU `0x0100000c`) |
+| Bundle web embutido | `Web/index.html` → `assets/index-Vb9p6WG0.js` + `assets/style-BKYtHs3x.css` (UI redesenhada v2.1) |
+| Assinatura | **Nenhuma** (`_CodeSignature` ausente, sem `embedded.mobileprovision`) — pronto para você re-assinar com seu certificado |
+| Ícone / splash | `AppIcon` monocromático (tile branco + Z `#08090C` sobre `#08090C`); `UILaunchScreen` com `LaunchBackground`/`LaunchLogo`; `Assets.car` + ícones |
+
+O workflow roda `build-ipa` **antes** de `screenshots` (`needs: build-ipa`): o
+IPA é publicado primeiro; o simulador roda depois como evidência visual
+best-effort. O artefato do GitHub expira em 30 dias; a cópia em `dist/` é a
+referência local. Para baixar de novo:
+
+```powershell
+gh run download 50170885684 -R Mistertelecom/zerith -n zerith-ios-ipa -D dist/mobile
+Get-FileHash dist/mobile/Zerith-unsigned.ipa -Algorithm SHA256
+```
+
 Disparo manual:
 
 ```powershell
@@ -304,8 +327,8 @@ equivalente a uma senha temporária.
 | E2E mock determinístico | `node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code <código> --text "Teste de aprovacao movel" --mode default` | aprovou `shell: mkdir zerith-mobile-aprovado` no app/SSE e concluiu |
 | E2E pergunta | idem com `--text "Teste de pergunta para o agente"` | `question` respondida (`Laboratório`, `Diagnóstico`), turno concluído |
 | E2E modelo real | idem com `--model opencode-go:deepseek-v4.1-flash` | resposta real em 27,8 s, 95 eventos, 2 aprovações de `shell`, mensagem persistida e status `done` |
-| UI | `npm run build` + testes Playwright em `apps/ios/web` | ver [`apps/ios/web/README.md`](../apps/ios/web/README.md) |
-| iOS shell | `python apps/ios/scripts/validate.py` | 146 checks (plist, YAML, Swift via tree-sitter, actionlint, PNGs, scripts) |
+| UI | `npm run build` + `node scripts/e2e.mjs` (Edge headless) | build verde (`index-Vb9p6WG0.js` + `style-BKYtHs3x.css`); E2E demo **17/17**, 0 erros de console; 24/24 capturas oficiais; auditoria de design **aceita** em [`mobile-design.md`](mobile-design.md) |
+| iOS shell | `python apps/ios/scripts/validate.py` | 155 checks (plist, YAML, Swift via tree-sitter, actionlint, PNGs, scripts); job de simulador do CI compilou e executou o app no iPhone Simulator (status bar 9:41, `zerith-app://` funcionando) |
 
 O E2E usa um provedor OpenAI-compatible local determinístico
 (`scripts/mobile-mock-provider.mjs`) para exercitar o runtime real sem gastar

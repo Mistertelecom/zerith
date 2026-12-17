@@ -1,0 +1,302 @@
+/**
+ * Tipos do contrato móvel — fonte única: docs/mobile-protocol.md.
+ * Campos em camelCase, timestamps em ms. Payloads de ferramenta chegam como o
+ * runtime os produziu; por isso os dados de evento são tipados com cuidado mas
+ * tolerantes a campos extras.
+ */
+
+export type ClientMode = 'live' | 'demo';
+export type Role = 'user' | 'assistant' | 'tool' | 'system';
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  platform: string;
+  createdAt: number | string;
+}
+
+export interface AgentInfo {
+  id: string;
+  name: string;
+  platform: string;
+  version: string;
+  online: boolean;
+  lastSeenAt?: number | string | null;
+  workspace?: string | null;
+}
+
+export interface GatewayInfo {
+  url: string;
+  version?: string;
+  time?: string | number;
+}
+
+export interface MeResponse {
+  device: DeviceInfo;
+  agent: AgentInfo;
+  gateway: GatewayInfo;
+}
+
+export interface PairResponse {
+  deviceToken: string;
+  device: DeviceInfo;
+  agent: AgentInfo;
+  gateway: { url: string };
+}
+
+export interface WorkspaceInfo {
+  path: string;
+  name: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  label: string;
+  provider: string;
+  accountId?: string | null;
+  isDefault?: boolean;
+}
+
+export interface Capabilities {
+  tools: boolean;
+  approvals: boolean;
+  questions: boolean;
+  steer: boolean;
+  attachments: boolean;
+}
+
+export interface Bootstrap {
+  server: {
+    name: string;
+    version: string;
+    hostname: string;
+    os: string;
+    arch: string;
+  };
+  agent: { name: string; workspace?: string | null };
+  defaultWorkspace: string;
+  workspaces: WorkspaceInfo[];
+  models: ModelInfo[];
+  defaultModel: string;
+  capabilities: Capabilities;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+  archived: boolean;
+  model: string | null;
+  provider: string | null;
+  workspace: string | null;
+  preview: string;
+  messageCount: number;
+  running: boolean;
+}
+
+export interface MessageView {
+  id: number | string;
+  role: Role;
+  content: string;
+  createdAt: number;
+  reasoning?: string | null;
+  toolName?: string | null;
+  toolCalls?: unknown;
+  tokenCount?: number | null;
+}
+
+export interface SessionDetail {
+  session: SessionSummary;
+  messages: MessageView[];
+}
+
+export interface CreateSessionInput {
+  title?: string;
+  workspace?: string;
+  model?: string;
+}
+
+export interface UpdateSessionInput {
+  title?: string;
+  model?: string;
+}
+
+export type TurnMode = 'default' | 'acceptEdits' | 'plan';
+export type ReasoningEffort = 'low' | 'medium' | 'high';
+
+export interface StartTurnInput {
+  text: string;
+  model?: string;
+  mode?: TurnMode;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface StartTurnResponse {
+  turnId: string;
+  sessionId: string;
+  userMessageId: number | null;
+}
+
+export interface TurnState {
+  turnId: string;
+  sessionId: string;
+  state: 'running' | 'done' | 'cancelled' | 'failed';
+  startedAt: number;
+  endedAt: number | null;
+  report: DoneEventData | null;
+  error: string | null;
+}
+
+export type ApprovalDecision = 'allow' | 'allow_session' | 'allow_project' | 'deny';
+
+export type EventType =
+  | 'delta'
+  | 'reasoning'
+  | 'step'
+  | 'tool_call'
+  | 'tool_result'
+  | 'tool_progress'
+  | 'approval'
+  | 'question'
+  | 'notice'
+  | 'usage'
+  | 'compacted'
+  | 'tasks'
+  | 'subagent'
+  | 'subagent_change'
+  | 'route'
+  | 'token_saved'
+  | 'steered'
+  | 'skills_loaded'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+  | (string & {});
+
+export interface TurnEvent {
+  seq?: number;
+  type: EventType;
+  data: any;
+}
+
+export interface DoneEventData {
+  turnId?: string;
+  sessionId?: string;
+  messageId?: number | null;
+  userMessageId?: number | null;
+  text?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  savedTokens?: number;
+  modelUsed?: string;
+  accountId?: string;
+  stopReason?: string;
+}
+
+export interface UsageInfo {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  ttftMs?: number;
+  window?: number;
+}
+
+export interface RouteInfo {
+  accountId?: string;
+  provider?: string;
+  model?: string;
+  attempts?: number;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface QuestionItem {
+  question: string;
+  header?: string;
+  options?: QuestionOption[];
+  multiSelect?: boolean;
+}
+
+export interface ApprovalEventData {
+  id: number;
+  tool: string;
+  summary: string;
+  always?: string | null;
+}
+
+export interface QuestionEventData {
+  id: number;
+  questions: QuestionItem[];
+}
+
+export interface TaskItem {
+  id: string;
+  sessionId?: string;
+  subject: string;
+  description?: string;
+  status?: string;
+  blocks?: string[];
+  blockedBy?: string[];
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface SubagentEventData {
+  id: string;
+  name: string;
+  state: string;
+  summary?: string;
+  model?: string;
+}
+
+export type StreamStatus = 'connecting' | 'open' | 'reconnecting' | 'fallback' | 'closed' | 'error';
+
+export interface TurnSubscriptionHandlers {
+  onEvent: (event: TurnEvent) => void;
+  onStatus?: (status: StreamStatus, detail?: string) => void;
+  onError?: (error: import('./errors').GatewayError) => void;
+  /** Último seq já processado (0 = replay completo). */
+  after?: number;
+}
+
+export interface ListSessionsOptions {
+  limit?: number;
+  offset?: number;
+  query?: string;
+}
+
+export interface Credentials {
+  baseUrl: string;
+  deviceToken: string;
+  deviceName?: string;
+  deviceMeta?: DeviceInfo | null;
+}
+
+/** Contrato comum entre GatewayClient (real) e DemoClient. */
+export interface ZerithClient {
+  readonly mode: ClientMode;
+  readonly baseUrl: string;
+  pair(input: { code: string; deviceName: string; platform?: string }): Promise<PairResponse>;
+  me(): Promise<MeResponse>;
+  bootstrap(): Promise<Bootstrap>;
+  listSessions(opts?: ListSessionsOptions): Promise<{ sessions: SessionSummary[]; total: number }>;
+  getSession(id: string, limit?: number): Promise<SessionDetail>;
+  createSession(input: CreateSessionInput): Promise<{ session: SessionSummary }>;
+  updateSession(id: string, patch: UpdateSessionInput): Promise<{ session: SessionSummary }>;
+  deleteSession(id: string): Promise<{ ok: boolean }>;
+  startTurn(sessionId: string, input: StartTurnInput): Promise<StartTurnResponse>;
+  getTurn(turnId: string): Promise<TurnState>;
+  cancelTurn(turnId: string): Promise<{ ok: boolean; state: string }>;
+  answerApproval(turnId: string, approvalId: number, decision: ApprovalDecision): Promise<{ ok: boolean }>;
+  answerQuestion(turnId: string, questionId: number, answers: string[]): Promise<{ ok: boolean }>;
+  steer(turnId: string, text: string): Promise<{ ok: boolean }>;
+  subscribeTurn(turnId: string, handlers: TurnSubscriptionHandlers): () => void;
+}

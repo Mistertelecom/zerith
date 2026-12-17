@@ -47,6 +47,31 @@
 
 ---
 
+## Zerith Mobile (iOS)
+
+O agente do Zerith agora cabe no bolso: **app iOS nativo** (SwiftUI + WKWebView
+com UI móvel própria em React/TS), **backend Rust no PC** (`zerith mobile serve`)
+e **gateway de nuvem** na sua VPS para conectar de qualquer lugar — sem abrir
+porta em casa.
+
+```powershell
+.\target\debug\zerith.exe mobile serve   # PC: API local + conector HTTPS de saída
+.\target\debug\zerith.exe mobile pair    # código + URL + deep link + QR Code
+```
+
+- Chat em streaming, sessões reais, ferramentas, **aprovações e perguntas do
+  agente no iPhone**, cancelar turno, reconexão com replay de eventos.
+- Pareamento por QR/deep link `zerith://pair?…` ou código de uso único; token
+  do dispositivo no Keychain e segredo do agente só no PC/VPS.
+- Preview ao vivo: <http://127.0.0.1:8795/?demo=1> · capturas em
+  [`apps/ios/web/previews/`](apps/ios/web/previews/).
+- IPA **não assinado** gerado no GitHub Actions (`iOS — IPA não assinado +
+  screenshots`) para você aplicar seu certificado; passo a passo em
+  [`docs/mobile.md`](docs/mobile.md) e [`apps/ios/README.md`](apps/ios/README.md).
+- Contrato HTTP/SSE: [`docs/mobile-protocol.md`](docs/mobile-protocol.md).
+
+---
+
 ## Highlights
 
 <table>

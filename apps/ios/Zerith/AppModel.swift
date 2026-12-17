@@ -1,0 +1,867 @@
+import AVFoundation
+import Darwin
+import Foundation
+import Security
+import SwiftUI
+import UIKit
+import UserNotifications
+import WebKit
+
+/// Pedido de leitura de QR pendente. O `id` é o mesmo `id` da requisição JS
+/// (`scanQR`); é usado como identidade do `fullScreenCover` e para responder
+/// exatamente à chamada que abriu o scanner.
+struct ScanRequest: Identifiable {
+    let id: String
+}
+
+/// Resultado da leitura nativa de QR (mapeado para o contrato do bridge em
+/// `completeScan(requestID:outcome:)`).
+enum ScanOutcome: Equatable {
+    case success(String)
+    case cancelled
+    case permissionDenied
+    case unavailable
+    case failed(String)
+}
+
+/// Dono do WKWebView e de toda a ponte nativa.
+///
+/// Tudo aqui roda na main thread: callbacks do WebKit (`WKScriptMessageHandler`,
+/// `WKNavigationDelegate`, `WKUIDelegate`), `.onOpenURL`, notificações do
+/// ciclo de vida e callbacks do scanner despachados para a main. As únicas
+/// operações fora da main são a configuração/sessão da câmera (numa fila
+/// serial própria, ver `QRScannerView.swift`) e os completions do
+/// `UNUserNotificationCenter`, que voltam para a main via `resolve…`.
+///
+/// Retenção: o `WKUserContentController` retém o `WeakScriptMessageHandler`
+/// (proxy), que guarda `self` fracamente. `self` retém a `webView`. Não há
+/// ciclo de retenção; o modelo vive enquanto o app existir (`@StateObject`).
+final class AppModel: NSObject, ObservableObject {
+    static let bridgeName = "zerith"
+    static let nativeVersion = "1.0.0"
+
+    @Published var isWebReady = false
+    @Published var loadError: String?
+    @Published var scanRequest: ScanRequest?
+
+    let webView: WKWebView
+    /// Handler do esquema `zerithapp://` que serve `Zerith.app/Web/` (ver
+    /// `BundleSchemeHandler.swift`). Mantido forte aqui além de registrado na
+    /// configuração da WebView.
+    private let schemeHandler: BundleSchemeHandler
+
+    /// `true` quando o app foi lançado com `--demo`/`-demo` ou `ZERITH_DEMO=1`.
+    private let launchDemo: Bool
+    /// `true` quando o app foi lançado com `--fresh` (anexa `?fresh=1` à URL:
+    /// o app web ignora credenciais salvas nesta sessão e abre o onboarding).
+    /// Usado pelo script de screenshots para tornar o onboarding determinístico
+    /// mesmo se o Keychain do simulador ainda tiver um token de execuções
+    /// anteriores. O launch normal (sem argumento) não é afetado.
+    private let launchFresh: Bool
+    private var didStartLoad = false
+
+    // Deep links (`zerith://pair?...`). O shell só entrega a URL crua ao JS.
+    private var pendingDeepLinks: [String] = []
+    private var lastDeliveredDeepLink: String?
+    private var isDeliveringDeepLink = false
+    private var deepLinkRetryCount = 0
+    private static let maxDeepLinkRetries = 40
+    private static let deepLinkRetryDelay: TimeInterval = 0.25
+
+    // MARK: - Ciclo de vida
+
+    override init() {
+        let demo = AppModel.detectDemoMode()
+        self.launchDemo = demo
+        self.launchFresh = AppModel.detectFreshMode()
+
+        let appVersion = AppModel.bundleString("CFBundleShortVersionString", fallback: "1.0.0")
+        let build = AppModel.bundleString("CFBundleVersion", fallback: "1")
+
+        let userContentController = WKUserContentController()
+        userContentController.addUserScript(
+            WKUserScript(
+                source: AppModel.bootstrapScript(appVersion: appVersion, build: build, demo: demo),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+
+        // O bundle web é servido por zerithapp://localhost/... (WKURLSchemeHandler).
+        // O bundle do Vite usa ES modules, que o WKWebView não executa a partir de
+        // file:// (origem opaca) — ver comentário em BundleSchemeHandler.swift.
+        let webRoot = AppModel.localWebRootURL() ?? Bundle.main.bundleURL
+        let handler = BundleSchemeHandler(rootDirectory: webRoot)
+        self.schemeHandler = handler
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = WKWebsiteDataStore.default()
+        configuration.userContentController = userContentController
+        configuration.allowsInlineMediaPlayback = true
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.setURLSchemeHandler(handler, forURLScheme: BundleSchemeHandler.scheme)
+
+        let createdWebView = WKWebView(frame: .zero, configuration: configuration)
+        self.webView = createdWebView
+        super.init()
+
+        // Proxy fraco: o userContentController não segura o AppModel.
+        userContentController.add(WeakScriptMessageHandler(delegate: self), name: AppModel.bridgeName)
+
+        createdWebView.navigationDelegate = self
+        createdWebView.uiDelegate = self
+        createdWebView.allowsBackForwardNavigationGestures = false
+        createdWebView.allowsLinkPreview = false
+        createdWebView.isOpaque = false
+        createdWebView.backgroundColor = ZerithPalette.obsidianUI
+        createdWebView.underPageBackgroundColor = ZerithPalette.obsidianUI
+
+        let scrollView = createdWebView.scrollView
+        scrollView.backgroundColor = ZerithPalette.obsidianUI
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.bounces = true
+        scrollView.alwaysBounceVertical = true
+        scrollView.bouncesZoom = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.keyboardDismissMode = .interactive
+        scrollView.indicatorStyle = .white
+        // Acessibilidade: não desligamos o zoom por pinça do UIScrollView
+        // (o web decide o próprio comportamento de zoom/texto; ver README).
+    }
+
+    // MARK: - Carregamento do bundle web
+
+    /// Carrega `zerithapp://localhost/index.html` (ou `?demo=1` quando em modo
+    /// demo), servido pelo `BundleSchemeHandler` a partir de `Zerith.app/Web/`.
+    /// Idempotente: chamadas repetidas de `onAppear` não recarregam a página.
+    func loadWebApp(force: Bool = false) {
+        if didStartLoad && !force { return }
+        didStartLoad = true
+        loadError = nil
+        isWebReady = false
+
+        guard let webRoot = AppModel.localWebRootURL() else {
+            loadError = "O pacote web do Zerith não foi encontrado neste build. Reinstale o app ou gere o IPA novamente pelo workflow."
+            return
+        }
+        let indexFile = webRoot.appendingPathComponent("index.html")
+        guard FileManager.default.fileExists(atPath: indexFile.path) else {
+            loadError = "O pacote web do Zerith não foi encontrado neste build. Reinstale o app ou gere o IPA novamente pelo workflow."
+            return
+        }
+
+        var components = URLComponents()
+        components.scheme = BundleSchemeHandler.scheme
+        components.host = BundleSchemeHandler.host
+        components.path = "/index.html"
+        var queryItems: [URLQueryItem] = []
+        if launchDemo {
+            queryItems.append(URLQueryItem(name: "demo", value: "1"))
+        }
+        if launchFresh {
+            queryItems.append(URLQueryItem(name: "fresh", value: "1"))
+        }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+        guard let targetURL = components.url else {
+            loadError = "Não foi possível montar a URL do pacote web embutido."
+            return
+        }
+        webView.load(URLRequest(url: targetURL))
+    }
+
+    func reloadWebApp() {
+        loadWebApp(force: true)
+    }
+
+    /// Procura a pasta `Web/` (folder reference copiada para o app) que contém
+    /// `index.html`, com fallbacks tolerantes a variações de nome.
+    private static func localWebRootURL() -> URL? {
+        let bundle = Bundle.main
+        for subdirectory in ["Web", "web", "www", "dist"] {
+            if let url = bundle.url(forResource: "index", withExtension: "html", subdirectory: subdirectory) {
+                return url.deletingLastPathComponent()
+            }
+        }
+        if let url = bundle.url(forResource: "index", withExtension: "html") {
+            return url.deletingLastPathComponent()
+        }
+        return nil
+    }
+
+    // MARK: - Deep link
+
+    /// Chamado por `.onOpenURL`. Guarda a URL e tenta entregar ao JS; se o
+    /// WebView ainda não terminou de carregar, a URL fica pendente até o
+    /// `didFinish` / `appReady`.
+    func handleDeepLink(_ url: URL) {
+        let absolute = url.absoluteString
+        guard !absolute.isEmpty else { return }
+        pendingDeepLinks.append(absolute)
+        deliverPendingDeepLinks()
+    }
+
+    /// Entrega o primeiro deep link pendente chamando `window.__zerithDeepLink`.
+    /// O script devolve `true` quando a função existia; caso contrário tenta de
+    /// novo a cada 250 ms (até 40 vezes ≈ 10 s) e também é disparado pelo
+    /// `appReady` vindo do JS. Assim não perdemos o link se o bundle web
+    /// registrar o handler um pouco depois do `didFinish`.
+    private func deliverPendingDeepLinks() {
+        guard isWebReady, !isDeliveringDeepLink, !pendingDeepLinks.isEmpty else { return }
+        isDeliveringDeepLink = true
+
+        let urlString = pendingDeepLinks[0]
+        let literal = AppModel.jsStringLiteral(urlString)
+        let script = """
+        (function () {
+          try {
+            window.__ZERITH_INITIAL_DEEPLINK__ = \(literal);
+            if (typeof window.__zerithDeepLink === "function") {
+              window.__zerithDeepLink(\(literal));
+              return true;
+            }
+          } catch (error) {}
+          return false;
+        })();
+        """
+
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            let delivered = (result as? Bool) ?? ((result as? NSNumber)?.boolValue ?? false)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isDeliveringDeepLink = false
+
+                if delivered {
+                    if let index = self.pendingDeepLinks.firstIndex(of: urlString) {
+                        self.pendingDeepLinks.remove(at: index)
+                    }
+                    self.lastDeliveredDeepLink = urlString
+                    self.deepLinkRetryCount = 0
+                    self.deliverPendingDeepLinks()
+                } else if !self.pendingDeepLinks.isEmpty {
+                    if self.deepLinkRetryCount < AppModel.maxDeepLinkRetries {
+                        self.deepLinkRetryCount += 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + AppModel.deepLinkRetryDelay) { [weak self] in
+                            self?.deliverPendingDeepLinks()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Ciclo de vida → JS
+
+    func handleAppDidBecomeActive() {
+        deliverPendingDeepLinks()
+        notifyLifecycle("active")
+    }
+
+    /// Chama `window.__zerithNativeLifecycle(state)` se o JS já tiver carregado
+    /// e definido a função. `state`: "active" | "inactive" | "background".
+    func notifyLifecycle(_ state: String) {
+        guard isWebReady else { return }
+        let script = "if (typeof window.__zerithNativeLifecycle === \"function\") { try { window.__zerithNativeLifecycle(\(AppModel.jsStringLiteral(state))); } catch (error) {} }"
+        if Thread.isMainThread {
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.webView.evaluateJavaScript(script, completionHandler: nil)
+            }
+        }
+    }
+
+    // MARK: - Scanner QR (chamado pelo fullScreenCover)
+
+    /// Conclusão da leitura de QR: responde à requisição `scanQR` pendente e
+    /// fecha o sheet (o binding `scanRequest` vira `nil`).
+    func completeScan(requestID: String, outcome: ScanOutcome) {
+        guard let current = scanRequest, current.id == requestID else { return }
+        scanRequest = nil
+
+        switch outcome {
+        case .success(let raw):
+            let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if code.isEmpty {
+                resolveError(requestID, code: "scan_failed", message: "O QR Code lido está vazio.")
+            } else {
+                resolve(requestID, value: code)
+            }
+        case .cancelled:
+            resolveCancelled(requestID, message: "Leitura cancelada.")
+        case .permissionDenied:
+            resolveError(requestID, code: "permission_denied", message: "Permissão de câmera negada. Ative em Ajustes › Zerith › Câmera.")
+        case .unavailable:
+            resolveError(requestID, code: "unavailable", message: "Câmera indisponível neste dispositivo. Use o pareamento por URL e código.")
+        case .failed(let message):
+            resolveError(requestID, code: "scan_failed", message: message.isEmpty ? "Não foi possível ler o QR Code." : message)
+        }
+    }
+
+    // MARK: - Bridge: JS → Swift
+
+    /// Mensagem recebida em `window.webkit.messageHandlers.zerith.postMessage`.
+    /// Formato: `{ id, action, ...params }` (ou `{ id, action, params: {...} }`).
+    /// Nunca logamos o corpo: ele pode conter o deviceToken.
+    private func handleBridgeMessage(_ body: [String: Any]) {
+        let id = AppModel.stringID(body["id"])
+        let action = (body["action"] as? String) ?? ""
+        let params = (body["params"] as? [String: Any]) ?? body
+        guard !id.isEmpty else { return }
+
+        switch action {
+        case "getSecret":
+            guard let key = AppModel.nonEmptyString(params["key"]) else {
+                resolveError(id, code: "invalid_params", message: "getSecret exige key (string não vazia).")
+                return
+            }
+            do {
+                if let value = try KeychainStore.read(key: key) {
+                    resolve(id, value: value)
+                } else {
+                    resolve(id, value: NSNull())
+                }
+            } catch {
+                resolveError(id, code: "keychain_error", message: "Não foi possível ler o segredo do Keychain.")
+            }
+
+        case "setSecret":
+            guard let key = AppModel.nonEmptyString(params["key"]) else {
+                resolveError(id, code: "invalid_params", message: "setSecret exige key (string não vazia).")
+                return
+            }
+            guard let value = params["value"] as? String else {
+                resolveError(id, code: "invalid_params", message: "setSecret exige value (string).")
+                return
+            }
+            do {
+                try KeychainStore.write(key: key, value: value)
+                resolve(id, value: true)
+            } catch {
+                resolveError(id, code: "keychain_error", message: "Não foi possível salvar o segredo no Keychain.")
+            }
+
+        case "deleteSecret":
+            guard let key = AppModel.nonEmptyString(params["key"]) else {
+                resolveError(id, code: "invalid_params", message: "deleteSecret exige key (string não vazia).")
+                return
+            }
+            do {
+                try KeychainStore.delete(key: key)
+                resolve(id, value: true)
+            } catch {
+                resolveError(id, code: "keychain_error", message: "Não foi possível apagar o segredo do Keychain.")
+            }
+
+        case "haptic":
+            // `style` é o nome do contrato; `kind` é aceito por tolerância.
+            let style = ((params["style"] as? String) ?? (params["kind"] as? String) ?? "light").lowercased()
+            AppModel.performHaptic(style)
+            resolve(id, value: true)
+
+        case "scanQR":
+            if scanRequest != nil {
+                resolveError(id, code: "busy", message: "Já existe uma leitura de QR Code em andamento.")
+                return
+            }
+            scanRequest = ScanRequest(id: id)
+
+        case "share":
+            handleShare(id: id, params: params)
+
+        case "openUrl":
+            handleOpenUrl(id: id, params: params)
+
+        case "getDeviceInfo":
+            resolve(id, value: AppModel.deviceInfo())
+
+        case "setBadge":
+            guard let count = AppModel.intValue(params["count"]) else {
+                resolveError(id, code: "invalid_params", message: "setBadge exige count numérico.")
+                return
+            }
+            updateBadge(count: max(0, count), requestID: id)
+
+        case "clearBadge":
+            updateBadge(count: 0, requestID: id)
+
+        case "appReady":
+            // O JS registrou `__zerithDeepLink` e está pronto: entrega o que
+            // estiver pendente e informa o modo de execução atual.
+            let launchURL = pendingDeepLinks.first ?? lastDeliveredDeepLink
+            deliverPendingDeepLinks()
+            var payload: [String: Any] = ["demo": launchDemo, "native": true]
+            if let launchURL = launchURL {
+                payload["launchUrl"] = launchURL
+            } else {
+                payload["launchUrl"] = NSNull()
+            }
+            resolve(id, value: payload)
+
+        default:
+            // Ação desconhecida nunca derruba o app: devolve erro estruturado.
+            resolveError(id, code: "unknown_action", message: "Ação nativa desconhecida: \(action.isEmpty ? "(vazia)" : action).")
+        }
+    }
+
+    // MARK: - Ações nativas
+
+    private static func performHaptic(_ style: String) {
+        switch style {
+        case "success":
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.success)
+        case "warning":
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.warning)
+        case "error":
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.error)
+        case "selection":
+            let generator = UISelectionFeedbackGenerator()
+            generator.prepare()
+            generator.selectionChanged()
+        case "medium":
+            let generator = UIImpactFeedbackGenerator(style: .medium)
+            generator.prepare()
+            generator.impactOccurred()
+        case "heavy":
+            let generator = UIImpactFeedbackGenerator(style: .heavy)
+            generator.prepare()
+            generator.impactOccurred()
+        case "soft":
+            let generator = UIImpactFeedbackGenerator(style: .soft)
+            generator.prepare()
+            generator.impactOccurred()
+        case "rigid":
+            let generator = UIImpactFeedbackGenerator(style: .rigid)
+            generator.prepare()
+            generator.impactOccurred()
+        default:
+            let generator = UIImpactFeedbackGenerator(style: .light)
+            generator.prepare()
+            generator.impactOccurred()
+        }
+    }
+
+    private func handleShare(id: String, params: [String: Any]) {
+        var items: [Any] = []
+        if let title = params["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(title)
+        }
+        if let text = params["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(text)
+        }
+        if let rawURL = params["url"] as? String {
+            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+               ["http", "https", "mailto", "tel"].contains(scheme) {
+                items.append(url)
+            }
+        }
+        guard !items.isEmpty else {
+            resolveError(id, code: "invalid_params", message: "share exige ao menos title, text ou url.")
+            return
+        }
+        guard let presenter = topPresenter() else {
+            resolveError(id, code: "share_failed", message: "Nenhuma tela disponível para compartilhar.")
+            return
+        }
+
+        let activity = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = activity.popoverPresentationController {
+            // iPad: ancora no centro da tela para não depender de sourceView de célula.
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        presenter.present(activity, animated: true, completion: nil)
+        // Resolve ao apresentar; não espera o usuário concluir ou cancelar.
+        resolve(id, value: true)
+    }
+
+    private func handleOpenUrl(id: String, params: [String: Any]) {
+        guard let raw = params["url"] as? String else {
+            resolveError(id, code: "invalid_url", message: "openUrl exige url.")
+            return
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto", "tel", "sms"].contains(scheme) else {
+            resolveError(id, code: "invalid_url", message: "URL não permitida. Use http, https, mailto, tel ou sms.")
+            return
+        }
+        UIApplication.shared.open(url, options: [:]) { [weak self] success in
+            if success {
+                self?.resolve(id, value: true)
+            } else {
+                self?.resolveError(id, code: "open_failed", message: "Não foi possível abrir o link.")
+            }
+        }
+    }
+
+    /// Badge é best-effort: pede autorização de badge (só na primeira vez) e
+    /// usa `UNUserNotificationCenter.setBadgeCount` (iOS 16+).
+    private func updateBadge(count: Int, requestID: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            let applyBadge: () -> Void = {
+                center.setBadgeCount(count) { error in
+                    guard let self = self else { return }
+                    if let error = error {
+                        self.resolveError(requestID, code: "badge_failed", message: error.localizedDescription)
+                    } else {
+                        self.resolve(requestID, value: true)
+                    }
+                }
+            }
+            if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.badge]) { _, _ in applyBadge() }
+            } else {
+                applyBadge()
+            }
+        }
+    }
+
+    // MARK: - Ambiente / dispositivo
+
+    private static func detectDemoMode() -> Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--demo") || arguments.contains("-demo") || arguments.contains("--zerith-demo") {
+            return true
+        }
+        let raw = (ProcessInfo.processInfo.environment["ZERITH_DEMO"] ?? "").lowercased()
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
+    /// `--fresh` (ou `-fresh`): apenas repassa `?fresh=1` ao app web; ver
+    /// `launchFresh`. Não altera o modo demo nem o launch normal.
+    private static func detectFreshMode() -> Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--fresh") || arguments.contains("-fresh")
+    }
+
+    private static func bundleString(_ key: String, fallback: String) -> String {
+        if let value = Bundle.main.object(forInfoDictionaryKey: key) as? String, !value.isEmpty {
+            return value
+        }
+        return fallback
+    }
+
+    /// Injetado em `documentStart` (main frame). O JS usa
+    /// `window.__ZERITH_NATIVE__ === true` para escolher Keychain em vez de
+    /// localStorage; `__ZERITH_DEMO__` é `true` somente em modo demo.
+    private static func bootstrapScript(appVersion: String, build: String, demo: Bool) -> String {
+        return """
+        (function () {
+          window.__ZERITH_NATIVE__ = true;
+          window.__zerithNativePlatform = "ios";
+          window.__ZERITH_NATIVE_VERSION__ = \(jsStringLiteral(nativeVersion));
+          window.__ZERITH_APP_VERSION__ = \(jsStringLiteral(appVersion));
+          window.__ZERITH_BUILD__ = \(jsStringLiteral(build));
+          window.__ZERITH_DEMO__ = \(demo ? "true" : "false");
+        })();
+        """
+    }
+
+    private static func deviceInfo() -> [String: Any] {
+        let bundle = Bundle.main
+        let device = UIDevice.current
+        let version = bundleString("CFBundleShortVersionString", fallback: "1.0.0")
+        let build = bundleString("CFBundleVersion", fallback: "1")
+        let bundleID = bundle.bundleIdentifier ?? "com.zerith.mobile"
+        return [
+            "native": true,
+            "platform": "ios",
+            "model": device.model,
+            "machine": machineIdentifier(),
+            "name": device.name,
+            "systemName": device.systemName,
+            "systemVersion": device.systemVersion,
+            "appVersion": version,
+            "build": build,
+            "bundleId": bundleID,
+            "locale": Locale.current.identifier
+        ]
+    }
+
+    /// Identificador de hardware (ex.: "iPhone16,1"), via `uname`.
+    private static func machineIdentifier() -> String {
+        var systemInfo = utsname()
+        _ = uname(&systemInfo)
+        // `machine` é uma tupla de CChar terminada em NUL; lemos os bytes como UTF-8.
+        let identifier: String = withUnsafeBytes(of: &systemInfo.machine) { raw in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        return identifier.isEmpty ? "iOS" : identifier
+    }
+
+    // MARK: - Apresentação (UIKit a partir do SwiftUI)
+
+    /// View controller mais acima na hierarquia (para share sheet, alerts de JS
+    /// e popover do iPad).
+    private func topPresenter() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap { $0.windows }
+        guard var top = (windows.first(where: { $0.isKeyWindow }) ?? windows.first)?.rootViewController else {
+            return nil
+        }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
+    }
+
+    // MARK: - Bridge: Swift → JS
+
+    /// Chama `window.__zerithBridgeResolve(id, resultJson)` com `resultJson`
+    /// como STRING JSON (o JS faz `JSON.parse`; ver BRIDGE.md).
+    private func resolve(_ id: String, value: Any) {
+        resolvePayload(id: id, payload: ["ok": true, "value": value, "data": value])
+    }
+
+    private func resolveError(_ id: String, code: String, message: String) {
+        resolvePayload(id: id, payload: [
+            "ok": false,
+            "error": ["code": code, "message": message],
+            "code": code,
+            "message": message
+        ])
+    }
+
+    private func resolveCancelled(_ id: String, message: String) {
+        resolvePayload(id: id, payload: [
+            "ok": false,
+            "cancelled": true,
+            "error": ["code": "cancelled", "message": message],
+            "code": "cancelled",
+            "message": message
+        ])
+    }
+
+    private func resolvePayload(id: String, payload: [String: Any]) {
+        guard !id.isEmpty else { return }
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]),
+              let json = String(data: data, encoding: .utf8) else { return }
+
+        let script = "if (typeof window.__zerithBridgeResolve === \"function\") { window.__zerithBridgeResolve(\(AppModel.jsStringLiteral(id)), \(AppModel.jsStringLiteral(json))); }"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(script, completionHandler: nil)
+        }
+    }
+
+    /// Literal de string JavaScript seguro (escape via JSONSerialization).
+    /// Usado para `id`, URL de deep link, estado de lifecycle e o JSON inteiro.
+    static func jsStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes]),
+              let wrapped = String(data: data, encoding: .utf8),
+              wrapped.hasPrefix("["), wrapped.hasSuffix("]") else {
+            return "\"\""
+        }
+        var literal = String(wrapped.dropFirst().dropLast())
+        // U+2028/U+2029 são válidos em JSON mas problemáticos em JS antigo.
+        literal = literal.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+        literal = literal.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        return literal
+    }
+
+    // MARK: - Parsing tolerante de parâmetros
+
+    private static func stringID(_ raw: Any?) -> String {
+        if let text = raw as? String { return text }
+        if let number = raw as? NSNumber { return number.stringValue }
+        return ""
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let text = raw as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func intValue(_ raw: Any?) -> Int? {
+        if let number = raw as? NSNumber { return number.intValue }
+        if let text = raw as? String { return Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+}
+
+// MARK: - WKScriptMessageHandler (JS → Swift)
+
+extension AppModel: WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == AppModel.bridgeName else { return }
+        if let body = message.body as? [String: Any] {
+            handleBridgeMessage(body)
+            return
+        }
+        // Tolerância: alguns bridges serializam o corpo como string JSON.
+        if let text = message.body as? String,
+           let data = text.data(using: .utf8),
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            handleBridgeMessage(object)
+        }
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension AppModel: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if loadError != nil {
+            loadError = nil
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loadError = nil
+        isWebReady = true
+        deliverPendingDeepLinks()
+        notifyLifecycle("active")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleLoadFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleLoadFailure(error)
+    }
+
+    /// Processo de conteúdo do WebKit morreu (memória, crash do WebContent):
+    /// recarrega o bundle local em vez de deixar a tela em branco.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        isWebReady = false
+        loadError = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.loadWebApp(force: true)
+        }
+    }
+
+    /// Política de navegação: o app é um bundle local servido em
+    /// `zerithapp://localhost`. Qualquer navegação http(s) do conteúdo é link
+    /// externo → abre no app padrão (Safari) e cancela dentro do WebView.
+    /// `zerith://` é encaminhado ao JS.
+    /// `targetFrame == nil` (target="_blank"/window.open) é deixado para
+    /// `createWebViewWith`, que abre externamente e retorna nil.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+
+        if scheme == BundleSchemeHandler.scheme || scheme == "file" || scheme == "about" || scheme == "data" || scheme == "blob" {
+            decisionHandler(.allow)
+            return
+        }
+        if scheme == "zerith" {
+            decisionHandler(.cancel)
+            handleDeepLink(url)
+            return
+        }
+        if navigationAction.targetFrame == nil {
+            // Novo window/target=_blank: quem abre é createWebViewWith.
+            decisionHandler(.allow)
+            return
+        }
+        openExternally(url)
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            openExternally(url)
+        }
+        return nil
+    }
+
+    private func openExternally(_ url: URL) {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "zerith" {
+            handleDeepLink(url)
+            return
+        }
+        if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "sms" {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+    }
+
+    private func handleLoadFailure(_ error: Error) {
+        let nsError = error as NSError
+        // Navegação cancelada (ex.: link externo redirecionado) não é falha.
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if !self.isWebReady {
+                self.loadError = "Não foi possível carregar o aplicativo. Verifique se o pacote web foi incluído no build e tente novamente."
+            }
+        }
+    }
+}
+
+// MARK: - WKUIDelegate (alerts/confirm/prompt de JS)
+
+extension AppModel: WKUIDelegate {
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = UIAlertController(title: "Zerith", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        if let presenter = topPresenter() {
+            presenter.present(alert, animated: true, completion: nil)
+        } else {
+            completionHandler()
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = UIAlertController(title: "Zerith", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        if let presenter = topPresenter() {
+            presenter.present(alert, animated: true, completion: nil)
+        } else {
+            completionHandler(false)
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: "Zerith", message: prompt, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.text = defaultText
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        if let presenter = topPresenter() {
+            presenter.present(alert, animated: true, completion: nil)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
+/// Proxy que evita o ciclo `WKUserContentController → handler → AppModel`.
+/// O `userContentController` retém o proxy; o proxy só tem `weak` do modelo.
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}

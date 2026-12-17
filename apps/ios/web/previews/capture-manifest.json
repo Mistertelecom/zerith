@@ -1,0 +1,199 @@
+{
+  "generatedAt": "2026-12-17T21:28:33.895Z",
+  "base": "http://127.0.0.1:8795",
+  "results": [
+    {
+      "name": "01-onboarding",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\01-onboarding.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "11-onboarding-se-375",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\11-onboarding-se-375.png",
+      "viewport": {
+        "w": 375,
+        "h": 667
+      }
+    },
+    {
+      "name": "12-onboarding-promax",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\12-onboarding-promax.png",
+      "viewport": {
+        "w": 430,
+        "h": 932
+      }
+    },
+    {
+      "name": "02-home",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\02-home.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "10-home-se-375",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\10-home-se-375.png",
+      "viewport": {
+        "w": 375,
+        "h": 667
+      }
+    },
+    {
+      "name": "12-home-promax",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\12-home-promax.png",
+      "viewport": {
+        "w": 430,
+        "h": 932
+      }
+    },
+    {
+      "name": "03-chat",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\03-chat.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "04-chat-streaming",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\04-chat-streaming.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "05-aprovacao",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\05-aprovacao.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "15-aprovacao-enviada",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\15-aprovacao-enviada.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "17-chat-streaming-texto",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\17-chat-streaming-texto.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "16-chat-final",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\16-chat-final.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "06-pergunta",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\06-pergunta.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "18-pergunta-selecionada",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\18-pergunta-selecionada.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "19-pergunta-etapa-2",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\19-pergunta-etapa-2.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "20-chat-apos-pergunta",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\20-chat-apos-pergunta.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "08-nova-conversa",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\08-nova-conversa.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "21-escolher-modelo",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\21-escolher-modelo.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "07-ajustes",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\07-ajustes.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "07b-ajustes-aparencia",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\07b-ajustes-aparencia.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "07c-ajustes-sobre-seguranca",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\07c-ajustes-sobre-seguranca.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "22-ajustes-tema-claro",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\22-ajustes-tema-claro.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "09-tema-claro",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\09-tema-claro.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    },
+    {
+      "name": "13-chat-tema-claro",
+      "file": "D:\\PROJETO CONSOLIDADO\\zerith\\apps\\ios\\web\\previews\\13-chat-tema-claro.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      }
+    }
+  ],
+  "consoleErrors": []
+}

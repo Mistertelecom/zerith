@@ -1,0 +1,1523 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Check,
+  ChevronLeft,
+  Copy,
+  FolderClosed,
+  Loader2,
+  Lock,
+  MessageSquare,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Trash2,
+  TriangleAlert,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { useApp, type ChatHandoff } from '../app-context';
+import { BrandMark, ProviderDot } from './Brand';
+import { Markdown } from './Markdown';
+import { BottomSheet } from './Sheet';
+import {
+  ApprovalInline,
+  CompactedPart,
+  QuestionInline,
+  ReasoningBlock,
+  SavedPart,
+  SkillsPart,
+  SteerBubble,
+  SubagentCard,
+  TasksCard,
+  ToolCard,
+} from './ChatParts';
+import { ApprovalSheet, type DecideResult } from './ApprovalSheet';
+import { QuestionSheet, type SubmitResult } from './QuestionSheet';
+import { ModelPickerSheet } from './Pickers';
+import {
+  applyTurnEvent,
+  approvalToolLabel,
+  buildMetaLine,
+  createLiveTurn,
+  expireApproval,
+  expireQuestion,
+  failTransport,
+  liveActivityLabel,
+  resolveApproval,
+  resolveQuestion,
+  type LiveTurn,
+} from '../lib/chatModel';
+import { copyText } from '../lib/clipboard';
+import { friendlyError, GatewayError, streamStatusLabel } from '../lib/errors';
+import {
+  basename,
+  deriveTitle,
+  formatClock,
+  formatElapsed,
+  formatNumber,
+  modelLabelFor,
+  prefersReducedMotion,
+  providerLabel,
+  shortModelLabel,
+  truncate,
+} from '../lib/format';
+import { cacheBootstrap, readCachedBootstrap } from '../lib/storage';
+import type {
+  ApprovalDecision,
+  Bootstrap,
+  MessageView,
+  ModelInfo,
+  SessionSummary,
+  StartTurnInput,
+  StartTurnResponse,
+  StreamStatus,
+  TurnEvent,
+} from '../lib/types';
+
+interface DisplayMessage {
+  id: string | number;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: number;
+  reasoning?: string | null;
+}
+
+interface ChatProps {
+  sessionId: string;
+  handoff?: ChatHandoff | null;
+}
+
+type SheetKind = 'menu' | 'rename' | 'model' | 'delete' | null;
+
+const TERMINAL = new Set(['done', 'failed', 'cancelled']);
+const NEAR_BOTTOM_PX = 96;
+
+function mapHistory(list: MessageView[]): DisplayMessage[] {
+  const out: DisplayMessage[] = [];
+  for (const m of list) {
+    if (m.role !== 'user' && m.role !== 'assistant') continue; // tool/system são ignorados
+    const content = typeof m.content === 'string' ? m.content : '';
+    const reasoning = typeof m.reasoning === 'string' && m.reasoning.trim() ? m.reasoning : null;
+    if (!content.trim() && !reasoning) continue;
+    out.push({ id: m.id, role: m.role, content, createdAt: m.createdAt || Date.now(), reasoning });
+  }
+  return out;
+}
+
+function liveToMessage(live: LiveTurn): DisplayMessage | null {
+  const content = live.parts
+    .filter((p): p is Extract<typeof p, { kind: 'text' }> => p.kind === 'text')
+    .map((p) => p.text)
+    .join('\n\n')
+    .trim();
+  const reasoning = live.parts
+    .filter((p): p is Extract<typeof p, { kind: 'reasoning' }> => p.kind === 'reasoning')
+    .map((p) => p.text)
+    .join('\n\n')
+    .trim();
+  if (!content && !reasoning) return null;
+  return {
+    id: `archived-${live.turnId}`,
+    role: 'assistant',
+    content,
+    createdAt: live.endedAt || Date.now(),
+    reasoning: reasoning || null,
+  };
+}
+
+export function Chat({ sessionId, handoff }: ChatProps) {
+  const app = useApp();
+  const client = app.client;
+  const handoffRef = useRef<ChatHandoff | null>(handoff && handoff.sessionId === sessionId ? handoff : null);
+  const initialHandoff = handoffRef.current;
+
+  const [session, setSession] = useState<SessionSummary | null>(() => {
+    const h = initialHandoff;
+    if (!h) return null;
+    const base = h.session;
+    const isDefault = !base.title || /^(nova conversa|untitled)$/i.test(base.title.trim());
+    return {
+      ...base,
+      title: isDefault ? deriveTitle(h.text, 60) : base.title,
+      running: true,
+    };
+  });
+  const [messages, setMessages] = useState<DisplayMessage[]>(() =>
+    initialHandoff ? [{ id: `local-${initialHandoff.turnId}`, role: 'user', content: initialHandoff.text, createdAt: Date.now() }] : [],
+  );
+  const [loading, setLoading] = useState(!initialHandoff);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [live, setLive] = useState<LiveTurn | null>(null);
+  const liveRef = useRef<LiveTurn | null>(null);
+  const [streamStatus, setStreamStatus] = useState<StreamStatus | null>(null);
+  const [transportAuthError, setTransportAuthError] = useState(false);
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [steering, setSteering] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<SheetKind>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [showJump, setShowJump] = useState(false);
+  const [newBelow, setNewBelow] = useState(false);
+
+  const aliveRef = useRef(true);
+  const subRef = useRef<(() => void) | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const stickRef = useRef(true);
+  const handledRef = useRef<Set<string>>(new Set());
+  const prevPendingRef = useRef<string | null>(null);
+  const lastApprovalIdRef = useRef<number | null>(null);
+  const lastQuestionIdRef = useRef<number | null>(null);
+  const lastSentRef = useRef<string>(initialHandoff?.text || '');
+  const composerErrorRef = useRef<string | null>(null);
+  composerErrorRef.current = composerError;
+
+  const applyLive = useCallback((fn: (prev: LiveTurn | null) => LiveTurn | null) => {
+    setLive((prev) => {
+      const next = fn(prev);
+      liveRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const loadSession = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await client.getSession(sessionId);
+      if (!aliveRef.current) return;
+      setSession(res.session);
+      setMessages(mapHistory(res.messages || []));
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setLoadError(err);
+    } finally {
+      if (aliveRef.current) setLoading(false);
+    }
+  }, [client, sessionId]);
+
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const b = await client.bootstrap();
+      if (!aliveRef.current) return;
+      setModels(b.models || []);
+      if (client.mode === 'live') cacheBootstrap(client.baseUrl, b);
+    } catch {
+      if (client.mode === 'live') {
+        const cached = readCachedBootstrap<Bootstrap>(client.baseUrl);
+        if (cached?.models) setModels(cached.models);
+      }
+    }
+  }, [client]);
+
+  const attachLive = useCallback(
+    (turnId: string, opts: { startedAt?: number; reset?: boolean } = {}) => {
+      subRef.current?.();
+      subRef.current = null;
+      const base = createLiveTurn(turnId, sessionId, opts.startedAt ?? Date.now());
+      liveRef.current = base;
+      setLive(base);
+      setTransportAuthError(false);
+      setStreamStatus('connecting');
+      stickRef.current = true;
+      setShowJump(false);
+      setNewBelow(false);
+      const unsub = client.subscribeTurn(turnId, {
+        onEvent: (ev: TurnEvent) => {
+          if (!aliveRef.current) return;
+          if ((window as any).__zerithDebug) console.debug('[zdbg ev]', ev.seq, ev.type, ev.data && typeof ev.data.text === 'string' ? JSON.stringify(ev.data.text.slice(0, 16)) : '');
+          applyLive((prev) => {
+            if ((window as any).__zerithDebug) console.debug('[zdbg upd]', ev.seq, ev.type, 'prev=', prev ? prev.turnId.slice(0, 8) : null, prev ? prev.parts.length : null);
+            return prev && prev.turnId === turnId ? applyTurnEvent(prev, ev) : prev;
+          });
+          if (TERMINAL.has(ev.type)) setStreamStatus(null);
+        },
+        onStatus: (status: StreamStatus) => {
+          if (!aliveRef.current || liveRef.current?.turnId !== turnId) return;
+          if (status === 'closed' || status === 'error') setStreamStatus(null);
+          else setStreamStatus(status);
+        },
+        onError: (err: GatewayError) => {
+          if (!aliveRef.current || liveRef.current?.turnId !== turnId) return;
+          setStreamStatus(null);
+          setTransportAuthError(err.code === 'unauthorized');
+          applyLive((prev) => (prev && prev.turnId === turnId ? failTransport(prev, friendlyError(err, 'chat')) : prev));
+        },
+      });
+      subRef.current = unsub;
+    },
+    [applyLive, client, sessionId],
+  );
+
+  // Montagem: handoff (nova conversa) ou carregamento do histórico.
+  useEffect(() => {
+    aliveRef.current = true;
+    const h = handoffRef.current;
+    if (h) {
+      app.consumeHandoff();
+      attachLive(h.turnId, { startedAt: Date.now() });
+    } else {
+      void loadSession();
+    }
+    void loadBootstrap();
+    return () => {
+      aliveRef.current = false;
+      subRef.current?.();
+      subRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Polling de segurança quando a sessão está rodando mas não temos o turnId
+  // (ex.: app reaberto no meio de um turno). O servidor não expõe activeTurnId
+  // em SessionSummary; então acompanhamos a sessão até `running` virar false.
+  useEffect(() => {
+    if (live || loading || loadError || !session?.running) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await client.getSession(sessionId);
+        if (cancelled || !aliveRef.current) return;
+        // se um turno ao vivo começou enquanto isso, não sobrescreve a transcrição
+        if (liveRef.current) return;
+        setSession(res.session);
+        setMessages(mapHistory(res.messages || []));
+      } catch {
+        /* tenta de novo no próximo tick */
+      }
+    };
+    const iv = window.setInterval(() => void tick(), client.mode === 'demo' ? 1300 : 2200);
+    return () => {
+      cancelled = true;
+      window.clearInterval(iv);
+    };
+  }, [live, loading, loadError, session?.running, sessionId, client]);
+
+  // Depois do terminal, atualiza o resumo (título renomeado pelo backend, etc.)
+  useEffect(() => {
+    if (!live || live.status === 'streaming') return;
+    const turnId = live.turnId;
+    const t = window.setTimeout(async () => {
+      try {
+        const res = await client.getSession(sessionId);
+        if (!aliveRef.current) return;
+        if (liveRef.current?.turnId === turnId) setSession(res.session);
+      } catch {
+        /* mantém o resumo atual */
+      }
+    }, 420);
+    return () => window.clearTimeout(t);
+  }, [live?.status, live?.turnId, client, sessionId, live]);
+
+  // Toast quando uma aprovação/pergunta some porque o turno terminou.
+  useEffect(() => {
+    const key = live?.pendingApproval
+      ? `a:${live.pendingApproval.id}`
+      : live?.pendingQuestion
+        ? `q:${live.pendingQuestion.id}`
+        : null;
+    const prev = prevPendingRef.current;
+    prevPendingRef.current = key;
+    if (prev && !key && !handledRef.current.has(prev) && live && live.status !== 'streaming') {
+      app.toast('O turno terminou antes da sua resposta. Nada foi executado sem a sua decisão.', 'warning');
+      app.haptic('warning');
+    }
+  }, [live, app]);
+
+  // Relógio do indicador ao vivo.
+  const remoteRunning = !live && Boolean(session?.running) && !loading && !loadError;
+  const streaming = live?.status === 'streaming';
+  useEffect(() => {
+    if (!streaming && !remoteRunning) return;
+    const iv = window.setInterval(() => setNowTick(Date.now()), 500);
+    return () => window.clearInterval(iv);
+  }, [streaming, remoteRunning]);
+
+  // Auto-scroll inteligente: só acompanha se o usuário está perto do fim.
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickRef.current = true;
+    setShowJump(false);
+    setNewBelow(false);
+    const reduced = prefersReducedMotion();
+    if (smooth && !reduced) {
+      try {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } catch {
+        el.scrollTop = el.scrollHeight;
+      }
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (stickRef.current) {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    } else if (liveRef.current?.status === 'streaming') {
+      setNewBelow(true);
+      setShowJump(true);
+    }
+  }, [live, messages, loading]);
+
+  const onScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist <= NEAR_BOTTOM_PX;
+    stickRef.current = near;
+    if (near) {
+      setShowJump(false);
+      setNewBelow(false);
+    } else {
+      const isStreaming = liveRef.current?.status === 'streaming';
+      if (isStreaming) setNewBelow(true);
+      setShowJump(isStreaming || dist > 260);
+    }
+  }, []);
+
+  // Textarea auto-cresce / volta ao normal quando o rascunho é limpo.
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.min(Math.max(el.scrollHeight, 24), 132);
+    el.style.height = `${next}px`;
+  }, [draft]);
+
+  // ── Envio / orientação / interrupção ─────────────────────────────────────
+  const archiveCurrentLive = useCallback(
+    (liveNow: LiveTurn | null): boolean => {
+      if (!liveNow || liveNow.status === 'streaming' || liveNow.status === 'failed') return false;
+      const msg = liveToMessage(liveNow);
+      if (!msg) return false;
+      setMessages((prev) => [...prev, msg]);
+      return true;
+    },
+    [],
+  );
+
+  const clearLive = useCallback(() => {
+    subRef.current?.();
+    subRef.current = null;
+    liveRef.current = null;
+    setLive(null);
+    setStreamStatus(null);
+    setTransportAuthError(false);
+  }, []);
+
+  const handleSteer = useCallback(
+    async (raw: string): Promise<boolean> => {
+      const liveNow = liveRef.current;
+      const text = raw.trim();
+      if (!liveNow || liveNow.status !== 'streaming' || !text || steering) return false;
+      setSteering(true);
+      setComposerError(null);
+      try {
+        const res = await client.steer(liveNow.turnId, text);
+        if (res.ok) {
+          setDraft('');
+          app.haptic('light');
+          return true;
+        }
+        setComposerError('O turno já foi concluído — não foi possível enviar a orientação. Envie como uma nova mensagem.');
+        return false;
+      } catch (err) {
+        setComposerError(friendlyError(err, 'send'));
+        app.haptic('error');
+        return false;
+      } finally {
+        if (aliveRef.current) setSteering(false);
+      }
+    },
+    [app, client, steering],
+  );
+
+  const handleSend = useCallback(
+    async (raw: string) => {
+      const text = raw.trim();
+      if (!text || sending) return;
+      const liveNow = liveRef.current;
+      if (liveNow && liveNow.status === 'streaming') return;
+      // Um turno anterior concluído/arquivado vira mensagem do histórico antes
+      // de abrir espaço para o próximo turno ao vivo.
+      archiveCurrentLive(liveNow);
+      if (liveNow) clearLive();
+      setComposerError(null);
+      setSending(true);
+      setDraft('');
+      lastSentRef.current = text;
+      const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setMessages((prev) => [...prev, { id: localId, role: 'user', content: text, createdAt: Date.now() }]);
+      stickRef.current = true;
+      setShowJump(false);
+      setNewBelow(false);
+      app.haptic('light');
+      try {
+        let turn: StartTurnResponse;
+        try {
+          const payload: StartTurnInput = { text };
+          const model = session?.model;
+          if (model) payload.model = model;
+          turn = await client.startTurn(sessionId, payload);
+        } catch (err) {
+          if (err instanceof GatewayError && err.code === 'turn_in_progress' && err.activeTurnId) {
+            setMessages((prev) => prev.filter((m) => m.id !== localId));
+            setDraft(text);
+            app.toast('O Zerith já está respondendo nesta conversa. Acompanhando o turno em andamento — reenvie sua mensagem quando terminar.', 'info');
+            attachLive(err.activeTurnId, { startedAt: Date.now() });
+            return;
+          }
+          throw err;
+        }
+        if (!aliveRef.current) return;
+        attachLive(turn.turnId, { startedAt: Date.now() });
+      } catch (err) {
+        if (!aliveRef.current) return;
+        setMessages((prev) => prev.filter((m) => m.id !== localId));
+        setDraft(text);
+        setComposerError(friendlyError(err, 'send'));
+        app.haptic('error');
+      } finally {
+        if (aliveRef.current) setSending(false);
+      }
+    },
+    [app, archiveCurrentLive, attachLive, clearLive, client, sending, session?.model, sessionId],
+  );
+
+  const handleStop = useCallback(async () => {
+    const liveNow = liveRef.current;
+    if (!liveNow || liveNow.status !== 'streaming' || cancelling) return;
+    setCancelling(true);
+    setComposerError(null);
+    app.haptic('medium');
+    try {
+      await client.cancelTurn(liveNow.turnId);
+    } catch (err) {
+      if (aliveRef.current) {
+        setComposerError(friendlyError(err, 'send'));
+        app.haptic('error');
+      }
+    } finally {
+      window.setTimeout(() => {
+        if (aliveRef.current) setCancelling(false);
+      }, 380);
+    }
+  }, [app, cancelling, client]);
+
+  const retryTransport = useCallback(() => {
+    const liveNow = liveRef.current;
+    if (!liveNow || liveNow.status === 'streaming') return;
+    app.haptic('light');
+    attachLive(liveNow.turnId, { startedAt: liveNow.startedAt, reset: true });
+  }, [app, attachLive]);
+
+  const retryRuntime = useCallback(async () => {
+    const text = lastSentRef.current;
+    if (!text || sending || liveRef.current?.status === 'streaming') return;
+    setComposerError(null);
+    setSending(true);
+    app.haptic('light');
+    clearLive();
+    try {
+      let turn: StartTurnResponse;
+      try {
+        const payload: StartTurnInput = { text };
+        if (session?.model) payload.model = session.model;
+        turn = await client.startTurn(sessionId, payload);
+      } catch (err) {
+        if (err instanceof GatewayError && err.code === 'turn_in_progress' && err.activeTurnId) {
+          attachLive(err.activeTurnId, { startedAt: Date.now() });
+          return;
+        }
+        throw err;
+      }
+      if (!aliveRef.current) return;
+      attachLive(turn.turnId, { startedAt: Date.now() });
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setComposerError(friendlyError(err, 'send'));
+      app.haptic('error');
+    } finally {
+      if (aliveRef.current) setSending(false);
+    }
+  }, [app, attachLive, clearLive, client, sending, session?.model, sessionId]);
+
+  const submitComposer = useCallback(() => {
+    const text = draft.trim();
+    if (!text || sending) return;
+    if (liveRef.current?.status === 'streaming') {
+      void handleSteer(text);
+    } else {
+      void handleSend(text);
+    }
+  }, [draft, handleSend, handleSteer, sending]);
+
+  const onComposerSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    submitComposer();
+  };
+
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      submitComposer();
+    }
+  };
+
+  // ── Aprovação / pergunta ──────────────────────────────────────────────────
+  const decideApproval = useCallback(
+    async (decision: ApprovalDecision): Promise<DecideResult> => {
+      const liveNow = liveRef.current;
+      const pending = liveNow?.pendingApproval;
+      if (!liveNow || !pending) return 'error';
+      lastApprovalIdRef.current = pending.id;
+      try {
+        const res = await client.answerApproval(liveNow.turnId, pending.id, decision);
+        handledRef.current.add(`a:${pending.id}`);
+        return res.ok ? 'ok' : 'expired';
+      } catch {
+        return 'error';
+      }
+    },
+    [client],
+  );
+
+  const finishApproval = useCallback(
+    (result: 'ok' | 'expired', decision: ApprovalDecision) => {
+      const id = lastApprovalIdRef.current;
+      if (id === null) return;
+      applyLive((prev) => {
+        if (!prev) return prev;
+        return result === 'ok' ? resolveApproval(prev, id, decision) : expireApproval(prev, id);
+      });
+    },
+    [applyLive],
+  );
+
+  const submitQuestion = useCallback(
+    async (answers: string[]): Promise<SubmitResult> => {
+      const liveNow = liveRef.current;
+      const pending = liveNow?.pendingQuestion;
+      if (!liveNow || !pending) return 'error';
+      lastQuestionIdRef.current = pending.id;
+      try {
+        const res = await client.answerQuestion(liveNow.turnId, pending.id, answers);
+        handledRef.current.add(`q:${pending.id}`);
+        return res.ok ? 'ok' : 'expired';
+      } catch {
+        return 'error';
+      }
+    },
+    [client],
+  );
+
+  const finishQuestion = useCallback(
+    (result: 'ok' | 'expired', answers: string[]) => {
+      const id = lastQuestionIdRef.current;
+      if (id === null) return;
+      applyLive((prev) => {
+        if (!prev) return prev;
+        return result === 'ok' ? resolveQuestion(prev, id, answers) : expireQuestion(prev, id);
+      });
+    },
+    [applyLive],
+  );
+
+  const cancelTurnForSheet = useCallback(async (): Promise<boolean> => {
+    const liveNow = liveRef.current;
+    if (!liveNow || liveNow.status !== 'streaming') return false;
+    const pa = liveNow.pendingApproval;
+    const pq = liveNow.pendingQuestion;
+    if (pa) handledRef.current.add(`a:${pa.id}`);
+    if (pq) handledRef.current.add(`q:${pq.id}`);
+    try {
+      const res = await client.cancelTurn(liveNow.turnId);
+      if (res && res.ok !== false) {
+        if (pa) lastApprovalIdRef.current = pa.id;
+        if (pq) lastQuestionIdRef.current = pq.id;
+        applyLive((prev) => {
+          if (!prev) return prev;
+          if (pa) return expireApproval(prev, pa.id);
+          if (pq) return expireQuestion(prev, pq.id);
+          return prev;
+        });
+        app.toast('Turno interrompido. Nada foi executado.', 'info');
+        app.haptic('medium');
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [app, applyLive, client]);
+
+  // ── Ações da conversa ─────────────────────────────────────────────────────
+  const goHome = useCallback(() => {
+    app.haptic('light');
+    app.navigate('/home');
+  }, [app]);
+
+  const openRename = useCallback(() => {
+    if (!session) return;
+    app.haptic('light');
+    setRenameValue(session.title || '');
+    setRenameError(null);
+    setSheet('rename');
+  }, [app, session]);
+
+  const submitRename = async (event?: FormEvent) => {
+    if (event) event.preventDefault();
+    if (renameBusy || !session) return;
+    const title = renameValue.trim();
+    if (!title) {
+      setRenameError('O título não pode ficar vazio.');
+      return;
+    }
+    if (title.length > 120) {
+      setRenameError('Use no máximo 120 caracteres.');
+      return;
+    }
+    if (title === session.title) {
+      setSheet(null);
+      return;
+    }
+    setRenameBusy(true);
+    setRenameError(null);
+    try {
+      const res = await client.updateSession(sessionId, { title });
+      if (!aliveRef.current) return;
+      setSession((prev) => ({ ...(prev || res.session), ...res.session, running: prev?.running ?? res.session.running }));
+      setSheet(null);
+      app.toast('Título atualizado', 'success');
+      app.haptic('success');
+    } catch (err) {
+      if (aliveRef.current) setRenameError(friendlyError(err, 'chat'));
+      app.haptic('error');
+    } finally {
+      if (aliveRef.current) setRenameBusy(false);
+    }
+  };
+
+  const changeModel = async (modelId: string) => {
+    if (!session || !modelId || modelId === session.model) return;
+    const label = modelLabelFor(modelId, models);
+    try {
+      const res = await client.updateSession(sessionId, { model: modelId });
+      if (!aliveRef.current) return;
+      setSession((prev) => ({ ...(prev || res.session), ...res.session, running: prev?.running ?? res.session.running }));
+      app.toast(`Modelo alterado para ${label}`, 'success');
+      app.haptic('success');
+    } catch (err) {
+      app.toast(friendlyError(err, 'chat'), 'error');
+      app.haptic('error');
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (deleteBusy || !session) return;
+    if (liveRef.current?.status === 'streaming' || (!liveRef.current && session.running)) {
+      setDeleteError('O Zerith ainda está respondendo. Interrompa o turno antes de excluir a conversa.');
+      return;
+    }
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      await client.deleteSession(sessionId);
+      if (!aliveRef.current) return;
+      app.haptic('success');
+      app.toast('Conversa excluída.', 'success');
+      app.navigate('/home');
+    } catch (err) {
+      if (aliveRef.current) setDeleteError(friendlyError(err, 'chat'));
+      app.haptic('error');
+    } finally {
+      if (aliveRef.current) setDeleteBusy(false);
+    }
+  };
+
+  const openModelSheet = () => {
+    app.haptic('light');
+    if (models.length === 0) void loadBootstrap();
+    setSheet('model');
+  };
+
+  // ── Dados derivados ───────────────────────────────────────────────────────
+  const wsName = basename(session?.workspace) || 'workspace';
+  const modelId = live?.modelUsed || live?.route?.model || session?.model || null;
+  const modelLabel = modelId ? modelLabelFor(modelId, models) : 'Modelo padrão';
+  const provider = live?.route?.provider || session?.provider || null;
+  const providerTxt = providerLabel(provider, modelId);
+  const title = session?.title || (loading ? 'Carregando…' : 'Conversa');
+  const busyTurn = live?.status === 'streaming' || remoteRunning || sending;
+  const pendingApproval = live?.status === 'streaming' ? live.pendingApproval ?? null : null;
+  const pendingQuestion = live?.status === 'streaming' ? live.pendingQuestion ?? null : null;
+  const elapsedMs = streaming && live ? Math.max(0, nowTick - live.startedAt) : remoteRunning ? Math.max(0, nowTick - (session?.updatedAt || nowTick)) : 0;
+  const activityLabel = live
+    ? streamStatus === 'reconnecting'
+      ? 'Reconectando ao turno…'
+      : streamStatus === 'fallback'
+        ? 'Recuperando o andamento do turno…'
+        : streamStatus === 'connecting'
+          ? 'Conectando ao turno…'
+          : liveActivityLabel(live)
+    : remoteRunning
+      ? 'O Zerith está respondendo…'
+      : '';
+  const streamNote = streaming && streamStatus ? streamStatusLabel(streamStatus) : null;
+
+  const liveText = useMemo(() => {
+    if (!live) return '';
+    return live.parts
+      .filter((p): p is Extract<typeof p, { kind: 'text' }> => p.kind === 'text')
+      .map((p) => p.text)
+      .join('\n\n');
+  }, [live]);
+
+  const liveMetaBits = useMemo(() => {
+    if (!live || live.status !== 'done') return [];
+    const bits = buildMetaLine({ modelLabel, usage: live.usage, durationMs: live.durationMs, route: live.route });
+    if (live.route?.attempts && live.route.attempts > 1) bits.push(`${live.route.attempts} tentativas`);
+    return bits;
+  }, [live, modelLabel]);
+
+  const historyMetaBits = useMemo(() => {
+    const bits: string[] = [];
+    if (modelLabel) bits.push(modelLabel);
+    return bits;
+  }, [modelLabel]);
+
+  const errorCode = loadError instanceof GatewayError ? loadError.code : loadError ? 'network_error' : null;
+
+  const copyAnswer = useCallback(
+    async (text: string) => {
+      if (!text.trim()) return;
+      const ok = await copyText(text);
+      app.toast(ok ? 'Resposta copiada' : 'Não foi possível copiar a resposta', ok ? 'success' : 'warning');
+      if (ok) app.haptic('light');
+    },
+    [app],
+  );
+
+  // ── Render ────────────────────────────────────────────────────────────────
+  const renderPart = (part: LiveTurn['parts'][number], isLast: boolean) => {
+    switch (part.kind) {
+      case 'text':
+        return (
+          <div key={part.id} className="part part--text">
+            <Markdown
+              text={part.text}
+              onNotice={(message, tone) => app.toast(message, tone || 'success')}
+              onOpenLink={(url) => void app.openLink(url)}
+            />
+            {isLast && live?.status === 'streaming' ? <span className="stream-caret stream-caret--inline" aria-hidden="true" /> : null}
+          </div>
+        );
+      case 'reasoning':
+        return <ReasoningBlock key={part.id} part={part} />;
+      case 'tool':
+        return <ToolCard key={part.id} part={part} />;
+      case 'tasks':
+        return <TasksCard key={part.id} part={part} />;
+      case 'subagent':
+        return <SubagentCard key={part.id} part={part} />;
+      case 'approval':
+        return <ApprovalInline key={part.id} part={part} />;
+      case 'question':
+        return <QuestionInline key={part.id} part={part} />;
+      case 'notice':
+        return (
+          <div key={part.id} className="notice-part" role="note">
+            <Sparkles size={14} aria-hidden="true" />
+            <span>{part.text}</span>
+          </div>
+        );
+      case 'compacted':
+        return <CompactedPart key={part.id} part={part} />;
+      case 'saved':
+        return <SavedPart key={part.id} part={part} />;
+      case 'skills':
+        return <SkillsPart key={part.id} part={part} />;
+      case 'steer':
+        return <SteerBubble key={part.id} part={part} />;
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="screen chat-screen">
+      <header className="chat-header">
+        <div className="chat-header-row">
+          <button type="button" className="icon-btn icon-btn--glass chat-back" onClick={goHome} aria-label="Voltar para conversas">
+            <ChevronLeft size={23} />
+          </button>
+          <div className="chat-title-wrap">
+            <button
+              type="button"
+              className="chat-title-btn"
+              onClick={openRename}
+              disabled={!session}
+              aria-label={`Renomear conversa: ${title}`}
+              title="Toque para renomear"
+            >
+              <span className="chat-title">{title}</span>
+              <Pencil size={12} className="chat-title-pencil" aria-hidden="true" />
+            </button>
+            <div className="chat-subtitle">
+              {session ? (
+                <>
+                  <FolderClosed size={11} aria-hidden="true" />
+                  <span className="chat-sub-ws">{wsName}</span>
+                  <span className="dot" aria-hidden="true">·</span>
+                  <ProviderDot provider={provider} modelId={modelId} size={6} />
+                  <span className="chat-sub-model">{shortModelLabel(modelLabel)}</span>
+                </>
+              ) : (
+                <span className="skeleton skeleton--line" style={{ width: 120, height: 10 }} />
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="icon-btn icon-btn--glass"
+            onClick={() => {
+              app.haptic('light');
+              setSheet('menu');
+            }}
+            aria-label="Mais opções da conversa"
+            disabled={!session && loading}
+          >
+            <MoreHorizontal size={21} />
+          </button>
+        </div>
+
+        {streaming || remoteRunning ? (
+          <div className={`live-strip ${pendingApproval || pendingQuestion ? 'live-strip--waiting' : ''}`} role="status" aria-live="polite">
+            <span className="live-strip-bars" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+              <i />
+            </span>
+            <span className="live-strip-label">{activityLabel}</span>
+            {streamNote && activityLabel !== streamNote && (streamStatus === 'reconnecting' || streamStatus === 'fallback') ? (
+              <span className="live-strip-note">{streamNote}</span>
+            ) : null}
+            {live?.step && !pendingApproval && !pendingQuestion ? <span className="live-strip-step">passo {live.step}</span> : null}
+            <span className="live-strip-time" aria-label={`Decorridos ${formatElapsed(elapsedMs)}`}>
+              {formatElapsed(elapsedMs)}
+            </span>
+          </div>
+        ) : null}
+      </header>
+
+      <div className="chat-body">
+        <div className="chat-scroll scroll" ref={scrollRef} onScroll={onScroll} id="chat-scroll">
+          {loading ? (
+            <div className="transcript transcript--loading" aria-busy="true" aria-label="Carregando conversa">
+              <div className="skeleton-msg skeleton-msg--user" aria-hidden="true">
+                <div className="skeleton skeleton--line" style={{ width: '86%', height: 13 }} />
+                <div className="skeleton skeleton--line" style={{ width: '52%', height: 13, marginTop: 8 }} />
+              </div>
+              <div className="skeleton-msg" aria-hidden="true">
+                <div className="skeleton skeleton--circle" style={{ width: 26, height: 26 }} />
+                <div className="skeleton-msg-lines">
+                  <div className="skeleton skeleton--line" style={{ width: '42%', height: 11 }} />
+                  <div className="skeleton skeleton--line" style={{ width: '96%', height: 13, marginTop: 14 }} />
+                  <div className="skeleton skeleton--line" style={{ width: '88%', height: 13, marginTop: 9 }} />
+                  <div className="skeleton skeleton--line" style={{ width: '64%', height: 13, marginTop: 9 }} />
+                </div>
+              </div>
+              <div className="skeleton-block" aria-hidden="true">
+                <div className="skeleton skeleton--line" style={{ width: '36%', height: 11 }} />
+                <div className="skeleton" style={{ width: '100%', height: 118, borderRadius: 14, marginTop: 12 }} />
+              </div>
+            </div>
+          ) : loadError ? (
+            <div className="chat-state" role="alert">
+              <div className={`state-card glass`}>
+                <div
+                  className={`state-icon ${
+                    errorCode === 'not_found' ? 'state-icon--sapphire' : errorCode === 'agent_offline' ? 'state-icon--amber' : 'state-icon--red'
+                  }`}
+                  aria-hidden="true"
+                >
+                  {errorCode === 'not_found' ? <MessageSquare size={28} /> : errorCode === 'agent_offline' ? <WifiOff size={28} /> : <TriangleAlert size={28} />}
+                </div>
+                <h3 className="state-title">
+                  {errorCode === 'not_found'
+                    ? 'Conversa não encontrada'
+                    : errorCode === 'agent_offline'
+                      ? 'Seu PC está offline'
+                      : errorCode === 'unauthorized'
+                        ? 'Sua sessão expirou'
+                        : 'Não foi possível abrir a conversa'}
+                </h3>
+                <p className="state-desc">
+                  {errorCode === 'not_found'
+                    ? 'Ela pode ter sido excluída no PC ou o link não existe mais. Volte para a lista de conversas.'
+                    : friendlyError(loadError, 'chat')}
+                </p>
+                <div className="state-actions">
+                  {errorCode !== 'not_found' ? (
+                    <button type="button" className="btn btn--primary" onClick={() => void loadSession()}>
+                      <RefreshCw size={16} aria-hidden="true" /> Tentar novamente
+                    </button>
+                  ) : null}
+                  <button type="button" className={`btn ${errorCode === 'not_found' ? 'btn--primary' : 'btn--ghost'}`} onClick={goHome}>
+                    <ArrowLeft size={16} aria-hidden="true" /> Voltar ao início
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="transcript" aria-label="Histórico da conversa">
+              {messages.length === 0 && !live && !remoteRunning ? (
+                <div className="chat-empty">
+                  <BrandMark size={40} glow />
+                  <h2>Comece a conversa</h2>
+                  <p>Peça um diagnóstico, uma revisão de código ou uma automação. O Zerith usa as ferramentas do seu PC e pede sua aprovação antes de agir.</p>
+                  <div className="chat-empty-chips">
+                    {['Investigar um incidente de rede', 'Revisar um pull request', 'Automatizar um runbook'].map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className="suggestion-chip"
+                        onClick={() => {
+                          setDraft(s);
+                          textareaRef.current?.focus();
+                        }}
+                      >
+                        <Plus size={13} aria-hidden="true" /> {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {messages.map((m) =>
+                m.role === 'user' ? (
+                  <div key={m.id} className="msg-row msg-row--user">
+                    <div className="msg-user-bubble">
+                      <p className="msg-user-text">{m.content}</p>
+                    </div>
+                    <span className="msg-user-time" aria-hidden="true">
+                      {formatClock(m.createdAt)}
+                    </span>
+                  </div>
+                ) : (
+                  <article key={m.id} className="assistant-msg" aria-label="Resposta do Zerith">
+                    <header className="assistant-head">
+                      <BrandMark size={23} />
+                      <span className="assistant-name">Zerith</span>
+                      <span className="assistant-time">{formatClock(m.createdAt)}</span>
+                    </header>
+                    <div className="assistant-body">
+                      {m.reasoning ? (
+                        <ReasoningBlock part={{ kind: 'reasoning', id: `hist-reason-${m.id}`, text: m.reasoning, state: 'done' }} />
+                      ) : null}
+                      {m.content ? (
+                        <div className="part part--text">
+                          <Markdown
+                            text={m.content}
+                            onNotice={(message, tone) => app.toast(message, tone || 'success')}
+                            onOpenLink={(url) => void app.openLink(url)}
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                    <footer className="assistant-foot">
+                      <span className="assistant-meta">
+                        <Sparkles size={12} aria-hidden="true" />
+                        <span>{historyMetaBits.join(' · ')}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="copy-answer-btn"
+                        onClick={() => void copyAnswer(m.content)}
+                        aria-label="Copiar resposta"
+                      >
+                        <Copy size={13} aria-hidden="true" /> Copiar
+                      </button>
+                    </footer>
+                  </article>
+                ),
+              )}
+
+              {live ? (
+                <article className={`assistant-msg assistant-msg--live ${live.status === 'streaming' ? 'is-streaming' : ''}`} aria-label="Resposta do Zerith">
+                  <header className="assistant-head">
+                    <BrandMark size={23} />
+                    <span className="assistant-name">Zerith</span>
+                    {live.status === 'streaming' ? (
+                      <span className="assistant-live">
+                        <span className="live-dot live-dot--sapphire" aria-hidden="true" />
+                        ao vivo
+                      </span>
+                    ) : live.endedAt ? (
+                      <span className="assistant-time">{formatClock(live.endedAt)}</span>
+                    ) : null}
+                  </header>
+
+                  <div className="assistant-body">
+                    {live.parts.length === 0 && live.status === 'streaming' ? (
+                      <div className="thinking-row" aria-label="O Zerith está começando a responder">
+                        <span className="thinking-dots" aria-hidden="true">
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                        <span>{streamStatus === 'reconnecting' ? 'Reconectando…' : 'Preparando o raciocínio…'}</span>
+                      </div>
+                    ) : null}
+                    {live.parts.map((part, index) => renderPart(part, index === live.parts.length - 1))}
+                  </div>
+
+                  {live.status === 'done' ? (
+                    <footer className="assistant-foot">
+                      <span className="assistant-meta">
+                        <Sparkles size={12} aria-hidden="true" />
+                        <span>{liveMetaBits.join(' · ')}</span>
+                      </span>
+                      {liveText.trim() ? (
+                        <button type="button" className="copy-answer-btn" onClick={() => void copyAnswer(liveText)} aria-label="Copiar resposta">
+                          <Copy size={13} aria-hidden="true" /> Copiar
+                        </button>
+                      ) : null}
+                    </footer>
+                  ) : null}
+
+                  {live.status === 'failed' ? (
+                    <div className="turn-error" role="alert">
+                      <span className="turn-error-icon" aria-hidden="true">
+                        {live.errorKind === 'transport' ? <WifiOff size={18} /> : <TriangleAlert size={18} />}
+                      </span>
+                      <div className="turn-error-text">
+                        <strong>{live.errorKind === 'transport' ? 'Não foi possível acompanhar o turno' : 'O turno não foi concluído'}</strong>
+                        <p>{live.error || 'Algo deu errado ao falar com o seu PC.'}</p>
+                      </div>
+                      <div className="turn-error-actions">
+                        {live.errorKind === 'transport' ? (
+                          transportAuthError ? (
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--sm"
+                              onClick={() => void app.logout({ notice: 'Sua sessão expirou. Pareie o iPhone novamente para continuar.' })}
+                            >
+                              <Lock size={14} aria-hidden="true" /> Parear novamente
+                            </button>
+                          ) : (
+                            <button type="button" className="btn btn--ghost btn--sm" onClick={retryTransport}>
+                              <RefreshCw size={14} aria-hidden="true" /> Reconectar
+                            </button>
+                          )
+                        ) : (
+                          <button type="button" className="btn btn--ghost btn--sm" onClick={() => void retryRuntime()} disabled={sending}>
+                            {sending ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />} Tentar novamente
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {live.status === 'cancelled' ? (
+                    <div className="turn-cancelled" role="status">
+                      <span className="turn-cancelled-icon" aria-hidden="true">
+                        <Square size={10} fill="currentColor" />
+                      </span>
+                      <span className="turn-cancelled-text">Resposta interrompida por você.</span>
+                      <button type="button" className="link-btn" onClick={() => void retryRuntime()} disabled={sending}>
+                        {sending ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <RotateCcw size={13} aria-hidden="true" />}
+                        Tentar novamente
+                      </button>
+                    </div>
+                  ) : null}
+                </article>
+              ) : null}
+
+              {remoteRunning ? (
+                <div className="remote-typing" role="status" aria-live="polite">
+                  <div className="remote-typing-bubble">
+                    <span className="stream-bars" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    <span>O Zerith está trabalhando nesta conversa…</span>
+                  </div>
+                  <span className="remote-typing-note">A resposta aparece aqui assim que o turno terminar.</span>
+                </div>
+              ) : null}
+
+              <div className="transcript-end" aria-hidden="true" />
+            </div>
+          )}
+        </div>
+
+        {showJump && !loading && !loadError ? (
+          <button
+            type="button"
+            className={`jump-btn ${newBelow ? 'jump-btn--new' : ''}`}
+            onClick={() => {
+              app.haptic('light');
+              scrollToBottom(!streaming);
+            }}
+            aria-label="Ir para o fim da conversa"
+          >
+            <ArrowDown size={15} aria-hidden="true" />
+            <span>Ir para o fim</span>
+            {newBelow ? <span className="jump-dot" aria-hidden="true" /> : null}
+          </button>
+        ) : null}
+      </div>
+
+      {!loading && !loadError ? (
+        <div className="composer-wrap">
+          {composerError ? (
+            <div className="composer-error" role="alert">
+              <TriangleAlert size={14} aria-hidden="true" />
+              <span>{composerError}</span>
+              <button type="button" className="composer-error-close" onClick={() => setComposerError(null)} aria-label="Dispensar aviso">
+                <X size={13} />
+              </button>
+            </div>
+          ) : null}
+          <form className={`composer ${streaming ? 'composer--streaming' : ''}`} onSubmit={onComposerSubmit}>
+            <textarea
+              ref={textareaRef}
+              className="composer-input"
+              rows={1}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={onComposerKeyDown}
+              placeholder={streaming ? 'Escreva para orientar o Zerith…' : 'Pergunte ou peça uma alteração…'}
+              aria-label={streaming ? 'Orientar o Zerith durante a resposta' : 'Mensagem para o Zerith'}
+              enterKeyHint="send"
+              autoCapitalize="sentences"
+              autoCorrect="on"
+              spellCheck
+              maxLength={100000}
+            />
+            <div className="composer-actions">
+              {streaming ? (
+                <button
+                  type="button"
+                  className={`composer-stop ${cancelling ? 'is-busy' : ''}`}
+                  onClick={() => void handleStop()}
+                  disabled={cancelling}
+                  aria-label={cancelling ? 'Interrompendo resposta…' : 'Interromper resposta'}
+                  title="Interromper resposta"
+                >
+                  {cancelling ? <Loader2 size={17} className="spin" aria-hidden="true" /> : <Square size={12} fill="currentColor" aria-hidden="true" />}
+                </button>
+              ) : null}
+              {!streaming || draft.trim() ? (
+                <button
+                  type="submit"
+                  className={`composer-send ${streaming ? 'composer-send--steer' : ''}`}
+                  disabled={!draft.trim() || sending || steering}
+                  aria-label={streaming ? 'Enviar orientação' : 'Enviar mensagem'}
+                  title={streaming ? 'Enviar orientação' : 'Enviar mensagem'}
+                >
+                  {sending || steering ? (
+                    <Loader2 size={18} className="spin" aria-hidden="true" />
+                  ) : streaming ? (
+                    <ArrowUp size={18} strokeWidth={2.4} aria-hidden="true" />
+                  ) : (
+                    <ArrowUp size={19} strokeWidth={2.5} aria-hidden="true" />
+                  )}
+                </button>
+              ) : null}
+            </div>
+          </form>
+          <p className="composer-foot">
+            {streaming ? (
+              <>
+                <span className="composer-foot-dot" aria-hidden="true" />
+                O Zerith está trabalhando. Toque no quadrado para interromper ou escreva para orientar.
+              </>
+            ) : (
+              <>
+                <Lock size={10} aria-hidden="true" />
+                O Zerith pede sua aprovação antes de agir no seu PC.
+              </>
+            )}
+          </p>
+        </div>
+      ) : null}
+
+      {/* ── Bottom sheets ─────────────────────────────────────────────────── */}
+      {pendingApproval ? (
+        <ApprovalSheet
+          key={`approval-${pendingApproval.id}`}
+          pending={pendingApproval}
+          onDecide={decideApproval}
+          onDone={finishApproval}
+          onCancelTurn={cancelTurnForSheet}
+        />
+      ) : null}
+
+      {pendingQuestion && !pendingApproval ? (
+        <QuestionSheet
+          key={`question-${pendingQuestion.id}`}
+          pending={pendingQuestion}
+          onSubmit={submitQuestion}
+          onDone={finishQuestion}
+          onCancelTurn={cancelTurnForSheet}
+        />
+      ) : null}
+
+      {sheet === 'menu' && session ? (
+        <BottomSheet dismissible onDismiss={() => setSheet(null)} ariaLabel="Opções da conversa" initialFocus=".menu-item" className="sheet--menu" layerClassName="sheet-layer--menu">
+          <div className="menu-head">
+            <span className="menu-head-icon" aria-hidden="true">
+              <BrandMark size={26} />
+            </span>
+            <div className="menu-head-text">
+              <strong>{session.title}</strong>
+              <small>
+                {wsName} · {modelLabel}
+              </small>
+            </div>
+          </div>
+          <div className="menu-list" role="menu" aria-label="Ações da conversa">
+            <button type="button" className="menu-item" role="menuitem" onClick={openRename}>
+              <span className="menu-item-icon" aria-hidden="true">
+                <Pencil size={17} />
+              </span>
+              <span className="menu-item-text">
+                <strong>Renomear conversa</strong>
+                <small>Dê um nome fácil de encontrar depois.</small>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="menu-item"
+              role="menuitem"
+              onClick={() => {
+                setSheet(null);
+                openModelSheet();
+              }}
+            >
+              <span className="menu-item-icon menu-item-icon--violet" aria-hidden="true">
+                <Sparkles size={17} />
+              </span>
+              <span className="menu-item-text">
+                <strong>Alterar modelo</strong>
+                <small>Agora: {modelLabel}.</small>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="menu-item menu-item--danger"
+              role="menuitem"
+              onClick={() => {
+                app.haptic('warning');
+                setDeleteError(null);
+                setSheet('delete');
+              }}
+              disabled={Boolean(streaming || remoteRunning)}
+              aria-describedby={streaming || remoteRunning ? 'menu-delete-hint' : undefined}
+            >
+              <span className="menu-item-icon menu-item-icon--danger" aria-hidden="true">
+                <Trash2 size={17} />
+              </span>
+              <span className="menu-item-text">
+                <strong>Excluir conversa</strong>
+                <small id="menu-delete-hint">
+                  {streaming || remoteRunning ? 'Interrompa o turno em andamento para excluir.' : 'Remove a conversa e as mensagens do PC.'}
+                </small>
+              </span>
+            </button>
+          </div>
+          <button type="button" className="btn btn--ghost menu-close" onClick={() => setSheet(null)}>
+            Fechar
+          </button>
+          <div className="sheet-safe-space" />
+        </BottomSheet>
+      ) : null}
+
+      {sheet === 'rename' && session ? (
+        <BottomSheet
+          dismissible={!renameBusy}
+          onDismiss={() => {
+            if (!renameBusy) setSheet(null);
+          }}
+          ariaLabel="Renomear conversa"
+          initialFocus=".rename-input"
+          className="sheet--form"
+          layerClassName="sheet-layer--form"
+        >
+          <form onSubmit={(e) => void submitRename(e)} noValidate>
+            <div className="form-sheet-head">
+              <span className="eyebrow">Título da conversa</span>
+              <h2 className="sheet-title">Renomear conversa</h2>
+              <p className="sheet-desc">Um bom título resume o assunto e ajuda a encontrar a conversa depois.</p>
+            </div>
+            <label className="field-label" htmlFor="rename-input">
+              Novo título
+            </label>
+            <div className={`field-control field-control--plain ${renameError ? 'has-error' : ''}`}>
+              <input
+                id="rename-input"
+                className="field-input rename-input"
+                type="text"
+                value={renameValue}
+                onChange={(e) => {
+                  setRenameValue(e.target.value);
+                  if (renameError) setRenameError(null);
+                }}
+                placeholder="Ex.: Diagnóstico do enlace SP–RJ"
+                maxLength={120}
+                autoComplete="off"
+                autoCapitalize="sentences"
+                enterKeyHint="done"
+                disabled={renameBusy}
+                aria-invalid={renameError ? true : undefined}
+                aria-describedby={renameError ? 'rename-error' : 'rename-count'}
+              />
+            </div>
+            <div className="field-foot">
+              {renameError ? (
+                <p className="field-error" id="rename-error" role="alert">
+                  <TriangleAlert size={13} aria-hidden="true" /> {renameError}
+                </p>
+              ) : (
+                <span />
+              )}
+              <span className="field-count" id="rename-count">
+                {renameValue.trim().length}/120
+              </span>
+            </div>
+            <div className="form-sheet-actions">
+              <button type="button" className="btn btn--ghost" onClick={() => setSheet(null)} disabled={renameBusy}>
+                Cancelar
+              </button>
+              <button type="submit" className="btn btn--primary" disabled={renameBusy || !renameValue.trim()}>
+                {renameBusy ? <Loader2 size={16} className="spin" aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
+                {renameBusy ? 'Salvando…' : 'Salvar título'}
+              </button>
+            </div>
+          </form>
+          <div className="sheet-safe-space" />
+        </BottomSheet>
+      ) : null}
+
+      {sheet === 'model' && session ? (
+        <ModelPickerSheet
+          models={models}
+          selected={session.model}
+          onSelect={(id) => void changeModel(id)}
+          onClose={() => setSheet(null)}
+          title="Alterar modelo"
+          eyebrow="Inteligência"
+          description="O próximo turno desta conversa usará o modelo escolhido. O histórico é mantido."
+        />
+      ) : null}
+
+      {sheet === 'delete' && session ? (
+        <BottomSheet
+          dismissible={!deleteBusy}
+          onDismiss={() => {
+            if (!deleteBusy) setSheet(null);
+          }}
+          role="alertdialog"
+          ariaLabel="Excluir conversa"
+          labelledBy="delete-title"
+          describedBy="delete-desc"
+          initialFocus=".delete-cancel"
+          className="sheet--confirm"
+          layerClassName="sheet-layer--confirm"
+        >
+          <div className="confirm-head">
+            <span className="confirm-icon" aria-hidden="true">
+              <Trash2 size={22} />
+            </span>
+            <div>
+              <span className="eyebrow confirm-eyebrow">Ação permanente</span>
+              <h2 id="delete-title" className="sheet-title">
+                Excluir esta conversa?
+              </h2>
+            </div>
+          </div>
+          <p className="confirm-desc" id="delete-desc">
+            <strong>“{truncate(session.title, 70)}”</strong> e todas as mensagens serão removidas do seu PC. Não é possível desfazer.
+          </p>
+          {streaming || remoteRunning ? (
+            <div className="sheet-inline-error" role="status">
+              <TriangleAlert size={15} aria-hidden="true" />
+              <span>O Zerith ainda está respondendo. Interrompa o turno antes de excluir.</span>
+            </div>
+          ) : null}
+          {deleteError ? (
+            <div className="sheet-inline-error" role="alert">
+              <TriangleAlert size={15} aria-hidden="true" />
+              <span>{deleteError}</span>
+            </div>
+          ) : null}
+          <div className="form-sheet-actions">
+            <button type="button" className="btn btn--ghost delete-cancel" onClick={() => setSheet(null)} disabled={deleteBusy}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="btn btn--danger"
+              onClick={() => void confirmDelete()}
+              disabled={deleteBusy || Boolean(streaming || remoteRunning)}
+            >
+              {deleteBusy ? <Loader2 size={16} className="spin" aria-hidden="true" /> : <Trash2 size={15} aria-hidden="true" />}
+              {deleteBusy ? 'Excluindo…' : 'Excluir conversa'}
+            </button>
+          </div>
+          <div className="sheet-safe-space" />
+        </BottomSheet>
+      ) : null}
+
+      {pendingApproval ? (
+        <span className="sr-only" role="status">
+          Aprovação necessária: {approvalToolLabel(pendingApproval.tool)}. {pendingApproval.summary}
+        </span>
+      ) : null}
+      {!pendingApproval && pendingQuestion ? (
+        <span className="sr-only" role="status">
+          O Zerith tem uma pergunta: {pendingQuestion.questions[0]?.question}
+        </span>
+      ) : null}
+      {session && !live && !loading && !loadError ? (
+        <span className="sr-only" aria-live="polite">
+          {remoteRunning ? 'O Zerith está respondendo.' : 'Conversa carregada.'}
+        </span>
+      ) : null}
+      {live?.status === 'done' ? (
+        <span className="sr-only" role="status" aria-live="polite">
+          Resposta concluída.
+        </span>
+      ) : null}
+      {live?.status === 'cancelled' ? (
+        <span className="sr-only" role="status" aria-live="polite">
+          Resposta interrompida.
+        </span>
+      ) : null}
+      <span className="sr-only">{providerTxt}</span>
+    </div>
+  );
+}

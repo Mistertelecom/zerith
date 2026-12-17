@@ -4664,6 +4664,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8060,6 +8066,7 @@ dependencies = [
  "zerith-importers",
  "zerith-mcp",
  "zerith-memory",
+ "zerith-mobile",
  "zerith-plugins",
  "zerith-providers",
  "zerith-runtime",
@@ -8169,6 +8176,30 @@ dependencies = [
  "thiserror 2.0.21",
  "zerith-security",
  "zerith-sessions",
+]
+
+[[package]]
+name = "zerith-mobile"
+version = "0.4.99"
+dependencies = [
+ "getrandom 0.2.17",
+ "qrcode",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.1.8+spec-1.1.0",
+ "ureq 2.12.1",
+ "zerith-core",
+ "zerith-mcp",
+ "zerith-memory",
+ "zerith-plugins",
+ "zerith-providers",
+ "zerith-runtime",
+ "zerith-security",
+ "zerith-sessions",
+ "zerith-skills",
+ "zerith-tools",
 ]
 
 [[package]]

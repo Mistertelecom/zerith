@@ -1,0 +1,61 @@
+# systemd --user unit for Zerith Gateway (native TLS or behind a reverse proxy).
+#
+# Install (unprivileged user, e.g. "zerith"):
+#   mkdir -p ~/.config/systemd/user ~/.config/zerith-gateway ~/.local/share/zerith-gateway
+#   cp -r gateway ~/zerith-gateway
+#   cp ~/zerith-gateway/deploy/zerith-gateway.service ~/.config/systemd/user/
+#   $EDITOR ~/.config/zerith-gateway/config.json     # see config.example.json / README
+#   install -m 600 /dev/null ~/.config/zerith-gateway/gateway.env
+#   printf 'ZERITH_GATEWAY_AGENT_TOKEN=%s\n' "$(openssl rand -hex 32)" > ~/.config/zerith-gateway/gateway.env
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now zerith-gateway
+#   loginctl enable-linger "$USER"                    # optional: start at boot without login (may ask for sudo)
+#   journalctl --user -u zerith-gateway -f
+#
+# Certificate reload without restart:  systemctl --user reload zerith-gateway  (sends SIGHUP)
+# The gateway also watches tlsCert/tlsKey files (fs.watchFile) and reloads by itself.
+#
+# Adjust if needed: node path (nvm/fnm/volta), code prefix and config path.
+# Tested with Node.js >= 20. No root needed; does not bind privileged ports.
+
+[Unit]
+Description=Zerith Gateway (cloud gateway for Zerith Mobile)
+Documentation=file://%h/zerith-gateway/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/zerith-gateway
+# Agent token comes from EnvironmentFile (not from a versioned config). The "-" ignores a missing file.
+EnvironmentFile=-%h/.config/zerith-gateway/gateway.env
+# Optional: uncomment to pin logLevel without editing the config.
+# Environment=ZERITH_GATEWAY_LOG_LEVEL=info
+# Use the absolute path of your node binary if it is not in /usr/bin (e.g. %h/.nvm/versions/node/v20.x/bin/node).
+ExecStart=/usr/bin/env node %h/zerith-gateway/zerith-gateway.mjs --config %h/.config/zerith-gateway/config.json
+# SIGHUP: reload TLS certificate/key files (no restart; SSE/poll connections stay up).
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM: clean shutdown (pending requests get 503, SSE is closed, state is flushed).
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+# Avoid an endless restart loop if the gateway cannot start (bad config, port in use).
+StartLimitIntervalSec=120
+StartLimitBurst=5
+LimitNOFILE=65536
+
+# Basic hardening (compatible with systemd --user on VPS with unprivileged user namespaces).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+# If your systemd rejects ProtectSystem/ProtectKernel* on a user unit, remove those lines:
+# the gateway runs as an unprivileged user and only listens on the configured port.
+
+[Install]
+WantedBy=default.target

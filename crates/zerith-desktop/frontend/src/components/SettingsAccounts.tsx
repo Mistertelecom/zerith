@@ -1765,46 +1765,68 @@ export function QuotaTab(p: {
             actions={<Logo id={e?.id ?? a.oauth_tool} size={26} />}
           >
             {typeof q === "string" ? (
-              <div className="quota-err">
-                <CircleAlert size={14} strokeWidth={2} />{" "}
-                {q.includes(LOGIN_LOST)
-                  ? "O login desta conta expirou ou foi revogado no provedor. A cota volta a aparecer depois de entrar de novo."
-                  : q}
-                {q.includes(LOGIN_LOST) && p.onLogin && a.oauth_tool ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => p.onLogin?.(a.oauth_tool as string, a.id)}
-                  >
-                    <LogIn size={14} strokeWidth={2} /> Entrar de novo
-                  </button>
-                ) : null}
-              </div>
-            ) : q ? (
-              q.buckets.length === 0 ? (
-                <div className="quota-err">
-                  O plano não devolveu nenhum limite.
+              /429|rate_limit|limite/i.test(q) ? (
+                <div className="quota-limit-banner">
+                  <CircleAlert size={14} strokeWidth={2} />{" "}
+                  <span>
+                    Limite do plano atingido no momento. Aguarde a janela resetar ou clique em Atualizar em instantes.
+                  </span>
                 </div>
               ) : (
-                groups.map((g) => (
-                  <div key={g} className="quota-group">
-                    {groups.length > 1 ? (
-                      <div className="quota-group-title">{g}</div>
-                    ) : null}
-                    <div className="quota-grid">
-                      {q.buckets
-                        .filter((b) => b.group === g)
-                        .map((b) => (
-                          <QuotaBar
-                            key={b.label}
-                            label={b.label}
-                            w={b.window}
-                          />
-                        ))}
-                    </div>
-                  </div>
-                ))
+                <div className="quota-err">
+                  <CircleAlert size={14} strokeWidth={2} />{" "}
+                  {q.includes(LOGIN_LOST)
+                    ? "O login desta conta expirou ou foi revogado no provedor. A cota volta a aparecer depois de entrar de novo."
+                    : q}
+                  {q.includes(LOGIN_LOST) && p.onLogin && a.oauth_tool ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => p.onLogin?.(a.oauth_tool as string, a.id)}
+                    >
+                      <LogIn size={14} strokeWidth={2} /> Entrar de novo
+                    </button>
+                  ) : null}
+                </div>
               )
+            ) : q ? (
+              <>
+                {q.rate_limited ? (
+                  <div className="quota-limit-banner">
+                    <CircleAlert size={14} strokeWidth={2} />{" "}
+                    <span>
+                      {q.rate_limit_notice ||
+                        "Limite do plano atingido no momento. Exibindo a última leitura disponível."}
+                    </span>
+                  </div>
+                ) : null}
+                {q.buckets.length === 0 ? (
+                  q.rate_limited ? null : (
+                    <div className="quota-err">
+                      O plano não devolveu nenhum limite.
+                    </div>
+                  )
+                ) : (
+                  groups.map((g) => (
+                    <div key={g} className="quota-group">
+                      {groups.length > 1 ? (
+                        <div className="quota-group-title">{g}</div>
+                      ) : null}
+                      <div className="quota-grid">
+                        {q.buckets
+                          .filter((b) => b.group === g)
+                          .map((b) => (
+                            <QuotaBar
+                              key={b.label}
+                              label={b.label}
+                              w={b.window}
+                            />
+                          ))}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </>
             ) : (
               <div className="settings-loading">
                 <span className="spinner" /> Consultando o plano…

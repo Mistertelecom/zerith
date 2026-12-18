@@ -602,7 +602,7 @@ impl Default for ConnectorOptions {
             poll_backoff_max_ms: 15_000,
             event_backoff_ms: 300,
             event_backoff_max_ms: 5_000,
-            idle_pause_ms: 40,
+            idle_pause_ms: 10,
         }
     }
 }
@@ -796,13 +796,15 @@ fn events_loop(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Some(ev) = outbox.front_wait(Duration::from_millis(250)) else {
+        let Some((ev, merged_count)) =
+            outbox.front_wait_coalesced(Duration::from_millis(250), 4096)
+        else {
             continue;
         };
         let terminal = crate::types::is_terminal_kind(&ev.event.kind);
         match client.publish_event(&ev.turn_id, &ev.event) {
             PublishOutcome::Delivered => {
-                outbox.pop();
+                outbox.pop_n(merged_count);
                 status.note_event_delivered();
                 delay = base_ms;
                 if terminal {
@@ -813,7 +815,7 @@ fn events_loop(
                 }
             }
             PublishOutcome::AlreadyTerminal => {
-                outbox.pop();
+                outbox.pop_n(merged_count);
                 eprintln!(
                     "zerith mobile: gateway já considerava o turno {} finalizado; evento {} descartado",
                     ev.turn_id, ev.event.kind
@@ -821,7 +823,7 @@ fn events_loop(
                 delay = base_ms;
             }
             PublishOutcome::Rejected(reason) => {
-                outbox.pop();
+                outbox.pop_n(merged_count);
                 let msg = safe_message(
                     &format!(
                         "evento {} do turno {} recusado pelo gateway: {reason}",
@@ -941,10 +943,12 @@ mod tests {
 
     #[test]
     fn connector_status_tracks_online_reconnects_and_errors() {
-        let mut cfg = MobileConfig::default();
-        cfg.gateway = Some("https://gw.example".into());
-        cfg.token = Some("t".into());
-        cfg.name = Some("PC-Teste".into());
+        let cfg = MobileConfig {
+            gateway: Some("https://gw.example".into()),
+            token: Some("t".into()),
+            name: Some("PC-Teste".into()),
+            ..Default::default()
+        };
         let st = ConnectorStatus::new(&cfg);
         let snap = st.snapshot();
         assert!(snap.configured);

@@ -386,8 +386,8 @@ final class AppModel: NSObject, ObservableObject {
 
         switch action {
         case "getSecret":
-            guard let key = AppModel.nonEmptyString(params["key"]) else {
-                resolveError(id, code: "invalid_params", message: "getSecret exige key (string não vazia).")
+            guard let key = AppModel.nonEmptyString(params["key"]), AppModel.isValidSecretKey(key) else {
+                resolveError(id, code: "invalid_params", message: "getSecret exige key válida (prefixo zerith.).")
                 return
             }
             do {
@@ -401,8 +401,8 @@ final class AppModel: NSObject, ObservableObject {
             }
 
         case "setSecret":
-            guard let key = AppModel.nonEmptyString(params["key"]) else {
-                resolveError(id, code: "invalid_params", message: "setSecret exige key (string não vazia).")
+            guard let key = AppModel.nonEmptyString(params["key"]), AppModel.isValidSecretKey(key) else {
+                resolveError(id, code: "invalid_params", message: "setSecret exige key válida (prefixo zerith.).")
                 return
             }
             guard let value = params["value"] as? String else {
@@ -417,8 +417,8 @@ final class AppModel: NSObject, ObservableObject {
             }
 
         case "deleteSecret":
-            guard let key = AppModel.nonEmptyString(params["key"]) else {
-                resolveError(id, code: "invalid_params", message: "deleteSecret exige key (string não vazia).")
+            guard let key = AppModel.nonEmptyString(params["key"]), AppModel.isValidSecretKey(key) else {
+                resolveError(id, code: "invalid_params", message: "deleteSecret exige key válida (prefixo zerith.).")
                 return
             }
             do {
@@ -978,6 +978,18 @@ final class AppModel: NSObject, ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Restringe as chaves do Keychain acessíveis pelo bridge ao namespace `zerith.*`.
+    private static func isValidSecretKey(_ key: String) -> Bool {
+        guard key.hasPrefix("zerith."), key.count <= 128 else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2E || v == 0x5F || v == 0x2D // . _ -
+        }
+    }
+
     private static func intValue(_ raw: Any?) -> Int? {
         if let number = raw as? NSNumber { return number.intValue }
         if let text = raw as? String { return Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -990,6 +1002,13 @@ final class AppModel: NSObject, ObservableObject {
 extension AppModel: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == AppModel.bridgeName else { return }
+        guard message.frameInfo.isMainFrame else { return }
+        let origin = message.frameInfo.securityOrigin
+        let scheme = origin.protocol.lowercased()
+        let host = origin.host.lowercased()
+        guard scheme == BundleSchemeHandler.scheme && (host == BundleSchemeHandler.host || host == "app") else {
+            return
+        }
         if let body = message.body as? [String: Any] {
             handleBridgeMessage(body)
             return

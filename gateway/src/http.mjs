@@ -53,6 +53,7 @@ export function sendJson(res, status, payload, extraHeaders = {}) {
     ...extraHeaders,
   };
   try {
+    res.socket?.setNoDelay?.(true);
     res.writeHead(status, headers);
     res.end(buf);
     return true;

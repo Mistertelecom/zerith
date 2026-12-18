@@ -26,6 +26,7 @@ export const PREF_KEYS = {
   theme: 'zerith.theme',
   haptics: 'zerith.haptics',
   appLock: 'zerith.appLock',
+  appLockTimeout: 'zerith.appLockTimeout',
   lastGateway: 'zerith.lastGateway',
   cacheSessions: 'zerith.cache.sessions',
   cacheBootstrap: 'zerith.cache.bootstrap',
@@ -92,6 +93,10 @@ export async function loadCredentials(): Promise<StoredCredentials | null> {
       if (token !== undefined) {
         const baseUrl = normalizeBaseUrl(baseUrlRaw || '');
         if (token && baseUrl) {
+          // Purga eventuais credenciais em texto puro deixadas por versões antigas.
+          safeRemove(SECRET_KEYS.deviceToken);
+          safeRemove(SECRET_KEYS.gatewayUrl);
+          safeRemove(SECRET_KEYS.device);
           return { baseUrl, deviceToken: token, deviceMeta: parseDevice(deviceRaw ?? null), source: 'keychain' };
         }
         return null;
@@ -108,13 +113,10 @@ export async function loadCredentials(): Promise<StoredCredentials | null> {
   return null;
 }
 
-/** Salva credenciais no Keychain (nativo) + espelho no localStorage como fallback. */
+/** Salva credenciais no Keychain (nativo) sem espelho em texto puro no localStorage; fallback para localStorage na web/PWA. */
 export async function saveCredentials(creds: StoredCredentials): Promise<void> {
   const baseUrl = normalizeBaseUrl(creds.baseUrl);
   const deviceRaw = creds.deviceMeta ? JSON.stringify(creds.deviceMeta) : '';
-  safeSet(SECRET_KEYS.deviceToken, creds.deviceToken);
-  safeSet(SECRET_KEYS.gatewayUrl, baseUrl);
-  if (creds.deviceMeta) safeSet(SECRET_KEYS.device, deviceRaw);
   safeSet(PREF_KEYS.lastGateway, baseUrl);
   if (isNative() && hasNativeBridge()) {
     try {
@@ -123,10 +125,17 @@ export async function saveCredentials(creds: StoredCredentials): Promise<void> {
         nativeSetSecret(SECRET_KEYS.gatewayUrl, baseUrl),
         creds.deviceMeta ? nativeSetSecret(SECRET_KEYS.device, deviceRaw) : Promise.resolve(true),
       ]);
+      safeRemove(SECRET_KEYS.deviceToken);
+      safeRemove(SECRET_KEYS.gatewayUrl);
+      safeRemove(SECRET_KEYS.device);
+      return;
     } catch {
-      /* Keychain indisponível: o espelho em localStorage mantém o app funcional */
+      /* Keychain indisponível: cai no fallback localStorage */
     }
   }
+  safeSet(SECRET_KEYS.deviceToken, creds.deviceToken);
+  safeSet(SECRET_KEYS.gatewayUrl, baseUrl);
+  if (creds.deviceMeta) safeSet(SECRET_KEYS.device, deviceRaw);
 }
 
 /** Remove credenciais do Keychain e do localStorage. */

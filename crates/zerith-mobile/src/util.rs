@@ -197,7 +197,7 @@ pub fn redact_secret(s: &str) -> String {
     if s.len() <= 8 {
         "***".to_string()
     } else {
-        format!("{}…***", &s.chars().take(2).collect::<String>())
+        format!("{}…***", s.chars().take(2).collect::<String>())
     }
 }
 

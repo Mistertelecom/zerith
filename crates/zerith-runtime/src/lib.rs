@@ -1341,7 +1341,19 @@ pub fn hydrate_oauth_with(
     if !cred.needs_refresh(oauth_now()) {
         return Some(cred);
     }
-    match refresh(&cred) {
+    let renew_or_fallback = |c: &zerith_providers::OAuthCredential| match refresh(c) {
+        Ok(fresh) => Ok(fresh),
+        Err(e)
+            if c.is_imported()
+                && c.expires_at > 0
+                && c.expires_at <= oauth_now()
+                && c.refresh_token.is_some() =>
+        {
+            zerith_providers::oauth::refresh(c.tool, c).map_err(|re| format!("{e}; {re}"))
+        }
+        Err(e) => Err(e),
+    };
+    match renew_or_fallback(&cred) {
         Ok(fresh) => {
             // ponytail: a failed write only costs one extra refresh next turn.
             let _ = zerith_core::secrets::save_oauth(store, &acc.id, &fresh);
@@ -1393,7 +1405,20 @@ pub fn fresh_oauth_with(
     }
     let fresh = match refresh(&cred) {
         Ok(fresh) => fresh,
-        // An imported credential the CLI has not renewed yet is used as is.
+        // An imported credential that expired and whose external CLI has not
+        // refreshed yet can fall back to our refresh_token if available.
+        Err(e)
+            if cred.is_imported()
+                && cred.expires_at > 0
+                && cred.expires_at <= oauth_now()
+                && cred.refresh_token.is_some() =>
+        {
+            match zerith_providers::oauth::refresh(cred.tool, &cred) {
+                Ok(f) => f,
+                Err(_) => return Err(e),
+            }
+        }
+        // An imported credential the CLI has not renewed yet (and not known expired) is used as is.
         Err(_) if cred.is_imported() => return Ok(cred),
         // Lost the race to another process: it saved a fresh one.
         Err(e) => {
@@ -1402,6 +1427,44 @@ pub fn fresh_oauth_with(
                 _ => Err(e),
             }
         }
+    };
+    zerith_core::secrets::save_oauth(store, account, &fresh).map_err(|e| e.to_string())?;
+    Ok(fresh)
+}
+
+/// Forces OAuth renewal even before `expires_at` elapses (e.g. after a 401
+/// from an early-revoked access token).
+pub fn force_refresh_oauth(
+    account: &str,
+) -> std::result::Result<zerith_providers::OAuthCredential, String> {
+    force_refresh_oauth_with(
+        account,
+        &zerith_core::secrets::Configured,
+        &|c| zerith_providers::oauth::renew(c).map_err(|e| e.to_string()),
+        &|c| zerith_providers::oauth::refresh(c.tool, c).map_err(|e| e.to_string()),
+    )
+}
+
+pub fn force_refresh_oauth_with(
+    account: &str,
+    store: &dyn zerith_core::secrets::SecretStore,
+    renew_fn: &dyn Fn(
+        &zerith_providers::OAuthCredential,
+    ) -> std::result::Result<zerith_providers::OAuthCredential, String>,
+    refresh_fn: &dyn Fn(
+        &zerith_providers::OAuthCredential,
+    ) -> std::result::Result<zerith_providers::OAuthCredential, String>,
+) -> std::result::Result<zerith_providers::OAuthCredential, String> {
+    let lock = refresh_lock(account);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let cred = zerith_core::secrets::load_oauth(store, account)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "sem credencial no cofre para esta conta".to_string())?;
+    let fresh = match renew_fn(&cred) {
+        Ok(f) if f.access_token != cred.access_token => f,
+        _ if cred.refresh_token.is_some() => refresh_fn(&cred)?,
+        Ok(f) => f,
+        Err(e) => return Err(e),
     };
     zerith_core::secrets::save_oauth(store, account, &fresh).map_err(|e| e.to_string())?;
     Ok(fresh)

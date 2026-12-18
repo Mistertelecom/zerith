@@ -212,8 +212,10 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
         "erro deveria ter sido limpo ao reconectar: {info:?}"
     );
     assert!(info.last_ok_at.is_some());
+    // Consecutive `delta` chunks may be coalesced into 1 HTTP POST, leaving at
+    // least delta + tool_call + tool_result + done = 4 delivered events.
     assert!(
-        info.events_sent >= 5,
+        info.events_sent >= 4,
         "eventos entregues: {}",
         info.events_sent
     );
@@ -400,15 +402,21 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
         )
     });
     let kinds: Vec<&str> = events.iter().map(|(_, k, _, _, _)| k.as_str()).collect();
+    assert!(
+        (4..=5).contains(&kinds.len()),
+        "esperava 1..=2 deltas + tool_call + tool_result + done: {events:?}"
+    );
+    let split = kinds.len() - 3;
     assert_eq!(
-        kinds,
-        vec!["delta", "delta", "tool_call", "tool_result", "done"],
+        &kinds[split..],
+        ["tool_call", "tool_result", "done"],
         "{events:?}"
     );
+    assert!(kinds[..split].iter().all(|k| *k == "delta"), "{events:?}");
     let seqs: Vec<u64> = events.iter().map(|(_, _, s, _, _)| *s).collect();
+    let expected_seqs: Vec<u64> = (1..=events.len() as u64).collect();
     assert_eq!(
-        seqs,
-        vec![1, 2, 3, 4, 5],
+        seqs, expected_seqs,
         "seq do gateway é crescente e começa em 1"
     );
     assert!(
@@ -418,17 +426,20 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     assert!(events
         .iter()
         .all(|(_, _, _, _, auth)| auth.as_deref() == bearer(TOKEN).as_deref()));
-    assert_eq!(events[0].3, json!({"text": "Olá "}));
-    assert_eq!(events[1].3, json!({"text": "do conector"}));
+    let delta_text: String = events[..split]
+        .iter()
+        .map(|(_, _, _, data, _)| data["text"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(delta_text, "Olá do conector");
     assert_eq!(
-        events[2].3,
+        events[split].3,
         json!({"id": "tc1", "name": "echo", "args": "{\"texto\":\"oi\"}"})
     );
     assert_eq!(
-        events[3].3,
+        events[split + 1].3,
         json!({"id": "tc1", "name": "echo", "ok": true, "preview": "oi"})
     );
-    let done = &events[4].3;
+    let done = &events[split + 2].3;
     assert_eq!(done["turnId"], tid);
     assert_eq!(done["sessionId"], sid);
     assert_eq!(done["text"], "Olá do conector");
@@ -462,10 +473,7 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
         .filter(|(_, ok)| *ok)
         .map(|(k, _)| k.as_str())
         .collect();
-    assert_eq!(
-        accepted,
-        vec!["delta", "delta", "tool_call", "tool_result", "done"]
-    );
+    assert_eq!(accepted, kinds);
     assert_eq!(terminal_marker.as_deref(), Some("done"));
     // The terminal was never retried or sent after itself.
     assert_eq!(attempts.iter().filter(|(k, _)| k == "done").count(), 1);
@@ -478,7 +486,7 @@ fn connector_polls_executes_commands_answers_and_publishes_events_in_order() {
     assert_eq!(conn_view["gateway"], fake.url);
     assert_eq!(conn_view["agentName"], "PC-Conector");
     assert_eq!(conn_view["pendingEvents"], 0);
-    assert!(conn_view["eventsSent"].as_u64().unwrap() >= 5);
+    assert!(conn_view["eventsSent"].as_u64().unwrap() >= 4);
     assert!(conn_view["reconnects"].as_u64().unwrap() >= 1);
     assert!(conn_view["lastError"].is_null(), "lastError: {conn_view}");
     assert!(conn_view["lastOkAt"].as_i64().unwrap() > 0);
@@ -593,12 +601,26 @@ fn connector_treats_409_on_events_as_already_terminal_and_never_retries_it() {
                 .cloned(),
         )
     });
-    // delta/delta/tool_call/tool_result were accepted; done got 409 and was
-    // treated as finalized (popped, not stored as a new event in the fake).
+    // delta/delta/tool_call/tool_result were accepted (consecutive deltas may
+    // coalesce into 1 HTTP POST); done got 409 and was treated as finalized
+    // (popped, not stored as a new event in the fake).
+    assert!(
+        !accepted.iter().any(|k| k == "done"),
+        "o done não entra no stream quando o gateway responde 409: {accepted:?}"
+    );
+    assert!(
+        (3..=4).contains(&accepted.len()),
+        "esperava 1..=2 deltas + tool_call + tool_result: {accepted:?}"
+    );
+    let split = accepted.len() - 2;
     assert_eq!(
-        accepted,
-        vec!["delta", "delta", "tool_call", "tool_result"],
-        "o done não entra no stream quando o gateway responde 409"
+        &accepted[split..],
+        ["tool_call", "tool_result"],
+        "os dois últimos eventos aceitos devem ser tool_call e tool_result: {accepted:?}"
+    );
+    assert!(
+        accepted[..split].iter().all(|k| k == "delta"),
+        "eventos anteriores devem ser delta: {accepted:?}"
     );
     assert_eq!(
         attempts.iter().filter(|k| k.as_str() == "done").count(),
@@ -608,8 +630,8 @@ fn connector_treats_409_on_events_as_already_terminal_and_never_retries_it() {
     assert_eq!(terminal_marker.as_deref(), Some("done"));
     let info = env.hub.connector.snapshot();
     // The done 409 was a definitive answer from the gateway, not a retry loop:
-    // only the four accepted events count as delivered.
-    assert_eq!(info.events_sent, 4, "{info:?}");
+    // only the accepted events count as delivered.
+    assert_eq!(info.events_sent, accepted.len() as u64, "{info:?}");
     assert_eq!(env.hub.outbox.as_ref().map(|o| o.len()), Some(0));
     assert!(info.online);
     // The rest of the flow still worked: the turn is done locally.

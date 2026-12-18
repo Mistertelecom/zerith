@@ -11,6 +11,7 @@ import type {
   MemoryResponse,
   MeResponse,
   PairResponse,
+  QuotasResponse,
   RevokeDeviceResponse,
   RevokeOthersResponse,
   SessionDetail,
@@ -365,6 +366,10 @@ export class GatewayClient implements ZerithClient {
   getUsage(hours: number): Promise<UsageResponse> {
     const safe = [24, 168, 720].includes(hours) ? hours : 24;
     return this.request<UsageResponse>(`/v1/usage?hours=${safe}`, { timeoutMs: 20_000 });
+  }
+
+  getQuotas(): Promise<QuotasResponse> {
+    return this.request<QuotasResponse>('/v1/quotas', { timeoutMs: 25_000 });
   }
 
   listDevices(): Promise<DevicesResponse> {

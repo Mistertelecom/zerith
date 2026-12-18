@@ -18,7 +18,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
+use zerith_core::settings::{AccountEntry, AuthMode as SettingsAuthMode};
+use zerith_core::Settings;
 use zerith_memory::{MemoryBackend, Scope, SqliteMemory};
+use zerith_providers::oauth::{OAuthError, Quota};
+use zerith_providers::OAuthTool;
 use zerith_sessions::{Store, UsageSummary};
 use zerith_tools::network::{
     load_client_profiles, load_device_states, load_inventory, ClientProfile, DeviceEntry,
@@ -691,6 +695,168 @@ pub fn usage_from_query(hub: &MobileHub, hours_raw: Option<String>) -> Result<Va
     usage_view(hub, hours as u32)
 }
 
+fn dedup_enabled_accounts(accounts: &[AccountEntry]) -> Vec<AccountEntry> {
+    let mut seen = HashSet::new();
+    let mut rev = Vec::new();
+    for acc in accounts.iter().rev() {
+        if !acc.id.is_empty() && seen.insert(acc.id.clone()) {
+            rev.push(acc.clone());
+        }
+    }
+    rev.reverse();
+    rev.retain(|a| a.enabled);
+    rev.sort_by_key(|a| a.priority);
+    rev
+}
+
+fn fetch_oauth_account_quota(
+    account_id: &str,
+    store: Option<&Store>,
+) -> std::result::Result<Quota, String> {
+    if let Ok(Some(c)) =
+        zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account_id)
+    {
+        if c.tool == OAuthTool::Antigravity {
+            return Ok(Quota::default());
+        }
+        if c.tool == OAuthTool::Muse {
+            return zerith_runtime::muse_plan_quota(account_id, &c, store);
+        }
+    }
+    let cred = zerith_runtime::fresh_oauth(account_id)?;
+    match zerith_providers::oauth::fetch_quota_for(&cred) {
+        Ok(q) => Ok(q),
+        Err(OAuthError::LoginLost) => {
+            let refreshed = zerith_runtime::force_refresh_oauth(account_id)?;
+            zerith_providers::oauth::fetch_quota_for(&refreshed)
+                .map_err(|e| zerith_security::redact(&e.to_string()))
+        }
+        Err(e) => Err(zerith_security::redact(&e.to_string())),
+    }
+}
+
+type QuotaFetchFn<'a> = &'a dyn Fn(&str, Option<&Store>) -> std::result::Result<Quota, String>;
+
+fn quota_entry_for_account(
+    acc: &AccountEntry,
+    store: Option<&Store>,
+    now: i64,
+    fetch: QuotaFetchFn<'_>,
+) -> Option<Value> {
+    let cooldown_until = store
+        .and_then(|s| {
+            s.account_window_stats(&acc.id, acc.window_hours.max(1))
+                .ok()
+        })
+        .map(|s| s.cooldown_until.max(0))
+        .unwrap_or(0);
+    let active_cooldown = if cooldown_until > now {
+        cooldown_until
+    } else {
+        0
+    };
+
+    if acc.auth == SettingsAuthMode::Oauth {
+        let is_antigravity = acc.oauth_tool.as_deref() == Some("antigravity")
+            || acc.provider.eq_ignore_ascii_case("antigravity");
+        if is_antigravity {
+            return None;
+        }
+        let tool = acc
+            .oauth_tool
+            .clone()
+            .unwrap_or_else(|| acc.provider.clone());
+        return Some(match fetch(&acc.id, store) {
+            Ok(q) => {
+                let buckets: Vec<Value> = q
+                    .buckets
+                    .into_iter()
+                    .map(|b| {
+                        json!({
+                            "group": b.group,
+                            "label": b.label,
+                            "utilization": b.window.utilization,
+                            "resetsAt": b.window.resets_at,
+                            "resetsAtEpoch": b.window.resets_at_epoch,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": acc.id,
+                    "label": acc.label,
+                    "provider": acc.provider,
+                    "auth": "oauth",
+                    "tool": tool,
+                    "email": q.email,
+                    "plan": q.plan,
+                    "rateLimited": q.rate_limited,
+                    "rateLimitNotice": q.rate_limit_notice,
+                    "cooldownUntil": active_cooldown,
+                    "buckets": buckets,
+                })
+            }
+            Err(err) => json!({
+                "id": acc.id,
+                "label": acc.label,
+                "provider": acc.provider,
+                "auth": "oauth",
+                "tool": tool,
+                "email": Value::Null,
+                "plan": Value::Null,
+                "rateLimited": false,
+                "rateLimitNotice": Value::Null,
+                "cooldownUntil": active_cooldown,
+                "buckets": [],
+                "error": ellipsize(&zerith_security::redact(&err), 200),
+            }),
+        });
+    }
+
+    if acc.quota_tokens.is_some() || active_cooldown > 0 {
+        return Some(json!({
+            "id": acc.id,
+            "label": acc.label,
+            "provider": acc.provider,
+            "auth": "apikey",
+            "quotaTokens": acc.quota_tokens,
+            "windowHours": acc.window_hours,
+            "cooldownUntil": active_cooldown,
+            "buckets": [],
+        }));
+    }
+    None
+}
+
+/// `GET /v1/quotas`: live plan quotas for configured OAuth subscriptions plus
+/// API-key accounts that carry a local cap or active cooldown. Never exposes
+/// tokens, refresh tokens, or secret references.
+pub fn quotas(hub: &MobileHub) -> Result<Value, ApiError> {
+    let generated_at = now_ms();
+    let settings = Settings::load(&hub.paths, Some(&hub.default_workspace)).settings;
+    let accounts = dedup_enabled_accounts(&settings.accounts);
+    let db = hub.paths.db();
+    let store = if db.is_file() {
+        Store::open(&db).ok()
+    } else {
+        None
+    };
+    let entries: Vec<Value> = accounts
+        .iter()
+        .filter_map(|acc| {
+            quota_entry_for_account(
+                acc,
+                store.as_ref(),
+                generated_at,
+                &fetch_oauth_account_quota,
+            )
+        })
+        .collect();
+    Ok(json!({
+        "generatedAt": generated_at,
+        "accounts": entries,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,6 +1082,77 @@ mod tests {
         assert!(!text.contains("ERRO-SECRETO"), "lastError vazou: {text}");
         assert!(!text.contains("prompt confidencial"));
         assert!(!text.contains("lastError"));
+    }
+
+    #[test]
+    fn quotas_maps_oauth_and_apikey_accounts_without_secret_fields() {
+        use zerith_providers::oauth::{QuotaBucket, QuotaWindow};
+
+        let oauth_acc = AccountEntry {
+            id: "claude-main".into(),
+            provider: "anthropic".into(),
+            auth: SettingsAuthMode::Oauth,
+            oauth_tool: Some("claude-code".into()),
+            label: Some("Claude Pro".into()),
+            priority: 1,
+            enabled: true,
+            ..AccountEntry::default()
+        };
+        let api_acc = AccountEntry {
+            id: "openrouter-main".into(),
+            provider: "openrouter".into(),
+            auth: SettingsAuthMode::ApiKey,
+            api_key_ref: Some("secret_ref_should_never_leak".into()),
+            quota_tokens: Some(1_000_000),
+            window_hours: 24,
+            priority: 2,
+            enabled: true,
+            ..AccountEntry::default()
+        };
+        let antig_acc = AccountEntry {
+            id: "antig".into(),
+            provider: "antigravity".into(),
+            auth: SettingsAuthMode::Oauth,
+            oauth_tool: Some("antigravity".into()),
+            enabled: true,
+            ..AccountEntry::default()
+        };
+
+        let q = Quota {
+            email: Some("ops@example.com".into()),
+            plan: Some("pro".into()),
+            five_hour: None,
+            seven_day: None,
+            buckets: vec![QuotaBucket {
+                group: "Janelas".into(),
+                label: "Sessão (5 h)".into(),
+                window: QuotaWindow {
+                    utilization: 42.5,
+                    resets_at: Some("2026-12-18T18:00:00Z".into()),
+                    resets_at_epoch: None,
+                },
+            }],
+            rate_limited: true,
+            rate_limit_notice: Some("Limite atingido".into()),
+        };
+
+        let out_oauth = quota_entry_for_account(&oauth_acc, None, 1000, &|_, _| Ok(q.clone()))
+            .expect("oauth entry");
+        assert_eq!(out_oauth["id"], "claude-main");
+        assert_eq!(out_oauth["auth"], "oauth");
+        assert_eq!(out_oauth["rateLimited"], true);
+        assert_eq!(out_oauth["buckets"][0]["utilization"], 42.5);
+
+        let out_api = quota_entry_for_account(&api_acc, None, 1000, &|_, _| unreachable!())
+            .expect("api entry");
+        assert_eq!(out_api["auth"], "apikey");
+        assert_eq!(out_api["quotaTokens"], 1_000_000);
+        let serialized = json!([out_oauth, out_api]).to_string();
+        assert!(!serialized.contains("secret_ref_should_never_leak"));
+        assert!(!serialized.contains("access_token"));
+        assert!(!serialized.contains("refresh_token"));
+
+        assert!(quota_entry_for_account(&antig_acc, None, 1000, &|_, _| Ok(q.clone())).is_none());
     }
 
     #[test]

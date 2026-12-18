@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Coins,
+  Gauge,
   Loader2,
   RefreshCw,
   TriangleAlert,
@@ -11,7 +12,7 @@ import { useApp } from '../app-context';
 import { BrandMark, ProviderDot, Wordmark } from './Brand';
 import { friendlyError, GatewayError } from '../lib/errors';
 import { formatNumber, providerLabel, relativeTime } from '../lib/format';
-import type { UsageAccount, UsageModel, UsageResponse, UsageTotals } from '../lib/types';
+import type { AccountQuota, QuotaBucket, QuotasResponse, UsageAccount, UsageModel, UsageResponse, UsageTotals } from '../lib/types';
 
 const WINDOWS: Array<{ hours: number; label: string; short: string }> = [
   { hours: 24, label: '24 h', short: 'últimas 24 horas' },
@@ -50,9 +51,32 @@ function pct(value: number, max: number): number {
   if (!max || !Number.isFinite(value) || value <= 0) return 0;
   return Math.max(2, Math.min(100, Math.round((value / max) * 100)));
 }
+function formatQuotaPct(n: number): string {
+  const clamped = Math.min(100, Math.max(0, n));
+  if ((clamped > 0 && clamped < 1) || (clamped > 99 && clamped < 100)) return clamped.toFixed(1);
+  return String(Math.round(clamped));
+}
+function formatResetUntil(b: QuotaBucket, now: number): string {
+  const ms =
+    b.resetsAtEpoch != null && Number.isFinite(b.resetsAtEpoch)
+      ? b.resetsAtEpoch * 1000
+      : b.resetsAt
+        ? Date.parse(b.resetsAt)
+        : NaN;
+  if (!Number.isFinite(ms)) return '';
+  const diff = Math.max(0, ms - now);
+  if (diff < 60_000) return 'reseta em breve';
+  const totalMin = Math.floor(diff / 60_000);
+  const days = Math.floor(totalMin / 1440);
+  const hrs = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return `reseta em ${days}d ${hrs}h`;
+  if (hrs > 0) return `reseta em ${hrs}h ${mins}min`;
+  return `reseta em ${mins}min`;
+}
 
 /**
- * Uso (v1.2) — consumo agregado pelo PC em 24 h / 7 dias / 30 dias.
+ * Uso (v1.2) — consumo agregado pelo PC em 24 h / 7 dias / 30 dias e cotas dos planos.
  * Só totais: nunca prompts, respostas, chaves ou lastError. Acento
  * monocromático; verde apenas para "Economizados".
  */
@@ -61,6 +85,7 @@ export function Usage() {
   const client = app.client;
   const [hours, setHours] = useState<number>(24);
   const [data, setData] = useState<UsageResponse | null>(null);
+  const [quotas, setQuotas] = useState<QuotasResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -76,14 +101,18 @@ export function Usage() {
       if (silent) setRefreshing(true);
       else if (!loadedRef.current) setLoading(true);
       try {
-        const res = await client.getUsage(h);
+        const [usageRes, quotaRes] = await Promise.allSettled([client.getUsage(h), client.getQuotas()]);
         if (!aliveRef.current || seq !== seqRef.current) return;
-        setData(res);
-        setError(null);
-        setNow(Date.now());
-      } catch (err) {
-        if (!aliveRef.current || seq !== seqRef.current) return;
-        setError(err);
+        if (quotaRes.status === 'fulfilled') {
+          setQuotas(quotaRes.value);
+        }
+        if (usageRes.status === 'fulfilled') {
+          setData(usageRes.value);
+          setError(null);
+          setNow(Date.now());
+        } else {
+          setError(usageRes.reason);
+        }
       } finally {
         if (aliveRef.current && seq === seqRef.current) {
           setLoading(false);
@@ -118,6 +147,7 @@ export function Usage() {
   };
   const models = useMemo(() => [...(data?.models || [])].sort((a, b) => b.totalTokens - a.totalTokens), [data]);
   const accounts = useMemo(() => [...(data?.accounts || [])].sort((a, b) => b.totalTokens - a.totalTokens), [data]);
+  const quotaAccounts = useMemo(() => quotas?.accounts || [], [quotas]);
   const maxModel = models.reduce((m, x) => Math.max(m, x.totalTokens), 0);
   const maxAccount = accounts.reduce((m, x) => Math.max(m, x.totalTokens), 0);
   const empty = !loading && data !== null && totals.requests === 0 && totals.totalTokens === 0;
@@ -211,25 +241,28 @@ export function Usage() {
             </div>
           </div>
         ) : empty ? (
-          <div className="state-card glass ext-state" role="status">
-            <div className="state-icon" aria-hidden="true">
-              <BarChart3 size={20} strokeWidth={1.75} />
-            </div>
-            <h2 className="state-title">Sem uso neste período</h2>
-            <p className="state-desc">
-              Nenhuma requisição foi registrada {win.short}. Escolha uma janela maior ou volte depois de usar o Zerith no PC.
-            </p>
-            <div className="state-actions">
-              {hours !== 720 ? (
-                <button type="button" className="btn btn--primary" onClick={() => pickWindow(720)}>
-                  Ver 30 dias
+          <>
+            {quotaAccounts.length > 0 ? <QuotasSection accounts={quotaAccounts} now={now} /> : null}
+            <div className="state-card glass ext-state" role="status">
+              <div className="state-icon" aria-hidden="true">
+                <BarChart3 size={20} strokeWidth={1.75} />
+              </div>
+              <h2 className="state-title">Sem uso neste período</h2>
+              <p className="state-desc">
+                Nenhuma requisição foi registrada {win.short}. Escolha uma janela maior ou volte depois de usar o Zerith no PC.
+              </p>
+              <div className="state-actions">
+                {hours !== 720 ? (
+                  <button type="button" className="btn btn--primary" onClick={() => pickWindow(720)}>
+                    Ver 30 dias
+                  </button>
+                ) : null}
+                <button type="button" className="btn btn--ghost" onClick={refresh} disabled={refreshing}>
+                  <RefreshCw size={16} strokeWidth={1.75} className={refreshing ? 'spin' : ''} aria-hidden="true" /> Atualizar
                 </button>
-              ) : null}
-              <button type="button" className="btn btn--ghost" onClick={refresh} disabled={refreshing}>
-                <RefreshCw size={16} strokeWidth={1.75} className={refreshing ? 'spin' : ''} aria-hidden="true" /> Atualizar
-              </button>
+              </div>
             </div>
-          </div>
+          </>
         ) : (
           <>
             {error ? (
@@ -241,6 +274,8 @@ export function Usage() {
                 </button>
               </div>
             ) : null}
+
+            {quotaAccounts.length > 0 ? <QuotasSection accounts={quotaAccounts} now={now} /> : null}
 
             <section className={`usage-summary ${switching ? 'is-switching' : ''}`} aria-label={`Totais de ${win.short}`} aria-busy={switching}>
               <div className="usage-summary-top">
@@ -347,6 +382,99 @@ export function Usage() {
         )}
       </div>
     </div>
+  );
+}
+
+function QuotasSection({ accounts, now }: { accounts: AccountQuota[]; now: number }) {
+  return (
+    <section className="usage-section usage-quotas" aria-labelledby="usage-quotas-heading">
+      <div className="usage-section-head">
+        <h2 id="usage-quotas-heading" className="usage-section-title">
+          Cotas dos planos
+        </h2>
+        <span className="usage-section-count">
+          <Gauge size={12} strokeWidth={1.75} aria-hidden="true" /> {accounts.length}{' '}
+          {accounts.length === 1 ? 'conta' : 'contas'}
+        </span>
+      </div>
+      <div className="usage-quota-list">
+        {accounts.map((acc) => {
+          const title = acc.label || acc.id;
+          const subtitle = [acc.email, acc.plan, providerName(acc.provider)].filter(Boolean).join(' · ');
+          const cooldownActive = acc.cooldownUntil && acc.cooldownUntil > now;
+          return (
+            <article key={acc.id} className="usage-quota-card">
+              <div className="usage-quota-head">
+                <div className="usage-quota-title-wrap">
+                  <ProviderDot provider={acc.provider} />
+                  <strong className="usage-quota-title">{title}</strong>
+                  <span className="usage-role mono">{acc.id}</span>
+                </div>
+                {acc.plan ? <span className="usage-role">{acc.plan}</span> : null}
+              </div>
+              {subtitle ? <p className="usage-quota-sub">{subtitle}</p> : null}
+
+              {acc.rateLimited || cooldownActive ? (
+                <div className="usage-quota-banner" role="status">
+                  <TriangleAlert size={13} strokeWidth={1.75} aria-hidden="true" />
+                  <span>
+                    {acc.rateLimitNotice ||
+                      (cooldownActive
+                        ? `Em espera temporária até ${new Date(acc.cooldownUntil!).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`
+                        : 'Limite do plano atingido no momento.')}
+                  </span>
+                </div>
+              ) : null}
+
+              {acc.error && !acc.rateLimited ? (
+                <p className="usage-quota-err">{acc.error}</p>
+              ) : acc.buckets.length > 0 ? (
+                <div className="usage-qbar-grid">
+                  {acc.buckets.map((b) => {
+                    const used = Math.min(100, Math.max(0, b.utilization));
+                    const tone = used >= 90 ? 'danger' : used >= 70 ? 'warn' : 'ok';
+                    const resetTxt = formatResetUntil(b, now);
+                    return (
+                      <div key={`${b.group}-${b.label}`} className="usage-qbar">
+                        <div className="usage-qbar-head">
+                          <span className="usage-qbar-label">{b.label}</span>
+                          <span className={`usage-qbar-left is-${tone}`}>{formatQuotaPct(100 - used)}% livre</span>
+                        </div>
+                        <div
+                          className="usage-qbar-track"
+                          role="meter"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(used)}
+                          aria-label={b.label}
+                        >
+                          {used > 0 ? (
+                            <span
+                              className={`usage-qbar-fill is-${tone}`}
+                              style={{ width: `${Math.max(used, 2)}%` }}
+                            />
+                          ) : null}
+                        </div>
+                        <div className="usage-qbar-foot">
+                          <span>{formatQuotaPct(used)}% usado</span>
+                          {resetTxt ? <span>{resetTxt}</span> : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : acc.auth === 'apikey' && acc.quotaTokens ? (
+                <p className="usage-quota-sub mono">
+                  Cota local: {compactTokens(acc.quotaTokens)} tokens ({acc.windowHours || 24} h)
+                </p>
+              ) : !acc.rateLimited ? (
+                <p className="usage-quota-sub">Sem limites reportados pelo provedor.</p>
+              ) : null}
+            </article>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

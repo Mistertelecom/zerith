@@ -80,7 +80,10 @@ fn health_bootstrap_and_cors() {
     // 1) A bare OPTIONS (no Origin) still answers 204, without any ACAO header.
     let raw = env.raw("OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 204 No Content\r\n"), "{raw}");
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
     let (s, _) = env.request("OPTIONS", "/v1/sessions", None);
     assert_eq!(s, 204);
 
@@ -88,15 +91,21 @@ fn health_bootstrap_and_cors() {
     let raw = env.raw("OPTIONS * HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{raw}");
     assert!(raw.contains("\"code\":\"forbidden\""), "{raw}");
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
 
     // 3) A simple cross-origin request (Origin, no preflight) is refused too.
-    let raw = env.raw("GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n");
+    let raw = env.raw(
+        "GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+    );
     assert!(raw.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{raw}");
     assert!(raw.contains("\"code\":\"forbidden\""), "{raw}");
 
     // 4) Cross-site fetch metadata (browser fetch from another site) is refused.
-    let raw = env.raw("GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+    let raw = env
+        .raw("GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{raw}");
 
     // 5) Non-loopback Host is a DNS-rebinding attempt: refused.
@@ -120,7 +129,10 @@ fn health_bootstrap_and_cors() {
     // Error responses carry no CORS header either.
     let raw = env.raw("GET /v1/nada HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 404 Not Found\r\n"), "{raw}");
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
 
     // Pairing without a configured connector: 503 gateway_unavailable.
     let (s, e) = env.post("/v1/pairing", json!({}));
@@ -946,7 +958,10 @@ fn events_before_sse_opens_and_replay_variants() {
     ));
     assert!(raw.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{raw}");
     assert!(raw.contains("\"code\":\"bad_request\""), "{raw}");
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
     let raw = env.raw("GET /v1/turns/desconhecido/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 404 Not Found\r\n"), "{raw}");
     assert!(raw.contains("\"code\":\"stream_not_found\""), "{raw}");
@@ -1832,7 +1847,10 @@ fn http_body_limits_and_parser_errors_are_json_with_cors() {
         raw.contains("\"code\":\"bad_request\"") && raw.contains("\"error\":"),
         "{raw}"
     );
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
 
     // Chunked bodies are not supported (closed parser).
     let raw = env.raw(

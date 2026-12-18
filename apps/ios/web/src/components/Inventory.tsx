@@ -5,6 +5,7 @@ import {
   Copy,
   FolderClosed,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Search,
   SearchX,
@@ -544,6 +545,19 @@ function InventoryDetail({
   const seen = d.lastSeenAt ? lastSeenLabel(d.lastSeenAt, now) : 'sem contato';
   const tags = d.tags || [];
   const description = (d.description || '').trim();
+  const investigate = () => {
+    app.haptic('light');
+    const summaryParts = [
+      `Investigue o equipamento ${d.name} (${clientLabel(d.client)}) em ${d.host}:${d.port}`,
+      `vendor=${vendorLabel(d.vendor)}, papel=${roleLabel(d.role)}, status=${STATUS_TEXT[st]}`,
+      d.lastDetail ? `último detalhe: "${d.lastDetail}"` : null,
+    ].filter(Boolean);
+    onClose();
+    app.openNewChat({
+      title: `Investigar ${d.name}`,
+      prompt: `${summaryParts.join(', ')}. Faça um diagnóstico inicial e diga os próximos passos.`,
+    });
+  };
   return (
     <BottomSheet
       dismissible
@@ -648,6 +662,10 @@ function InventoryDetail({
       </p>
 
       <div className="form-sheet-actions inv-detail-actions">
+        <button type="button" className="btn btn--primary inv-investigate-btn" onClick={investigate}>
+          <MessageSquare size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>Investigar no chat</span>
+        </button>
         <button type="button" className="btn btn--ghost inv-close-btn" onClick={onClose}>
           Fechar
         </button>

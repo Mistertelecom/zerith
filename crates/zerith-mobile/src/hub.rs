@@ -132,6 +132,65 @@ impl EventOutbox {
         g.queue.pop_front();
     }
 
+    /// Peeks the oldest pending event, coalescing consecutive `delta` or
+    /// `reasoning` chunks of the same `turn_id` up to `max_text_len` bytes, and
+    /// returns `(event, count_merged)` so `pop_n(count)` can remove them all
+    /// once delivered.
+    pub fn front_wait_coalesced(
+        &self,
+        timeout: Duration,
+        max_text_len: usize,
+    ) -> Option<(PublishedEvent, usize)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return None;
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout_while(g, timeout, |g| g.queue.is_empty() && !g.closed)
+            .unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return None;
+        }
+        let mut first = g.queue.front()?.clone();
+        let mut merged_count = 1usize;
+        if matches!(first.event.kind.as_str(), "delta" | "reasoning") {
+            if let Some(base_text) = first.event.data.get("text").and_then(Value::as_str) {
+                let mut combined = base_text.to_string();
+                for next in g.queue.iter().skip(1) {
+                    if next.turn_id != first.turn_id || next.event.kind != first.event.kind {
+                        break;
+                    }
+                    let Some(next_text) = next.event.data.get("text").and_then(Value::as_str)
+                    else {
+                        break;
+                    };
+                    if combined.len() + next_text.len() > max_text_len {
+                        break;
+                    }
+                    combined.push_str(next_text);
+                    merged_count += 1;
+                }
+                if merged_count > 1 {
+                    if let Some(obj) = first.event.data.as_object_mut() {
+                        obj.insert("text".into(), Value::String(combined));
+                    }
+                }
+            }
+        }
+        Some((first, merged_count))
+    }
+
+    /// Removes `count` events from the front of the outbox.
+    pub fn pop_n(&self, count: usize) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..count {
+            if g.queue.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().map(|g| g.queue.len()).unwrap_or(0)
     }
@@ -188,6 +247,7 @@ pub enum SseStep {
 }
 
 impl TurnRecord {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         turn_id: String,
         session_id: String,
@@ -1077,5 +1137,43 @@ mod tests {
         }
         t.join().unwrap();
         assert_eq!(got, vec!["delta", "done"]);
+    }
+
+    #[test]
+    fn event_outbox_coalesces_consecutive_deltas_for_same_turn() {
+        let outbox = EventOutbox::new();
+        let mk = |turn_id: &str, seq: u64, kind: &str, data: Value| PublishedEvent {
+            turn_id: turn_id.to_string(),
+            event: Event {
+                seq,
+                kind: kind.to_string(),
+                data,
+            },
+            at_ms: 0,
+        };
+        outbox.push(mk("t1", 1, "delta", json!({"text": "Ol"})));
+        outbox.push(mk("t1", 2, "delta", json!({"text": "á "})));
+        outbox.push(mk("t1", 3, "delta", json!({"text": "mundo"})));
+        // Different turn does not merge.
+        outbox.push(mk("t2", 1, "delta", json!({"text": "x"})));
+        // Non-delta separates subsequent deltas.
+        outbox.push(mk("t2", 2, "tool_call", json!({"name": "read_file"})));
+        outbox.push(mk("t2", 3, "delta", json!({"text": "y"})));
+
+        assert_eq!(outbox.len(), 6);
+        let (first, n1) = outbox
+            .front_wait_coalesced(Duration::from_millis(1), 4096)
+            .unwrap();
+        assert_eq!(first.turn_id, "t1");
+        assert_eq!(n1, 3);
+        assert_eq!(first.event.data["text"], "Olá mundo");
+        outbox.pop_n(n1);
+
+        let (second, n2) = outbox
+            .front_wait_coalesced(Duration::from_millis(1), 4096)
+            .unwrap();
+        assert_eq!(second.turn_id, "t2");
+        assert_eq!(n2, 1);
+        assert_eq!(second.event.data["text"], "x");
     }
 }

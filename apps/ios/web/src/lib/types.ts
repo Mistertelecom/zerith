@@ -388,6 +388,36 @@ export interface UsageModel extends UsageTotals {
   roleKind?: string | null;
 }
 
+export interface QuotaBucket {
+  group: string;
+  label: string;
+  utilization: number;
+  resetsAt?: string | null;
+  resetsAtEpoch?: number | null;
+}
+
+export interface AccountQuota {
+  id: string;
+  label?: string | null;
+  provider: string;
+  auth: 'oauth' | 'apikey';
+  tool?: string | null;
+  email?: string | null;
+  plan?: string | null;
+  rateLimited?: boolean;
+  rateLimitNotice?: string | null;
+  cooldownUntil?: number | null;
+  quotaTokens?: number | null;
+  windowHours?: number | null;
+  buckets: QuotaBucket[];
+  error?: string | null;
+}
+
+export interface QuotasResponse {
+  generatedAt: number;
+  accounts: AccountQuota[];
+}
+
 export interface UsageResponse {
   hours: number;
   generatedAt: number;
@@ -445,6 +475,7 @@ export interface ZerithClient {
   getInventory(): Promise<InventoryResponse>;
   getMemory(limit?: number): Promise<MemoryResponse>;
   getUsage(hours: number): Promise<UsageResponse>;
+  getQuotas(): Promise<QuotasResponse>;
   listDevices(): Promise<DevicesResponse>;
   revokeDevice(id: string): Promise<RevokeDeviceResponse>;
   revokeOtherDevices(): Promise<RevokeOthersResponse>;

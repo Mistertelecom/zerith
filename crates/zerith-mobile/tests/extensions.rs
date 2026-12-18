@@ -482,10 +482,7 @@ fn inventory_is_sanitized_grouped_and_never_exposes_secrets() {
 
     // The fake vault really contains the two names (the test is not vacuous).
     let names = vault_names();
-    assert!(
-        names.iter().any(|n| n == "net_alfa_borda_e2e"),
-        "{names:?}"
-    );
+    assert!(names.iter().any(|n| n == "net_alfa_borda_e2e"), "{names:?}");
     assert!(
         names.iter().any(|n| n == "net_client_alfa_e2e"),
         "{names:?}"
@@ -556,8 +553,12 @@ fn inventory_handles_empty_missing_and_malformed_sources() {
     assert_error(s, &e, 405, "method_not_allowed");
     let raw = env.raw("OPTIONS /v1/inventory HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 204 No Content\r\n"), "{raw}");
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
-    let raw = env.raw("OPTIONS /v1/inventory HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://x\r\n\r\n");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
+    let raw =
+        env.raw("OPTIONS /v1/inventory HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://x\r\n\r\n");
     assert!(raw.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{raw}");
     assert!(raw.contains("\"code\":\"forbidden\""), "{raw}");
     // The 500 error carries no CORS header either.
@@ -566,7 +567,10 @@ fn inventory_handles_empty_missing_and_malformed_sources() {
         raw.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
         "{raw}"
     );
-    assert!(!raw.to_ascii_lowercase().contains("access-control-"), "{raw}");
+    assert!(
+        !raw.to_ascii_lowercase().contains("access-control-"),
+        "{raw}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -956,6 +960,7 @@ fn memory_is_redacted_ordered_limited_and_read_only() {
 // GET /v1/usage
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn rec(
     account: &str,
     provider: &str,

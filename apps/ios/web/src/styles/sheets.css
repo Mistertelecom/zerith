@@ -1471,6 +1471,13 @@
   min-width: 0;
 }
 
+.approval-auth-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.78;
+}
+
 .sheet--approval .sheet-result {
   align-items: flex-start;
   gap: 8px;

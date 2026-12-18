@@ -58,12 +58,17 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let mimeType = BundleSchemeHandler.mimeType(forExtension: fileURL.pathExtension)
-        let headers: [String: String] = [
+        var headers: [String: String] = [
             "Content-Type": BundleSchemeHandler.contentType(forMIMEType: mimeType),
             "Content-Length": String(data.count),
             "Cache-Control": "no-cache",
-            "X-Content-Type-Options": "nosniff"
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer"
         ]
+        if mimeType == "text/html" {
+            headers["Content-Security-Policy"] =
+                "default-src 'self' zerithapp://localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://10.* http://192.168.* http://172.* http://*.local:* http://*.local; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+        }
         guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers) else {
             urlSchemeTask.didFailWithError(BundleSchemeError.invalidResponse)
             return

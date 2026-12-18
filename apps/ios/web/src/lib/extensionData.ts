@@ -21,6 +21,7 @@ import type {
   MemoryPage,
   MemoryResponse,
   PairedDevice,
+  QuotasResponse,
   UsageAccount,
   UsageModel,
   UsageResponse,
@@ -413,6 +414,64 @@ export function makeDemoUsage(hours: number, now: number = Date.now(), opts: Dem
     activeModel: opts.zero ? null : 'claude-opus-5-5',
     accounts,
     models,
+  };
+}
+
+export function makeDemoQuotas(now: number = Date.now()): QuotasResponse {
+  return {
+    generatedAt: now,
+    accounts: [
+      {
+        id: 'anthropic-main',
+        label: 'Claude Code',
+        provider: 'anthropic',
+        auth: 'oauth',
+        tool: 'claude-code',
+        email: 'joao@rede-alfa.net',
+        plan: 'pro',
+        rateLimited: false,
+        cooldownUntil: 0,
+        buckets: [
+          {
+            group: 'Janelas',
+            label: 'Sessão (5 h)',
+            utilization: 38,
+            resetsAt: new Date(now + 2 * 3600_000 + 24 * 60_000).toISOString(),
+          },
+          {
+            group: 'Janelas',
+            label: 'Semanal',
+            utilization: 61,
+            resetsAt: new Date(now + 4 * DAY).toISOString(),
+          },
+        ],
+      },
+      {
+        id: 'codex-work',
+        label: 'Codex',
+        provider: 'codex',
+        auth: 'oauth',
+        tool: 'codex',
+        email: 'joao@rede-alfa.net',
+        plan: 'plus',
+        rateLimited: false,
+        cooldownUntil: 0,
+        buckets: [
+          {
+            group: 'Janelas',
+            label: 'Sessão (5 h)',
+            utilization: 14,
+            resetsAtEpoch: Math.floor((now + 4 * 3600_000) / 1000),
+          },
+          {
+            group: 'Janelas',
+            label: 'Semanal',
+            utilization: 29,
+            resetsAtEpoch: Math.floor((now + 5 * DAY) / 1000),
+          },
+        ],
+      },
+    ],
   };
 }
 

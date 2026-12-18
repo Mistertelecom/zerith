@@ -152,10 +152,12 @@ impl TestEnv {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
         let paths = Paths::with_root(&root);
-        let mut config = MobileConfig::default();
-        config.workspace = Some(workspace.clone());
-        config.bind = Some("127.0.0.1:0".into());
-        config.name = Some("PC-Testes".into());
+        let mut config = MobileConfig {
+            workspace: Some(workspace.clone()),
+            bind: Some("127.0.0.1:0".into()),
+            name: Some("PC-Testes".into()),
+            ..Default::default()
+        };
         configure(&mut config);
         let mut hub = MobileHub::new(paths, config, executor);
         if let Some(obs) = observer {

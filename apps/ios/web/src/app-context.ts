@@ -26,6 +26,11 @@ export interface ChatHandoff {
   session: SessionSummary;
 }
 
+export interface NewChatDraft {
+  title?: string;
+  prompt: string;
+}
+
 export interface PairPrefill {
   url?: string;
   code?: string;
@@ -51,6 +56,8 @@ export interface AppApi {
   navigate: (path: string) => void;
   /** Abre o chat, opcionalmente com um turno recém-criado (handoff). */
   openChat: (sessionId: string, handoff?: ChatHandoff | null) => void;
+  openNewChat: (draft?: NewChatDraft) => void;
+  consumeNewChatDraft: () => NewChatDraft | null;
   consumeHandoff: () => void;
   getHandoff: () => ChatHandoff | null;
   themePref: ThemePref;
@@ -65,6 +72,9 @@ export interface AppApi {
   appLockEnabled: boolean;
   /** Liga/desliga o bloqueio. Pede autenticação local ao ativar/desativar. */
   setAppLockEnabled: (enabled: boolean) => Promise<void>;
+  /** Tempo em segundo plano antes de bloquear (0 = imediato). */
+  appLockTimeoutMs: number;
+  setAppLockTimeoutMs: (ms: number) => void;
   /** Overlay de bloqueio visível agora. */
   locked: boolean;
   /** Tenta desbloquear (biometria/senha no nativo; fallback no navegador). */

@@ -86,6 +86,14 @@ export function NewConversation() {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    const draft = app.consumeNewChatDraft();
+    if (!draft) return;
+    if (draft.title) setTitle(draft.title);
+    setText(draft.prompt);
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [app]);
+
   const wsList: WorkspaceInfo[] = useMemo(() => {
     const list = [...(boot?.workspaces || [])];
     if (boot?.defaultWorkspace && !list.some((w) => w.path === boot.defaultWorkspace)) {

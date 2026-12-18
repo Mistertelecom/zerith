@@ -787,6 +787,37 @@ export function Settings() {
                   : 'Disponível no app para iPhone. No navegador não há biometria; o bloqueio usa Face ID, Touch ID ou a senha do aparelho no app nativo.'}
             </p>
 
+            {app.lockAvailable && app.appLockEnabled ? (
+              <div className="applock-timeout">
+                <span className="applock-timeout-label">Tempo para bloquear</span>
+                <div className="ext-seg applock-timeout-seg" role="radiogroup" aria-label="Tempo para bloquear em segundo plano">
+                  {[
+                    { ms: 0, label: 'Imediato' },
+                    { ms: 30_000, label: '30 s' },
+                    { ms: 60_000, label: '1 min' },
+                    { ms: 300_000, label: '5 min' },
+                  ].map((opt) => {
+                    const active = app.appLockTimeoutMs === opt.ms;
+                    return (
+                      <button
+                        key={opt.ms}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={`ext-seg-btn ${active ? 'is-active' : ''}`}
+                        onClick={() => {
+                          if (!active) app.haptic('selection');
+                          app.setAppLockTimeoutMs(opt.ms);
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             <div className="setting-divider" role="separator" />
 
             <div className="devices-head">

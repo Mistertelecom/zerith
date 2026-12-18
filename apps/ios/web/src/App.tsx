@@ -4,6 +4,7 @@ import {
   AppCtx,
   type AppApi,
   type ChatHandoff,
+  type NewChatDraft,
   type PairCompletion,
   type PairPrefill,
   type ToastOptions,
@@ -83,6 +84,13 @@ function Splash() {
   );
 }
 
+const VALID_LOCK_TIMEOUTS = [0, 30_000, 60_000, 300_000] as const;
+
+function parseLockTimeout(raw: string | null): number {
+  const n = Number(raw);
+  return (VALID_LOCK_TIMEOUTS as readonly number[]).includes(n) ? n : 0;
+}
+
 function themeFromStorage(): ThemePref {
   try {
     return parseThemePref(window.localStorage.getItem(PREF_KEYS.theme));
@@ -112,6 +120,9 @@ export function App() {
   const [handoffForChat, setHandoffForChat] = useState<ChatHandoff | null>(null);
   // ── v1.2: bloqueio do app ────────────────────────────────────────────────
   const [appLockEnabled, setAppLockEnabledState] = useState<boolean>(() => getPref(PREF_KEYS.appLock) === '1');
+  const [appLockTimeoutMs, setAppLockTimeoutMsState] = useState<number>(() =>
+    parseLockTimeout(getPref(PREF_KEYS.appLockTimeout)),
+  );
   const [locked, setLocked] = useState<boolean>(() => getPref(PREF_KEYS.appLock) === '1');
   const [lockAvailable, setLockAvailable] = useState<boolean>(false);
   const [biometryType, setBiometryType] = useState<BiometryType>(() => 'none');
@@ -120,6 +131,7 @@ export function App() {
   const demoRef = useRef<DemoClient | null>(null);
   const credsRef = useRef<StoredCredentials | null>(null);
   const handoffRef = useRef<ChatHandoff | null>(null);
+  const newChatDraftRef = useRef<NewChatDraft | null>(null);
   const prefillRef = useRef<PairPrefill | null>(null);
   const deepLinkOverrideRef = useRef(false);
   const phaseRef = useRef<Phase>(phase);
@@ -129,12 +141,15 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
   const appLockRef = useRef(appLockEnabled);
+  const appLockTimeoutRef = useRef(appLockTimeoutMs);
+  const backgroundedAtRef = useRef<number | null>(null);
   const handleIncomingRef = useRef<(raw: string) => void>(() => undefined);
   phaseRef.current = phase;
   modeRef.current = mode;
   hapticsRef.current = hapticsEnabled;
   themePrefRef.current = themePref;
   appLockRef.current = appLockEnabled;
+  appLockTimeoutRef.current = appLockTimeoutMs;
 
   // ── Toast ────────────────────────────────────────────────────────────────
   const pushToast = useCallback((message: string, options?: ToastTone | ToastOptions) => {
@@ -236,16 +251,33 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    // Monta o lock já no "inactive"/"background" (antes do overlay nativo sair),
-    // para não haver flash de conteúdo ao voltar do app switcher.
-    const lockNow = () => {
-      if (appLockRef.current) setLocked(true);
+    // Quando tempo = 0 (Imediato), monta o lock já em inactive/background para
+    // evitar flash de conteúdo ao voltar do app switcher. Com janela de tolerância
+    // (> 0), registra a saída para background e avalia ao retornar.
+    const onLeave = (immediateOnly: boolean) => {
+      if (!appLockRef.current) return;
+      if (appLockTimeoutRef.current === 0) {
+        setLocked(true);
+      } else if (!immediateOnly && backgroundedAtRef.current === null) {
+        backgroundedAtRef.current = Date.now();
+      }
+    };
+    const onReturn = () => {
+      const leftAt = backgroundedAtRef.current;
+      backgroundedAtRef.current = null;
+      if (!appLockRef.current || leftAt === null) return;
+      if (Date.now() - leftAt >= appLockTimeoutRef.current) {
+        setLocked(true);
+      }
     };
     const off = onNativeLifecycle((state) => {
-      if (state === 'inactive' || state === 'background') lockNow();
+      if (state === 'inactive') onLeave(true);
+      else if (state === 'background') onLeave(false);
+      else if (state === 'active') onReturn();
     });
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') lockNow();
+      if (document.visibilityState === 'hidden') onLeave(false);
+      else if (document.visibilityState === 'visible') onReturn();
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
@@ -414,6 +446,17 @@ export function App() {
   }, []);
   const getHandoff = useCallback(() => handoffRef.current, []);
 
+  const openNewChat = useCallback((draft?: NewChatDraft) => {
+    newChatDraftRef.current = draft ?? null;
+    navigate('/new');
+  }, []);
+
+  const consumeNewChatDraft = useCallback(() => {
+    const draft = newChatDraftRef.current;
+    newChatDraftRef.current = null;
+    return draft;
+  }, []);
+
   // ── v1.2: autenticação local / bloqueio do app ───────────────────────────
   const authenticate = useCallback(async (reason?: string): Promise<NativeAuthResult> => {
     if (!hasNativeBridge()) {
@@ -473,6 +516,7 @@ export function App() {
           /* noop */
         }
         appLockRef.current = false;
+        backgroundedAtRef.current = null;
         setAppLockEnabledState(false);
         setLocked(false);
         pushToast('Bloqueio do app desativado.', 'info');
@@ -480,6 +524,18 @@ export function App() {
     },
     [authenticate, pushToast],
   );
+
+  const setAppLockTimeoutMs = useCallback((ms: number) => {
+    const valid = (VALID_LOCK_TIMEOUTS as readonly number[]).includes(ms) ? ms : 0;
+    appLockTimeoutRef.current = valid;
+    backgroundedAtRef.current = null;
+    setAppLockTimeoutMsState(valid);
+    try {
+      setPref(PREF_KEYS.appLockTimeout, String(valid));
+    } catch {
+      /* noop */
+    }
+  }, []);
 
   // ── Deep link (nativo → window.__zerithDeepLink) ─────────────────────────
   const handleIncomingDeepLink = useCallback(
@@ -676,6 +732,8 @@ export function App() {
       share,
       navigate: (path: string) => navigate(path),
       openChat,
+      openNewChat,
+      consumeNewChatDraft,
       consumeHandoff,
       getHandoff,
       themePref,
@@ -698,6 +756,8 @@ export function App() {
       native,
       appLockEnabled,
       setAppLockEnabled,
+      appLockTimeoutMs,
+      setAppLockTimeoutMs,
       locked,
       unlock,
       authenticate,
@@ -718,6 +778,8 @@ export function App() {
     openLink,
     share,
     openChat,
+    openNewChat,
+    consumeNewChatDraft,
     consumeHandoff,
     getHandoff,
     themePref,
@@ -726,6 +788,8 @@ export function App() {
     native,
     appLockEnabled,
     setAppLockEnabled,
+    appLockTimeoutMs,
+    setAppLockTimeoutMs,
     locked,
     unlock,
     authenticate,

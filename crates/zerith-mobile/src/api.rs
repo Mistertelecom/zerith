@@ -333,6 +333,7 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
         ("GET", ["v1", "usage"]) => {
             extensions::usage_from_query(hub, req.query_param("hours")).map(RouteOutcome::ok)
         }
+        ("GET", ["v1", "quotas"]) => extensions::quotas(hub).map(RouteOutcome::ok),
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
         ("POST", ["v1", "sessions"]) => create_session(hub, req),
@@ -374,6 +375,7 @@ fn known_path(seg: &[&str]) -> bool {
             | ["v1", "inventory"]
             | ["v1", "memory"]
             | ["v1", "usage"]
+            | ["v1", "quotas"]
             | ["v1", "pairing"]
             | ["v1", "sessions"]
             | ["v1", "sessions", _]

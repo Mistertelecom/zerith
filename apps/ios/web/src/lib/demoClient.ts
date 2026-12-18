@@ -14,6 +14,7 @@ import {
   makeDemoDevices,
   makeDemoInventory,
   makeDemoMemory,
+  makeDemoQuotas,
   makeDemoUsage,
 } from './extensionData';
 import {
@@ -45,6 +46,7 @@ import type {
   PairedDevice,
   PairResponse,
   QuestionEventData,
+  QuotasResponse,
   RevokeDeviceResponse,
   RevokeOthersResponse,
   RouteInfo,
@@ -674,6 +676,11 @@ export class DemoClient implements ZerithClient {
   async getUsage(hours: number): Promise<UsageResponse> {
     await sleep(160);
     return makeDemoUsage(hours, Date.now());
+  }
+
+  async getQuotas(): Promise<QuotasResponse> {
+    await sleep(140);
+    return makeDemoQuotas(Date.now());
   }
 
   async listDevices(): Promise<DevicesResponse> {

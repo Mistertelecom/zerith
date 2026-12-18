@@ -1571,6 +1571,8 @@ export type Quota = {
   five_hour: QuotaWindow | null;
   seven_day: QuotaWindow | null;
   buckets: QuotaBucket[];
+  rate_limited?: boolean;
+  rate_limit_notice?: string | null;
 };
 
 export function onOAuthUrl(

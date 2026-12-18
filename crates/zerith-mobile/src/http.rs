@@ -51,6 +51,7 @@ fn host_is_loopback(value: &str) -> bool {
 /// - `Origin` is refused outright: this API serves no browser page, so any
 ///   origin is a third-party page (or a local dev server) trying to call it.
 /// - `Sec-Fetch-Site` other than `none`/`same-origin` is refused as well.
+///
 /// These checks can stay even if a future version adds its own CORS policy.
 pub fn validate_local_request(req: &Request) -> Result<(), HttpError> {
     let Some(host) = req.header("host") else {
@@ -469,9 +470,8 @@ mod tests {
             vec![("host", "127.0.0.1"), ("sec-fetch-site", "same-site")],
         ];
         for headers in cases {
-            let e = validate_local_request(&make(&headers)).expect_err(&format!(
-                "deveria recusar {headers:?}"
-            ));
+            let e = validate_local_request(&make(&headers))
+                .expect_err(&format!("deveria recusar {headers:?}"));
             assert_eq!(e.status, 403, "{headers:?}");
         }
     }

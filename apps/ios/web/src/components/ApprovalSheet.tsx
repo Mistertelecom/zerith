@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock3,
+  Fingerprint,
   FolderCheck,
   Loader2,
   ShieldAlert,
@@ -20,7 +21,7 @@ import {
 import type { ApprovalDecision } from '../lib/types';
 import { BottomSheet, SheetHeader } from './Sheet';
 
-export type DecideResult = 'ok' | 'expired' | 'error';
+export type DecideResult = 'ok' | 'expired' | 'cancelled' | 'error';
 
 interface ApprovalSheetProps {
   pending: PendingApproval;
@@ -88,6 +89,9 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
       expireTimerRef.current = window.setTimeout(() => {
         if (aliveRef.current) onDone('expired', decision);
       }, 1800);
+    } else if (result === 'cancelled') {
+      setPhase('idle');
+      setSelected(null);
     } else {
       setPhase('idle');
       setInlineError('Não foi possível enviar sua decisão. Verifique a conexão e tente novamente.');
@@ -108,6 +112,7 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
   };
 
   const disabled = phase !== 'idle' || cancelling;
+  const requiresBiometry = app.appLockEnabled && app.native;
 
   return (
     <BottomSheet
@@ -197,6 +202,11 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
                 <ShieldCheck size={16} aria-hidden="true" />
               )}
               <span className="approval-option-label">Permitir uma vez</span>
+              {requiresBiometry ? (
+                <span className="approval-auth-pill" aria-label={`Exige ${app.biometryLabel}`}>
+                  <Fingerprint size={12} aria-hidden="true" />
+                </span>
+              ) : null}
             </button>
 
             <button
@@ -246,8 +256,10 @@ export function ApprovalSheet({ pending, onDecide, onDone, onCancelTurn }: Appro
 
           <div className="sheet-foot-row">
             <span className="sheet-foot-note">
-              <ShieldCheck size={13} aria-hidden="true" />
-              Você decide. O agente só age depois da sua resposta.
+              {requiresBiometry ? <Fingerprint size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}
+              {requiresBiometry
+                ? `Permitir exige ${app.biometryLabel}. Negar não exige autenticação.`
+                : 'Você decide. O agente só age depois da sua resposta.'}
             </span>
             <button type="button" className="sheet-quiet-btn" onClick={() => void cancelTurn()} disabled={disabled && !cancelling}>
               {cancelling ? <Loader2 size={13} className="spin" aria-hidden="true" /> : null}

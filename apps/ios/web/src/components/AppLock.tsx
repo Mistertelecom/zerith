@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Fingerprint, Loader2, LockKeyhole, TriangleAlert } from 'lucide-react';
 import { useApp } from '../app-context';
 import { authButtonLabel, hasNativeBridge } from '../lib/bridge';
@@ -15,6 +15,7 @@ export function AppLock() {
   const app = useApp();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const autoPromptedRef = useRef(false);
   const bridge = hasNativeBridge();
   const label = authButtonLabel(app.biometryType);
 
@@ -52,6 +53,14 @@ export function AppLock() {
     },
     [app, busy],
   );
+
+  // Dispara o prompt nativo de Face ID / Touch ID uma única vez ao montar visível.
+  useEffect(() => {
+    if (!bridge || autoPromptedRef.current) return;
+    if (document.visibilityState !== 'visible') return;
+    autoPromptedRef.current = true;
+    void attempt();
+  }, [attempt, bridge]);
 
   const disconnect = useCallback(async () => {
     if (busy) return;

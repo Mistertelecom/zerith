@@ -608,15 +608,15 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       const liveNow = liveRef.current;
       const pending = liveNow?.pendingApproval;
       if (!liveNow || !pending) return 'error';
-      // v1.2: com o bloqueio do app ligado no nativo, aprovar exige
-      // autenticação local (Face ID / Touch ID / senha do aparelho).
-      if (app.appLockEnabled && app.native) {
+      // v1.2: com o bloqueio do app ligado no nativo, permitir uma ação exige
+      // autenticação local (Face ID / Touch ID / senha); negar segue sem prompt.
+      if (decision !== 'deny' && app.appLockEnabled && app.native) {
         const auth = await app.authenticate('Aprovar ação do Zerith');
         if (!auth.ok) {
-          app.toast(
-            auth.cancelled ? 'Aprovação cancelada.' : 'Autenticação necessária para aprovar esta ação.',
-            'warning',
-          );
+          if (auth.cancelled) {
+            return 'cancelled';
+          }
+          app.toast('Autenticação necessária para aprovar esta ação.', 'warning');
           return 'error';
         }
       }

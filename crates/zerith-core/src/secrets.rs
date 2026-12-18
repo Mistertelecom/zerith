@@ -627,8 +627,25 @@ pub fn clear_oauth(store: &dyn SecretStore, account_id: &str) -> Result<(), Secr
     }
 }
 
-/// The key for a provider: `ZERITH_API_KEY` first, then the keyring entry
-/// named `key_ref` (defaults to the provider name).
+/// Trims whitespace and removes an accidental `"Bearer "` prefix.
+/// Returns `None` if nothing remains.
+pub fn normalize_api_key(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+    {
+        s = s[7..].trim();
+    }
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// The key for a provider: for `openrouter`, `OPENROUTER_API_KEY` first, then
+/// `ZERITH_API_KEY`, then the keyring entry named `key_ref` (defaults to the
+/// provider name).
 ///
 /// `Ok(None)`: no key anywhere — fine for local servers, the provider decides
 /// whether that is an error. `Err`: the keyring itself failed.
@@ -645,11 +662,16 @@ pub fn resolve_api_key_with(
     provider: &str,
     key_ref: Option<&str>,
 ) -> Result<Option<String>, SecretError> {
-    if let Some(k) = env(API_KEY_ENV).filter(|k| !k.trim().is_empty()) {
+    if provider.eq_ignore_ascii_case(OPENROUTER_ENTRY) {
+        if let Some(k) = env(OPENROUTER_ENV).and_then(|v| normalize_api_key(&v)) {
+            return Ok(Some(k));
+        }
+    }
+    if let Some(k) = env(API_KEY_ENV).and_then(|v| normalize_api_key(&v)) {
         return Ok(Some(k));
     }
     match store.get(key_ref.unwrap_or(provider)) {
-        Ok(k) => Ok(Some(k)),
+        Ok(k) => Ok(normalize_api_key(&k)),
         Err(SecretError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
@@ -671,12 +693,12 @@ pub fn resolve_openrouter_key_with(
     store: &dyn SecretStore,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<String>, SecretError> {
-    if let Some(k) = env(OPENROUTER_ENV).filter(|k| !k.trim().is_empty()) {
-        return Ok(Some(k.trim().to_string()));
+    if let Some(k) = env(OPENROUTER_ENV).and_then(|v| normalize_api_key(&v)) {
+        return Ok(Some(k));
     }
     match store.get(OPENROUTER_ENTRY) {
-        Ok(k) if !k.trim().is_empty() => Ok(Some(k.trim().to_string())),
-        Ok(_) | Err(SecretError::NotFound(_)) => Ok(None),
+        Ok(k) => Ok(normalize_api_key(&k)),
+        Err(SecretError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1013,6 +1035,67 @@ mod tests {
         let broken = Mem(RefCell::default(), true);
         assert!(resolve_openrouter_key_with(&broken, none).is_err());
         assert!(resolve_openrouter_key_with(&broken, env).is_ok());
+    }
+
+    #[test]
+    fn normalize_api_key_strips_whitespace_and_bearer_prefix() {
+        assert_eq!(normalize_api_key(""), None);
+        assert_eq!(normalize_api_key("   \r\n\t "), None);
+        assert_eq!(normalize_api_key("Bearer"), None);
+        assert_eq!(normalize_api_key("Bearer   "), None);
+        assert_eq!(
+            normalize_api_key("  sk-or-v1-abc\n").as_deref(),
+            Some("sk-or-v1-abc")
+        );
+        assert_eq!(
+            normalize_api_key("Bearer sk-or-v1-abc").as_deref(),
+            Some("sk-or-v1-abc")
+        );
+        assert_eq!(
+            normalize_api_key("  bearer  sk-or-v1-abc  ").as_deref(),
+            Some("sk-or-v1-abc")
+        );
+        assert_eq!(
+            normalize_api_key("BEARER sk-or-v1-abc").as_deref(),
+            Some("sk-or-v1-abc")
+        );
+    }
+
+    #[test]
+    fn resolve_api_key_prefers_openrouter_env_and_treats_blank_keyring_as_none() {
+        let store = Mem(RefCell::default(), false);
+        store.set("openrouter", "   ").unwrap();
+        let none = |_: &str| None;
+        assert_eq!(
+            resolve_api_key_with(&store, none, "openrouter", None).unwrap(),
+            None
+        );
+
+        store.set("openrouter", " Bearer sk-or-stored \n").unwrap();
+        assert_eq!(
+            resolve_api_key_with(&store, none, "openrouter", None)
+                .unwrap()
+                .as_deref(),
+            Some("sk-or-stored")
+        );
+
+        let both_envs = |k: &str| match k {
+            API_KEY_ENV => Some("sk-chat-other".to_string()),
+            OPENROUTER_ENV => Some("  Bearer sk-or-env  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_api_key_with(&store, both_envs, "openrouter", None)
+                .unwrap()
+                .as_deref(),
+            Some("sk-or-env")
+        );
+        assert_eq!(
+            resolve_api_key_with(&store, both_envs, "openai", None)
+                .unwrap()
+                .as_deref(),
+            Some("sk-chat-other")
+        );
     }
 
     #[test]

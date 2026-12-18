@@ -222,7 +222,17 @@ pub fn configured_providers_from(st: &Settings) -> Vec<ProviderConfig> {
                 });
             c.api_key = zerith_core::secrets::resolve_api_key(&c.name, key_ref.as_deref())
                 .ok()
-                .flatten();
+                .flatten()
+                .or_else(|| {
+                    key_ref
+                        .as_deref()
+                        .filter(|r| !r.eq_ignore_ascii_case(&c.name))
+                        .and_then(|_| {
+                            zerith_core::secrets::resolve_api_key(&c.name, None)
+                                .ok()
+                                .flatten()
+                        })
+                });
         }
     }
     out

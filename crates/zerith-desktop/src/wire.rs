@@ -226,7 +226,17 @@ pub fn configured_providers_from(st: &Settings, _root: &Path) -> Vec<ProviderCon
                 });
             c.api_key = zerith_core::secrets::resolve_api_key(&c.name, key_ref.as_deref())
                 .ok()
-                .flatten();
+                .flatten()
+                .or_else(|| {
+                    key_ref
+                        .as_deref()
+                        .filter(|r| !r.eq_ignore_ascii_case(&c.name))
+                        .and_then(|_| {
+                            zerith_core::secrets::resolve_api_key(&c.name, None)
+                                .ok()
+                                .flatten()
+                        })
+                });
         }
     }
     out
@@ -265,7 +275,9 @@ pub fn save_provider(root: &Path, cfg: &ProviderConfig) -> Result<(), String> {
 
 /// Stores an API key in the OS keyring under the provider's name.
 pub fn store_key(provider: &str, key: &str) -> Result<(), String> {
-    zerith_core::secrets::set_secret(provider, key).map_err(|e| e.to_string())
+    let clean = zerith_core::secrets::normalize_api_key(key)
+        .ok_or_else(|| "Chave de API vazia.".to_string())?;
+    zerith_core::secrets::set_secret(provider, &clean).map_err(|e| e.to_string())
 }
 
 /// Configured gateway accounts across settings layers (last entry wins per id).
@@ -291,13 +303,13 @@ pub fn save_account(
         }
     })
     .map_err(|e| e.to_string())?;
-    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+    if let Some(key) = api_key.and_then(zerith_core::secrets::normalize_api_key) {
         let key_ref = acc
             .api_key_ref
             .as_deref()
             .filter(|r| !r.is_empty())
             .unwrap_or(&acc.id);
-        zerith_core::secrets::set_secret(key_ref, key).map_err(|e| e.to_string())?;
+        zerith_core::secrets::set_secret(key_ref, &key).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

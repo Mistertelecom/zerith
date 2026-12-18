@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.0" src="https://img.shields.io/badge/release-v0.5.0-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.1" src="https://img.shields.io/badge/release-v0.5.1-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.0 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.1 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,12 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.0`
+## What's New in `v0.5.1`
+
+- **AppSec Defaults, Reviewer Checklist & Post-Write Security Scan (`zerith-core`, `zerith-security`, `zerith-tools`, `zerith-runtime`):** Added concise secure-coding defaults (parameterized queries, fail-closed authn/authz & IDOR checks, strong hashing/CSPRNG, no hardcoded secrets/fallbacks or TLS/CORS bypasses, and negative security tests) to the base system prompt and subagent prompts; added a dedicated **Segurança (AppSec)** section to `/review`, `review` subagent, and `zerith-dev` review skills; enabled `ruff` security rules (`S102,S301,S307,S501,S506,S602,S608,S701`) and a native zero-dependency delta security scanner in `postcheck.rs` covering hardcoded keys/PEMs, XSS, command injection, unsafe deserialization, SQLi interpolation, TLS bypass, secret fallbacks, and wildcard CORS with credentials.
+- **Memory Recall & Learned Skills Utilization (`zerith-core`, `zerith-memory`, `zerith-runtime`, `zerith-desktop`):** Prioritized confirmed rules → query-matched hits → inferred rules → profile preferences so inferred instructions can no longer starve client/device access facts; raised default memory budget to `10,000` chars (`REMINDER_MAX_CHARS = 16,000`, `MEMORY_HITS = 24`); included non-imported inferred preferences after confirmed ones in the user profile; raised `SKILLS_FULL_CHARS` (`12,000` → `20,000`) and description widths (`[120, 100, 80, 60, 40]`); auto-preloaded up to 1 strongly matching `ai-created:` skill (`<= 1400` chars) without inlining generic bundled skills; wired `memory`/`scope` into Desktop `/btw`; and added automatic migration of orphaned `scope = 'user'` rows to `user:local`.
+
+### Previous (`v0.5.0`)
 
 - **Zerith Mobile & iOS Companion App (`zerith-mobile`, `gateway`, `apps/ios`):** Introduced the native iOS app (SwiftUI + WKWebView with Desktop-parity obsidian UI), Rust loopback/gateway connector (`zerith mobile serve` / `zerith mobile pair`), and VPS relay gateway with QR/deep-link pairing, Face ID / auto-lock grace timeout, Keychain-only token storage, strict CSP & bridge origin validation, NOC **"Investigar no chat"** handoff, and live plan quota visualization via `GET /v1/quotas`.
 - **Gateway & Connector Latency Optimizations (`zerith-mobile`, `gateway`):** Added consecutive `delta`/`reasoning` coalescing in `EventOutbox` (`front_wait_coalesced`), lowered `ConnectorOptions::idle_pause_ms` from `40 ms` to `10 ms`, and enabled `TCP_NODELAY` on gateway HTTP JSON responses alongside SSE streams.

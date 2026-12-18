@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.99" src="https://img.shields.io/badge/release-v0.4.99-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.4.100" src="https://img.shields.io/badge/release-v0.4.100-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.99 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.100 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -129,7 +129,11 @@
 
 ---
 
-## What's New in `v0.4.99`
+## What's New in `v0.4.100`
+
+- **OpenRouter 401 (`User not found.`) & Key Validation Fix (`zerith-core`, `zerith-providers`, `zerith-runtime`, `zerith-desktop`):** Normalized API keys on save and request send (trimming whitespace, stripping accidental `Bearer ` prefixes, and rejecting blank keys before dispatch), prioritized `OPENROUTER_API_KEY` for `openrouter` chat resolution instead of letting `ZERITH_API_KEY` leak across providers, fixed account fallback to the `openrouter` keyring entry when `api_key_ref` defaults to the account ID, deleted cleared media keys instead of storing `""`, and updated `Client::probe()` for OpenRouter to verify `GET /key` before listing public `/models`.
+
+### Previous (`v0.4.99`)
 
 - **Cross-Platform Release & CI Fix (`ubuntu-latest` / `macos-latest`):** Moved pure-Rust network dependencies (`pcap-parser`, `etherparse`, `x509-parser`, `tokio-rustls`, `rustls`, `webpki-roots`, `ipnet`) from `[target.'cfg(windows)'.dependencies]` to shared `[dependencies]` in `zerith-tools`, and added `clang_rt.osx` linking in `zerith-memory/build.rs` so macOS ARM64 thin-LTO builds resolve CoreML symbols cleanly.
 

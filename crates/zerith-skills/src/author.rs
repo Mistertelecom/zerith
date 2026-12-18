@@ -35,6 +35,8 @@ pub const AI_SOURCE: &str = "ai-created:";
 pub struct NewSkill {
     pub name: String,
     pub description: String,
+    /// Optional catalog category (`networking`, `backend`, `frontend`, etc.).
+    pub category: Option<String>,
     /// The Markdown body that goes under the frontmatter.
     pub instructions: String,
     /// Supporting text files: `(relative path, content)`.
@@ -179,12 +181,26 @@ pub fn validate(new: &NewSkill) -> Result<()> {
     Ok(())
 }
 
+fn normalize_category(raw: Option<&str>) -> Option<String> {
+    let cat: String = raw?
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let cat = cat.trim_matches(['-', '_']);
+    (!cat.is_empty() && cat.len() <= 32).then(|| cat.to_string())
+}
+
 /// The `SKILL.md` text for `new`. The description is quoted so a colon in it
 /// cannot break the header.
 fn render(new: &NewSkill) -> String {
     let desc = new.description.trim().replace('"', "'");
+    let cat_line = normalize_category(new.category.as_deref())
+        .map(|c| format!("category: {c}\n"))
+        .unwrap_or_default();
     format!(
-        "---\nname: {}\ndescription: \"{desc}\"\n---\n\n{}\n",
+        "---\nname: {}\ndescription: \"{desc}\"\n{cat_line}---\n\n{}\n",
         new.name,
         new.instructions.trim()
     )
@@ -327,6 +343,7 @@ impl Library {
         let probe = NewSkill {
             name: name.to_string(),
             description: row.description.clone(),
+            category: None,
             instructions: instructions.to_string(),
             files: Vec::new(),
         };
@@ -407,6 +424,7 @@ mod tests {
             name: name.into(),
             description: "Use para revisar diffs Rust procurando unwrap em caminhos de erro."
                 .into(),
+            category: None,
             instructions: "# Revisor\n\n1. Leia o diff.\n2. Aponte `unwrap` fora de testes.\n"
                 .into(),
             files: vec![("references/regras.md".into(), "# Regras\nsem unwrap".into())],

@@ -997,6 +997,10 @@ impl MemoryBackend for SqliteMemory {
             .collect())
     }
 
+    fn refresh_dirty_pages(&self, scope: &Scope) -> Result<usize> {
+        SqliteMemory::refresh_dirty_pages(self, scope)
+    }
+
     fn export(&self, scope: &Scope) -> Result<Vec<Fact>> {
         self.select_where(
             &format!(

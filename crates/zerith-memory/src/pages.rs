@@ -256,6 +256,60 @@ impl SqliteMemory {
         }
         self.list_pages(scope)
     }
+
+    /// Refreshes every `dirty = 1` living page visible in `scope` using
+    /// deterministic synthesis (zero LLM latency).
+    pub fn refresh_dirty_pages(&self, scope: &Scope) -> Result<usize> {
+        let dirty: Vec<(String, String, String, String)> = {
+            let mut st = self.conn.prepare(
+                "SELECT scope, slug, title, source_query FROM memory_pages
+                 WHERE dirty = 1
+                   AND (?1 = '*' OR instr('|' || ?1 || '|', '|' || scope || '|') > 0)",
+            )?;
+            let it = st.query_map(params![scope.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let mut refreshed = 0usize;
+        for (p_scope, slug, title, source_query) in dirty {
+            if self
+                .refresh_page_deterministic(&p_scope, &slug, &title, &source_query)
+                .is_ok()
+            {
+                refreshed += 1;
+            }
+        }
+        Ok(refreshed)
+    }
+
+    /// Ensures a deterministic entity/client dossier page (`client-<slug>`) in
+    /// `user_scope` once at least 3 active facts match `entity`.
+    pub fn ensure_entity_page(&self, user_scope: &str, entity: &str) -> Result<Option<MemoryPage>> {
+        let name = entity.trim();
+        let norm = normalize_slug(name);
+        if user_scope.trim().is_empty() || user_scope == "*" || norm.len() < 3 {
+            return Ok(None);
+        }
+        let slug = format!("client-{norm}");
+        if let Some(existing) = self.get_page(user_scope, &slug)? {
+            if !existing.dirty {
+                return Ok(Some(existing));
+            }
+        }
+        let matches = self.recall(&Scope(user_scope.to_string()), name, 25)?;
+        let exact_count = matches
+            .iter()
+            .filter(|h| h.fact.text.to_lowercase().contains(&name.to_lowercase()))
+            .count();
+        if exact_count < 3 {
+            return Ok(None);
+        }
+        let title = format!("Ficha: {name}");
+        Ok(Some(self.refresh_page_deterministic(
+            user_scope, &slug, &title, name,
+        )?))
+    }
 }
 
 impl Scope {
@@ -328,5 +382,71 @@ mod tests {
             false,
         );
         assert!(matches!(secret, Err(MemoryError::Secret)));
+    }
+
+    #[test]
+    fn refresh_dirty_pages_and_ensure_entity_page_work() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("local");
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "Amauri usa OLT Parks CGP.30-2 em 10.27.30.2",
+            Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "Amauri acesso via túnel SSH 192.0.2.10:9090",
+            Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+        // Only 2 facts: no client page yet.
+        assert!(mem
+            .ensure_entity_page("user:local", "amauri")
+            .unwrap()
+            .is_none());
+
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "Amauri PON gpon2/1 usa VLAN 401",
+            Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+        let page = mem
+            .ensure_entity_page("user:local", "amauri")
+            .unwrap()
+            .expect("client page should be created at 3+ facts");
+        assert_eq!(page.slug, "client-amauri");
+        assert!(!page.dirty);
+        assert!(page.content.contains("10.27.30.2"));
+
+        // Adding another fact marks it dirty; refresh_dirty_pages clears it.
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "Amauri telnet reinicia apos copy run start",
+            Confidence::Inferred,
+            None,
+        )
+        .unwrap();
+        assert!(
+            mem.get_page("user:local", "client-amauri")
+                .unwrap()
+                .unwrap()
+                .dirty
+        );
+        assert_eq!(mem.refresh_dirty_pages(&s).unwrap(), 1);
+        let refreshed = mem
+            .get_page("user:local", "client-amauri")
+            .unwrap()
+            .unwrap();
+        assert!(!refreshed.dirty);
+        assert!(refreshed.content.contains("copy run start"));
     }
 }

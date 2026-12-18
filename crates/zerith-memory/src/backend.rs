@@ -262,6 +262,11 @@ pub trait MemoryBackend {
         Ok(Vec::new())
     }
 
+    /// Deterministically refreshes any `dirty = 1` living memory pages in `scope`.
+    fn refresh_dirty_pages(&self, _scope: &Scope) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Recall across several scopes (e.g. user + project), merged by score.
     /// bm25 scores from one FTS index are comparable across scopes.
     fn recall_multi(&self, scopes: &[Scope], query: &str, limit: usize) -> Result<Vec<RecallHit>> {

@@ -402,6 +402,24 @@ fn run_with_loaded(
         SqliteMemory::open(&setup.db).ok()
     };
     let scope = zerith_memory::Scope::workspace(&setup.workspace);
+    if let Some(mem) = &memory {
+        if let Ok(devs) = zerith_tools::network::load_inventory(&setup.workspace, Some(&setup.root))
+        {
+            let user_scope = scope
+                .as_str()
+                .rsplit(zerith_memory::SEP)
+                .next()
+                .unwrap_or(scope.as_str());
+            let mut seen_clients = std::collections::HashSet::new();
+            for d in devs {
+                if let Some(c) = d.client.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen_clients.insert(c.to_lowercase()) {
+                        let _ = mem.ensure_entity_page(user_scope, c);
+                    }
+                }
+            }
+        }
+    }
     let contrib = zerith_plugins::Library::open(&setup.root.join("plugins"))
         .and_then(|l| l.contributions())
         .ok();

@@ -55,6 +55,12 @@ pub struct Installed {
     pub installed_at: i64,
     /// Set by `update`, so a rollback knows what it is going back to.
     pub previous_dir: Option<String>,
+    /// How many times this skill was loaded or auto-preloaded.
+    #[serde(default)]
+    pub use_count: u64,
+    /// Epoch ms when this skill was last loaded or auto-preloaded.
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -246,6 +252,8 @@ impl Library {
             dir: name,
             installed_at: crate::catalog::now_ms(),
             previous_dir: None,
+            use_count: 0,
+            last_used_at: None,
         };
         m.skills.push(row.clone());
         self.save(&m)?;
@@ -314,6 +322,17 @@ impl Library {
         copy_dir(&backup_dir, &current)?;
         m.skills[idx].previous_dir = None;
         self.save(&m)?;
+        Ok(())
+    }
+
+    pub fn record_use(&self, name: &str) -> Result<()> {
+        let _g = manifest_lock();
+        let mut m = self.manifest()?;
+        if let Some(row) = m.skills.iter_mut().find(|s| s.name == name) {
+            row.use_count = row.use_count.saturating_add(1);
+            row.last_used_at = Some(crate::catalog::now_ms());
+            self.save(&m)?;
+        }
         Ok(())
     }
 
@@ -433,6 +452,8 @@ impl Library {
                 dir: dir.to_string_lossy().into_owned(),
                 installed_at: 0,
                 previous_dir: None,
+                use_count: 0,
+                last_used_at: None,
             });
         }
         if let Ok(mut cache) = enabled_cache().lock() {
@@ -866,5 +887,25 @@ mod tests {
         assert_eq!(lib.skill_body("demo"), None);
         let names: Vec<String> = lib.enabled().unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["extra-skill".to_string()]);
+    }
+
+    #[test]
+    fn record_use_increments_counter_and_timestamp() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let src = tmp.path().join("src");
+        write_skill(&src, "demo", "ok");
+        let lib = Library::open(tmp.path().join("skills")).unwrap();
+        lib.install(&src, "ai-created:s1").unwrap();
+        lib.record_use("demo").unwrap();
+        lib.record_use("demo").unwrap();
+        let row = lib
+            .manifest()
+            .unwrap()
+            .skills
+            .into_iter()
+            .find(|s| s.name == "demo")
+            .unwrap();
+        assert_eq!(row.use_count, 2);
+        assert!(row.last_used_at.is_some());
     }
 }

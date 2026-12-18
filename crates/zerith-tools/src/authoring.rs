@@ -101,6 +101,7 @@ pub fn tools(ctx: Authoring) -> Vec<Box<dyn Tool>> {
                 json!({"type": "object", "properties": {
                     "name": {"type": "string", "description": "minúsculas, números e hífens, até 64"},
                     "description": {"type": "string", "description": "uma frase: quando usar esta skill"},
+                    "category": {"type": "string", "description": "categoria opcional: networking, backend, frontend, windows, devops, database, security ou geral"},
                     "instructions": {"type": "string", "description": "corpo em Markdown: passos numerados, armadilhas, verificação"},
                     "references": {"type": "array", "description": "arquivos de apoio de texto, para não encher o corpo", "items": {"type": "object", "properties": {
                         "path": {"type": "string", "description": "references/<arquivo>.md (ou templates/, assets/)"},
@@ -195,6 +196,10 @@ impl Tool for Kind {
                 let new = NewSkill {
                     name: str_arg(args, "name")?.to_string(),
                     description: str_arg(args, "description")?.to_string(),
+                    category: args
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     instructions: str_arg(args, "instructions")?.to_string(),
                     files,
                 };

@@ -323,15 +323,15 @@ pub fn route_with_store(
 
 /// The fixed instruction of the review call.
 pub const REVIEW_PROMPT: &str = r#"You review a FINISHED turn between a user and an agent and decide what is worth keeping for future conversations. Reply ONLY with a JSON object, no text outside it:
-{"memory":[{"op":"add|update|repeat|end","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"skill":{"op":"none|create|patch","name":"kebab-name","description":"Use when ... (up to 160 characters)","instructions":"markdown"}}
+{"memory":[{"op":"add|update|repeat|end","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"skill":{"op":"none|create|patch","name":"kebab-name","category":"networking|backend|frontend|windows|devops|database|security|geral","description":"Use when ... (up to 160 characters, include key PT/EN terms)","instructions":"markdown"}}
 
 What to keep in memory:
 - Write ONE short, atomic, self-contained sentence per item about ONE subject and ONE facet (its IP, its role, one rule, one preference — never join unrelated facets into one sentence).
 - LANGUAGE RULE: ALWAYS write every memory in the language of the user's message, never translate it (a Portuguese message gets Portuguese facts; proper nouns, identifiers, and units stay verbatim).
 - ANTI-LOOKALIKE RULE: a name one letter or number apart ("router-01" vs "router-02", "Paulo" vs "Paula", "ledger-sync" vs "ledger-sink") is a DIFFERENT subject; never merge or overwrite across lookalikes.
 - instruction / preference: a rule the user gave or how they want to be served ("The user wants ..."). Only when the user said it or marked it general ("always", "from now on", "stop doing X"); never turn a one-off request into a standing rule.
-- entity: a durable fact about the ENVIRONMENT the agent works in, grounded in a tool result or user message of this turn: a device and what it is (model, role, OS version), how to reach it (management IP, port, jump host, user name), where it sits (client, site, upstream), a quirk that cost time ("needs MACs=+hmac-sha1", "show run interface is refused"). Name the device in the sentence.
-- project: where a project lives and what it is (folder, stack, how to run it).
+- entity: a durable fact about the ENVIRONMENT the agent works in, grounded in a tool result or user message of this turn: a device and what it is (model, role, OS version), how to reach it (management IP, port, jump host, user name), where it sits (client, site, upstream), client operational scripts/runbooks (even if run from a repo), and quirks that cost time ("needs MACs=+hmac-sha1", "show run interface is refused"). Name the device/client in the sentence.
+- project: ONLY a repository's own internal architecture, folder layout, stack, or build/test commands (never client device access or operational scripts needed across workspaces).
 - fact: another durable fact the user stated about themselves or their setup.
 
 Never keep: passwords, tokens, API keys, private keys or any secret value (say "credential in the vault" instead); the progress or step-by-step of this task; the agent's answer text; a value that will not hold next week (a temporary file, a PID, today's counter); a bug or limitation of Zerith itself (its masking, its tools, its vault) or the workaround for it: Zerith is updated and fixes them, and the old workaround then misleads.
@@ -341,7 +341,7 @@ Deduplication & state transitions against "Existing memory" (#id):
 - "update": this turn corrected or extended an existing item #id -> emit {"op":"update","id":123,"text":"full updated sentence"} (you may preserve the prior value briefly in parentheses when helpful).
 - "end": this turn made an existing item #id no longer true (retired device, ended role, changed setup) -> emit {"op":"end","id":123,"text":"past-tense sentence stating what ended and when"}.
 
-skill: a reusable procedure, pitfall or fix discovered BY THE WORK of this turn (a command failed and another worked, a vendor needed a different syntax). Prefer "patch" on a skill the turn loaded or one under "AI skills" on the same subject; in a patch, "instructions" carries ONLY the new short bullets appended at the end. In "create", "instructions" is the full markdown body: when to use, steps, pitfalls. Name the class of problem ("dmos-confirmed-commit"), never a ticket, a literal error message or a user file name. The description starts with "Use when". A call "denied by this session's policy" is not a lesson: permissions change between sessions.
+skill: a reusable procedure, pitfall or fix discovered BY THE WORK of this turn (a command failed and another worked, a vendor needed a different syntax). Prefer "patch" on a skill the turn loaded or one under "AI skills" on the same subject; in a patch, "instructions" carries ONLY the new short bullets appended at the end. In "create", set a specific "category" (networking, backend, frontend, windows, devops, database, security, or geral) and "instructions" is the full markdown body: when to use, steps, pitfalls. Name the class of problem ("dmos-confirmed-commit"), never a ticket, a literal error message or a user file name. The description starts with "Use when" and includes short Portuguese and English trigger terms so search finds it in either language. A call "denied by this session's policy" is not a lesson: permissions change between sessions.
 
 A turn that touched devices, servers or a project usually leaves at least one entity or project fact. An empty answer, {"memory":[],"skill":{"op":"none"}}, is right only when nothing durable came up."#;
 
@@ -516,6 +516,7 @@ pub enum SkillOp {
     Create {
         name: String,
         description: String,
+        category: Option<String>,
         instructions: String,
     },
     Patch {
@@ -568,6 +569,7 @@ pub fn parse_review(text: &str) -> Option<Review> {
         "create" if !name.is_empty() && !instructions.is_empty() => Some(SkillOp::Create {
             name,
             description: s(&sk["description"]),
+            category: Some(s(&sk["category"])).filter(|c| !c.is_empty()),
             instructions,
         }),
         "patch" if !name.is_empty() && !instructions.is_empty() => {
@@ -921,6 +923,7 @@ fn apply_skill(op: &SkillOp, lib: &Library, session: &str, out: &mut Outcome) {
         SkillOp::Create {
             name,
             description,
+            category,
             instructions,
         } => {
             if owner(&name) == Some(false) {
@@ -936,6 +939,7 @@ fn apply_skill(op: &SkillOp, lib: &Library, session: &str, out: &mut Outcome) {
             let new = NewSkill {
                 name: name.clone(),
                 description: clip(&d, MAX_DESC_CHARS),
+                category,
                 instructions,
                 files: Vec::new(),
             };

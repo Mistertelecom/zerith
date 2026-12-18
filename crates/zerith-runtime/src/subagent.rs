@@ -3103,6 +3103,7 @@ impl Services for Runtime {
         let mut body = lib
             .skill_body(name)
             .ok_or_else(|| format!("skill não encontrada ou desativada: {name}"))?;
+        let _ = lib.record_use(name);
         // Bodies cite `scripts/x.py` relative to their folder; without it the
         // model runs them from the workspace and they are not there.
         if let Some(dir) = lib.skill_dir(name) {

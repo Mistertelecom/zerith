@@ -1119,17 +1119,65 @@ pub(crate) fn recall_block_within(
     let mut block = String::from("# O que você já sabe sobre o usuário\n");
     let mut used = block.len();
 
-    // O(1) living memory pages (Mental Models): injected first when present,
-    // keeping a stable prefix for provider prompt caching within a bounded share.
-    let pages_cap = (budget / 3).min(1200);
+    // O(1) living memory pages (Mental Models): refresh stale dirty pages
+    // deterministically first, prioritize client/topic pages matching the
+    // query, and trim on a line boundary instead of skipping the whole page.
+    let _ = memory.refresh_dirty_pages(scope);
+    let pages_cap = (budget / 3).min(3000);
     let mut pages_used = 0usize;
-    let pages = memory.live_pages(scope).unwrap_or_default();
+    let mut pages = memory.live_pages(scope).unwrap_or_default();
+    let q_words: std::collections::HashSet<String> = memory_words(query).collect();
+    pages.sort_by_key(|p| {
+        let hit = !q_words.is_empty()
+            && memory_words(&format!("{} {} {}", p.slug, p.title, p.source_query))
+                .any(|w| q_words.contains(&w));
+        let is_client = p.slug.starts_with("client-");
+        // Matching client/topic pages first, then default `perfil`, then rest.
+        if hit && is_client {
+            0
+        } else if hit {
+            1
+        } else if p.slug == "perfil" {
+            2
+        } else {
+            3
+        }
+    });
     let mut injected_pages = false;
     for page in &pages {
-        let section = format!("## {}\n{}\n", page.title.trim(), page.content.trim());
-        if pages_used + section.len() > pages_cap || used + section.len() > budget {
-            continue;
+        let remaining = pages_cap
+            .saturating_sub(pages_used)
+            .min(budget.saturating_sub(used));
+        if remaining < 80 {
+            break;
         }
+        // Only inject client dossier pages when the query actually mentions them.
+        if page.slug.starts_with("client-") {
+            let client_hit = !q_words.is_empty()
+                && memory_words(&format!("{} {}", page.slug, page.source_query))
+                    .any(|w| q_words.contains(&w));
+            if !client_hit {
+                continue;
+            }
+        }
+        let full = format!("## {}\n{}\n", page.title.trim(), page.content.trim());
+        let section = if full.len() <= remaining {
+            full
+        } else {
+            let mut clipped = String::new();
+            for line in full.lines() {
+                if clipped.len() + line.len() + 5 > remaining {
+                    break;
+                }
+                clipped.push_str(line);
+                clipped.push('\n');
+            }
+            if clipped.trim().is_empty() {
+                continue;
+            }
+            clipped.push_str("...\n");
+            clipped
+        };
         pages_used += section.len();
         used += section.len();
         block.push_str(&section);
@@ -2646,6 +2694,7 @@ fn auto_inline_skills(
                 }
                 out.push_str(take.trim());
                 spent += take.len() + name.len() + 6;
+                let _ = lib.record_use(name);
                 added = true;
             }
         }

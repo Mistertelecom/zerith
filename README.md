@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.4.100" src="https://img.shields.io/badge/release-v0.4.100-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.0" src="https://img.shields.io/badge/release-v0.5.0-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.4.100 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.0 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,14 @@ porta em casa.
 
 ---
 
-## What's New in `v0.4.100`
+## What's New in `v0.5.0`
+
+- **Zerith Mobile & iOS Companion App (`zerith-mobile`, `gateway`, `apps/ios`):** Introduced the native iOS app (SwiftUI + WKWebView with Desktop-parity obsidian UI), Rust loopback/gateway connector (`zerith mobile serve` / `zerith mobile pair`), and VPS relay gateway with QR/deep-link pairing, Face ID / auto-lock grace timeout, Keychain-only token storage, strict CSP & bridge origin validation, NOC **"Investigar no chat"** handoff, and live plan quota visualization via `GET /v1/quotas`.
+- **Gateway & Connector Latency Optimizations (`zerith-mobile`, `gateway`):** Added consecutive `delta`/`reasoning` coalescing in `EventOutbox` (`front_wait_coalesced`), lowered `ConnectorOptions::idle_pause_ms` from `40 ms` to `10 ms`, and enabled `TCP_NODELAY` on gateway HTTP JSON responses alongside SSE streams.
+- **Desktop Window-Focus Session Sync (`zerith-desktop`):** Added a throttled (`2500 ms`) `focus` / `visibilitychange` refresh in `App.tsx` to sync sessions and idle chat transcripts altered via Mobile without idle CPU polling.
+- **OAuth Token Expiry & Rate-Limit Quota Fixes (`zerith-providers`, `zerith-runtime`, `zerith-desktop`):** Extracted `exp` timestamps from Codex JWT credentials, added refresh fallback on expired external OAuth tokens with a single retry on `LoginLost`, cached quota lookups, and replaced red HTTP 429 rate-limit errors with a calm amber notice banner.
+
+### Previous (`v0.4.100`)
 
 - **OpenRouter 401 (`User not found.`) & Key Validation Fix (`zerith-core`, `zerith-providers`, `zerith-runtime`, `zerith-desktop`):** Normalized API keys on save and request send (trimming whitespace, stripping accidental `Bearer ` prefixes, and rejecting blank keys before dispatch), prioritized `OPENROUTER_API_KEY` for `openrouter` chat resolution instead of letting `ZERITH_API_KEY` leak across providers, fixed account fallback to the `openrouter` keyring entry when `api_key_ref` defaults to the account ID, deleted cleared media keys instead of storing `""`, and updated `Client::probe()` for OpenRouter to verify `GET /key` before listing public `/models`.
 

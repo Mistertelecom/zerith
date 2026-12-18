@@ -598,7 +598,10 @@ mod tests {
         assert_eq!(fallback.api_key.as_deref(), Some("sk-chat"));
 
         let blank_key = ProviderConfig::new(ProviderKind::OpenRouter).with_key("   ");
-        assert!(matches!(blank_key.validate(), Err(crate::ProviderError::NoKey)));
+        assert!(matches!(
+            blank_key.validate(),
+            Err(crate::ProviderError::NoKey)
+        ));
 
         for (k, v) in saved {
             match v {

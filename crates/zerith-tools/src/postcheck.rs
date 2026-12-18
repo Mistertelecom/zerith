@@ -383,7 +383,7 @@ impl Checker {
                 "check",
                 "--output-format=concise",
                 "--select",
-                "E9,F63,F7,F82",
+                "E9,F63,F7,F82,S102,S301,S307,S501,S506,S602,S608,S701",
                 "--no-cache",
                 "--isolated",
                 &f,
@@ -551,21 +551,446 @@ fn syntax_errors(name: &Path, bytes: &[u8]) -> Option<Vec<Diag>> {
     Some(out)
 }
 
+const MAX_SECURITY_SCAN_BYTES: usize = 512 * 1024;
+
+fn file_ext(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_skipped_security_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "go.sum"
+            | "composer.lock"
+            | "gemfile.lock"
+    ) || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".map")
+}
+
+fn is_security_scannable(path: &Path) -> bool {
+    if is_skipped_security_file(path) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name == "dockerfile" || name.starts_with(".env") {
+        return true;
+    }
+    matches!(
+        file_ext(path).as_str(),
+        "rs" | "py"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "sh"
+            | "bash"
+            | "ps1"
+            | "psm1"
+            | "sql"
+            | "html"
+            | "htm"
+            | "php"
+            | "rb"
+            | "java"
+            | "kt"
+            | "cs"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "json"
+            | "xml"
+            | "conf"
+            | "ini"
+            | "env"
+    )
+}
+
+fn is_placeholder_secret(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    if [
+        "your_",
+        "your-",
+        "example",
+        "placeholder",
+        "replace_me",
+        "replace-me",
+        "changeme",
+        "dummy",
+        "sample",
+        "redacted",
+        "xxxx",
+        "000000",
+        "111111",
+        "aaaaaa",
+        "fake",
+        "mock",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+    {
+        return true;
+    }
+    // Ignore obvious repeated-char test tokens after the prefix (e.g. "sk-aaaa...").
+    let tail = tok
+        .split_once('_')
+        .or_else(|| tok.split_once('-'))
+        .map_or(tok, |(_, rest)| rest);
+    tail.len() >= 8 && tail.bytes().all(|b| b == tail.as_bytes()[0])
+}
+
+fn is_comment_line(trimmed: &str, ext: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    match ext {
+        "py" | "sh" | "bash" | "ps1" | "psm1" | "rb" | "yaml" | "yml" | "toml" | "conf" | "ini"
+        | "env" => trimmed.starts_with('#'),
+        "sql" => trimmed.starts_with("--"),
+        "html" | "htm" | "xml" => trimmed.starts_with("<!--"),
+        _ => trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*'),
+    }
+}
+
+fn line_has_key_secret(line: &str) -> bool {
+    line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '='
+                    | ':'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+            )
+    })
+    .filter(|t| t.len() > 12)
+    .any(|tok| zerith_security::is_key_shaped(tok) && !is_placeholder_secret(tok))
+}
+
+/// Fast, zero-dependency static security scan run on the saved file.
+/// Returned diagnostics are diffed against the pre-edit bytes by `after()`, so
+/// pre-existing findings never nag the model.
+fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
+    if !is_security_scannable(path) {
+        return Vec::new();
+    }
+    struct SecRegexes {
+        inner_html: Regex,
+        doc_write: Regex,
+        js_eval: Regex,
+        node_exec: Regex,
+        tls_js: Regex,
+        node_tls_env: Regex,
+        py_shell: Regex,
+        py_os_system: Regex,
+        py_pickle: Regex,
+        py_yaml_load: Regex,
+        py_verify_false: Regex,
+        py_autoescape_false: Regex,
+        go_tls: Regex,
+        go_exec_sh: Regex,
+        rs_tls: Regex,
+        rs_exec_sh: Regex,
+        sh_curl_pipe: Regex,
+        sh_eval_var: Regex,
+        sql_stmt: Regex,
+        sql_interp: Regex,
+        secret_fallback: Regex,
+        cors_creds_star: Regex,
+    }
+    static SEC_RE: OnceLock<SecRegexes> = OnceLock::new();
+    let re = SEC_RE.get_or_init(|| SecRegexes {
+        inner_html: Regex::new(r"\.(?:inner|outer)HTML\s*=\s*[^=]").expect("regex fixa"),
+        doc_write: Regex::new(r"\bdocument\.write\s*\(").expect("regex fixa"),
+        js_eval: Regex::new(r"(?:\beval\s*\(|\bnew\s+Function\s*\()").expect("regex fixa"),
+        node_exec: Regex::new(r"\b(?:child_process\.exec|execSync)\s*\(").expect("regex fixa"),
+        tls_js: Regex::new(r"\brejectUnauthorized\s*:\s*false\b").expect("regex fixa"),
+        node_tls_env: Regex::new(r#"NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0\b"#)
+            .expect("regex fixa"),
+        py_shell: Regex::new(r"\bshell\s*=\s*True\b").expect("regex fixa"),
+        py_os_system: Regex::new(r"\bos\.system\s*\(").expect("regex fixa"),
+        py_pickle: Regex::new(r"\bpickle\.loads?\s*\(").expect("regex fixa"),
+        py_yaml_load: Regex::new(r"\byaml\.load\s*\(").expect("regex fixa"),
+        py_verify_false: Regex::new(r"\bverify\s*=\s*False\b").expect("regex fixa"),
+        py_autoescape_false: Regex::new(r"\bautoescape\s*=\s*False\b").expect("regex fixa"),
+        go_tls: Regex::new(r"\bInsecureSkipVerify\s*:\s*true\b").expect("regex fixa"),
+        go_exec_sh: Regex::new(r#"exec\.Command\(\s*"(?:sh|bash)"\s*,\s*"-c""#).expect("regex fixa"),
+        rs_tls: Regex::new(r"danger_accept_invalid_certs\(\s*true\s*\)").expect("regex fixa"),
+        rs_exec_sh: Regex::new(r#"Command::new\(\s*"(?:sh|bash|cmd)"\s*\).*format!\("#)
+            .expect("regex fixa"),
+        sh_curl_pipe: Regex::new(r"\b(?:curl|wget)\b[^#\n]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
+            .expect("regex fixa"),
+        sh_eval_var: Regex::new(r#"\beval\s+"\$"#).expect("regex fixa"),
+        sql_stmt: Regex::new(
+            r"(?i)\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b",
+        )
+        .expect("regex fixa"),
+        sql_interp: Regex::new(r#"(?:\bf["']|\$\{|format!\(|\.format\(|["']\s*\+\s*[A-Za-z_])"#)
+            .expect("regex fixa"),
+        secret_fallback: Regex::new(
+            r#"(?:JWT_SECRET|SECRET_KEY|AUTH_SECRET|SESSION_SECRET|SIGNING_KEY)[^=\n]*(?:\|\||\?\?|\bor\b)\s*["'][^"']+["']"#,
+        )
+        .expect("regex fixa"),
+        cors_creds_star: Regex::new(
+            r#"(?i)(?:allow_credentials\s*=\s*true.*\*|\*.*allow_credentials\s*=\s*true|origin\s*:\s*["']\*["'].*credentials\s*:\s*true|credentials\s*:\s*true.*origin\s*:\s*["']\*["'])"#,
+        )
+        .expect("regex fixa"),
+    });
+
+    let end = bytes.len().min(MAX_SECURITY_SCAN_BYTES);
+    let text = String::from_utf8_lossy(&bytes[..end]);
+    let ext = file_ext(path);
+    let is_web_js = matches!(
+        ext.as_str(),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "html" | "htm" | "php"
+    );
+    let is_code = matches!(
+        ext.as_str(),
+        "py" | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "rs"
+            | "php"
+            | "rb"
+            | "java"
+            | "kt"
+            | "cs"
+    );
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let ln = idx as u32 + 1;
+        let trimmed = line.trim();
+        // 1. Secret checks run even in comments and config files.
+        if line.contains("-----BEGIN ")
+            && line.contains("PRIVATE KEY-----")
+            && !line.contains("...")
+        {
+            out.push(Diag {
+                line: ln,
+                msg: "segurança: chave privada PEM hardcoded no arquivo (remova e use variável de ambiente ou cofre)".into(),
+            });
+        } else if line_has_key_secret(line) {
+            out.push(Diag {
+                line: ln,
+                msg: "segurança: possível chave/token de API hardcoded (remova do código e use variável de ambiente ou cofre)".into(),
+            });
+        }
+        if is_comment_line(trimmed, &ext) {
+            continue;
+        }
+        // 2. Language-specific high-signal sinks.
+        if is_web_js {
+            if line.contains("dangerouslySetInnerHTML") {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (XSS): `dangerouslySetInnerHTML` requer sanitização explícita (ex.: DOMPurify)".into(),
+                });
+            }
+            if re.inner_html.is_match(line) && !line.contains("= \"\"") && !line.contains("= ''") {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (XSS): atribuição direta a `innerHTML`/`outerHTML`; prefira `textContent` ou sanitização".into(),
+                });
+            }
+            if re.doc_write.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (XSS): evite `document.write()` com conteúdo dinâmico".into(),
+                });
+            }
+            if re.js_eval.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança: `eval`/`new Function` permite execução arbitrária de código"
+                        .into(),
+                });
+            }
+            if re.node_exec.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (command injection): prefira `execFile`/`spawn` com array de argumentos em vez de `exec`/`execSync`".into(),
+                });
+            }
+            if re.tls_js.is_match(line) || re.node_tls_env.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (TLS): verificação de certificado desabilitada".into(),
+                });
+            }
+        } else if ext == "py" && !skip_py_sinks {
+            if re.py_shell.is_match(line) && line.contains("subprocess") {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (command injection): evite `subprocess` com `shell=True`; passe lista de argumentos".into(),
+                });
+            }
+            if re.py_os_system.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (command injection): evite `os.system()`; use `subprocess.run([...])`".into(),
+                });
+            }
+            if re.py_pickle.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança: `pickle.load`/`loads` permite execução de código em dados não confiáveis".into(),
+                });
+            }
+            if re.py_yaml_load.is_match(line)
+                && !line.contains("SafeLoader")
+                && !line.contains("BaseLoader")
+                && !line.contains("CSafeLoader")
+            {
+                out.push(Diag {
+                    line: ln,
+                    msg:
+                        "segurança: use `yaml.safe_load()` ou `SafeLoader` em vez de `yaml.load()`"
+                            .into(),
+                });
+            }
+            if re.py_verify_false.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (TLS): `verify=False` desabilita validação de certificado"
+                        .into(),
+                });
+            }
+            if re.py_autoescape_false.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (XSS): `autoescape=False` em template expõe saída sem escape"
+                        .into(),
+                });
+            }
+        } else if ext == "go" {
+            if re.go_tls.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (TLS): `InsecureSkipVerify: true` desabilita validação de certificado".into(),
+                });
+            }
+            if re.go_exec_sh.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (command injection): prefira `exec.Command` com binário e argumentos separados".into(),
+                });
+            }
+        } else if ext == "rs" {
+            if re.rs_tls.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (TLS): `danger_accept_invalid_certs(true)` desabilita validação de certificado".into(),
+                });
+            }
+            if re.rs_exec_sh.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (command injection): evite `format!` em shell `-c`; passe argumentos diretamente".into(),
+                });
+            }
+        } else if matches!(ext.as_str(), "sh" | "bash") {
+            if re.sh_curl_pipe.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança: evite executar script remoto via pipe direto para `sh`/`bash`"
+                        .into(),
+                });
+            }
+            if re.sh_eval_var.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (command injection): evite `eval` com variável expandida"
+                        .into(),
+                });
+            }
+        }
+        // 3. Cross-language code checks.
+        if is_code {
+            if re.sql_stmt.is_match(line) && re.sql_interp.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (SQLi): possível query SQL montada por interpolação/concatenação; use parâmetros preparados".into(),
+                });
+            }
+            if re.secret_fallback.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança: fallback inseguro de segredo hardcoded; falhe fechado se a variável não estiver definida".into(),
+                });
+            }
+            if re.cors_creds_star.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (CORS): não combine wildcard `*` com `credentials: true`"
+                        .into(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Verificador de linha de comando; sem nenhum rodando, a gramática.
+/// Sempre acrescenta o scan rápido de segurança (`security_diags`), pulando
+/// sinks Python duplicados apenas quando `ruff` já rodou.
 fn diags(name: &Path, bytes: &[u8], deadline: Instant) -> Option<Vec<Diag>> {
-    let cli = if checkers(name).is_empty() {
-        None
+    let (cli, ruff_ran) = if checkers(name).is_empty() {
+        (None, false)
     } else {
         cli_diags(name, bytes, deadline)
     };
-    cli.or_else(|| syntax_errors(name, bytes))
+    let mut out = cli
+        .or_else(|| syntax_errors(name, bytes))
+        .unwrap_or_default();
+    let sec = security_diags(name, bytes, ruff_ran);
+    out.extend(sec);
+    Some(out)
 }
 
-fn cli_diags(name: &Path, bytes: &[u8], deadline: Instant) -> Option<Vec<Diag>> {
+fn cli_diags(name: &Path, bytes: &[u8], deadline: Instant) -> (Option<Vec<Diag>>, bool) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zerith-postcheck-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
+    if std::fs::create_dir_all(&dir).is_err() {
+        return (None, false);
+    }
+    let mut ruff_ran = false;
     let res = (|| {
         let file = dir.join(name.file_name()?);
         std::fs::write(&file, bytes).ok()?;
@@ -581,6 +1006,9 @@ fn cli_diags(name: &Path, bytes: &[u8], deadline: Instant) -> Option<Vec<Diag>> 
             )?;
             wait(child, deadline)?;
             ran = true;
+            if c == Checker::Ruff {
+                ruff_ran = true;
+            }
             let found = c.parse(&String::from_utf8_lossy(&std::fs::read(&log).ok()?));
             if !found.is_empty() {
                 return Some(found);
@@ -593,7 +1021,7 @@ fn cli_diags(name: &Path, bytes: &[u8], deadline: Instant) -> Option<Vec<Diag>> 
         ran.then(Vec::new)
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    res
+    (res, ruff_ran)
 }
 
 /// Mensagem sem números: o mesmo erro deslocado de linha é o mesmo erro.
@@ -681,7 +1109,10 @@ fn post_write_check_enabled(workspace: &Path) -> bool {
 /// Chamar antes de gravar. `None` quando não há verificador para a
 /// extensão ou `[context] post_write_check = false`.
 pub(crate) fn before(workspace: &Path, path: &Path) -> Option<Before> {
-    if checkers(path).is_empty() && crate::syntax::language(path).is_none() {
+    if checkers(path).is_empty()
+        && crate::syntax::language(path).is_none()
+        && !is_security_scannable(path)
+    {
         return None;
     }
     if !post_write_check_enabled(workspace) {
@@ -967,5 +1398,90 @@ LATE_CONST = 7
             run_py("star.py", "from math import *\nprint(sin(1), ANYTHING)\n").is_empty(),
             "star import must not trigger false-positive F821"
         );
+    }
+
+    #[test]
+    fn security_diags_catch_new_appsec_issues_without_noise() {
+        let fake_key = ["sk-", "live9f82a4b6c1d3e5f7g9h1j2"].concat();
+        let js_bad = format!(
+            "const k = \"{fake_key}\";\n\
+             el.innerHTML = userInput;\n\
+             const s = process.env.JWT_SECRET || \"dev\";\n\
+             const q = `SELECT * FROM users WHERE id = ${{id}}`;\n\
+             fetch(url, {{ rejectUnauthorized: false }});\n\
+             // el.innerHTML = ignoredInComment;\n"
+        );
+        let js_hits = security_diags(Path::new("app.ts"), js_bad.as_bytes(), false);
+        assert!(
+            js_hits
+                .iter()
+                .any(|d| d.line == 1 && d.msg.contains("chave/token")),
+            "{js_hits:?}"
+        );
+        // Secret value itself must never appear in the diagnostic.
+        assert!(
+            js_hits.iter().all(|d| !d.msg.contains(&fake_key)),
+            "{js_hits:?}"
+        );
+        assert!(
+            js_hits.iter().any(|d| d.line == 2 && d.msg.contains("XSS")),
+            "{js_hits:?}"
+        );
+        assert!(
+            js_hits
+                .iter()
+                .any(|d| d.line == 3 && d.msg.contains("fallback inseguro")),
+            "{js_hits:?}"
+        );
+        assert!(
+            js_hits
+                .iter()
+                .any(|d| d.line == 4 && d.msg.contains("SQLi")),
+            "{js_hits:?}"
+        );
+        assert!(
+            js_hits.iter().any(|d| d.line == 5 && d.msg.contains("TLS")),
+            "{js_hits:?}"
+        );
+        assert!(
+            js_hits.iter().all(|d| d.line != 6),
+            "comment line should be ignored: {js_hits:?}"
+        );
+
+        let py_bad = "import subprocess, pickle, yaml\n\
+                      subprocess.run(cmd, shell=True)\n\
+                      pickle.loads(data)\n\
+                      yaml.load(raw)\n";
+        let py_hits = security_diags(Path::new("svc.py"), py_bad.as_bytes(), false);
+        assert_eq!(py_hits.len(), 3, "{py_hits:?}");
+        assert!(security_diags(Path::new("svc.py"), py_bad.as_bytes(), true).is_empty());
+
+        let clean = "const k = \"sk-YOUR_API_KEY_HERE\";\n\
+                     const q = db.prepare(\"SELECT * FROM users WHERE id = ?\");\n\
+                     yaml.load(raw, Loader=yaml.SafeLoader)\n\
+                     el.innerHTML = \"\";\n";
+        assert!(
+            security_diags(Path::new("ok.py"), clean.as_bytes(), false).is_empty(),
+            "placeholders and safe patterns must not warn"
+        );
+        assert!(
+            security_diags(Path::new("ok.ts"), clean.as_bytes(), false).is_empty(),
+            "placeholders and safe patterns must not warn"
+        );
+
+        // Delta check: pre-existing finding stays silent; newly added one warns.
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(dir).unwrap();
+        let f = dir.path().join("handler.go");
+        let old = "package main\nfunc a() { _ = InsecureSkipVerify: true }\n";
+        let same = "package main\n// shift\nfunc a() { _ = InsecureSkipVerify: true }\n";
+        let added = format!("{same}func b() {{ _ = exec.Command(\"sh\", \"-c\", x) }}\n");
+        std::fs::write(&f, same).unwrap();
+        assert_eq!(after(&f, Some(Before(Some(old.as_bytes().to_vec())))), "");
+        std::fs::write(&f, &added).unwrap();
+        let out = after(&f, Some(Before(Some(same.as_bytes().to_vec()))));
+        assert!(out.contains("command injection"), "{out}");
     }
 }

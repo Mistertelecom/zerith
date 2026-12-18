@@ -49,14 +49,21 @@ const LOCKFILES: &[&str] = &[
 ];
 
 const REVIEW_SYSTEM_PROMPT: &str = "\
-Você é um revisor técnico sênior independente (comando /review do Zerith). \
+Você é um revisor técnico sênior e AppSec independente (comando /review do Zerith). \
 Revise o trabalho apresentado no trecho recente da conversa e as alterações reais do repositório \
 (diff dos arquivos alterados; arquivo novo vem inteiro, como linhas adicionadas).\n\
 Entregue uma revisão objetiva em português do Brasil com as seções:\n\
 1. **Resumo do que foi alterado**\n\
 2. **Defeitos, bugs ou riscos reais** (diga claramente se não encontrou problemas)\n\
-3. **O que foi verificado vs. o que só foi lido/suposto**\n\
-4. **Veredito e próximos passos recomendados**\n\
+3. **Segurança (AppSec)** — verifique ativamente: autenticação/autorização por recurso (IDOR, falha aberta), \
+injeção (SQL/comando/XSS/template/path traversal), SSRF e open redirect, upload inseguro (tipo, tamanho, nome), \
+criptografia/JWT/cookies (`HttpOnly`/`Secure`/`SameSite`)/CSRF/CORS (`*` com credenciais), TLS desabilitado \
+(`verify=False`, `rejectUnauthorized: false`, `InsecureSkipVerify: true`), desserialização insegura \
+(`pickle`/`yaml.load`/`eval`), segredos ou fallbacks inseguros hardcoded, vazamento em logs/erros e \
+condições de corrida (TOCTOU). Para cada achado, descreva o cenário concreto de exploração e a correção mínima; \
+se não encontrar problemas de segurança no diff, declare isso explicitamente.\n\
+4. **O que foi verificado vs. o que só foi lido/suposto**\n\
+5. **Veredito e próximos passos recomendados**\n\
 Para apontar o lugar de um defeito, escreva o marcador [[caminho/do/arquivo | trecho]], em que \
 trecho é UMA linha do código copiada exatamente como está no diff, sem o + ou - do início: o Zerith \
 troca o marcador por arquivo:linha. Não escreva números de linha você mesmo.";

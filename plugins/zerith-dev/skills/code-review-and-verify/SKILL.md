@@ -13,7 +13,8 @@ tags: review code-review diff audit verify pr commit quality security refactor
 
 ## 2. Checklist de revisão (foco em bugs reais, não nitpicks)
 - **Corretude e bordas:** listas vazias, nulos/None, divisão por zero, UTF-8 multibyte, caminhos com espaços ou `\` no Windows, race conditions e limpeza de recursos/handles.
-- **Segurança:** validação de entrada, caminhos (`..` / traversal), comandos shell sem injeção, nenhum segredo/token/caminho pessoal hardcoded em código ou logs.
+- **Segurança (AppSec):** queries parametrizadas (sem interpolação em SQL/shell/HTML/regex), validação de entrada/upload (tipo, tamanho, path normalizado), authn/authz por recurso (IDOR, falha fechada `401`/`403`), proteção contra SSRF/open redirect, cripto segura (`argon2`/`bcrypt`/`scrypt`, CSPRNG, comparação em tempo constante), cookies/CSRF/JWT/CORS seguros, sem `verify=False`/`rejectUnauthorized: false`/`InsecureSkipVerify: true`/`pickle`/`eval`, nenhum segredo, fallback inseguro ou caminho pessoal hardcoded em código ou logs.
+- **Testes negativos (quando aplicável):** para auth, APIs ou uploads novos, confirme testes cobrindo acesso sem token (`401`), acesso cruzado (`403`), injeção/traversal e payload inválido/grande.
 - **Contratos e compatibilidade:** serialização retrocompatível (`serde(default)`, campos opcionais), contratos entre backend e frontend sincronizados, blocos `#[cfg(unix)]` / `#[cfg(windows)]` válidos nas duas plataformas.
 - **UI/Frontend (quando aplicável):** hooks React sempre acima de returns condicionais, uso exclusivo de tokens de tema (sem hex/rgb soltos se o projeto usar tokens), acessibilidade e estados de erro.
 

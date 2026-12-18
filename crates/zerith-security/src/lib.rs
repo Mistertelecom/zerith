@@ -2002,7 +2002,7 @@ fn is_secret(s: &str) -> bool {
 }
 
 /// A provider key by its prefix, or a JWT: certain, whatever surrounds it.
-fn is_key_shaped(s: &str) -> bool {
+pub fn is_key_shaped(s: &str) -> bool {
     let prefixes = [
         "sk-",
         "sk_",

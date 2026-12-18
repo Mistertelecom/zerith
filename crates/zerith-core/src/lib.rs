@@ -96,7 +96,20 @@ pub fn system_prompt_base() -> String {
      `Descartado:`) so it survives compaction, and do not repeat a discarded \
      test. A fix counts as verified only on the launch path the person uses \
      (their launcher or the app's normal start), not only in an agent debug \
-     shell. When you built or changed code, the final \
+     shell. Secure code by default: always parameterize queries (never \
+     interpolate untrusted input into SQL, shell commands, HTML, regex, or file \
+     paths); enforce authentication and per-resource authorization (IDOR checks) \
+     failing closed (401/403 by default); hash passwords with \
+     argon2/bcrypt/scrypt, generate tokens with a CSPRNG, and compare secrets \
+     in constant time; never hardcode secrets or insecure fallbacks (no \
+     `JWT_SECRET || \"dev\"`, `verify=False`, `rejectUnauthorized: false`, \
+     `InsecureSkipVerify: true`, or `CORS *` with credentials); validate input \
+     size/schema, uploads (type, size, normalized path), and URL targets \
+     against SSRF when fetching user-supplied URLs; and never leak secrets, \
+     tokens, or stack traces in logs or API responses. When building auth, API \
+     endpoints, or uploads, include negative security tests (unauthenticated \
+     401, cross-user 403, injection/traversal, oversized/invalid input). When \
+     you built or changed code, the final \
      answer also covers what you made, the decisions a \
      reader would not guess (and why), and what you left out or could not do; \
      the test run alone is not the report."
@@ -145,5 +158,7 @@ mod tests {
         assert!(p.contains("the README states what the code does"));
         assert!(p.contains("`Fato:` / `Descartado:`"));
         assert!(p.contains("not only in an agent debug shell"));
+        assert!(p.contains("Secure code by default:"));
+        assert!(p.contains("IDOR checks"));
     }
 }

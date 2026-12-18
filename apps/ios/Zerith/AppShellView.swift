@@ -53,15 +53,22 @@ struct AppShellView: View {
         .tint(ZerithPalette.accent)
         .onAppear {
             model.loadWebApp()
+            // Se o app já abrir com a tela espelhada/gravada, o escudo entra já.
+            model.refreshScreenCaptureState()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             model.handleAppDidBecomeActive()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            model.notifyLifecycle("inactive")
+            // Escudo opaco de privacidade ANTES do snapshot do app switcher.
+            model.handleAppWillResignActive()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            model.notifyLifecycle("background")
+            model.handleAppDidEnterBackground()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification).receive(on: DispatchQueue.main)) { _ in
+            // Espelhamento (AirPlay/QuickTime) ou gravação de tela começou/terminou.
+            model.refreshScreenCaptureState()
         }
         .fullScreenCover(item: $model.scanRequest) { request in
             QRScannerView(onFinish: { outcome in

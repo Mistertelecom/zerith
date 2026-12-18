@@ -10,6 +10,13 @@
 
 import { GatewayError } from './errors';
 import {
+  DEMO_CURRENT_DEVICE_ID,
+  makeDemoDevices,
+  makeDemoInventory,
+  makeDemoMemory,
+  makeDemoUsage,
+} from './extensionData';
+import {
   DEMO_AGENT_NAME,
   DEMO_BOOTSTRAP,
   DEMO_DEVICE_NAME,
@@ -27,13 +34,19 @@ import type {
   ApprovalEventData,
   Bootstrap,
   CreateSessionInput,
+  DevicesResponse,
   DeviceInfo,
   DoneEventData,
+  InventoryResponse,
   ListSessionsOptions,
+  MemoryResponse,
   MeResponse,
   MessageView,
+  PairedDevice,
   PairResponse,
   QuestionEventData,
+  RevokeDeviceResponse,
+  RevokeOthersResponse,
   RouteInfo,
   SessionDetail,
   SessionSummary,
@@ -46,6 +59,7 @@ import type {
   TurnState,
   TurnSubscriptionHandlers,
   UpdateSessionInput,
+  UsageResponse,
   UsageInfo,
   ZerithClient,
 } from './types';
@@ -132,9 +146,13 @@ export class DemoClient implements ZerithClient {
   private nextMessageId = 5000;
   private nextTurnSeq = 0;
   private disposed = false;
+  private devices: PairedDevice[];
+  private readonly createdAt: number;
 
   constructor() {
     const now = Date.now();
+    this.createdAt = now;
+    this.devices = makeDemoDevices(now);
     const dataset = createDemoDataset(now);
     this.sessions = dataset.sessions;
     this.messages = dataset.messages;
@@ -638,6 +656,52 @@ export class DemoClient implements ZerithClient {
     if (turn.state !== 'running' || turn.cancelRequested || !clean) return { ok: false };
     this.emit(turn, 'steered', { text: clean });
     return { ok: true };
+  }
+
+  // ── Extensões v1.2 (dados fictícios; somente leitura no PC) ───────────────
+  async getInventory(): Promise<InventoryResponse> {
+    await sleep(180);
+    return makeDemoInventory(Date.now());
+  }
+
+  async getMemory(limit = 200): Promise<MemoryResponse> {
+    await sleep(180);
+    const data = makeDemoMemory(Date.now());
+    const max = Math.min(500, Math.max(1, Math.round(Number.isFinite(limit) ? limit : 200)));
+    return { ...data, facts: data.facts.slice(0, max) };
+  }
+
+  async getUsage(hours: number): Promise<UsageResponse> {
+    await sleep(160);
+    return makeDemoUsage(hours, Date.now());
+  }
+
+  async listDevices(): Promise<DevicesResponse> {
+    await sleep(140);
+    const sorted = [...this.devices].sort((a, b) => {
+      if (a.current !== b.current) return a.current ? -1 : 1;
+      return Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0);
+    });
+    return { devices: sorted, currentDeviceId: DEMO_CURRENT_DEVICE_ID };
+  }
+
+  async revokeDevice(id: string): Promise<RevokeDeviceResponse> {
+    await sleep(180);
+    const target = this.devices.find((d) => d.id === id);
+    if (!target) throw new GatewayError('not_found', 'Dispositivo não encontrado.', 404);
+    if (target.current) {
+      this.devices = this.devices.filter((d) => d.id !== id);
+      return { ok: true, revokedCurrent: true };
+    }
+    this.devices = this.devices.filter((d) => d.id !== id);
+    return { ok: true, revokedCurrent: false };
+  }
+
+  async revokeOtherDevices(): Promise<RevokeOthersResponse> {
+    await sleep(180);
+    const before = this.devices.length;
+    this.devices = this.devices.filter((d) => d.current);
+    return { ok: true, revoked: before - this.devices.length };
   }
 
   subscribeTurn(turnId: string, handlers: TurnSubscriptionHandlers): () => void {

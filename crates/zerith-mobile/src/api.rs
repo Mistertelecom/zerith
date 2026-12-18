@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use zerith_core::{Paths, Settings};
 use zerith_sessions::{Message, Session, SessionFilter, SessionSource, Store};
 
+use crate::extensions;
 use crate::http::Request;
 use crate::hub::{replay_after, MobileHub, StartTurnInput};
 use crate::types::{ApiError, Event, TurnState, PROTOCOL_VERSION, SERVER_NAME};
@@ -305,7 +306,10 @@ fn parse_offset(raw: Option<String>) -> Result<usize, ApiError> {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-/// Routes one request. `OPTIONS` on any path is a CORS preflight (`204`).
+/// Routes one request. `OPTIONS` is answered with `204` (kept for local
+/// scripts and the `OPTIONS *` probe); browser preflights never get that far
+/// because [`crate::http::validate_local_request`] refuses any request carrying
+/// `Origin`, and no `Access-Control-*` header is emitted.
 pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
     if req.method == "OPTIONS" {
         return RouteOutcome::Empty(204);
@@ -322,6 +326,13 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
         ("GET", ["v1", "health"]) => Ok(RouteOutcome::ok(health(hub))),
         ("GET", ["v1", "bootstrap"]) => Ok(RouteOutcome::ok(bootstrap(hub))),
         ("GET", ["v1", "connector"]) => Ok(RouteOutcome::ok(hub.connector_view())),
+        ("GET", ["v1", "inventory"]) => extensions::inventory_view(hub).map(RouteOutcome::ok),
+        ("GET", ["v1", "memory"]) => {
+            extensions::memory_from_query(hub, req.query_param("limit")).map(RouteOutcome::ok)
+        }
+        ("GET", ["v1", "usage"]) => {
+            extensions::usage_from_query(hub, req.query_param("hours")).map(RouteOutcome::ok)
+        }
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
         ("POST", ["v1", "sessions"]) => create_session(hub, req),
@@ -360,6 +371,9 @@ fn known_path(seg: &[&str]) -> bool {
         ["v1", "health"]
             | ["v1", "bootstrap"]
             | ["v1", "connector"]
+            | ["v1", "inventory"]
+            | ["v1", "memory"]
+            | ["v1", "usage"]
             | ["v1", "pairing"]
             | ["v1", "sessions"]
             | ["v1", "sessions", _]

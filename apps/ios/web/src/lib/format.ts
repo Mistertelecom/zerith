@@ -32,7 +32,7 @@ export function lastSeenLabel(ts: number | string | null | undefined, now: numbe
   const ms = value < 10_000_000_000 ? value * 1000 : value;
   const diff = Math.max(0, now - ms);
   if (diff < 60_000) return 'agora há pouco';
-  return relativeTime(ms, now).replace(/^há /, 'há ');
+  return relativeTime(ms, now);
 }
 
 export function formatClock(ts: number): string {
@@ -82,7 +82,7 @@ export function greetingFor(now: Date, fullName?: string | null): GreetingInfo {
   return { saudacao, name, dateLabel };
 }
 
-/** Extrai "João" de "iPhone de João" / "PC-João". */
+/** Extrai o nome do aparelho: "iPhone de Marina" → "Marina". */
 export function firstNameFromDevice(name?: string | null): string | null {
   if (!name) return null;
   const clean = name.trim();

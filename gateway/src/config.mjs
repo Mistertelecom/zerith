@@ -22,6 +22,7 @@ export const DEFAULTS = Object.freeze({
   port: 8443,
   pairTtlSeconds: 300,
   maxBodyBytes: 2 * 1024 * 1024,
+  maxDevices: 32,
   // Limite do envelope JSON de POST /agent/respond (inclui a resposta do PC).
   // null = usa maxBodyBytes. Pode ser maior para respostas grandes do PC.
   maxAgentRespondBytes: null,
@@ -232,6 +233,7 @@ export function normalizeConfig(raw, { configDir = process.cwd(), env = process.
     tlsKey,
     pairTtlSeconds,
     maxBodyBytes,
+    maxDevices: readInt(raw, 'maxDevices', DEFAULTS.maxDevices, { min: 1, max: 100000 }),
     maxAgentRespondBytes: readInt(raw, 'maxAgentRespondBytes', maxBodyBytes, { min: 1, max: 64 * 1024 * 1024 }),
     // opcionais
     agentName: agentNameRaw || agentId,

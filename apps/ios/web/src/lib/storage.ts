@@ -25,6 +25,7 @@ export const SECRET_KEYS = {
 export const PREF_KEYS = {
   theme: 'zerith.theme',
   haptics: 'zerith.haptics',
+  appLock: 'zerith.appLock',
   lastGateway: 'zerith.lastGateway',
   cacheSessions: 'zerith.cache.sessions',
   cacheBootstrap: 'zerith.cache.bootstrap',

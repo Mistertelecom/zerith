@@ -5,13 +5,13 @@
 #      Release iphoneos (arm64) SEM assinatura, com o bundle web embutido em
 #      Web/. O usuário assina com o próprio certificado antes de instalar
 #      (Sideloadly/AltStore/Feather/Xcode — ver apps/ios/README.md).
-#   2. job `screenshots` → `zerith-ios-screenshots` (docs/screenshots/ios/*.png):
+#   2. job `screenshots` (OPCIONAL, somente em workflow_dispatch com
+#      `screenshots=true`) → `zerith-ios-screenshots` (docs/screenshots/ios/*.png):
 #      screenshots reais tirados de um iPhone no Simulador iOS (onboarding e
-#      home em modo demo). Roda DEPOIS do `build-ipa` (`needs: build-ipa`):
-#      o runner macOS atende primeiro o IPA; só quando ele termina (e o
-#      artefato já foi enviado) o simulador é construído. É best-effort: se o
-#      simulador/build do simulador falhar, o job fica verde com aviso e o IPA
-#      NÃO é afetado (o artefato `zerith-ios-ipa` já foi publicado).
+#      home em modo demo). Roda DEPOIS do `build-ipa` (`needs: build-ipa`).
+#      Em push o job nem é agendado: o run termina verde com o IPA e não fica
+#      preso na fila do runner macOS. Para capturar:
+#        gh workflow run ios.yml --ref feat/ios-app -f screenshots=true
 #
 # Não usa segredos, certificados nem provisioning profiles. Nada é publicado.
 #
@@ -23,6 +23,12 @@ name: iOS — IPA não assinado + screenshots
 
 on:
   workflow_dispatch:
+    inputs:
+      screenshots:
+        description: "Rodar também os screenshots no Simulador iOS (best-effort, fila macOS)"
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - feat/ios-app
@@ -247,6 +253,7 @@ jobs:
   # ───────────────────────────────────────────────────────────────────────────
   screenshots:
     name: Screenshots no Simulador iOS
+    if: github.event_name == 'workflow_dispatch' && inputs.screenshots == true
     runs-on: macos-15
     needs: build-ipa
     timeout-minutes: 40

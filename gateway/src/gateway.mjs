@@ -14,7 +14,7 @@ import { SERVICE, VERSION, PROTOCOL } from './version.mjs';
 import { createLogger } from './logger.mjs';
 import { DeviceStore } from './store.mjs';
 import { StreamHub, StreamTerminalError, StreamCapacityError } from './streams.mjs';
-import { CORS_HEADERS, sendJson, sendEmpty, readBody } from './http.mjs';
+import { CORS_HEADERS, securityHeadersFor, sendJson, sendEmpty, readBody } from './http.mjs';
 import * as U from './util.mjs';
 
 const TURN_EVENTS_RE = /^\/v1\/turns\/([^/]+)\/events$/;
@@ -256,7 +256,10 @@ export class Gateway {
       this.logger.debug('http_client_error', { code: error?.code, message: error?.message });
       try {
         if (socket && socket.writable && !socket.destroyed) {
-          socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+          // Resposta crua de erro de protocolo também leva os cabeçalhos de segurança.
+          const security = Object.entries(securityHeadersFor(this.publicUrl))
+            .map(([name, value]) => `${name}: ${value}\r\n`).join('');
+          socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n${security}\r\n`);
         } else {
           socket?.destroy?.();
         }
@@ -369,6 +372,10 @@ export class Gateway {
     const ip = U.clientIp(req, this.config.trustProxy);
     const ctx = { requestId, method, pathname, url, ip, startedAt, rawUrl: req.url || '/' };
     res.setHeader('X-Request-Id', requestId);
+    // Cabeçalhos de segurança em TODAS as respostas (JSON, 204/OPTIONS, erros,
+    // encaminhadas do PC e SSE): setHeader é mesclado aos headers de writeHead.
+    // HSTS (Strict-Transport-Security) só quando publicUrl é https.
+    for (const [name, value] of Object.entries(securityHeadersFor(this.publicUrl))) res.setHeader(name, value);
     res.on('error', () => { /* erros de socket são tratados no close */ });
     req.on('error', () => { /* idem */ });
     res.once('close', () => {
@@ -413,6 +420,25 @@ export class Gateway {
       if (pathname === '/v1/me') {
         if (method !== 'GET') { this._methodNotAllowed(res, ['GET']); return; }
         await this._handleMe(req, res, ctx);
+        return;
+      }
+      // v1.2 — gestão de dispositivos pareados (atendida pelo gateway, nunca encaminhada).
+      if (pathname === '/v1/devices') {
+        if (method !== 'GET') { this._methodNotAllowed(res, ['GET']); return; }
+        await this._handleDevicesList(req, res, ctx);
+        return;
+      }
+      if (pathname === '/v1/devices/revoke-others') {
+        if (method !== 'POST') { this._methodNotAllowed(res, ['POST']); return; }
+        await this._handleDevicesRevokeOthers(req, res, ctx);
+        return;
+      }
+      if (pathname.startsWith('/v1/devices/')) {
+        // Namespace /v1/devices é do gateway: não encaminha nada daqui ao PC.
+        const deviceMatch = /^\/v1\/devices\/([^/]+)$/.exec(pathname);
+        if (!deviceMatch) { sendJson(res, 404, ERR.notFound()); return; }
+        if (method !== 'DELETE') { this._methodNotAllowed(res, ['DELETE']); return; }
+        await this._handleDeviceRevoke(req, res, ctx, deviceMatch[1]);
         return;
       }
       const sseMatch = TURN_EVENTS_RE.exec(pathname);
@@ -672,6 +698,17 @@ export class Gateway {
       this._pairFail({ ...ctx, res }, now, 410, 'pair_expired', 'Código de pareamento expirado. Gere um novo código no computador.', 'expired');
       return;
     }
+    // Limite de dispositivos pareados (32 por padrão): com o limite cheio o
+    // código NÃO é consumido, não conta como falha de rate-limit e o cliente
+    // recebe 409 too_many_devices (revogue algum e tente de novo com o mesmo código).
+    if (this.store.count >= this.config.maxDevices) {
+      this.logger.warn('pair_rejected_device_limit', { requestId: ctx.requestId, count: this.store.count, maxDevices: this.config.maxDevices });
+      sendJson(res, 409, {
+        error: `Limite de ${this.config.maxDevices} dispositivos pareados atingido. Revogue algum dispositivo antes de parear outro.`,
+        code: 'too_many_devices',
+      });
+      return;
+    }
 
     // Consome o código de forma síncrona ANTES de qualquer await (uso único
     // mesmo com pareamentos concorrentes). Persistência falhou → devolve o código.
@@ -688,9 +725,19 @@ export class Gateway {
       tokenHash: U.sha256Hex(deviceToken),
     };
     try {
-      await this.store.addDevice(device);
+      // O store recheca o limite de forma atômica (protege contra pareamentos
+      // concorrentes que passariam pela checagem acima ao mesmo tempo).
+      await this.store.addDevice(device, { maxDevices: this.config.maxDevices });
     } catch (error) {
       record.usedAt = null;
+      if (error?.code === 'too_many_devices') {
+        this.logger.warn('pair_rejected_device_limit', { requestId: ctx.requestId, count: this.store.count, maxDevices: this.config.maxDevices });
+        sendJson(res, 409, {
+          error: `Limite de ${this.config.maxDevices} dispositivos pareados atingido. Revogue algum dispositivo antes de parear outro.`,
+          code: 'too_many_devices',
+        });
+        return;
+      }
       this.logger.error('state_save_failed', { requestId: ctx.requestId, message: error?.message });
       sendJson(res, 500, { error: 'Não foi possível salvar o dispositivo no gateway. Tente novamente.', code: 'internal_error' });
       return;
@@ -787,6 +834,69 @@ export class Gateway {
       agent: { ...agentPublic, lastSeenAt: this.agent.lastSeenAt },
       gateway: { url: this.publicUrl, version: VERSION, time: now },
     });
+  }
+
+  // ------------------------------------------------------------------ dispositivos pareados (v1.2)
+
+  /** GET /v1/devices — lista sem hashes/tokens; atual primeiro, depois lastSeenAt desc. */
+  async _handleDevicesList(req, res, ctx) {
+    const device = this._authDevice(req, res, ctx);
+    if (!device) return;
+    // _authDevice já atualizou lastSeenAt do atual em memória (persistência debounced).
+    const devices = this.store.listPublicDevices(device.id);
+    this.logger.debug('devices_listed', { requestId: ctx.requestId, actorDeviceId: device.id, count: devices.length });
+    sendJson(res, 200, { devices, currentDeviceId: device.id });
+  }
+
+  /**
+   * DELETE /v1/devices/:id — revoga o dispositivo alvo. O ator é sempre o
+   * dispositivo do Bearer (nunca "em nome de outro"); qualquer dispositivo
+   * pareado pode revogar outro ou a si mesmo. `revokedCurrent` é true somente
+   * quando o alvo é o próprio ator. A remoção é persistida antes de responder;
+   * falha de disco → rollback em memória + 500.
+   */
+  async _handleDeviceRevoke(req, res, ctx, rawId) {
+    const device = this._authDevice(req, res, ctx);
+    if (!device) return;
+    try { req.resume(); } catch { /* drena corpo não lido, se houver */ }
+    let id = null;
+    try { id = decodeURIComponent(rawId); } catch { id = null; }
+    if (!id) { sendJson(res, 404, ERR.notFound('Dispositivo não encontrado.')); return; }
+    let removed;
+    try {
+      removed = await this.store.removeDevice(id);
+    } catch (error) {
+      this.logger.error('state_save_failed', { requestId: ctx.requestId, message: error?.message });
+      sendJson(res, 500, { error: 'Não foi possível salvar o estado do gateway. Tente novamente.', code: 'internal_error' });
+      return;
+    }
+    if (!removed) {
+      this.logger.debug('device_revoke_not_found', { requestId: ctx.requestId, actorDeviceId: device.id, targetId: id.slice(0, 128) });
+      sendJson(res, 404, ERR.notFound('Dispositivo não encontrado.'));
+      return;
+    }
+    const revokedCurrent = removed.id === device.id;
+    this.logger.info('device_revoked', {
+      requestId: ctx.requestId, actorDeviceId: device.id, deviceId: removed.id, revokedCurrent,
+    });
+    sendJson(res, 200, { ok: true, revokedCurrent });
+  }
+
+  /** POST /v1/devices/revoke-others — remove todos exceto o dispositivo atual. */
+  async _handleDevicesRevokeOthers(req, res, ctx) {
+    const device = this._authDevice(req, res, ctx);
+    if (!device) return;
+    try { req.resume(); } catch { /* corpo é ignorado */ }
+    let removed;
+    try {
+      removed = await this.store.removeOtherDevices(device.id);
+    } catch (error) {
+      this.logger.error('state_save_failed', { requestId: ctx.requestId, message: error?.message });
+      sendJson(res, 500, { error: 'Não foi possível salvar o estado do gateway. Tente novamente.', code: 'internal_error' });
+      return;
+    }
+    this.logger.info('device_revoked_others', { requestId: ctx.requestId, actorDeviceId: device.id, count: removed.length });
+    sendJson(res, 200, { ok: true, revoked: removed.length });
   }
 
   // ------------------------------------------------------------------ agente: long-poll / respond / events

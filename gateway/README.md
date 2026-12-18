@@ -11,7 +11,7 @@ gateway na VPS ── estado: dispositivos (hash) em state.json; streams SSE/có
 
 O gateway **não** acessa bancos nem arquivos do PC: encaminha comandos `{id, method, path, headers, body}` via long-poll e devolve a resposta do PC. Eventos de turno chegam por `POST /agent/events`, ficam em buffer por `turnId` (TTL 30 min) e são servidos via SSE com replay por `after`/`Last-Event-ID`.
 
-Contrato fonte única: [`docs/mobile-protocol.md`](../docs/mobile-protocol.md). Este README documenta a implementação, as decisões de compatibilidade para pontos ambíguos do contrato e o deploy.
+Contrato fonte única: [`docs/mobile-protocol.md`](../docs/mobile-protocol.md). A versão **1.2.0** do gateway implementa também o adendo [`docs/mobile-extensions.md`](../docs/mobile-extensions.md) §"Gateway — dispositivos pareados" (gestão/revogação de dispositivos e cabeçalhos de segurança — ver §3.3 e §7). Este README documenta a implementação, as decisões de compatibilidade para pontos ambíguos do contrato e o deploy.
 
 ---
 
@@ -47,7 +47,7 @@ CLI:
 | --- | --- |
 | `node gateway/zerith-gateway.mjs --config <arquivo>` | Sobe o gateway. `ZERITH_GATEWAY_CONFIG` substitui `--config`; `ZERITH_GATEWAY_LOG_LEVEL` sobrescreve `logLevel`. |
 | `... --config <arquivo> --check` | Valida config, token, certificado/chave TLS e `state.json` (se existir); imprime resumo sem segredos; exit 0/1. |
-| `... --version` | `zerith-gateway 1.0.0`. |
+| `... --version` | `zerith-gateway 1.2.0`. |
 | `... --help` | Ajuda. |
 | `SIGINT` / `SIGTERM` | Shutdown limpo: para timers, encerra SSE, responde `503 gateway_unavailable` aos pedidos pendentes, libera long-poll com lista vazia, fecha o servidor, persiste estado e sai com código 0. Segundo sinal ou 8 s sem terminar → saída forçada. |
 | `SIGHUP` | Recarrega certificado/chave TLS dos arquivos configurados sem reiniciar (equivale a `reloadTls('manual')`). |
@@ -71,13 +71,14 @@ Campos do contrato (todos validados; erros nunca ecoam o `agentToken`):
 | `tlsCert` / `tlsKey` | ausentes | Par PEM para **TLS nativo**. Ambos juntos ou nenhum; ausentes = HTTP (proxy reverso ou dev). |
 | `pairTtlSeconds` | `300` | Validade do código de pareamento em segundos (`expiresAt = agora + pairTtlSeconds*1000`; `expiresIn = pairTtlSeconds`). |
 | `maxBodyBytes` | `2097152` (2 MiB) | Limite de corpo JSON de todas as requisições recebidas (exceto `respond`, que tem limite próprio). |
+| `maxDevices` | `32` | (v1.2, opcional) Limite de dispositivos pareados. Pareamento além disso → `409 too_many_devices` (o código não é consumido). Ver §3.3/§4. |
 
 Extensões opcionais (todas com default seguro; não são necessárias no dia a dia):
 
 | Campo | Default | Descrição |
 | --- | --- | --- |
 | `agentTokenFile` | — | Alternativa a `agentToken`/env: lê o token de um arquivo (trim). `env` > `agentToken` > `agentTokenFile`. |
-| `agentName` | `agentId` | Nome exibido em `agent.name` antes do primeiro poll (ex.: `"PC-João"`). Depois vale o `agent.name` informado pelo conector. |
+| `agentName` | `agentId` | Nome exibido em `agent.name` antes do primeiro poll (ex.: `"PC-Marina"`). Depois vale o `agent.name` informado pelo conector. |
 | `maxAgentRespondBytes` | = `maxBodyBytes` | Limite do envelope de `POST /agent/respond` (`{id,status,headers,body}` **inclui a resposta do PC**). Aumente (ex.: `6291456`) se o PC puder devolver respostas grandes (ex.: sessão com muitas mensagens). Acima do limite → `413 payload_too_large` ao agente. |
 | `trustProxy` | `false` | `true` = usa a **última** entrada de `X-Forwarded-For` como IP do cliente (rate-limit por IP real). Habilite **somente** atrás de proxy reverso confiável (Caddy/nginx). Sem isso, o IP é o do socket (atrás de proxy, todos compartilham o IP do proxy). |
 | `agentPollMaxMs` | `25000` | Teto do `waitMs` do long-poll (e default quando `waitMs` é omitido/inválido). |
@@ -111,13 +112,25 @@ Observações:
 
 ## 3. Rotas
 
-Todas as respostas incluem CORS (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, Accept`, `Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS`, `Access-Control-Expose-Headers: Content-Type`). `OPTIONS *` (qualquer caminho) → `204` + `Access-Control-Max-Age: 86400`. Respostas JSON usam `Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` e `X-Request-Id` (correlação nos logs). Erros: `{error: "<pt-BR>", code: "snake_case"}`.
+Todas as respostas incluem CORS (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control`, `Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS`, `Access-Control-Expose-Headers: Content-Type`). `OPTIONS *` (qualquer caminho) → `204` + `Access-Control-Max-Age: 86400`. Respostas JSON usam `Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store` e `X-Request-Id` (correlação nos logs). Erros: `{error: "<pt-BR>", code: "snake_case"}`.
+
+**Cabeçalhos de segurança (v1.2) em TODAS as respostas** — JSON, erros (400/401/404/405/409/413/…), `204`/OPTIONS, respostas encaminhadas do PC (inclusive 204/4xx/5xx), SSE, e até a resposta crua `400` de requisição HTTP malformada (`clientError`):
+
+| Cabeçalho | Valor |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `Referrer-Policy` | `no-referrer` |
+| `Permissions-Policy` | `camera=(),microphone=(),geolocation=()` |
+| `Strict-Transport-Security` | `max-age=31536000` — **somente quando `publicUrl` é `https://`** (inclusive atrás de proxy TLS; em `http://` de dev/testes não é enviado) |
+
+Os cabeçalhos do gateway são aplicados via `setHeader` antes do roteamento e mesclados ao `writeHead`; a allowlist de headers do PC não inclui nenhum deles, então o PC não consegue afrouxá-los (ex.: `X-Frame-Options: SAMEORIGIN` vindo do PC é descartado). CORS continua `Access-Control-Allow-Origin: *` (autenticação é Bearer, sem cookies/credenciais ambientais; outro site não consegue ler o token). `Access-Control-Allow-Headers` aceita `Cache-Control`.
 
 ### 3.1 Públicas
 
 | Rota | Resposta |
 | --- | --- |
-| `GET /healthz` | `200 {ok:true, service:"zerith-gateway", version:"1.0.0", time:<epoch ms>}` |
+| `GET /healthz` | `200 {ok:true, service:"zerith-gateway", version:"1.2.0", time:<epoch ms>}` |
 | `GET /v1/ping` | `200 {ok:true, service, version, protocol:1, time, agentOnline:boolean}` — não revela nome/id do agente. |
 | `POST /v1/pair` | Ver §4. |
 | `OPTIONS *` | `204` + CORS. |
@@ -141,7 +154,28 @@ Detalhes do poll/comandos:
 - `events`: `turnId` `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`; `type` `[a-z][a-z0-9_]{0,63}` (aceita qualquer tipo nesse formato, incluindo os do contrato e futuros); `data` é qualquer JSON preservado byte a byte em valor (ausente → `null`). O gateway atribui `seq` crescente por stream começando em 1, de forma síncrona (ordem de chegada = ordem de `seq`).
 - **Exatamente um terminal por turno**: `done`, `failed` e `cancelled` marcam o stream como terminal. Qualquer evento posterior (inclusive outro terminal) → `409 {error, code:"turn_already_terminal"}` e **não** consome `seq`. O conector deve tratar `409` como "turno já finalizado" e parar de publicar naquele `turnId`.
 
-### 3.3 Dispositivo (`Authorization: Bearer <deviceToken>`)
+### 3.3 Dispositivos pareados (v1.2 — `Authorization: Bearer <deviceToken>`)
+
+Rotas de gestão atendidas pelo **próprio gateway** (nunca encaminhadas ao PC), conforme [`docs/mobile-extensions.md`](../docs/mobile-extensions.md):
+
+| Rota | Comportamento |
+| --- | --- |
+| `GET /v1/devices` | `200 {devices:[{id,name,platform,createdAt,lastSeenAt,current:boolean}], currentDeviceId}`. **Nunca** inclui hash/token. Ordem: dispositivo atual primeiro, depois `lastSeenAt` desc (desempate: `createdAt` desc, `id` asc). Atualiza `lastSeenAt` do dispositivo atual (em memória na hora; persistência debounced + flush no shutdown). |
+| `DELETE /v1/devices/:id` | `200 {ok:true, revokedCurrent:boolean}`. Remove o dispositivo do estado persistido (escrita atômica antes de responder). Se o alvo for o atual, `revokedCurrent:true` e o Bearer deixa de valer nas próximas chamadas. Id desconhecido → `404 {error, code:"not_found"}` (estado intacto). |
+| `POST /v1/devices/revoke-others` | `200 {ok:true, revoked:number}`. Remove todos os dispositivos **exceto o atual** (o do Bearer) em uma única gravação atômica; `revoked` é a quantidade removida (0 se só havia o atual; idempotente). Body/headers são ignorados. |
+
+Regras e decisões:
+
+- **Ator = Bearer, sempre.** Qualquer dispositivo pareado pode revogar outro dispositivo ou a si mesmo (a UI lista os dispositivos e oferece "revogar" / "remover outros"). "Um dispositivo nunca revoga em nome de outro": a identidade do ator vem exclusivamente do `Authorization`; query string, headers como `X-Device-Id`/`X-Zerith-Device-Id` e body são ignorados. `revokedCurrent` é `true` somente quando o alvo (`:id`) é o próprio dispositivo do Bearer. Um token já revogado não age (401).
+- **Efeito imediato**: a remoção é feita em memória de forma síncrona e persistida antes da resposta. O token do dispositivo revogado passa a receber `401 unauthorized` em `/v1/me`, `/v1/devices`, SSE e rotas encaminhadas já na chamada seguinte; `/v1/devices` deixa de listá-lo e o `state.json` deixa de contê-lo.
+- **Conexões já abertas**: um SSE/requisição encaminhada que já estava em andamento quando o dispositivo foi revogado não é interrompido (a autenticação ocorre na abertura); novas chamadas é que são negadas. Para cortar o acesso de um aparelho perdido, revogue-o (o app dele recebe 401 na próxima chamada/SSE).
+- **Falha de disco**: se a gravação atômica falhar, a remoção é revertida em memória (nada muda), o erro é logado (`state_save_failed`) e a resposta é `500 {error, code:"internal_error"}`; o cliente pode tentar de novo. Assim como no pareamento, a resposta 200 só sai depois de persistido.
+- **Namespace `/v1/devices` é do gateway**: `GET /v1/devices` (outros métodos → `405`, `Allow: GET`); `POST /v1/devices/revoke-others` (outros métodos → `405`, `Allow: POST`); `DELETE /v1/devices/:id` (outros métodos → `405`, `Allow: DELETE`); `/v1/devices/` ou `/v1/devices/a/b` → `404 not_found`. Nada em `/v1/devices*` é encaminhado ao PC; apenas caminhos fora do namespace (ex.: `/v1/devicesx`) seguem o encaminhamento genérico. `OPTIONS` continua respondendo `204` globalmente sem auth. Sem Bearer válido nas rotas de dispositivo → `401 unauthorized` (os 405 de método são checados antes do handler).
+- **Limite**: no máximo `maxDevices` (32 por padrão) dispositivos pareados. Com o limite cheio, `POST /v1/pair` com código válido → `409 {error, code:"too_many_devices"}` (ver §4). Para liberar vaga, revogue algum dispositivo.
+- **Logs** (info, sem tokens/nomes): `device_revoked` com `requestId`, `actorDeviceId`, `deviceId`, `revokedCurrent`; `device_revoked_others` com `requestId`, `actorDeviceId`, `count`. Listagem em `debug`: `devices_listed` (`actorDeviceId`, `count`); alvo inexistente em `debug`: `device_revoke_not_found`. Nenhum token/hash/código é logado.
+- O body de `DELETE`/`revoke-others` é drenado e ignorado; não é necessário `Content-Type`.
+
+### 3.4 Dispositivo (`Authorization: Bearer <deviceToken>`)
 
 | Rota | Comportamento |
 | --- | --- |
@@ -149,7 +183,7 @@ Detalhes do poll/comandos:
 | `GET /v1/turns/:turnId/events` | SSE (ver §6). `Last-Event-ID` e `?after=`. |
 | Demais `/v1/*` | Encaminhadas ao PC (ver §5). |
 
-### 3.4 Rotas local-only e inexistentes
+### 3.5 Rotas local-only e inexistentes
 
 - `GET /v1/health` e `POST /v1/pairing` existem **somente** na API local do PC. O gateway responde `404 not_found` e **não encaminha** (o contrato diz que `/v1/health` não é encaminhada e que `/v1/pairing` é somente API local / o app nunca a chama pelo gateway).
 - Qualquer outra rota `/v1/*` autenticada é encaminhada ao PC (inclusive desconhecidas — o PC decide o 404).
@@ -173,6 +207,7 @@ Regras e decisões:
 - **Não contam** como falha: JSON inválido, corpo não-objeto, `code` ausente/não-string/vazio → `400 bad_request` (o rate-limit é verificado antes e depois da leitura do corpo).
 - **Rate-limit por IP**: janela fixa de `pairRateLimitWindowMs` (60 s) com `pairRateLimitMax` (10) falhas. As 10 primeiras falhas retornam `401`/`410`; quando o contador atinge 10, as tentativas seguintes na janela → `429 {code:"rate_limited"}` com `Retry-After` em segundos (mesmo que o código seja válido). Janela expirada → contador zera. Sucesso não zera o contador. IP = socket por padrão; com `trustProxy: true`, a **última** entrada de `X-Forwarded-For` (a acrescentada pelo proxy confiável; entradas anteriores podem ser forjadas pelo cliente).
 - **Até 5 ativos**: ao criar o 6º código ativo, o mais antigo é evictado (invalidado) e o novo é emitido; códigos expirados/usados não contam. Escolha de compatibilidade para não bloquear o CLI que gera códigos em sequência.
+- **Limite de 32 dispositivos pareados (v1.2)**: com `devices.length >= maxDevices` (32), um `POST /v1/pair` com código **válido** → `409 {error:"Limite de 32 dispositivos pareados atingido. Revogue algum dispositivo antes de parear outro.", code:"too_many_devices"}`. O código **não é consumido** e continua utilizável depois de revogar um dispositivo (dentro do TTL); o 409 **não conta** como falha de rate-limit nem altera o estado. A checagem ocorre depois de validar formato/expiração do código (código inválido/expirado continua `401`/`410` e conta falha) e é rechecada de forma atômica no `DeviceStore.addDevice` — pareamentos concorrentes nunca ultrapassam o limite (no máximo um vence a última vaga; os demais recebem `409` e têm seus códigos preservados). `maxDevices` é configurável (default 32).
 - **`deviceName`**: sanitizado (NFC, remove controles C0/C1, marcas bidi/zero-width, colapsa espaços, trim) e limitado a **64 code points** (sem quebrar pares surrogate); vazio/não-string → `"Dispositivo"`. **`platform`**: minúscula, `[a-z0-9_-]`, até 24 chars; vazio/inválido → `"ios"`.
 - Falha ao persistir o dispositivo → `500 {code:"internal_error"}`, código **não** é consumido, dispositivo não fica em memória e nenhum token é entregue.
 - Códigos são **somente em memória**: reiniciar o gateway invalida códigos pendentes. Streams também são em memória; dispositivos não.
@@ -261,11 +296,13 @@ Heartbeat: `: ping` a cada `sseHeartbeatMs` (15 s), somente enquanto houver clie
 - **Tokens**: `agentToken` 32+ chars aleatórios (config/env); `deviceToken` = 32 bytes aleatórios (`crypto.randomBytes`) → base64url; código de pareamento 40 bits de entropia via `crypto.randomInt`. Comparação de segredos em tempo constante (`SHA-256` + `timingSafeEqual`); dispositivos comparam o digest do token com **todos** os hashes armazenados, sem saída antecipada.
 - **Hash**: `state.json` guarda apenas `tokenHash = SHA-256(token)` (hex) e metadados; tokens e códigos nunca são persistidos. Códigos de pareamento existem só em memória.
 - **`state.json`**: `{version:1, devices:[{id,name,platform,createdAt,lastSeenAt,tokenHash}]}`. Escrita atômica: arquivo temporário no mesmo diretório (`wx`, modo `0600`) → `fsync` → `rename` por cima → `chmod 0600` → `fsync` do diretório (POSIX). Escritas serializadas; pareamentos concorrentes não corrompem o arquivo. Diretório criado com `0700` se faltar. Permissão frouxa existente é corrigida para `0600` no carregamento (POSIX). `state.json` inválido/corrompido/versão desconhecida **aborta o start** com erro claro e **não sobrescreve** o arquivo (restaure backup ou mova-o para re-parear). O arquivo só é criado no primeiro pareamento bem-sucedido. `lastSeenAt` do dispositivo é atualizado em memória a cada uso autenticado e persistido com debounce (`statePersistDelayMs`, 3 s) e no shutdown limpo.
-- **Logs**: JSON Lines em stdout (`ts` ISO, `level`, `event`, campos). Eventos principais: `gateway_started`, `gateway_stopping`, `gateway_stopped`, `state_loaded`, `tls_loaded`, `tls_reloaded`, `tls_reload_failed`, `pairing_code_created`, `pairing_code_evicted`, `pair_failed` (só motivo), `pair_success`, `pair_rate_limited`, `agent_online`, `agent_offline`, `http_request` (método, pathname **sem query**, status, duração, IP, `aborted`), `forward_complete`, `forward_failed`, `command_cancelled`, `turn_terminal`, `sse_connected`, `sse_disconnected`, `stream_*`, `auth_failed`. Tokens e códigos **nunca** são passados ao logger; além disso o logger registra o `agentToken` e os códigos de pareamento ativos numa lista de redação e substitui qualquer ocorrência por `[REDACTED]` na linha serializada (defesa em profundidade). Nenhum corpo de requisição/resposta é logado. `Authorization` nunca é logado. Exceções inesperadas logam mensagem/stack (sem corpo).
+- **Logs**: JSON Lines em stdout (`ts` ISO, `level`, `event`, campos). Eventos principais: `gateway_started`, `gateway_stopping`, `gateway_stopped`, `state_loaded`, `tls_loaded`, `tls_reloaded`, `tls_reload_failed`, `pairing_code_created`, `pairing_code_evicted`, `pair_failed` (só motivo), `pair_success`, `pair_rate_limited`, `pair_rejected_device_limit`, `device_revoked`, `device_revoked_others`, `devices_listed`, `device_revoke_not_found`, `state_save_failed`, `agent_online`, `agent_offline`, `http_request` (método, pathname **sem query**, status, duração, IP, `aborted`), `forward_complete`, `forward_failed`, `command_cancelled`, `turn_terminal`, `sse_connected`, `sse_disconnected`, `stream_*`, `auth_failed`. Tokens e códigos **nunca** são passados ao logger; além disso o logger registra o `agentToken` e os códigos de pareamento ativos numa lista de redação e substitui qualquer ocorrência por `[REDACTED]` na linha serializada (defesa em profundidade). Nenhum corpo de requisição/resposta é logado. `Authorization` nunca é logado. Exceções inesperadas logam mensagem/stack (sem corpo). Revogações logam apenas **ids** (`actorDeviceId`, `deviceId`) e `count` — nunca tokens, hashes ou nomes.
 - **Corpo**: limite `maxBodyBytes` (2 MiB) em todas as rotas; `Content-Length` declarado acima do limite é rejeitado antes de ler; chunked é contado e cortado ao exceder; `413 payload_too_large` com `Connection: close`. `bodyTimeoutMs` (30 s) para uploads lentos → `408 request_timeout`.
-- **CORS**: `*` conforme o contrato (autenticação é Bearer, não cookies; não há `Allow-Credentials`). `X-Request-Id` e `X-Content-Type-Options: nosniff` são adicionados.
+- **Cabeçalhos de segurança (v1.2)**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: camera=(),microphone=(),geolocation=()` em todas as respostas; `Strict-Transport-Security: max-age=31536000` somente quando `publicUrl` é `https://` (inclusive no modo proxy atrás do Caddy: o header sai do gateway e o Caddy o repassa). `X-Request-Id` também é adicionado. Ver §3.
+- **CORS**: `*` conforme o contrato (autenticação é Bearer, não cookies; não há `Allow-Credentials`). `Access-Control-Allow-Headers` inclui `Cache-Control` além de `Authorization, Content-Type, Last-Event-ID, Accept`. CORS e cabeçalhos de segurança continuam presentes em erros, `204`, respostas encaminhadas e SSE.
 - **TLS nativo**: somente TLS 1.2+; certificado/chave validados com `tls.createSecureContext` no startup e em cada recarga; em falha de recarga o certificado anterior é mantido (conexões existentes não caem) e há retry automático; fingerprint SHA-256 (público) é logado. A chave privada nunca é logada.
-- **Rate-limit**: apenas falhas de pareamento por IP (`§4`). Requisições autenticadas não são limitadas por IP; limites de corpo/streams/comandos protegem recursos.
+- **Rate-limit**: apenas falhas de pareamento por IP (`§4`). `409 too_many_devices` não conta como falha. Requisições autenticadas não são limitadas por IP; limites de corpo/streams/comandos/dispositivos protegem recursos.
+- **Gestão de dispositivos (v1.2)**: as rotas `/v1/devices*` são do gateway; toda operação é autenticada pelo Bearer do dispositivo atual e o ator nunca é inferido de query/headers/body. A lista nunca expõe hashes/tokens; a revogação remove o hash do `state.json` e invalida o token nas chamadas seguintes. Ver §3.3.
 - **Boas práticas de deploy**: `stateFile` e `gateway.env` com `0600`; não versionar config real; expor publicamente só 443 (proxy) ou a porta TLS; manter o PC apenas com conexões de saída. `trustProxy` só atrás de proxy confiável.
 
 ---
@@ -284,9 +321,9 @@ Config do gateway nesse modo (exemplo; `agentToken` via env):
 {
   "bind": "0.0.0.0",
   "port": 8443,
-  "publicUrl": "https://zerith.179.108.156.6.sslip.io",
+  "publicUrl": "https://zerith.exemplo.com",
   "agentId": "pc-principal",
-  "agentName": "PC-João",
+  "agentName": "PC-Marina",
   "stateFile": "/var/lib/zerith-gateway/state.json",
   "trustProxy": true,
   "maxAgentRespondBytes": 6291456,
@@ -304,7 +341,7 @@ Config do gateway nesse modo (exemplo; `agentToken` via env):
 **Caddy** (v2; o SSE precisa de flush imediato):
 
 ```caddyfile
-zerith.179.108.156.6.sslip.io {
+zerith.exemplo.com {
     # Caddy já define X-Forwarded-For/Proto para o upstream; não confie em XFF vindo do cliente.
     reverse_proxy zerith-gateway:8443 {
         flush_interval -1
@@ -333,6 +370,7 @@ docker run -d --name zerith-gateway --restart unless-stopped \
 - O volume do estado precisa ser gravável pelo processo (imagem `node:20-alpine` roda como root por padrão; se usar `--user`, ajuste o dono do volume). `stateFile` no config do container: `/var/lib/zerith-gateway/state.json`.
 - **Checklist para o deploy atrás do Caddy**: `trustProxy: true`; `publicUrl` = URL https exata (sem barra final); sem `tlsCert`/`tlsKey`; `agentToken` no env igual ao `token` do PC (`mobile.toml`/`--token`); `flush_interval -1`; `maxAgentRespondBytes` se necessário; `agentName` opcional; 8443 não publicada no host/firewall; volume de estado persistente; `docker logs -f zerith-gateway` para os JSON Lines.
 - Para atualizar o código: troque os arquivos montados e reinicie o container (`docker restart zerith-gateway`). Dispositivos e `state.json` sobrevivem; streams SSE e códigos pendentes se perdem (o app faz fallback via `GET /v1/turns/:id`). Reinício não é necessário para renovar certificado no modo proxy (o Caddy cuida disso).
+- **Atualização para a v1.2.0 (dispositivos + cabeçalhos de segurança)**: nenhuma mudança de config é obrigatória — `maxDevices` tem default 32 e o HSTS passa a ser emitido automaticamente porque `publicUrl` já é `https://`. Basta atualizar `zerith-gateway.mjs` + `src/**` (e os testes/README, se copiados) e reiniciar o container. `/v1/devices*` passam a ser atendidas pelo gateway (antes cairiam no encaminhamento e o PC responderia 404); `/v1/me`, pareamento, SSE e CORS seguem iguais (o allow-headers agora inclui `Cache-Control`). O `state.json` existente é compatível sem migração (mesmo `version:1`). Confira no deploy: `curl -sI https://<host>/healthz` deve mostrar `strict-transport-security: max-age=31536000`, `x-frame-options: DENY`, `referrer-policy: no-referrer`, `permissions-policy` e `x-content-type-options: nosniff`; `GET /healthz` deve reportar `"version":"1.2.0"`. O Caddy repassa os headers do upstream por padrão; não os remova/substitua no proxy.
 
 ### Modo B: TLS nativo no gateway + systemd --user
 
@@ -342,7 +380,7 @@ Passos (usuário sem privilégios, ex.: `zerith`; portas > 1024):
 
 ```bash
 # 1) código
-mkdir -p ~/zerith-gateway && cp -r gateway/. ~/zerith-gateway/
+mkdir -p /opt/zerith-gateway && cp -r gateway/. /opt/zerith-gateway/
 # 2) diretórios
 mkdir -p ~/.config/zerith-gateway ~/.local/share/zerith-gateway/tls
 chmod 700 ~/.config/zerith-gateway ~/.local/share/zerith-gateway
@@ -355,7 +393,7 @@ printf 'ZERITH_GATEWAY_AGENT_TOKEN=%s\n' "$(openssl rand -hex 32)" > ~/.config/z
 #    tlsCert, tlsKey, agentToken (pode deixar o placeholder: o env o substitui)
 # 6) unidade systemd --user
 mkdir -p ~/.config/systemd/user
-cp ~/zerith-gateway/deploy/zerith-gateway.service ~/.config/systemd/user/
+cp /opt/zerith-gateway/deploy/zerith-gateway.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now zerith-gateway
 loginctl enable-linger "$USER"        # opcional: sobe no boot sem login (pode exigir sudo)
@@ -376,7 +414,7 @@ SRC_KEY=/etc/letsencrypt/live/gw.exemplo.com/privkey.pem \
 DEST_DIR="$HOME/.local/share/zerith-gateway/tls" \
 GATEWAY_UNIT=zerith-gateway \
 RELOAD_MODE=auto \
-sh ~/zerith-gateway/deploy/sync-cert.sh
+sh /opt/zerith-gateway/deploy/sync-cert.sh
 ```
 
 - `RELOAD_MODE=auto` tenta `PID_FILE` (se definido e vivo) e depois `systemctl --user reload "$GATEWAY_UNIT"`; se a unidade não estiver ativa, apenas registra que o watcher cuidará do próximo start. `systemd`/`pid`/`none` forçam o modo. `--help` documenta todas as variáveis (`SRC_CERT`, `SRC_KEY`, `DEST_DIR`, `DEST_CERT_NAME`, `DEST_KEY_NAME`, `RELOAD_MODE`, `GATEWAY_UNIT`, `PID_FILE`, `QUIET`).
@@ -430,28 +468,29 @@ node --test gateway/test/          # ou: cd gateway && npm test  (npm é opciona
 
 - Runner: `node:test` nativo; `fetch` global; servidores em porta efêmera (`port: 0`) em `127.0.0.1`; diretórios temporários próprios; nenhum pacote externo. Node 20+ (executado no Node v26.14.0 local).
 - Arquivos:
-  - [`test/pairing.test.mjs`](test/pairing.test.mjs) — healthz/ping, pairing-codes (auth, formato, TTL, env/body vazio, agente online/offline), pareamento feliz (case-insensitive, sem hífen, `deepLink` fora do gateway), token só em hash, `state.json` 0600/sem temporários, `/v1/me`, código inválido/expirado/uso único, concorrência no mesmo código, rate-limit por IP (janela expira, `Retry-After`, `trustProxy`/XFF), 5 códigos ativos/evicção, sanitização de `deviceName`/`platform`, tokens aleatórios.
-  - [`test/auth.test.mjs`](test/auth.test.mjs) — Bearer de dispositivo vs agente em todas as rotas, 401/405/404, rotas local-only não encaminhadas, CORS (OPTIONS e erros), limites de corpo (no limite, acima com Content-Length e chunked, 2 MiB default, `maxAgentRespondBytes`), logs sem segredos em `debug`.
+  - [`test/pairing.test.mjs`](test/pairing.test.mjs) — healthz/ping, pairing-codes (auth, formato, TTL, env/body vazio, agente online/offline), pareamento feliz (case-insensitive, sem hífen, `deepLink` fora do gateway), token só em hash, `state.json` 0600/sem temporários, `/v1/me`, código inválido/expirado/uso único, concorrência no mesmo código, rate-limit por IP (janela expira, `Retry-After`, `trustProxy`/XFF), 5 códigos ativos/evicção, sanitização de `deviceName`/`platform`, tokens aleatórios, **limite de 32 dispositivos** (33º → 409 `too_many_devices`, código preservado e liberado após revogar), `maxDevices` configurável + 409 não conta no rate-limit, limite atômico sob pareamentos concorrentes.
+  - [`test/auth.test.mjs`](test/auth.test.mjs) — Bearer de dispositivo vs agente em todas as rotas, 401/405/404, rotas local-only não encaminhadas, CORS (OPTIONS com `Cache-Control` no allow-headers e erros) + cabeçalhos de segurança sem HSTS em `http`, limites de corpo (no limite, acima com Content-Length e chunked, 2 MiB default, `maxAgentRespondBytes`), logs sem segredos em `debug`.
+  - [`test/devices.test.mjs`](test/devices.test.mjs) — `GET /v1/devices` (shape sem hashes, atual primeiro, demais por `lastSeenAt` desc, atualização de `lastSeenAt`, auth, não encaminhado), `DELETE /v1/devices/:id` (revogar outro, auto-revogação com token morrendo, 404, ator sempre = Bearer mesmo com query/headers/body forjados, estado/lista/log `device_revoked`), `POST /v1/devices/revoke-others` (count, idempotência, só o atual permanece, log), namespace `/v1/devices` (405/404, nada encaminhado), persistência entre reinícios + `lastSeenAt` gravado, revogações concorrentes, falha de disco com rollback + 500 + retry, e **cabeçalhos de segurança em todas as respostas** (health, erros, OPTIONS, 204, pareamento, agente, encaminhadas 200/204/409 com headers hostis do PC descartados, SSE 200/400/404, 413, `clientError` cru) + **HSTS** só com `publicUrl` https (incluindo proxy HTTPS→HTTP e `clientError`).
   - [`test/agent.test.mjs`](test/agent.test.mjs) — long-poll (`waitMs`, clamp, imediato, validação), presença e metadados do agente, encaminhamento (método/path+query/body UTF-8/headers seletivos), concorrência multi-iPhone com respostas fora de ordem, fila em lote, poll acordado por comando, offline 503, agente cai no meio 502 (entregue e na fila), timeout 504 + respond tardio, cancelamento quando o cliente some antes da entrega, descarte/órfão após entrega, reconexão sem quedas de presença, `respond` (204 idempotente, validações, allowlist de headers/status/body, 204/409 do PC), presença via respond/events vs pairing-codes, fluxo realista bootstrap/sessão/turno.
   - [`test/sse.test.mjs`](test/sse.test.mjs) — replay completo e formato, `after`/`Last-Event-ID` (precedência e inválidos), `after` futuro, 404 `stream_not_found`, fan-out multi-dispositivo/conexões e isolamento entre turnos, heartbeat, terminal (`done`/`failed`/`cancelled`) + 409 pós-terminal + retenção/replay + GC, `sseCloseOnTerminal`, desconexão/limpeza de listeners + reconexão com replay, truncamento por `maxEventsPerStream`/`maxStreamBytes` + gap 404, TTL com listener vivo/GC/tombstone, `maxStreams` (503/despejo), validação de `/agent/events`, ordem (40 sequenciais + 20 concorrentes).
   - [`test/persistence.test.mjs`](test/persistence.test.mjs) — dispositivos sobrevivem a reinício (tokens, metadados), códigos/streams/presença não, estado atômico sob 12 pareamentos concorrentes com leitor concorrente, `state.json` corrompido/versão errada não é sobrescrito, permissão frouxa → 0600 (POSIX; skip no Windows), falha de gravação no pareamento devolve código e não entrega token.
-  - [`test/tls.test.mjs`](test/tls.test.mjs) — HTTPS com certificado configurado (health/pair/me), recarga automática ao trocar os arquivos (nova conexão pega cert B; keep-alive antigo continua), recarga inválida mantém cert anterior e recupera sozinha, `reloadTls` manual (equivalente a SIGHUP), erros de startup (par não correspondente, arquivo ausente, lixo).
+  - [`test/tls.test.mjs`](test/tls.test.mjs) — HTTPS com certificado configurado (health/pair/me + HSTS/cabeçalhos de segurança no TLS nativo), recarga automática ao trocar os arquivos (nova conexão pega cert B; keep-alive antigo continua), recarga inválida mantém cert anterior e recupera sozinha, `reloadTls` manual (equivalente a SIGHUP), erros de startup (par não correspondente, arquivo ausente, lixo).
   - [`test/config.test.mjs`](test/config.test.mjs) — exemplo, placeholder, env/arquivo, precedência, todas as validações, caminhos relativos, defaults, warnings, `--redact`.
   - [`test/cli.test.mjs`](test/cli.test.mjs) — `--version`/`--help`/erros de uso, `--check` (TLS/state/token redigido), processo CLI real subindo com `--config`, fluxo health/pair/me/503 offline/poll, logs JSON sem segredos, SIGTERM (shutdown limpo: exit 0 + `gateway_stopped` + estado persistido no POSIX), `startup_failed` com porta ocupada, config inválida.
 - **Certificados de teste**: `tls.test.mjs` gera dois pares autoassinados descartáveis em `os.tmpdir()` no início da execução, usando o CLI `openssl` (RSA 2048, 10 anos, CN `zerith-gateway-test-a/b`, SAN `localhost`/`127.0.0.1`). Nenhuma chave privada é versionada no repositório. O `openssl` é procurado em `OPENSSL_BIN`, `PATH` e caminhos comuns (inclusive o `openssl.exe` do Git for Windows); se não existir, os 5 testes de TLS são marcados como `skipped` e o restante roda normalmente (o `node:20-alpine` "pelado" pode não ter o CLI `openssl`; em Ubuntu/Debian e no Git for Windows ele existe).
 - Resultado da última execução local (Windows, Node v26.14.0, `node --test gateway/test/`):
 
 ```text
-ℹ tests 75
-ℹ pass 74
+ℹ tests 90
+ℹ pass 89
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 1      (teste de permissão POSIX 0600 — não se aplica ao Windows; +5 TLS se faltar openssl)
 ℹ todo 0
-ℹ duration_ms ~12000–16000
+ℹ duration_ms ~18000
 ```
 
-  (No Linux/VPS com `openssl` instalado o teste de permissão POSIX roda e a contagem fica 75/75; sem o CLI `openssl`, ficam 69 passando e 6 skipped, sem falhas.) O número pode variar ao adicionar testes; o importante é `fail 0`.
+  (No Linux/VPS com `openssl` instalado o teste de permissão POSIX roda e a contagem fica 90/90; sem o CLI `openssl`, os 5 testes de TLS são skipped — 84 passando no Windows / 85 no Linux — sem falhas.) O número pode variar ao adicionar testes; o importante é `fail 0`.
 - `deploy/sync-cert.sh` e `deploy/install-vps.sh` foram validados com `bash -n` e exercitados em Git Bash (cópia/renovação idempotente, SIGHUP via PID real, rejeição de origem inválida, instalação em `HOME` temporário com `--no-start`). O `systemctl --user` em si só roda em Linux.
 
 ---
@@ -472,7 +511,17 @@ Resumo do que foi decidido onde o contrato não fecha o detalhe (tudo compatíve
 10. **Métodos**: `OPTIONS` sempre 204 no gateway; `GET`/`POST`/`PATCH`/`DELETE`/`PUT`/`HEAD` em `/v1/*` são encaminhados como vieram. `/v1/turns/:id/events` só é interceptada em `GET`.
 11. **Códigos extras** (fora da lista "usada pelo app"): `unauthorized` (401), `payload_too_large` (413), `request_timeout` (408), `method_not_allowed` (405), `internal_error` (500), `turn_already_terminal` (409), `agent_timeout` (504). Todos com `error` em pt-BR.
 12. **`maxAgentRespondBytes`**: o limite de 2 MiB do contrato vale para todo corpo JSON recebido; `respond` tem limite próprio (default = `maxBodyBytes`) porque carrega a resposta do PC no envelope. O gateway não trunca respostas.
-13. **Extensões de config** (`trustProxy`, `sseCloseOnTerminal`, `maxAgentRespondBytes`, `agentName`, tunables de TTL/heartbeat/limites): opcionais e retrocompatíveis; nenhum campo novo é obrigatório.
+13. **Extensões de config** (`trustProxy`, `sseCloseOnTerminal`, `maxAgentRespondBytes`, `agentName`, `maxDevices`, tunables de TTL/heartbeat/limites): opcionais e retrocompatíveis; nenhum campo novo é obrigatório.
+
+Itens da **v1.2** ([`docs/mobile-extensions.md`](../docs/mobile-extensions.md) §"Gateway — dispositivos pareados"):
+
+14. **Ator das rotas de dispositivos**: é sempre o dispositivo do Bearer. Qualquer dispositivo pareado pode revogar outro ou a si mesmo; `revokedCurrent` é `true` somente quando `:id` é o próprio ator. Query (`?current=true`), headers (`X-Device-Id`, `X-Zerith-Device-Id`) e body com "outro dispositivo" são ignorados. Token já revogado → `401` (não age). `DELETE` de id desconhecido → `404 not_found` sem alterar o estado. `revoke-others` ignora body/headers e mantém somente o atual.
+15. **Revogação é persistida antes do 200**: a remoção é síncrona em memória e a gravação atômica é aguardada; falha de disco → rollback em memória (nada muda), log `state_save_failed` e `500 internal_error` (o cliente pode repetir). O token do revogado passa a falhar já na chamada seguinte; SSE/requisições já abertas não são interrompidas (a auth ocorre na abertura) — apenas novas chamadas recebem `401`.
+16. **Limite de 32 dispositivos** (`maxDevices`, default 32): a checagem vem depois de validar formato/expiração do código e antes de consumi-lo; com o limite cheio, `POST /v1/pair` com código válido → `409 too_many_devices`, **sem consumir o código**, sem alterar o estado e **sem contar** como falha de rate-limit. A checagem é refeita de forma síncrona/atômica no `DeviceStore.addDevice`: pareamentos concorrentes nunca passam do limite; os que recebem 409 mantêm o código utilizável e podem parear depois que uma vaga for liberada (dentro do TTL). `maxDevices` configurável (mínimo 1).
+17. **Listagem**: `{devices, currentDeviceId}`; cada item `{id,name,platform,createdAt,lastSeenAt,current}` (sem `tokenHash`/token). Ordem: atual primeiro, depois `lastSeenAt` desc; empate → `createdAt` desc, `id` asc. `lastSeenAt` do atual é atualizado pela própria chamada (em memória; persistência debounced e flush no shutdown).
+18. **Namespace `/v1/devices` é do gateway**: `GET /v1/devices`, `POST /v1/devices/revoke-others` e `DELETE /v1/devices/:id`; outros métodos → `405` com `Allow` (`GET`/`POST`/`DELETE` respectivamente); `/v1/devices/`, `/v1/devices/a/b` e `/v1/devices/:id` em métodos errados não são encaminhados. `OPTIONS` global continua `204` sem auth. Só caminhos fora do namespace (ex.: `/v1/devicesx`) seguem o encaminhamento genérico.
+19. **Cabeçalhos de segurança**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: camera=(),microphone=(),geolocation=()` em todas as respostas; `Strict-Transport-Security: max-age=31536000` somente quando `publicUrl` é `https://` (inclusive atrás de proxy TLS). Aplicados via `setHeader` antes do roteamento (mesclados ao `writeHead`), então valem para JSON, erros, `204`/OPTIONS, respostas do PC, SSE e para a resposta crua `400` de `clientError`. A allowlist do PC não inclui esses headers: o PC não consegue sobrescrevê-los. `CORS` permanece `Access-Control-Allow-Origin: *` (Bearer, sem cookies/credenciais ambientais; sem `Allow-Credentials`), com `Cache-Control` em `Access-Control-Allow-Headers`.
+20. **Versão**: gateway `1.2.0` (`/healthz`, `/v1/ping`, `/v1/me` → `gateway.version`, `--version`, `package.json`). Sem mudança de formato nas rotas existentes (`/v1/me`, pareamento, SSE, encaminhamento, CORS).
 
 ---
 
@@ -490,6 +539,12 @@ Resumo do que foi decidido onde o contrato não fecha o detalhe (tudo compatíve
 | `504 agent_timeout` | PC não respondeu em 95 s (fila + execução). Verifique carga/erros do PC; o app pode consultar o estado do turno. |
 | `429 rate_limited` no pareamento | 10+ falhas de pareamento na janela de 60 s. Espere o `Retry-After`. Atrás de proxy, se **todos** os apps compartilham o mesmo bloqueio, falta `trustProxy: true` (sem isso o IP visto é o do proxy). |
 | `410 pair_expired` / `401 pair_invalid` | Código expirou (> 5 min), já foi usado, foi evictado (mais de 5 ativos) ou digitado errado. Gere outro no PC. |
+| `409 too_many_devices` no pareamento | Já existem `maxDevices` (32) dispositivos pareados. Revogue algum em `DELETE /v1/devices/:id` ou `POST /v1/devices/revoke-others` (abaixo em "Dispositivos") e repita o pareamento: o mesmo código continua válido dentro do TTL (o 409 não consome o código nem conta no rate-limit). |
+| `404 not_found` em `DELETE /v1/devices/:id` | Id desconhecido ou já revogado. Consulte `GET /v1/devices` para ver os ids atuais. A revogação é idempotente na prática (repetir dá 404, não erro de servidor). |
+| `401` logo após revogar um dispositivo | Esperado: o token revogado deixa de valer nas próximas chamadas (inclusive `/v1/me`/SSE). Re-pareie o aparelho. Conexões SSE/requisições já abertas antes da revogação não são interrompidas. |
+| `405` em `/v1/devices*` | Namespace do gateway: `POST/PUT /v1/devices` → `Allow: GET`; `GET/DELETE /v1/devices/revoke-others` → `Allow: POST`; `GET/PUT/POST /v1/devices/:id` → `Allow: DELETE`. `GET /v1/devices/x/y` e `/v1/devices/` → `404`. Nada disso é encaminhado ao PC. |
+| `Strict-Transport-Security` ausente | Esperado quando `publicUrl` é `http://` (dev/testes). Em produção use `publicUrl` https (proxy ou TLS nativo): o HSTS só é enviado nesse caso, em todas as respostas. Atrás do Caddy, o header vem do gateway e é repassado; não o remova no proxy. |
+| `500 internal_error` ao revogar | Falha ao gravar `state.json` (permissão/disco): a revogação foi revertida em memória (nada mudou) e o token segue válido; o erro é logado como `state_save_failed`. Corrija o acesso ao diretório do `stateFile` e repita. |
 | `404 stream_not_found` na SSE | Stream expirou (TTL 30 min), o gateway reiniciou, o turno nunca teve evento ou o `after` pedido é anterior ao buffer disponível. O app chama `GET /v1/turns/:id` e recarrega a sessão; se o turno ainda roda, faz polling do estado. |
 | `409 turn_already_terminal` ao publicar evento | O turno já recebeu `done`/`failed`/`cancelled`; o conector deve parar de publicar naquele `turnId`. |
 | `413 payload_too_large` | Corpo acima de `maxBodyBytes` (2 MiB) ou envelope de `respond` acima de `maxAgentRespondBytes`. Para respostas grandes do PC, aumente `maxAgentRespondBytes`; para entradas grandes, o app/PC deve respeitar o limite. |
@@ -517,18 +572,18 @@ gateway/
 │   ├── version.mjs             # SERVICE, VERSION, PROTOCOL
 │   ├── logger.mjs              # JSON Lines + redação de segredos
 │   ├── util.mjs                # tokens, SHA-256, timing-safe, códigos, sanitização, IP
-│   ├── http.mjs                # CORS, sendJson/sendEmpty, readBody (limite+timeout)
-│   ├── config.mjs              # load/normalize/validate, redactConfigSummary
-│   ├── store.mjs               # DeviceStore, state.json atômico 0600, validação
+│   ├── http.mjs                # CORS, cabeçalhos de segurança (+HSTS), sendJson/sendEmpty, readBody (limite+timeout)
+│   ├── config.mjs              # load/normalize/validate, redactConfigSummary, maxDevices
+│   ├── store.mjs               # DeviceStore, state.json atômico 0600, validação, add/remove/revoke-others/listPublicDevices, TooManyDevicesError
 │   ├── streams.mjs             # StreamHub: buffer por turno, replay, fan-out, TTL/GC, tombstones
-│   └── gateway.mjs             # Gateway: rotas, pareamento, presença/long-poll, forward, SSE, TLS reload
+│   └── gateway.mjs             # Gateway: rotas (inclui /v1/devices*), pareamento+limite, presença/long-poll, forward, SSE, TLS reload, headers de segurança
 ├── deploy/
 │   ├── zerith-gateway.service  # systemd --user
 │   ├── sync-cert.sh            # cópia atômica de cert/chave + SIGHUP (genérico, sem segredos)
 │   └── install-vps.sh          # instalador adaptável (proxy|native; systemd --user)
 └── test/
     ├── helpers.mjs             # setup de gateway, HTTP, SSE reader, MockAgent (não é teste)
-    └── *.test.mjs              # pairing, auth, agent, sse, persistence, tls, config, cli
+    └── *.test.mjs              # pairing, auth, devices, agent, sse, persistence, tls, config, cli
                                 # (tls.test.mjs gera os certificados de teste com openssl em os.tmpdir())
 ```
 

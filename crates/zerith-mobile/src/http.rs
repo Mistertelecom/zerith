@@ -1,7 +1,13 @@
 //! Minimal, closed HTTP/1.1 for the local API: one request per connection,
 //! headers up to 32 KB, body up to 4 MiB with `Content-Length` (no chunked),
-//! read deadline. Same style as `zerith-cli/src/server/http.rs`, plus CORS on
-//! every response and an SSE head writer for long-lived streams.
+//! read deadline. Same style as `zerith-cli/src/server/http.rs`, plus an SSE
+//! head writer for long-lived streams.
+//!
+//! The local API is unauthenticated (loopback only), so it is also NOT a CORS
+//! endpoint: no `Access-Control-Allow-*` headers are emitted and every request
+//! carrying a browser `Origin` (or a cross-site `Sec-Fetch-Site`) is refused,
+//! as is any `Host` that is not a loopback name (DNS rebinding). Only local
+//! processes — the CLI (`pair`/`status`) and the gateway connector — talk to it.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -14,11 +20,56 @@ pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 /// Tempo total para chegar a requisição inteira (cabeçalho + corpo).
 pub const READ_DEADLINE: Duration = Duration::from_secs(15);
 
-/// CORS headers sent on every response (contract §Rotas do gateway).
-pub const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, Accept\r\n\
-Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS\r\n\
-Access-Control-Expose-Headers: Content-Type\r\n";
+/// Loopback host names accepted in the `Host` header of local API requests.
+/// Anything else is a DNS-rebinding attempt and gets `403`.
+fn host_is_loopback(value: &str) -> bool {
+    let host = value.trim();
+    // Split `name:port` / `[::1]:port` without trusting the port.
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inside, tail)) => {
+                if !(tail.is_empty() || tail.starts_with(':')) {
+                    return false;
+                }
+                inside
+            }
+            None => return false,
+        }
+    } else {
+        host.split_once(':').map_or(host, |(h, _)| h)
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Guards every request that reaches the local API.
+///
+/// The API has no authentication because it only listens on loopback; these
+/// checks keep the user's browser from becoming a client of it:
+/// - `Host` must be a loopback name (`127.0.0.1`, `localhost`, `[::1]`): a
+///   rebinding domain resolves to loopback but keeps its own `Host`.
+/// - `Origin` is refused outright: this API serves no browser page, so any
+///   origin is a third-party page (or a local dev server) trying to call it.
+/// - `Sec-Fetch-Site` other than `none`/`same-origin` is refused as well.
+/// These checks can stay even if a future version adds its own CORS policy.
+pub fn validate_local_request(req: &Request) -> Result<(), HttpError> {
+    let Some(host) = req.header("host") else {
+        return Err(err(403, "requisição local sem Host"));
+    };
+    if !host_is_loopback(host) {
+        return Err(err(403, "Host não é loopback"));
+    }
+    if req.header("origin").is_some() {
+        return Err(err(403, "origem de navegador recusada na API local"));
+    }
+    if let Some(site) = req.header("sec-fetch-site") {
+        let site = site.trim().to_ascii_lowercase();
+        if !(site == "none" || site == "same-origin") {
+            return Err(err(403, "requisição entre sites recusada na API local"));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct Request {
@@ -215,8 +266,8 @@ pub fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Writes a complete JSON response (CORS included) and flushes. The caller
-/// closes the connection afterwards.
+/// Writes a complete JSON response (local security headers included) and
+/// flushes. The caller closes the connection afterwards.
 pub fn write_json<W: Write>(w: &mut W, status: u16, body: &Value) -> std::io::Result<()> {
     let text = serde_json::to_string(body)
         .unwrap_or_else(|_| "{\"error\":\"erro interno\",\"code\":\"internal_error\"}".to_string());
@@ -224,18 +275,19 @@ pub fn write_json<W: Write>(w: &mut W, status: u16, body: &Value) -> std::io::Re
         w,
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
-         {CORS_HEADERS}Connection: close\r\n\r\n{text}",
+         Connection: close\r\n\r\n{text}",
         reason(status),
         text.len()
     )?;
     w.flush()
 }
 
-/// `204 No Content` with CORS (preflight and empty answers).
+/// `204 No Content` (empty answers and raw preflights without `Origin`).
 pub fn write_empty<W: Write>(w: &mut W, status: u16) -> std::io::Result<()> {
     write!(
         w,
-        "HTTP/1.1 {status} {}\r\n{CORS_HEADERS}Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         reason(status)
     )?;
     w.flush()
@@ -249,9 +301,9 @@ Connection: keep-alive\r\n\
 X-Accel-Buffering: no\r\n\
 X-Content-Type-Options: nosniff\r\n";
 
-/// Writes the SSE response head (status line, contract headers and CORS).
+/// Writes the SSE response head (status line and contract headers).
 pub fn write_sse_head<W: Write>(w: &mut W) -> std::io::Result<()> {
-    write!(w, "{SSE_HEAD}{CORS_HEADERS}\r\n")?;
+    write!(w, "{SSE_HEAD}\r\n")?;
     w.flush()
 }
 
@@ -271,7 +323,7 @@ mod tests {
     #[test]
     fn valid_request_with_body_query_and_headers() {
         let r = parse(
-            b"PATCH /v1/sessions/abc?limit=5&query=ol%C3%A1+mundo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            b"PATCH /v1/sessions/abc?limit=5&query=ol%C3%A1+mundo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
         assert_eq!(
@@ -287,7 +339,7 @@ mod tests {
 
     #[test]
     fn options_asterisk_is_accepted() {
-        let r = parse(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let r = parse(b"OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         assert_eq!((r.method.as_str(), r.path.as_str()), ("OPTIONS", "*"));
         let r = parse(b"OPTIONS /v1/sessions HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(
@@ -346,22 +398,19 @@ mod tests {
         assert!(s.contains("Content-Type: application/json; charset=utf-8\r\n"));
         assert!(s.contains("Content-Length: 11\r\n"));
         assert!(s.contains("Connection: close"));
-        assert!(s.contains("Access-Control-Allow-Origin: *\r\n"));
-        assert!(s.contains(
-            "Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, Accept\r\n"
-        ));
-        assert!(s.contains("Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS\r\n"));
-        assert!(s.contains("Access-Control-Expose-Headers: Content-Type\r\n"));
+        // No CORS: the local API is unauthenticated and must not be readable
+        // from a browser page.
+        assert!(!s.to_ascii_lowercase().contains("access-control-"), "{s}");
         assert!(s.ends_with("\r\n\r\n{\"ok\":true}"));
     }
 
     #[test]
-    fn empty_and_sse_responses_carry_cors() {
+    fn empty_and_sse_responses_carry_no_cors() {
         let mut out = Vec::new();
         write_empty(&mut out, 204).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("HTTP/1.1 204 No Content\r\n"));
-        assert!(s.contains("Access-Control-Allow-Origin: *"));
+        assert!(!s.to_ascii_lowercase().contains("access-control-"), "{s}");
         assert!(s.contains("Content-Length: 0"));
 
         let mut out = Vec::new();
@@ -372,7 +421,58 @@ mod tests {
         assert!(s.contains("Cache-Control: no-cache\r\n"));
         assert!(s.contains("Connection: keep-alive\r\n"));
         assert!(s.contains("X-Accel-Buffering: no\r\n"));
-        assert!(s.contains("Access-Control-Allow-Origin: *"));
+        assert!(!s.to_ascii_lowercase().contains("access-control-"), "{s}");
         assert!(s.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn local_request_guard_accepts_loopback_and_refuses_browsers() {
+        let make = |headers: &[(&str, &str)]| Request {
+            method: "GET".into(),
+            path: "/v1/health".into(),
+            query: String::new(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+                .collect(),
+            body: Vec::new(),
+        };
+        // Loopback hosts pass: localhost, 127.0.0.1, [::1], with or without port.
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8787",
+            "localhost",
+            "LOCALHOST:8787",
+            "[::1]",
+            "[::1]:8787",
+        ] {
+            assert!(
+                validate_local_request(&make(&[("host", host)])).is_ok(),
+                "host legítimo {host} recusado"
+            );
+        }
+        // Loopback host + same-origin/none fetch metadata (typed by the
+        // user, e.g. Ctrl+T to 127.0.0.1) still passes the metadata check.
+        for site in ["none", "same-origin"] {
+            let r = make(&[("host", "127.0.0.1"), ("sec-fetch-site", site)]);
+            assert!(validate_local_request(&r).is_ok(), "sec-fetch-site {site}");
+        }
+        // Missing Host, non-loopback Host, browser Origin and cross-site are 403.
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("host", "evil.example")],
+            vec![("host", "127.0.0.1.evil.example:8787")],
+            vec![("host", "[::1]evil")],
+            vec![("host", "127.0.0.1"), ("origin", "https://evil.example")],
+            vec![("host", "127.0.0.1"), ("origin", "null")],
+            vec![("host", "127.0.0.1"), ("sec-fetch-site", "cross-site")],
+            vec![("host", "127.0.0.1"), ("sec-fetch-site", "same-site")],
+        ];
+        for headers in cases {
+            let e = validate_local_request(&make(&headers)).expect_err(&format!(
+                "deveria recusar {headers:?}"
+            ));
+            assert_eq!(e.status, 403, "{headers:?}");
+        }
     }
 }

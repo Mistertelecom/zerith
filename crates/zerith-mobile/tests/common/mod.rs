@@ -306,7 +306,8 @@ impl TestEnv {
                 );
                 assert_eq!(resp.header("cache-control"), Some("no-cache"));
                 assert_eq!(resp.header("x-accel-buffering"), Some("no"));
-                assert_eq!(resp.header("access-control-allow-origin"), Some("*"));
+                // A API local não é CORS: nenhum cabeçalho Access-Control-*.
+                assert_eq!(resp.header("access-control-allow-origin"), None);
                 SseStream {
                     reader: BufReader::new(resp.into_reader()),
                 }

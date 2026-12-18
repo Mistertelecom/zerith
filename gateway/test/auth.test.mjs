@@ -174,38 +174,60 @@ test('rotas inexistentes, métodos errados e rotas local-only (não encaminhadas
   await agent.stop();
 });
 
-test('CORS: OPTIONS → 204 com cabeçalhos exatos; respostas de erro também têm CORS', async (t) => {
+test('CORS: OPTIONS → 204 com cabeçalhos exatos; respostas de erro também têm CORS e cabeçalhos de segurança', async (t) => {
   const ctx = await setupGateway(t);
-  for (const pathname of ['/v1/sessions', '/v1/me', '/agent/poll', '/v1/turns/abc/events', '/rota-inexistente']) {
+  const security = {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'permissions-policy': 'camera=(),microphone=(),geolocation=()',
+  };
+  const assertSecurity = (headers, label) => {
+    for (const [name, value] of Object.entries(security)) assert.equal(headers.get(name), value, `${label}: ${name}`);
+    // publicUrl http (dev/testes): sem HSTS.
+    assert.equal(headers.get('strict-transport-security'), null, `${label}: sem HSTS em http`);
+  };
+  for (const pathname of ['/v1/sessions', '/v1/me', '/v1/devices', '/agent/poll', '/v1/turns/abc/events', '/rota-inexistente']) {
     const res = await fetch(ctx.base + pathname, {
       method: 'OPTIONS',
       headers: {
         Origin: 'https://app.example',
         'Access-Control-Request-Method': 'POST',
-        'Access-Control-Request-Headers': 'authorization, content-type, last-event-id',
+        'Access-Control-Request-Headers': 'authorization, content-type, last-event-id, cache-control',
       },
     });
     assert.equal(res.status, 204, pathname);
     assert.equal(await res.text(), '');
     assert.equal(res.headers.get('access-control-allow-origin'), '*');
-  assert.equal(res.headers.get('access-control-allow-headers'), 'Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control');
+    assert.equal(res.headers.get('access-control-allow-headers'), 'Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control');
     assert.equal(res.headers.get('access-control-allow-methods'), 'GET,POST,PATCH,DELETE,OPTIONS');
     assert.equal(res.headers.get('access-control-expose-headers'), 'Content-Type');
+    assertSecurity(res.headers, `OPTIONS ${pathname}`);
+    // OPTIONS não exige auth (inclusive nas rotas novas de dispositivos).
+    assert.equal(res.headers.get('allow'), null);
   }
 
-  // 401, 404, 405 e 413 também incluem CORS.
+  // 401, 404, 405 e 413 também incluem CORS e cabeçalhos de segurança.
   const unauth = await request(ctx.base, '/v1/me');
   assert.equal(unauth.headers.get('access-control-allow-origin'), '*');
+  assertSecurity(unauth.headers, '401 /v1/me');
   const notFound = await request(ctx.base, '/nao-existe');
   assert.equal(notFound.headers.get('access-control-allow-origin'), '*');
+  assertSecurity(notFound.headers, '404');
+  const notAllowed = await request(ctx.base, '/v1/devices', { method: 'POST' });
+  assert.equal(notAllowed.status, 405);
+  assert.equal(notAllowed.headers.get('access-control-allow-origin'), '*');
+  assertSecurity(notAllowed.headers, '405 /v1/devices');
 
-  // Resposta 204 do agente (respond desconhecido) e 202 de events incluem CORS.
+  // Resposta 204 do agente (respond desconhecido) e 202 de events incluem CORS + segurança.
   const respond = await request(ctx.base, '/agent/respond', { method: 'POST', agentToken: AGENT_TOKEN, body: { id: 'cmd_inexistente', status: 200, body: '' } });
   assert.equal(respond.status, 204);
   assert.equal(respond.headers.get('access-control-allow-origin'), '*');
+  assertSecurity(respond.headers, '204 respond');
   const evt = await request(ctx.base, '/agent/events', { method: 'POST', agentToken: AGENT_TOKEN, body: { turnId: 'cors1', type: 'notice', data: { text: 'oi' } } });
   assert.equal(evt.status, 202);
   assert.equal(evt.headers.get('access-control-allow-origin'), '*');
+  assertSecurity(evt.headers, '202 events');
 });
 
 test('limite de corpo configurável: no limite encaminha; Content-Length e chunked acima → 413 sem enfileirar', async (t) => {

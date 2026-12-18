@@ -3406,27 +3406,27 @@ role = "bng"
     #[test]
     fn ssh_jump_probe_args_separates_port_and_supports_askpass() {
         let (args, jh, jp) =
-            ssh_jump_probe_args("joao72991@45.232.64.142:9090", "10.68.68.2:22", None, true);
-        assert_eq!(jh, "45.232.64.142");
+            ssh_jump_probe_args("netops@198.51.100.10:9090", "192.0.2.11:22", None, true);
+        assert_eq!(jh, "198.51.100.10");
         assert_eq!(jp, 9090);
         assert!(args.contains(&"NumberOfPasswordPrompts=1".to_string()));
         assert!(!args.contains(&"BatchMode=yes".to_string()));
         assert!(args.windows(2).any(|w| w == ["-p", "9090"]), "{args:?}");
         assert!(
             args.windows(3)
-                .any(|w| w == ["-W", "10.68.68.2:22", "joao72991@45.232.64.142"]),
+                .any(|w| w == ["-W", "192.0.2.11:22", "netops@198.51.100.10"]),
             "{args:?}"
         );
 
         let (alias_args, ah, ap) =
-            ssh_jump_probe_args("amauri-borda-jump", "10.68.68.2:22", None, false);
-        assert_eq!(ah, "amauri-borda-jump");
+            ssh_jump_probe_args("alfa-borda-jump", "192.0.2.11:22", None, false);
+        assert_eq!(ah, "alfa-borda-jump");
         assert_eq!(ap, 22);
         assert!(alias_args.contains(&"BatchMode=yes".to_string()));
         assert!(!alias_args.contains(&"-p".to_string()));
         assert!(alias_args
             .windows(3)
-            .any(|w| w == ["-W", "10.68.68.2:22", "amauri-borda-jump"]));
+            .any(|w| w == ["-W", "192.0.2.11:22", "alfa-borda-jump"]));
     }
 
     #[test]

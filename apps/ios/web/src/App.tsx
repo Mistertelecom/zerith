@@ -14,15 +14,25 @@ import { Home } from './components/Home';
 import { Chat } from './components/Chat';
 import { NewConversation } from './components/NewConversation';
 import { Settings } from './components/Settings';
+import { Inventory } from './components/Inventory';
+import { Memory } from './components/Memory';
+import { Usage } from './components/Usage';
+import { TabBar } from './components/TabBar';
+import { AppLock } from './components/AppLock';
 import { BrandMark, Wordmark } from './components/Brand';
 import {
   hasNativeBridge,
   isNative,
+  nativeAuthenticate,
   nativeAppReady,
+  nativeGetDeviceInfo,
   nativeHaptic,
   nativeOpenUrl,
   nativeShare,
+  onNativeLifecycle,
+  type BiometryType,
   type HapticStyle,
+  type NativeAuthResult,
 } from './lib/bridge';
 import { copyText } from './lib/clipboard';
 import { isCompleteCode, parsePairingInput, setDeepLinkHandler } from './lib/deepLink';
@@ -100,6 +110,11 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [native] = useState<boolean>(() => isNative());
   const [handoffForChat, setHandoffForChat] = useState<ChatHandoff | null>(null);
+  // ── v1.2: bloqueio do app ────────────────────────────────────────────────
+  const [appLockEnabled, setAppLockEnabledState] = useState<boolean>(() => getPref(PREF_KEYS.appLock) === '1');
+  const [locked, setLocked] = useState<boolean>(() => getPref(PREF_KEYS.appLock) === '1');
+  const [lockAvailable, setLockAvailable] = useState<boolean>(false);
+  const [biometryType, setBiometryType] = useState<BiometryType>(() => 'none');
 
   const clientRef = useRef<ZerithClient | null>(null);
   const demoRef = useRef<DemoClient | null>(null);
@@ -113,11 +128,13 @@ export function App() {
   const themePrefRef = useRef(themePref);
   const toastTimerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
+  const appLockRef = useRef(appLockEnabled);
   const handleIncomingRef = useRef<(raw: string) => void>(() => undefined);
   phaseRef.current = phase;
   modeRef.current = mode;
   hapticsRef.current = hapticsEnabled;
   themePrefRef.current = themePref;
+  appLockRef.current = appLockEnabled;
 
   // ── Toast ────────────────────────────────────────────────────────────────
   const pushToast = useCallback((message: string, options?: ToastTone | ToastOptions) => {
@@ -187,6 +204,55 @@ export function App() {
     mq?.addEventListener?.('change', onChange);
     return () => mq?.removeEventListener?.('change', onChange);
   }, [themePref]);
+
+  // ── v1.2: biometria disponível + bloqueio ao voltar do segundo plano ──────
+  useEffect(() => {
+    let on = true;
+    if (!hasNativeBridge()) {
+      setLockAvailable(false);
+      return;
+    }
+    if (isNative()) {
+      void nativeGetDeviceInfo().then((info) => {
+        if (!on) return;
+        if (info) {
+          const bt = (info.biometryType ?? 'none') as BiometryType;
+          setBiometryType(bt);
+          const avail = info.biometryAvailable === true || info.passcodeAvailable === true || bt === 'faceId' || bt === 'touchId';
+          setLockAvailable(avail);
+        } else {
+          setLockAvailable(true);
+          setBiometryType('passcode');
+        }
+      });
+    } else {
+      // bridge presente sem shell nativo (testes/harness): trata como disponível
+      setLockAvailable(true);
+      setBiometryType('faceId');
+    }
+    return () => {
+      on = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    // Monta o lock já no "inactive"/"background" (antes do overlay nativo sair),
+    // para não haver flash de conteúdo ao voltar do app switcher.
+    const lockNow = () => {
+      if (appLockRef.current) setLocked(true);
+    };
+    const off = onNativeLifecycle((state) => {
+      if (state === 'inactive' || state === 'background') lockNow();
+    });
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') lockNow();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      off();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
 
   // ── Rota por hash ────────────────────────────────────────────────────────
   useEffect(() => {
@@ -314,6 +380,16 @@ export function App() {
       demoRef.current = null;
       await clearCredentials();
       clearLocalSessionCache();
+      // Segurança: sair/desconectar (inclusive por revogação do dispositivo)
+      // desarma o bloqueio do app para que o onboarding não fique atrás do lock.
+      try {
+        setPref(PREF_KEYS.appLock, '0');
+      } catch {
+        /* noop */
+      }
+      appLockRef.current = false;
+      setAppLockEnabledState(false);
+      setLocked(false);
       if (!aliveRef.current) return;
       activateDummy(prevUrl);
       setHandoffForChat(null);
@@ -337,6 +413,73 @@ export function App() {
     setHandoffForChat(null);
   }, []);
   const getHandoff = useCallback(() => handoffRef.current, []);
+
+  // ── v1.2: autenticação local / bloqueio do app ───────────────────────────
+  const authenticate = useCallback(async (reason?: string): Promise<NativeAuthResult> => {
+    if (!hasNativeBridge()) {
+      return { ok: false, code: 'unavailable', biometryType: 'none', message: 'Autenticação nativa indisponível.' };
+    }
+    const res = await nativeAuthenticate(reason);
+    if (res.ok && res.biometryType && res.biometryType !== 'none') setBiometryType(res.biometryType);
+    return res;
+  }, []);
+
+  const unlock = useCallback(
+    async (): Promise<{ ok: boolean; code?: string; message?: string }> => {
+      if (!hasNativeBridge()) {
+        // Navegador/preview sem biometria: liberação local explícita.
+        setLocked(false);
+        return { ok: true };
+      }
+      const res = await authenticate('Desbloqueie o Zerith para continuar.');
+      if (res.ok) {
+        setLocked(false);
+        return { ok: true };
+      }
+      return { ok: false, code: res.code, message: res.message };
+    },
+    [authenticate],
+  );
+
+  const setAppLockEnabled = useCallback(
+    async (enabled: boolean) => {
+      if (enabled) {
+        if (hasNativeBridge()) {
+          const res = await authenticate('Ative o bloqueio do Zerith.');
+          if (!res.ok) {
+            pushToast(res.cancelled ? 'Ativação do bloqueio cancelada.' : 'Não foi possível autenticar para ativar o bloqueio.', 'warning');
+            return;
+          }
+        }
+        try {
+          setPref(PREF_KEYS.appLock, '1');
+        } catch {
+          /* noop */
+        }
+        appLockRef.current = true;
+        setAppLockEnabledState(true);
+        pushToast('Bloqueio do app ativado. O Zerith vai pedir autenticação ao abrir e ao voltar do segundo plano.', 'success');
+      } else {
+        if (hasNativeBridge()) {
+          const res = await authenticate('Desative o bloqueio do Zerith.');
+          if (!res.ok) {
+            pushToast(res.cancelled ? 'Alteração do bloqueio cancelada.' : 'Não foi possível autenticar para desativar o bloqueio.', 'warning');
+            return;
+          }
+        }
+        try {
+          setPref(PREF_KEYS.appLock, '0');
+        } catch {
+          /* noop */
+        }
+        appLockRef.current = false;
+        setAppLockEnabledState(false);
+        setLocked(false);
+        pushToast('Bloqueio do app desativado.', 'info');
+      }
+    },
+    [authenticate, pushToast],
+  );
 
   // ── Deep link (nativo → window.__zerithDeepLink) ─────────────────────────
   const handleIncomingDeepLink = useCallback(
@@ -423,7 +566,7 @@ export function App() {
         } else {
           setPhase('app');
           phaseRef.current = 'app';
-          const known = /^#\/(home|chat|new|settings)/.test(window.location.hash || '');
+          const known = /^#\/(home|chat|new|settings|inventory|memory|usage)/.test(window.location.hash || '');
           if (!known) navigate('/home', { replace: true });
         }
         return;
@@ -553,6 +696,15 @@ export function App() {
       },
       lastGatewayUrl: getPref(PREF_KEYS.lastGateway) || '',
       native,
+      appLockEnabled,
+      setAppLockEnabled,
+      locked,
+      unlock,
+      authenticate,
+      lockAvailable,
+      biometryType,
+      biometryLabel:
+        biometryType === 'faceId' ? 'Face ID' : biometryType === 'touchId' ? 'Touch ID' : 'senha do aparelho',
     };
   }, [
     client,
@@ -572,6 +724,13 @@ export function App() {
     effectiveTheme,
     hapticsEnabled,
     native,
+    appLockEnabled,
+    setAppLockEnabled,
+    locked,
+    unlock,
+    authenticate,
+    lockAvailable,
+    biometryType,
   ]);
 
   if (!api) {
@@ -584,6 +743,8 @@ export function App() {
   }
 
   const showOnboarding = phase === 'onboarding' || route.name === 'onboarding';
+  const rootTab = route.name === 'home' || route.name === 'inventory' || route.name === 'memory' || route.name === 'usage' || route.name === 'settings';
+  const rootScreen = route.name === 'settings' ? <Settings /> : route.name === 'inventory' ? <Inventory /> : route.name === 'memory' ? <Memory /> : route.name === 'usage' ? <Usage /> : <Home />;
   return (
     <AppCtx.Provider value={api}>
       <div className={`app-shell ${mode === 'demo' ? 'app-shell--demo' : ''}`} data-mode={mode} data-theme-effective={effectiveTheme}>
@@ -594,11 +755,16 @@ export function App() {
           <Chat key={route.sessionId} sessionId={route.sessionId} handoff={handoffForChat} />
         ) : route.name === 'new' ? (
           <NewConversation />
-        ) : route.name === 'settings' ? (
-          <Settings />
+        ) : rootTab ? (
+          <div className="tabbed-shell">
+            <div className="tabbed-content">{rootScreen}</div>
+            <TabBar active={route.name as 'home' | 'inventory' | 'memory' | 'usage' | 'settings'} />
+          </div>
         ) : (
           <Home />
         )}
+
+        {locked ? <AppLock /> : null}
 
         {toast ? (
           <div className="toast-wrap" aria-live="polite" aria-atomic="true">

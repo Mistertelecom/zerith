@@ -4,10 +4,15 @@ import type {
   ApprovalDecision,
   Bootstrap,
   CreateSessionInput,
+  DevicesResponse,
   DoneEventData,
+  InventoryResponse,
   ListSessionsOptions,
+  MemoryResponse,
   MeResponse,
   PairResponse,
+  RevokeDeviceResponse,
+  RevokeOthersResponse,
   SessionDetail,
   SessionSummary,
   StartTurnInput,
@@ -17,6 +22,7 @@ import type {
   TurnState,
   TurnSubscriptionHandlers,
   UpdateSessionInput,
+  UsageResponse,
   ZerithClient,
 } from './types';
 
@@ -343,6 +349,41 @@ export class GatewayClient implements ZerithClient {
 
   subscribeTurn(turnId: string, handlers: TurnSubscriptionHandlers): () => void {
     return new TurnStream(this, turnId, handlers).start();
+  }
+
+  // ── Extensões v1.2 (docs/mobile-extensions.md) ────────────────────────────
+  // Somente leitura no PC; dispositivos são atendidos pelo gateway.
+  getInventory(): Promise<InventoryResponse> {
+    return this.request<InventoryResponse>('/v1/inventory', { timeoutMs: 20_000 });
+  }
+
+  getMemory(limit = 200): Promise<MemoryResponse> {
+    const safe = Math.min(500, Math.max(1, Math.round(Number.isFinite(limit) ? limit : 200)));
+    return this.request<MemoryResponse>(`/v1/memory?limit=${safe}`, { timeoutMs: 20_000 });
+  }
+
+  getUsage(hours: number): Promise<UsageResponse> {
+    const safe = [24, 168, 720].includes(hours) ? hours : 24;
+    return this.request<UsageResponse>(`/v1/usage?hours=${safe}`, { timeoutMs: 20_000 });
+  }
+
+  listDevices(): Promise<DevicesResponse> {
+    return this.request<DevicesResponse>('/v1/devices', { timeoutMs: 15_000 });
+  }
+
+  revokeDevice(id: string): Promise<RevokeDeviceResponse> {
+    return this.request<RevokeDeviceResponse>(`/v1/devices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      timeoutMs: 15_000,
+    });
+  }
+
+  revokeOtherDevices(): Promise<RevokeOthersResponse> {
+    return this.request<RevokeOthersResponse>('/v1/devices/revoke-others', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 15_000,
+    });
   }
 }
 

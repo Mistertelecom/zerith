@@ -17,6 +17,7 @@
 pub mod api;
 pub mod config;
 pub mod engine;
+pub mod extensions;
 pub mod gateway;
 pub mod http;
 pub mod hub;

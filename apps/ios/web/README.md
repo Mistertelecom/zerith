@@ -20,8 +20,9 @@ Interface do app iOS do Zerith: um app React + Vite empacotado no bundle do WKWe
 - `npm run dev` — servidor Vite (`127.0.0.1:5173`).
 - `npm run build` — `tsc --noEmit && vite build` → `dist/` (é o que o `sync_web.py` e o preview usam).
 - `npm run preview` — serve `dist` em `http://127.0.0.1:8795` (`strictPort`).
-- `npm run capture` — `node scripts/capture.mjs`: 24 PNGs em `previews/` (390×844, SE 375×667,
-  Pro Max 430×932, tema claro, aprovação/pergunta/ajustes/nova conversa) + `capture-manifest.json`.
+- `npm run capture` — `node scripts/capture.mjs`: 34 PNGs em `previews/` (390×844, SE 375×667,
+  Pro Max 430×932, tema claro, aprovação/pergunta/ajustes/nova conversa, tab bar, Inventário +
+  detalhe, Memória, Uso, Segurança e App Lock) + `capture-manifest.json` (caminhos relativos).
   `--only "04,05"` filtra por prefixo; `--base`/`--out` sobrescrevem URL/saída.
 - `npm run e2e` — `node scripts/e2e.mjs`: fluxo de ponta a ponta no modo demonstração (17 passos;
   ver abaixo). Relatório em `previews/e2e-report.json`; screenshots em `previews/e2e/`.
@@ -34,12 +35,14 @@ Interface do app iOS do Zerith: um app React + Vite empacotado no bundle do WKWe
 
 ## Rotas e parâmetros
 
-Rotas por hash (`src/lib/router.ts`): `#/onboarding`, `#/home`, `#/new`, `#/chat/:sessionId`,
-`#/settings`. Query string: `?demo=1` entra na demonstração; `?demo=0` força o modo real;
+Rotas por hash (`src/lib/router.ts`): `#/onboarding`, `#/home`, `#/inventory`, `#/memory`, `#/usage`,
+`#/new`, `#/chat/:sessionId`, `#/settings`. Query string: `?demo=1` entra na demonstração; `?demo=0` força o modo real;
 `?onboarding=1` abre o pareamento; `?fresh=1` ignora credenciais salvas; `?nosw=1` não registra SW.
 Credenciais ficam no Keychain via bridge (`zerith.deviceToken`, `zerith.gatewayUrl`,
 `zerith.device`, `zerith.pendingPair`), com fallback `localStorage` fora do app nativo. Tema em
-`zerith.theme` (`dark` | `light` | `auto`); hápticos em `zerith.haptics`.
+`zerith.theme` (`dark` | `light` | `auto`); hápticos em `zerith.haptics`; bloqueio em `zerith.appLock`.
+No modo demo, tudo é fictício (`src/lib/extensionData.ts`, `demoData.ts`, `demoScripts.ts`):
+"Marina", `PC-Marina`, hosts `.example`/RFC 5737 — nada de dados reais do usuário.
 
 ## Modo demonstração (`DemoClient`)
 
@@ -106,10 +109,16 @@ O shell serve o bundle por `zerithapp://localhost` (WKURLSchemeHandler); nada de
   hairline; Negar ghost com texto danger; Interromper ghost), resultado flat; pergunta com barra
   de progresso, opções hairline com marcador 18 px, CTA branco/preto; pickers, menu, renomear e
   confirmações no mesmo idioma.
-- `src/styles/settings.css` + `Settings.tsx` — topbar com voltar + "Ajustes" (título único);
-  grupos em caixa-alta 11/600; cartões layer-1 hairline raio 16; Conexão com status, dispositivo,
+- `src/styles/settings.css` + `Settings.tsx` — mesma estrutura das abas raiz (marca + título
+  "Ajustes", sem seta de voltar); grupos em caixa-alta 11/600; cartões layer-1 hairline raio 16; Conexão com status, dispositivo,
   PC, workspace (label + path mono), fatos, gateway copiável, ações ghost/danger contidas;
-  Aparência com segmented e switch monocromáticos; Sobre; Segurança.
+  Aparência com segmented e switch monocromáticos; Sobre; Segurança (App Lock + dispositivos
+  pareados, revogação).
+- `src/styles/extensions.css` + `Inventory.tsx` / `Memory.tsx` / `Usage.tsx` / `TabBar.tsx` /
+  `AppLock.tsx` — v1.2: tab bar inferior (Home, Inventário, Memória, Uso, Ajustes), telas raiz
+  com cabeçalho marca + título como a Home; resumo do Inventário em 4 colunas + linha de Clientes;
+  sheet de detalhe; Memória somente leitura (fatos/páginas); Uso por janela; overlay de bloqueio
+  (Face ID/Touch ID no app nativo, liberação local no navegador).
 - `index.html`, `public/manifest.webmanifest`, `public/favicon.svg`, `public/icons/*` — primeiro
   paint `#08090c`, tema claro `#ffffff`, título "Zerith — seu agente no computador", ícones
   monocromáticos gerados por `scripts/gen_icons.py`.
@@ -125,11 +134,12 @@ estendida; chips 40 em trilho 46). Contraste: texto essencial em `--label-tertia
 Pendência cosmética: `.eyebrow` e `.live-strip-step` ainda usam 10.5px (subir para 11px na próxima
 passada, junto com `[data-motion="reduced"]` além de `prefers-reduced-motion`).
 
-## O que foi validado (build v2.1 — 17/12/2026)
+## O que foi validado (v1.2 — 18/12/2026)
 
-- `npm run build` verde (tsc + vite): `dist/assets/index-Vb9p6WG0.js` (487 kB) +
-  `dist/assets/style-BKYtHs3x.css` (118 kB). Preview `http://127.0.0.1:8795` servindo esse hash.
-- `node scripts/capture.mjs`: 24/24 PNGs gerados, sem erros de console (`previews/capture-manifest.json`).
+- `npm run build` verde (tsc + vite) com a CSP `<meta http-equiv="Content-Security-Policy">` no
+  `dist/index.html` (`script-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'none'`).
+- `node scripts/capture.mjs`: 34/34 PNGs gerados, sem erros de console (`previews/capture-manifest.json`,
+  caminhos relativos à pasta `previews/`).
 - `node scripts/e2e.mjs`: **17/17 passos OK, 0 falhas**, 0 erros de console/pageerror (só o
   `ERR_CONNECTION_REFUSED` esperado do teste deliberado de gateway inalcançável; ver
   `previews/e2e-report.json`). Cobre: Home demo (saudação, PC online, busca, chips, agrupamento),
@@ -149,7 +159,8 @@ passada, junto com `[data-motion="reduced"]` além de `prefers-reduced-motion`).
 
 - Sem logos oficiais dos provedores no bundle móvel: usa-se ponto neutro + nome do modelo (sem
   cores de provedor). Se quiser paridade total com o desktop, copiar `<Logo>`/assets do 9router.
-- Sem rota de revogação remota: revogar é feito nas configurações do PC (documentado em Ajustes).
+- Revogação de dispositivos: feita no gateway pelo próprio app (Ajustes → Segurança → dispositivos
+  pareados: revogar este ou remover outros). O PC só lista quem está pareado.
 - "Trabalhou por X · N ações" / "fim do turno · hora · duração" (resumo de trabalho do desktop)
   não foram implementados nesta rodada; o rodapé da resposta mostra modelo + uso + Copiar.
 - Texturas/diffs ricos do chat desktop não têm roteiro próprio no demo; o CSS já cobre

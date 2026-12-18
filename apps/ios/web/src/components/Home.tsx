@@ -33,6 +33,7 @@ import {
 } from '../lib/format';
 import { onNativeLifecycle } from '../lib/bridge';
 import { cacheBootstrap, cacheSessions, readCachedBootstrap, readCachedSessions } from '../lib/storage';
+import { DEMO_USER_FIRST_NAME } from '../lib/demoData';
 import type { Bootstrap, MeResponse, SessionSummary } from '../lib/types';
 
 type FilterKey = 'all' | 'running' | 'archived';
@@ -175,7 +176,7 @@ export function Home() {
 
   const errorCode = error instanceof GatewayError ? error.code : error ? 'network_error' : null;
   const greeting = useMemo(() => {
-    const name = client.mode === 'demo' ? 'João' : me?.device?.name ? extractGreetingName(me.device.name) : null;
+    const name = client.mode === 'demo' ? DEMO_USER_FIRST_NAME : me?.device?.name ? extractGreetingName(me.device.name) : null;
     return greetingFor(new Date(now), name ? `iPhone de ${name}` : null);
   }, [now, me, client.mode]);
 
@@ -577,7 +578,7 @@ export function Home() {
   );
 }
 
-/** Extrai "João" de "iPhone de João" para a saudação. */
+/** Extrai "Marina" de "iPhone de Marina" para a saudação. */
 function extractGreetingName(deviceName: string): string | null {
   const clean = (deviceName || '').trim();
   if (!clean) return null;

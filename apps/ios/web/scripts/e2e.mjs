@@ -125,8 +125,8 @@ await step('Demo abre direto na Home com sessões e status do PC', async () => {
   await sleep(500);
   const cards = await page.locator('.session-card').count();
   assert(cards === 6, `esperava 6 sessões, veio ${cards}`);
-  assert((await txt('.home-greeting')).includes('João'), 'saudação deveria citar João');
-  assert((await txt('.agent-bar')).includes('PC-João'), 'barra do agente deveria mostrar PC-João');
+  assert((await txt('.home-greeting')).includes('Marina'), 'saudação deveria citar Marina');
+  assert((await txt('.agent-bar')).includes('PC-Marina'), 'barra do agente deveria mostrar PC-Marina');
   assert((await txt('.agent-bar-status')).includes('Online'), 'PC deveria estar online no demo');
   assert((await page.locator('.demo-chip').count()) === 1, 'chip demo ausente');
   const titles = await page.locator('.session-title').allTextContents();
@@ -558,8 +558,8 @@ await step('Ajustes: cartão de conexão, tema claro/escuro e hápticos', async 
   await page.waitForSelector('.settings-screen .conn-card', { timeout: 10000 });
   await sleep(500);
   const conn = await txt('.conn-card');
-  assert(conn.includes('iPhone de João'), 'cartão deveria citar o iPhone');
-  assert(conn.includes('PC-João'), 'cartão deveria citar o PC');
+  assert(conn.includes('iPhone de Marina'), 'cartão deveria citar o iPhone');
+  assert(conn.includes('PC-Marina'), 'cartão deveria citar o PC');
   assert(conn.includes('Windows'), 'cartão deveria citar o SO do PC');
   assert(conn.includes('https://demo.zerith.app'), 'cartão deveria mostrar o gateway');
   assert(conn.includes('Workspace padrão'), 'cartão deveria mostrar o workspace padrão');
@@ -578,8 +578,8 @@ await step('Ajustes: cartão de conexão, tema claro/escuro e hápticos', async 
   assert((await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark', 'Automático com sistema escuro deveria resolver dark');
   await page.locator('.theme-seg-item', { hasText: 'Escuro' }).click();
   await sleep(200);
-  // hápticos
-  const sw = page.locator('.switch');
+  // hápticos (a tela de Segurança tem um segundo switch — o do bloqueio do app)
+  const sw = page.locator('.switch[aria-label="Vibração e hápticos"]');
   assert((await sw.getAttribute('aria-checked')) === 'true', 'switch de hápticos deveria iniciar ligado');
   await sw.click();
   await sleep(200);
@@ -658,7 +658,7 @@ await step('Sair da demonstração → onboarding com aviso → voltar à demo',
   await page.locator('.demo-entry').click();
   await page.waitForSelector('.home-screen .session-card', { timeout: 12000 });
   await sleep(450);
-  assert((await txt('.home-greeting')).includes('João'), 'demo deveria abrir na Home após Explorar demonstração');
+  assert((await txt('.home-greeting')).includes('Marina'), 'demo deveria abrir na Home após Explorar demonstração');
 });
 
 // ── 8. Console ─────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@ import './styles/home.css';
 import './styles/chat.css';
 import './styles/new.css';
 import './styles/settings.css';
+import './styles/extensions.css';
 
 import { createRoot } from 'react-dom/client';
 import { App } from './App';

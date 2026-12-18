@@ -67,6 +67,8 @@
 	<!-- Permissões -->
 	<key>NSCameraUsageDescription</key>
 	<string>O Zerith usa a câmera apenas para ler o QR Code de pareamento exibido no seu computador.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>O Zerith usa Face ID para desbloquear o app e proteger suas aprovações.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>O Zerith usa a rede local somente para alcançar um gateway de testes rodando na sua rede. Em produção, a conexão é feita por HTTPS com o gateway na nuvem.</string>
 

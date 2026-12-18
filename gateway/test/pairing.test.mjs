@@ -98,7 +98,7 @@ test('pareamento feliz: código case-insensitive sem hífen, deviceToken só em 
   const created = await createPairingCode(ctx.base);
   const typed = `  ${created.code.replace('-', ' ').toLowerCase()}  `;
   const res = await request(ctx.base, '/v1/pair', {
-    method: 'POST', body: { code: typed, deviceName: '  iPhone de João  ', platform: 'iOS' },
+    method: 'POST', body: { code: typed, deviceName: '  iPhone de Marina  ', platform: 'iOS' },
   });
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('access-control-allow-origin'), '*');
@@ -108,7 +108,7 @@ test('pareamento feliz: código case-insensitive sem hífen, deviceToken só em 
   assert.ok(deviceToken.length >= 43, 'token de dispositivo com >= 32 bytes (base64url tem 43 chars)');
   assert.match(deviceToken, /^[A-Za-z0-9_-]+$/);
   assert.match(device.id, /^dev_[0-9a-f]{24}$/);
-  assert.equal(device.name, 'iPhone de João');
+  assert.equal(device.name, 'iPhone de Marina');
   assert.equal(device.platform, 'ios');
   assert.equal(typeof device.createdAt, 'number');
   assert.deepEqual(Object.keys(device).sort(), ['createdAt', 'id', 'name', 'platform']);
@@ -126,7 +126,7 @@ test('pareamento feliz: código case-insensitive sem hífen, deviceToken só em 
   assert.equal(stored.tokenHash, sha256Hex(deviceToken));
   assert.equal(stored.tokenHash.length, 64);
   assert.equal(stored.id, device.id);
-  assert.equal(stored.name, 'iPhone de João');
+  assert.equal(stored.name, 'iPhone de Marina');
   assert.equal(stored.platform, 'ios');
   assert.equal(stored.createdAt, device.createdAt);
   assert.equal(typeof stored.lastSeenAt, 'number');
@@ -164,19 +164,19 @@ test('pareamento feliz: código case-insensitive sem hífen, deviceToken só em 
 
 test('agente online: pareamento e /v1/me refletem presença e metadados do poll', async (t) => {
   const ctx = await setupGateway(t);
-  const agent = new MockAgent(ctx.base, AGENT_TOKEN, { agent: { name: 'PC-João', platform: 'win32', version: '0.4.99' } });
+  const agent = new MockAgent(ctx.base, AGENT_TOKEN, { agent: { name: 'PC-Marina', platform: 'win32', version: '0.4.99' } });
   t.after(() => agent.stop());
   await agent.start();
 
   const code = await createPairingCode(ctx.base);
   const res = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: code.code, deviceName: 'iPhone', platform: 'ios' } });
   assert.equal(res.status, 200);
-  assert.deepEqual(res.json.agent, { id: 'pc-teste', name: 'PC-João', platform: 'win32', version: '0.4.99', online: true });
+  assert.deepEqual(res.json.agent, { id: 'pc-teste', name: 'PC-Marina', platform: 'win32', version: '0.4.99', online: true });
 
   const me = await request(ctx.base, '/v1/me', { token: res.json.deviceToken });
   assert.equal(me.status, 200);
   assert.equal(me.json.agent.online, true);
-  assert.equal(me.json.agent.name, 'PC-João');
+  assert.equal(me.json.agent.name, 'PC-Marina');
   assert.equal(me.json.agent.platform, 'win32');
   assert.equal(me.json.agent.version, '0.4.99');
   assert.equal(typeof me.json.agent.lastSeenAt, 'number');
@@ -392,4 +392,115 @@ test('tokens de dispositivo são aleatórios e distintos entre pareamentos', asy
   assert.equal(state.devices.length, 4);
   assert.equal(new Set(state.devices.map((d) => d.tokenHash)).size, 4);
   for (const token of tokens) assert.ok(!fs.readFileSync(ctx.config.stateFile, 'utf8').includes(token));
+});
+
+test('limite padrão de 32 dispositivos: 33º pareamento → 409 too_many_devices; código não é consumido e revogar libera a vaga', async (t) => {
+  const ctx = await setupGateway(t);
+  assert.equal(ctx.gw.config.maxDevices, 32);
+  const paired = [];
+  for (let i = 0; i < 32; i += 1) paired.push(await pairDevice(ctx.base, { deviceName: `iPhone ${i}`, platform: 'ios' }));
+  assert.equal(ctx.gw.store.count, 32);
+  assert.equal(JSON.parse(fs.readFileSync(ctx.config.stateFile, 'utf8')).devices.length, 32);
+
+  const code = await createPairingCode(ctx.base);
+  const before = fs.readFileSync(ctx.config.stateFile, 'utf8');
+  const full = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: code.code, deviceName: 'iPhone 33', platform: 'ios' } });
+  assert.equal(full.status, 409);
+  assert.equal(full.json.code, 'too_many_devices');
+  assert.match(full.json.error, /32/);
+  assert.match(full.json.error, /Revogue/i);
+  assert.equal(full.headers.get('access-control-allow-origin'), '*');
+  assert.equal(full.headers.get('x-frame-options'), 'DENY');
+  assert.ok(!full.text.includes('deviceToken'), '409 não pode entregar token');
+  assert.equal(fs.readFileSync(ctx.config.stateFile, 'utf8'), before, '409 não altera o estado persistido');
+  assert.equal(ctx.gw.store.count, 32);
+  // O código continua ativo (não foi consumido) e o 409 não conta como falha de rate-limit.
+  assert.equal(ctx.gw._activeCodes('pc-teste', Date.now()).length, 1);
+  const again409 = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: code.code, deviceName: 'iPhone 33', platform: 'ios' } });
+  assert.equal(again409.status, 409);
+  assert.equal(again409.json.code, 'too_many_devices');
+  assert.equal(ctx.gw._activeCodes('pc-teste', Date.now()).length, 1);
+
+  // Revoga um dispositivo (o 2º, usando o token do 1º) → libera vaga; o MESMO código pareia.
+  const revoke = await request(ctx.base, `/v1/devices/${paired[1].device.id}`, { method: 'DELETE', token: paired[0].deviceToken });
+  assert.equal(revoke.status, 200);
+  assert.deepEqual(revoke.json, { ok: true, revokedCurrent: false });
+  const retry = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: code.code, deviceName: 'iPhone 33', platform: 'ios' } });
+  assert.equal(retry.status, 200);
+  assert.equal(typeof retry.json.deviceToken, 'string');
+  assert.equal(retry.json.device.name, 'iPhone 33');
+  assert.equal(ctx.gw.store.count, 32);
+  assert.equal((await request(ctx.base, '/v1/me', { token: retry.json.deviceToken })).status, 200);
+  assert.equal((await request(ctx.base, '/v1/me', { token: paired[1].deviceToken })).status, 401);
+  assert.equal(JSON.parse(fs.readFileSync(ctx.config.stateFile, 'utf8')).devices.length, 32);
+
+  // 34º dispositivo → 409 de novo.
+  const code2 = await createPairingCode(ctx.base);
+  const again = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: code2.code, deviceName: 'iPhone 34', platform: 'ios' } });
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, 'too_many_devices');
+  assert.equal(JSON.parse(fs.readFileSync(ctx.config.stateFile, 'utf8')).devices.length, 32);
+});
+
+test('limite configurável (maxDevices) e 409 too_many_devices não conta como falha de rate-limit', async (t) => {
+  const ctx = await setupGateway(t, { maxDevices: 3, pairRateLimitMax: 2, pairRateLimitWindowMs: 60000 });
+  for (let i = 0; i < 3; i += 1) await pairDevice(ctx.base, { deviceName: `D${i}` });
+  assert.equal(ctx.gw.store.count, 3);
+  const code = await createPairingCode(ctx.base);
+  for (let i = 0; i < 3; i += 1) {
+    const full = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: code.code, deviceName: 'Extra', platform: 'ios' } });
+    assert.equal(full.status, 409);
+    assert.equal(full.json.code, 'too_many_devices');
+    assert.match(full.json.error, /Limite de 3 dispositivos/);
+  }
+  assert.equal(ctx.gw.store.count, 3);
+  assert.equal(ctx.gw._activeCodes('pc-teste', Date.now()).length, 1, '409 não consome código');
+  // Se os 409 contassem como falha, a 1ª tentativa inválida já seria 429 (max=2).
+  const bad = (c) => request(ctx.base, '/v1/pair', { method: 'POST', body: { code: c, deviceName: 'X' } });
+  assert.equal((await bad('AAAA-AAAA')).status, 401);
+  assert.equal((await bad('BBBB-BBBB')).status, 401);
+  const limited = await bad('CCCC-CCCC');
+  assert.equal(limited.status, 429);
+  assert.equal(limited.json.code, 'rate_limited');
+  assert.equal(ctx.gw._activeCodes('pc-teste', Date.now()).length, 1, 'código válido continua ativo após o bloqueio de rate-limit');
+});
+
+test('limite atômico sob concorrência: nunca ultrapassa maxDevices e códigos que recebem 409 continuam válidos', async (t) => {
+  const ctx = await setupGateway(t, { maxDevices: 5 });
+  const baseDevices = [];
+  for (let i = 0; i < 4; i += 1) baseDevices.push(await pairDevice(ctx.base, { deviceName: `Base ${i}`, platform: 'ios' }));
+  const codes = [];
+  for (let i = 0; i < 3; i += 1) codes.push((await createPairingCode(ctx.base)).code);
+
+  const results = await Promise.all(codes.map((code, i) => request(ctx.base, '/v1/pair', { method: 'POST', body: { code, deviceName: `Corrida ${i}`, platform: 'ios' } })));
+  const ok = results.filter((r) => r.status === 200);
+  const full = results.filter((r) => r.status === 409);
+  assert.equal(ok.length, 1, `exatamente um pareamento deve vencer no limite (status: ${results.map((r) => r.status).join(',')})`);
+  assert.equal(full.length, 2);
+  for (const r of full) {
+    assert.equal(r.json.code, 'too_many_devices');
+    assert.ok(!r.text.includes('deviceToken'));
+  }
+  assert.equal(ctx.gw.store.count, 5, 'limite respeitado de forma atômica');
+  const state1 = JSON.parse(fs.readFileSync(ctx.config.stateFile, 'utf8'));
+  assert.equal(state1.devices.length, 5);
+  assert.equal(new Set(state1.devices.map((d) => d.id)).size, 5);
+
+  // Os dois códigos que receberam 409 não foram consumidos; revogar dois dispositivos libera vaga para ambos.
+  const failedCodes = codes.filter((_, i) => results[i].status === 409);
+  assert.equal(failedCodes.length, 2);
+  const token = ok[0].json.deviceToken;
+  for (const victim of baseDevices.slice(0, 2)) {
+    const revoked = await request(ctx.base, `/v1/devices/${victim.device.id}`, { method: 'DELETE', token });
+    assert.equal(revoked.status, 200);
+  }
+  assert.equal(ctx.gw.store.count, 3);
+  for (const c of failedCodes) {
+    const retry = await request(ctx.base, '/v1/pair', { method: 'POST', body: { code: c, deviceName: 'Retry', platform: 'ios' } });
+    assert.equal(retry.status, 200, `código ${c} deveria continuar válido após 409`);
+    assert.equal(typeof retry.json.deviceToken, 'string');
+  }
+  assert.equal(ctx.gw.store.count, 5);
+  assert.equal(JSON.parse(fs.readFileSync(ctx.config.stateFile, 'utf8')).devices.length, 5);
+  assert.equal(new Set(JSON.parse(fs.readFileSync(ctx.config.stateFile, 'utf8')).devices.map((d) => d.id)).size, 5);
 });

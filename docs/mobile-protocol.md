@@ -15,7 +15,8 @@ gateway na VPS  ── estado: dispositivos (hash), streams SSE em memória
    │  HTTPS de saída (long-poll + POST de respostas/eventos; Bearer do agente)
    │  Nenhuma porta aberta no PC.
 PC (zerith mobile serve)
-   ├── API local 127.0.0.1:8787  (mesmas rotas /v1/*, sem auth, só loopback)
+   ├── API local 127.0.0.1:8787  (mesmas rotas /v1/*, sem auth, só loopback;
+   │     recusa Origin/Sec-Fetch-Site de navegador e Host não-loopback)
    └── runtime do Zerith (sessões SQLite, providers, ferramentas, memória)
 ```
 
@@ -35,13 +36,13 @@ PC (zerith mobile serve)
 | --- | --- |
 | PC / agente | `Authorization: Bearer <agentToken>` nas rotas `/agent/*` e `POST /v1/pairing-codes`. O gateway guarda só o hash SHA-256 do token. |
 | iPhone / dispositivo | `Authorization: Bearer <deviceToken>` em todas as rotas `/v1/*`, exceto `GET /v1/ping` e `POST /v1/pair`. O gateway guarda só o hash SHA-256 e metadados do dispositivo. |
-| API local do PC | Sem auth; **obrigatoriamente** bind em `127.0.0.1`/`::1`. |
+| API local do PC | Sem auth; **obrigatoriamente** bind em `127.0.0.1`/`::1`. Não é um endpoint CORS: nada de `Access-Control-*`; `Host` precisa ser loopback (`127.0.0.1`, `localhost`, `[::1]`) e qualquer `Origin` de navegador ou `Sec-Fetch-Site` fora de `none`/`same-origin` → `403 {code:"forbidden"}`. |
 
 Erros são JSON `{"error":"texto legível em pt-BR","code":"snake_case"}`.
 Códigos usados pelo app: `agent_offline` (503), `pair_invalid` (401),
 `pair_expired` (410), `rate_limited` (429), `turn_in_progress` (409),
 `stream_not_found` (404), `not_found` (404), `bad_request` (400),
-`gateway_unavailable` (502/503).
+`forbidden` (403, só na API local), `gateway_unavailable` (502/503).
 
 ## Pareamento
 
@@ -54,7 +55,7 @@ Códigos usados pelo app: `agent_offline` (503), `pair_invalid` (401),
 3. O CLI imprime o deep link e um QR ASCII (e o código formatado `ABCD-EFGH`).
 4. No app: câmera nativa lê o QR (`zerith://...`) ou o usuário digita
    URL + código. O app chama `POST /v1/pair` no gateway:
-   `{code:"ABCD-EFGH", deviceName:"iPhone de João", platform:"ios"}`.
+   `{code:"ABCD-EFGH", deviceName:"iPhone de Marina", platform:"ios"}`.
 5. Gateway responde `200 {deviceToken, device:{id,name,platform,createdAt},
    agent:{id,name,platform,version,online}, gateway:{url}}`.
    O app guarda `deviceToken`, URL e metadados no Keychain (via bridge nativo).
@@ -90,6 +91,9 @@ códigos ativos por agente. Tentativas inválidas: limite por IP (10/min → 429
   `Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID,
   Accept, Cache-Control`, `Access-Control-Allow-Methods: GET,POST,PATCH,DELETE,OPTIONS`,
   `Access-Control-Expose-Headers: Content-Type`). Respostas incluem CORS.
+  (Só o gateway é CORS: o app nativo roda em `zerithapp://localhost` e a
+  autenticação é Bearer, sem cookies. A API local do PC, sem autenticação,
+  não responde CORS e recusa `Origin` de navegador — ver tabela de autenticação.)
 
 O gateway encaminha ao PC todas as outras rotas `/v1/*` (exceto as acima),
 com timeout de 95 s. Sem agente online → `503 {error:"Computador offline…",
@@ -105,9 +109,9 @@ code:"agent_offline"}`. Se o agente cair no meio → `502 {code:"agent_offline"}
 ```json
 {
   "server": {"name":"Zerith","version":"0.4.99","hostname":"PC-JOAO","os":"windows","arch":"x86_64"},
-  "agent": {"name":"PC-João","workspace":"D:\\PROJETO CONSOLIDADO\\zerith"},
-  "defaultWorkspace": "D:\\PROJETO CONSOLIDADO\\zerith",
-  "workspaces": [{"path":"D:\\PROJETO CONSOLIDADO\\zerith","name":"zerith"}, "... até 8 recentes"],
+  "agent": {"name":"PC-Marina","workspace":"C:\\NOC\\runbooks"},
+  "defaultWorkspace": "C:\\NOC\\runbooks",
+  "workspaces": [{"path":"C:\\NOC\\runbooks","name":"zerith"}, "... até 8 recentes"],
   "models": [{"id":"claude:claude-opus-5-5","label":"Claude Opus 5.5","provider":"Anthropic","accountId":"claude","isDefault":true}],
   "defaultModel": "claude:claude-opus-5-5",
   "capabilities": {"tools":true,"approvals":true,"questions":true,"steer":true,"attachments":false}
@@ -127,7 +131,7 @@ Sessões `source:"subagent"` são omitidas. `query` filtra título/último texto
 ```json
 {"id":"…","title":"…","source":"native","createdAt":1797537573211,
  "updatedAt":1797537573211,"archived":false,"model":"claude:claude-opus-5-5",
- "provider":"anthropic","workspace":"D:\\PROJETO CONSOLIDADO\\zerith",
+ "provider":"anthropic","workspace":"C:\\NOC\\runbooks",
  "preview":"último trecho da última mensagem (até 160 chars)",
  "messageCount":12,"running":false}
 ```
@@ -289,7 +293,7 @@ createdAt,lastSeenAt,tokenHash}]}` com escrita atômica e permissão 0600.
 
 ```text
 zerith mobile serve [--bind 127.0.0.1:8787] [--workspace PATH]
-                    [--gateway URL] [--token TOKEN] [--name "PC-João"]
+                    [--gateway URL] [--token TOKEN] [--name "PC-Marina"]
 zerith mobile pair  [--server http://127.0.0.1:8787]
 zerith mobile status [--server http://127.0.0.1:8787]
 ```
@@ -298,9 +302,9 @@ zerith mobile status [--server http://127.0.0.1:8787]
 ```toml
 gateway = "https://…"
 token = "…"
-name = "PC-João"
+name = "PC-Marina"
 bind = "127.0.0.1:8787"
-workspace = "D:\\PROJETO CONSOLIDADO\\zerith"
+workspace = "C:\\NOC\\runbooks"
 ```
 Flags > variáveis `ZERITH_MOBILE_GATEWAY`/`ZERITH_MOBILE_TOKEN`/`ZERITH_MOBILE_NAME`
 > arquivo. `pair` chama `POST /v1/pairing` e imprime código, URL, deep link e

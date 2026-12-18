@@ -10,3 +10,9 @@ crates/zerith-desktop/gen/
 *.log
 # Device config exports from net_backup (contain secrets)
 backups/
+# Estado local do Claude Code / agentes (settings, worktrees, lock)
+.claude/
+# Capturas de falha dos testes E2E (geradas só quando um passo falha)
+apps/ios/web/previews/real/FAIL-*.png
+apps/ios/web/previews/e2e/FAIL-*.png
+apps/ios/web/previews/real-report.json

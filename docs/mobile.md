@@ -48,6 +48,20 @@ na sua máquina, com suas contas, ferramentas, memória, permissões e sessões.
   aprovação com *Permitir uma vez*, *nesta sessão*, *sempre neste projeto*
   (quando o runtime oferece a regra) ou *Negar*.
 - **Perguntas do agente (`ask_user`)** em etapas, com opções e multi-seleção.
+- **Mais visões do Desktop no bolso (v1.2)**: abas inferiores **Conversas,
+  Inventário, Memória, Uso e Ajustes**. O **Inventário** lista os dispositivos
+  reais (agrupados por cliente, com status online/offline, vendor, papel,
+  host:porta, tags, último contato e detalhe), **sem jamais expor credenciais
+  ou nomes de entradas do cofre** — descrições passam por redação. A
+  **Memória** mostra fatos e páginas (somente leitura, texto redigido) e o
+  **Uso** agrega requisições, tokens, cache e economia por modelo/conta em
+  24 h / 7 dias / 30 dias. Contrato: [`mobile-extensions.md`](mobile-extensions.md).
+- **Segurança reforçada**: bloqueio do app por **Face ID / Touch ID / senha do
+  aparelho** (bridge nativo `authenticate`), capa de privacidade nativa no app
+  switcher e durante espelhamento/gravação de tela, Keychain
+  `WhenUnlockedThisDeviceOnly`, **gestão e revogação de dispositivos pareados**
+  no gateway (inclusive “remover outros”), limite de 32 dispositivos, headers
+  de segurança/HSTS e redação de dados sensíveis nas novas rotas.
 - **Interromper turno**, acompanhar tarefas (`todo`), subagentes e
   `tool_progress`; reconexão do SSE com replay (`after`/`Last-Event-ID`) e
   recuperação por `GET /v1/turns/:id`.
@@ -92,11 +106,11 @@ Sem flags, ele lê `<dados do Zerith>\mobile.toml` (neste PC:
 `C:\Users\JOAO\AppData\Roaming\Zerith\mobile.toml`):
 
 ```toml
-gateway = "https://zerith.179.108.156.6.sslip.io"
+gateway = "https://zerith.exemplo.com"
 token = "<token do agente — segredo; não versionar>"
-name = "PC do João"
+name = "PC da Marina"
 bind = "127.0.0.1:8787"
-workspace = "D:/PROJETO CONSOLIDADO/zerith"
+workspace = "C:/NOC/runbooks"
 ```
 
 Precedência: flags (`--gateway`, `--token`, `--name`, `--bind`, `--workspace`)
@@ -142,6 +156,9 @@ neste Windows. O workflow gera:
   você assina com o seu certificado (Sideloadly, AltStore/AltServer, Feather,
   Xcode etc.).
 - **`zerith-ios-screenshots`** (best-effort) → capturas reais no Simulador iOS.
+  Em push o workflow roda só o `build-ipa` (e termina verde); para capturar no
+  simulador, dispare manualmente com `-f screenshots=true`
+  (`gh workflow run ios.yml --ref feat/ios-app -f screenshots=true`).
 
 ### Build atual (v2.1 — identidade visual do Desktop)
 
@@ -200,19 +217,18 @@ regenere o projeto se o seu certificado exigir outro identificador. O
 
 ## Como o gateway está hospedado
 
-Instalação atual (VPS `179.108.156.6`, Debian 13):
+Instalação atual (VPS `203.0.113.10`, Debian 13):
 
 | Peça | Onde | Observação |
 | --- | --- | --- |
 | Gateway | container Docker `zerith-gateway` (`node:20-alpine`) | escuta `198.19.255.1:8790`, publicado só no bridge Docker; reinício automático |
-| Código do gateway | `/home/joao72991/zerith-gateway/app/gateway/` | cópia do diretório `gateway/` deste repo |
-| Config | `/home/joao72991/zerith-gateway/config.container.json` | `bind 0.0.0.0`, `port 8790`, `publicUrl`, `trustProxy: true`, sem TLS próprio |
-| Segredo do agente | `/home/joao72991/zerith-gateway/secrets/agent-token` | montado em `/run/secrets/agent-token`; modo 600; nunca versionado |
-| Estado | `/home/joao72991/zerith-gateway/data/state.json` | dispositivos pareados (hash do token + metadados); sobrevive a restart |
-| HTTPS | Caddy `caddy-nobreak` (já existente na VPS) | site dedicado `zerith.179.108.156.6.sslip.io` com certificado Let's Encrypt; proxy para `198.19.255.1:8790` com `flush_interval -1` |
+| Código do gateway | `/opt/zerith-gateway/app/gateway/` | cópia do diretório `gateway/` deste repo |
+| Config | `/opt/zerith-gateway/config.container.json` | `bind 0.0.0.0`, `port 8790`, `publicUrl`, `trustProxy: true`, sem TLS próprio |
+| Segredo do agente | `/opt/zerith-gateway/secrets/agent-token` | montado em `/run/secrets/agent-token`; modo 600; nunca versionado |
+| Estado | `/opt/zerith-gateway/data/state.json` | dispositivos pareados (hash do token + metadados); sobrevive a restart |
+| HTTPS | Proxy reverso Caddy na VPS | site dedicado `zerith.exemplo.com` com certificado Let's Encrypt; proxy para `198.19.255.1:8790` com `flush_interval -1` |
 
-O DNS `zerith.179.108.156.6.sslip.io` é um wildcard público do sslip.io que
-resolve para o IP da VPS. Para produção de longo prazo, recomenda-se um
+O DNS `zerith.exemplo.com` é um exemplo de hostname público que resolve para o IP da VPS (no lugar de um sslip.io, que serve só para obter HTTPS válido sem criar DNS). Para produção, use um
 subdomínio próprio (ex.: `zerith.seudominio.com`) apontando para a VPS, com o
 mesmo bloco de site no Caddy; troque `publicUrl` no gateway e `gateway` no
 `mobile.toml`. O certificado é emitido/renovado automaticamente pelo Caddy.
@@ -225,7 +241,7 @@ SSE ao vivo até o fim do turno; o app só via a resposta completa de uma vez.
 O bloco atual é:
 
 ```caddyfile
-zerith.179.108.156.6.sslip.io {
+zerith.exemplo.com {
     tls {
         issuer acme {
             disable_http_challenge
@@ -247,16 +263,16 @@ O gateway não tem dependências npm; o container só precisa do Node 20+.
 Esboço do procedimento usado (troque host/token onde indicado):
 
 ```bash
-# 1. copiar gateway/ para ~/zerith-gateway/app/gateway/ e o config para
-#    ~/zerith-gateway/config.container.json (600)
+# 1. copiar gateway/ para /opt/zerith-gateway/app/gateway/ e o config para
+#    /opt/zerith-gateway/config.container.json (600)
 # 2. recriar o container
 docker rm -f zerith-gateway
 docker run -d --name zerith-gateway --restart unless-stopped \
   --network bridge -p 198.19.255.1:8790:8790 \
-  -v /home/joao72991/zerith-gateway/app:/app:ro \
-  -v /home/joao72991/zerith-gateway/config.container.json:/config.json:ro \
-  -v /home/joao72991/zerith-gateway/secrets:/run/secrets:ro \
-  -v /home/joao72991/zerith-gateway/data:/data \
+  -v /opt/zerith-gateway/app:/app:ro \
+  -v /opt/zerith-gateway/config.container.json:/config.json:ro \
+  -v /opt/zerith-gateway/secrets:/run/secrets:ro \
+  -v /opt/zerith-gateway/data:/data \
   node:20-alpine node /app/gateway/zerith-gateway.mjs --config /config.json
 ```
 
@@ -264,9 +280,9 @@ docker run -d --name zerith-gateway --restart unless-stopped \
 {
   "bind": "0.0.0.0",
   "port": 8790,
-  "publicUrl": "https://zerith.179.108.156.6.sslip.io",
-  "agentId": "pc-joao",
-  "agentName": "PC do João",
+  "publicUrl": "https://zerith.exemplo.com",
+  "agentId": "pc-marina",
+  "agentName": "PC da Marina",
   "agentTokenFile": "/run/secrets/agent-token",
   "stateFile": "/data/state.json",
   "logLevel": "info",
@@ -299,16 +315,32 @@ container; os iPhones precisam parear de novo.
   constante.
 - **Pareamento:** código de 8 caracteres (alfabeto sem ambíguos), TTL 5 min,
   uso único, até 5 códigos ativos, rate-limit de tentativas por IP (10/min).
-- **Superfície local:** a API do PC só escuta em loopback. O gateway não
-  encaminha `/v1/pairing` nem `/v1/health` (locais); o app nunca chama
-  `/v1/pairing` pelo gateway.
+- **Superfície local:** a API do PC só escuta em loopback **e não é um endpoint
+  CORS**: não emite `Access-Control-*`, exige `Host` de loopback (`127.0.0.1`,
+  `localhost`, `[::1]` — bloqueia DNS rebinding) e responde `403` a qualquer
+  requisição com `Origin` de navegador ou `Sec-Fetch-Site` fora de
+  `none`/`same-origin`. Assim nenhuma página aberta no navegador do usuário
+  consegue ler inventário, memória ou aprovar ferramentas pela API local. O
+  gateway não encaminha `/v1/pairing` nem `/v1/health` (locais); o app nunca
+  chama `/v1/pairing` pelo gateway.
 - **Permissões do agente:** o app só pode pedir os modos `default`,
   `acceptEdits` ou `plan`; `bypass`/`dontAsk` são recusados pelo backend. Toda
   ação que a política do Zerith mandaria perguntar vira um card de aprovação
   no celular; negar mantém o bloqueio. Regras `deny` continuam valendo.
 - **Tela de bloqueio/Keychain:** o token fica no Keychain com
-  `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`; não é sincronizado com
-  iCloud e não vai para `localStorage` quando o app nativo está ativo.
+  `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`; não é sincronizado com
+  iCloud e não vai para `localStorage` quando o app nativo está ativo. O
+  bloqueio biométrico é opcional (Ajustes → Segurança) e exige Face ID/Touch
+  ID/senha do aparelho para abrir o app e antes de aprovar ferramentas.
+- **Dispositivos pareados:** cada iPhone pode listar e revogar os dispositivos
+  pareados no gateway; “remover outros dispositivos” derruba todos exceto o
+  atual. Revogar o atual desconecta o app. O gateway guarda apenas hashes.
+- **Privacidade:** o shell nativo cobre o conteúdo com uma tela opaca no app
+  switcher e quando a tela está sendo espelhada/gravada (`UIScreen.isCaptured`).
+- **Inventário/Memória/Uso:** rotas somente leitura; nenhum segredo, nome de
+  entrada do cofre, senha, token ou `lastError` sai do PC. Descrições e textos
+  de memória passam por `zerith_security::redact` e redação adicional de
+  padrões de credencial.
 - **Limites:** corpo 2 MiB no gateway (respostas do PC até ~6 MiB no envelope),
   SSE com buffer limitado por turno e TTL de 30 min, comandos órfãos expiram.
 
@@ -321,13 +353,13 @@ equivalente a uma senha temporária.
 
 | Camada | Comando | Resultado |
 | --- | --- | --- |
-| Gateway | `node --test gateway/test/` | 75 testes, 74 passam, 1 skipped (permissão POSIX 0600 no Windows) |
-| Backend Rust | `cargo test -p zerith-mobile` | 65 passam, 0 falham, 0 ignorados (45 unit + 17 API/SSE + 3 conector); `cargo build -p zerith-cli` ok, sem warnings |
+| Gateway | `node --test gateway/test/` | 90 testes, 89 passam, 1 skipped (permissão POSIX 0600 no Windows) |
+| Backend Rust | `cargo test -p zerith-mobile` | 75 passam, 0 falham, 0 ignorados (51 unit + 17 API/SSE + 3 conector + 4 outros); `cargo build -p zerith-cli` ok, sem warnings |
 | Backend real (API local + connector) | `zerith mobile status` | conector online, eventos entregues sem pendências |
-| E2E mock determinístico | `node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code <código> --text "Teste de aprovacao movel" --mode default` | aprovou `shell: mkdir zerith-mobile-aprovado` no app/SSE e concluiu |
+| E2E mock determinístico | `node scripts/mobile-e2e.mjs --url https://zerith.exemplo.com --code <código> --text "Teste de aprovacao movel" --mode default` | aprovou `shell: mkdir zerith-mobile-aprovado` no app/SSE e concluiu |
 | E2E pergunta | idem com `--text "Teste de pergunta para o agente"` | `question` respondida (`Laboratório`, `Diagnóstico`), turno concluído |
 | E2E modelo real | idem com `--model opencode-go:deepseek-v4.1-flash` | resposta real em 27,8 s, 95 eventos, 2 aprovações de `shell`, mensagem persistida e status `done` |
-| UI | `npm run build` + `node scripts/e2e.mjs` (Edge headless) | build verde (`index-Vb9p6WG0.js` + `style-BKYtHs3x.css`); E2E demo **17/17**, 0 erros de console; 24/24 capturas oficiais; auditoria de design **aceita** em [`mobile-design.md`](mobile-design.md) |
+| UI | `npm run build` + `node scripts/e2e.mjs` (Edge headless) | build verde (`index-C_zaVz7L.js` + `style-CM4F5sLq.css`, com CSP no HTML); E2E demo **17/17**, 0 erros de console; 34/34 capturas oficiais; auditoria de design v2 em [`mobile-design.md`](mobile-design.md) |
 | iOS shell | `python apps/ios/scripts/validate.py` | 155 checks (plist, YAML, Swift via tree-sitter, actionlint, PNGs, scripts); job de simulador do CI compilou e executou o app no iPhone Simulator (status bar 9:41, `zerith-app://` funcionando) |
 
 O E2E usa um provedor OpenAI-compatible local determinístico
@@ -349,7 +381,7 @@ $env:ZERITH_MODEL="mock-model"
 .\target\debug\zerith.exe mobile serve --bind 127.0.0.1:8787 --workspace "$PWD"
 # terminal C — gera código e roda o E2E pelo gateway público
 $pr = Invoke-RestMethod -Method Post http://127.0.0.1:8787/v1/pairing -ContentType application/json -Body '{}'
-node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code $pr.code --text "Teste de aprovacao movel" --mode default
+node scripts/mobile-e2e.mjs --url https://zerith.exemplo.com --code $pr.code --text "Teste de aprovacao movel" --mode default
 ```
 
 ## Estrutura no repositório
@@ -367,6 +399,7 @@ node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code $
 | `scripts/mobile-e2e.mjs` | smoke ponta a ponta (pareamento → turno → SSE → aprovação/pergunta → persistência) |
 | `scripts/mobile-mock-provider.mjs` | provedor fake para o E2E determinístico |
 | `docs/mobile-protocol.md` | contrato HTTP/SSE/pareamento (fonte única) |
+| `docs/mobile-extensions.md` | contrato v1.2: inventário, memória, uso, dispositivos/revogação e bloqueio do app |
 | `docs/mobile-design.md` | auditoria de design v1 → v2 contra o `DESIGN.md` do desktop, checklist por tela e follow-ups |
 | `apps/ios/web/previews/` | capturas oficiais da UI (dark/light, SE/Pro Max, aprovação/perguntas/ajustes, fluxo E2E) |
 
@@ -377,9 +410,10 @@ node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code $
   dá acesso nativo a Keychain, câmera, hápticos e compartilhamento, mas o
   conteúdo é web — o que permitiu a mesma UI no preview e no app, com iteração
   visual rápida. Uma versão 100% SwiftUI é possível no futuro sem mudar a API.
-- **Domínio do gateway**: `zerith.179.108.156.6.sslip.io` é um hostname
-  público de terceiros (sslip.io) usado para obter HTTPS válido sem criar
-  DNS; para uso contínuo, aponte um subdomínio próprio à VPS.
+- **Domínio do gateway**: `zerith.exemplo.com` é um hostname de exemplo; a
+  instalação real usa um DNS público (sslip.io ou subdomínio próprio) para
+  obter HTTPS válido sem criar zona DNS; para uso contínuo, aponte um
+  subdomínio próprio à VPS.
 - **Sem notificações push (APNs)** nesta versão: aprovações aparecem enquanto o
   app está aberto/conectado. Push exige certificado e conta Apple Developer;
   o app já mantém o stream e reconecta. Se o app for para segundo plano, o
@@ -396,12 +430,12 @@ node scripts/mobile-e2e.mjs --url https://zerith.179.108.156.6.sslip.io --code $
   móvel é um processo separado, que usa o mesmo banco/configurações. Um painel
   “Mobile” no desktop com QR Code é um próximo passo natural.
 - **Gateway de instância única**: o `state.json`/long-poll atendem um agente
-  (`pc-joao`). Múltiplos PCs exigiriam um mapa de agentes por token; o
+  (`pc-marina`). Múltiplos PCs exigiriam um mapa de agentes por token; o
   contrato já tem `agentId`, e o gateway atual é adequado para o cenário
   pessoal (um PC + vários iPhones).
-- **Caddy de produção compartilhado**: foi adicionado um site novo ao Caddy
-  existente (`nobreakalphan.ysoftware.com.br` continua intacto); backup em
-  `/opt/caddy-nobreak/Caddyfile.bak-zerith-mobile-20261217`. Alterações futuras
+- **Caddy de produção compartilhado**: o site do gateway é um bloco novo num
+  Caddy que já atende outros serviços — preserve os blocos existentes e faça
+  backup do Caddyfile antes de alterar. Alterações futuras
   nesse proxy devem preservar o bloco do gateway sem `encode`.
 - **Segurança do PC**: o app respeita a política do Zerith, mas aprovar um
   comando `shell` no celular é tão poderoso quanto aprovar no desktop. Revise o

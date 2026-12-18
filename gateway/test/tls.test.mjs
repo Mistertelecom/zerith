@@ -130,7 +130,14 @@ tlsTest('HTTPS: gateway fala TLS com o certificado configurado; health, pairing-
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.service, 'zerith-gateway');
+  assert.equal(health.json.version, '1.2.0');
   assert.equal(health.headers['access-control-allow-origin'], '*');
+  // TLS nativo ⇒ publicUrl https ⇒ HSTS + cabeçalhos de segurança também no HTTPS.
+  assert.equal(health.headers['strict-transport-security'], 'max-age=31536000');
+  assert.equal(health.headers['x-content-type-options'], 'nosniff');
+  assert.equal(health.headers['x-frame-options'], 'DENY');
+  assert.equal(health.headers['referrer-policy'], 'no-referrer');
+  assert.equal(health.headers['permissions-policy'], 'camera=(),microphone=(),geolocation=()');
   const ping = await httpsJson(`${ctx.base}/v1/ping`);
   assert.equal(ping.status, 200);
   assert.equal(ping.json.protocol, 1);

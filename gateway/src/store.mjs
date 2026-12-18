@@ -120,6 +120,16 @@ export async function writeStateAtomic(stateFile, state) {
   }
 }
 
+/** Lançado quando o pareamento excederia o limite de dispositivos (409 too_many_devices). */
+export class TooManyDevicesError extends Error {
+  constructor(maxDevices) {
+    super(`limite de ${maxDevices} dispositivos pareados atingido`);
+    this.name = 'TooManyDevicesError';
+    this.code = 'too_many_devices';
+    this.maxDevices = maxDevices;
+  }
+}
+
 export class DeviceStore {
   constructor({ stateFile, logger = null, persistDelayMs = 3000 }) {
     this.stateFile = stateFile;
@@ -187,8 +197,15 @@ export class DeviceStore {
     return match;
   }
 
-  async addDevice(device) {
+  /**
+   * Adiciona um dispositivo e persiste antes de retornar. O limite é checado
+   * de forma síncrona (junto com o push), então pareamentos concorrentes não
+   * ultrapassam `maxDevices`. Em falha de persistência o dispositivo é removido.
+   * @throws {TooManyDevicesError} quando `devices.length >= maxDevices`
+   */
+  async addDevice(device, { maxDevices = Infinity } = {}) {
     if (this._closed) throw new Error('store fechado');
+    if (this.devices.length >= maxDevices) throw new TooManyDevicesError(maxDevices);
     this.devices.push(device);
     this._dirty = true;
     try {
@@ -198,6 +215,78 @@ export class DeviceStore {
       if (index >= 0) this.devices.splice(index, 1);
       throw error;
     }
+  }
+
+  /**
+   * Remove um dispositivo (revogação) e persiste antes de retornar.
+   * Retorna o dispositivo removido ou null se o id não existir.
+   * Em falha de disco a remoção é revertida em memória (nada muda) e o erro é
+   * propagado para o handler responder 500 — o cliente pode tentar de novo.
+   */
+  async removeDevice(id) {
+    if (this._closed) throw new Error('store fechado');
+    const index = this.devices.findIndex((d) => d.id === id);
+    if (index < 0) return null;
+    const [removed] = this.devices.splice(index, 1);
+    this._dirty = true;
+    try {
+      await this._persist();
+    } catch (error) {
+      // Reinsere na posição original (ajustada se a lista encolheu nesse meio-tempo).
+      this.devices.splice(Math.min(index, this.devices.length), 0, removed);
+      this._dirty = true;
+      throw error;
+    }
+    return removed;
+  }
+
+  /**
+   * Revoga todos os dispositivos exceto `currentId` (o atual), em uma única
+   * gravação atômica. Retorna a lista dos removidos (vazia se só havia o atual).
+   * Em falha de disco os removidos voltam para a memória e o erro é propagado.
+   */
+  async removeOtherDevices(currentId) {
+    if (this._closed) throw new Error('store fechado');
+    const removed = this.devices.filter((d) => d.id !== currentId);
+    if (removed.length === 0) {
+      // Nada a remover: não grava (o toque de lastSeenAt do atual segue o debounce).
+      return [];
+    }
+    this.devices = this.devices.filter((d) => d.id === currentId);
+    this._dirty = true;
+    try {
+      await this._persist();
+    } catch (error) {
+      this.devices = this.devices.concat(removed);
+      this._dirty = true;
+      throw error;
+    }
+    return removed;
+  }
+
+  /**
+   * Lista pública (sem hashes/tokens), com o dispositivo atual primeiro e os
+   * demais por lastSeenAt desc (desempate: createdAt desc, id asc).
+   */
+  listPublicDevices(currentId) {
+    const timeOf = (d) => d.lastSeenAt ?? d.createdAt;
+    return [...this.devices]
+      .sort((a, b) => {
+        if (a.id === currentId && b.id !== currentId) return -1;
+        if (b.id === currentId && a.id !== currentId) return 1;
+        const diff = timeOf(b) - timeOf(a);
+        if (diff !== 0) return diff;
+        if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+        return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+      })
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        platform: d.platform,
+        createdAt: d.createdAt,
+        lastSeenAt: d.lastSeenAt ?? d.createdAt,
+        current: d.id === currentId,
+      }));
   }
 
   /** Atualiza lastSeenAt em memória e agenda persistência debounced. */

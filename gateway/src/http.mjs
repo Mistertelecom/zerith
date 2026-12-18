@@ -9,7 +9,30 @@ export const CORS_HEADERS = Object.freeze({
   'Access-Control-Expose-Headers': 'Content-Type',
 });
 
-/** Resposta JSON com CORS, no-store e Content-Length. Nunca lança. */
+/**
+ * Cabeçalhos de segurança presentes em TODAS as respostas do gateway
+ * (docs/mobile-extensions.md §Gateway — dispositivos pareados).
+ */
+export const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(),microphone=(),geolocation=()',
+});
+
+/**
+ * Cabeçalhos de segurança para a URL pública configurada: inclui HSTS somente
+ * quando `publicUrl` usa https (em produção; HTTP puro de dev/testes não envia).
+ */
+export function securityHeadersFor(publicUrl) {
+  const headers = { ...SECURITY_HEADERS };
+  if (typeof publicUrl === 'string' && /^https:\/\//i.test(publicUrl)) {
+    headers['Strict-Transport-Security'] = 'max-age=31536000';
+  }
+  return headers;
+}
+
+/** Resposta JSON com CORS, segurança, no-store e Content-Length. Nunca lança. */
 export function sendJson(res, status, payload, extraHeaders = {}) {
   if (!res || res.writableEnded || res.destroyed) return false;
   let body;
@@ -23,10 +46,10 @@ export function sendJson(res, status, payload, extraHeaders = {}) {
   const buf = Buffer.from(body, 'utf8');
   const headers = {
     ...CORS_HEADERS,
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(buf.length),
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
     ...extraHeaders,
   };
   try {
@@ -38,10 +61,10 @@ export function sendJson(res, status, payload, extraHeaders = {}) {
   }
 }
 
-/** Resposta vazia (204 por padrão), com CORS. Nunca lança. */
+/** Resposta vazia (204 por padrão), com CORS e cabeçalhos de segurança. Nunca lança. */
 export function sendEmpty(res, status = 204, extraHeaders = {}) {
   if (!res || res.writableEnded || res.destroyed) return false;
-  const headers = { ...CORS_HEADERS, 'Cache-Control': 'no-store', ...extraHeaders };
+  const headers = { ...CORS_HEADERS, ...SECURITY_HEADERS, 'Cache-Control': 'no-store', ...extraHeaders };
   try {
     res.writeHead(status, headers);
     res.end();

@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { HapticStyle } from './lib/bridge';
+import type { BiometryType, HapticStyle, NativeAuthResult } from './lib/bridge';
 import type { ThemePref } from './lib/theme';
 import type { ClientMode, DeviceInfo, SessionSummary, ZerithClient } from './lib/types';
 
@@ -61,6 +61,23 @@ export interface AppApi {
   /** Último pareamento conhecido (para pré-preencher "trocar gateway"). */
   lastGatewayUrl: string;
   native: boolean;
+  // ── v1.2: bloqueio do app (Face ID / Touch ID / senha) e dispositivos ─────
+  appLockEnabled: boolean;
+  /** Liga/desliga o bloqueio. Pede autenticação local ao ativar/desativar. */
+  setAppLockEnabled: (enabled: boolean) => Promise<void>;
+  /** Overlay de bloqueio visível agora. */
+  locked: boolean;
+  /** Tenta desbloquear (biometria/senha no nativo; fallback no navegador). */
+  /** Desbloqueia SOMENTE após autenticação local bem-sucedida (ou liberação
+   *  local no navegador, onde não existe bridge nativo). Nunca há bypass. */
+  unlock: () => Promise<{ ok: boolean; code?: string; message?: string }>;
+  /** Autenticação local (usada também antes de aprovar ferramentas). */
+  authenticate: (reason?: string) => Promise<NativeAuthResult>;
+  /** Há biometria/senha disponível neste aparelho? */
+  lockAvailable: boolean;
+  biometryType: BiometryType | null;
+  /** Rótulo do provedor de autenticação ("Face ID", "Touch ID", "senha do aparelho"). */
+  biometryLabel: string;
 }
 
 export const AppCtx = createContext<AppApi | null>(null);

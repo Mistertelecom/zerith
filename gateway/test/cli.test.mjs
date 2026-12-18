@@ -75,7 +75,7 @@ function writeCliConfig(dir, overrides = {}) {
 test('CLI: --version, --help, argumentos inválidos e config ausente', () => {
   const version = runCli(['--version']);
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), 'zerith-gateway 1.0.0');
+  assert.equal(version.stdout.trim(), 'zerith-gateway 1.2.0');
   assert.equal(version.stderr, '');
 
   const help = runCli(['--help']);

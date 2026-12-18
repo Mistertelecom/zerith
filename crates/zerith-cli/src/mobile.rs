@@ -23,7 +23,7 @@ Uso: zerith mobile <comando> [opções]
 
 Comandos:
   serve   [--bind 127.0.0.1:8787] [--workspace PATH] [--gateway URL]
-          [--token TOKEN] [--name \"PC-João\"]
+          [--token TOKEN] [--name \"PC-Marina\"]
           Sobe a API local (somente loopback) e o conector de gateway. Fica rodando.
           Precedência: flags > variáveis ZERITH_MOBILE_* > <raiz>/mobile.toml.
   pair    [--server http://127.0.0.1:8787]
@@ -430,8 +430,9 @@ mod tests {
     fn utc_formatting_matches_known_epochs() {
         assert_eq!(format_utc(0), "-");
         assert_eq!(format_utc(1_000), "1970-01-01 00:00:01 UTC");
-        // 2026-12-17T21:11:17Z
-        assert_eq!(format_utc(1_797_532_277_000), "2026-12-17 21:11:17 UTC");
-        assert_eq!(format_utc(1_797_532_277_999), "2026-12-17 21:11:17 UTC");
+        // 1797532277000 ms = 2026-12-17 18:31:17 UTC (conferido com
+        // `datetime.fromtimestamp(1797532277, timezone.utc)`).
+        assert_eq!(format_utc(1_797_532_277_000), "2026-12-17 18:31:17 UTC");
+        assert_eq!(format_utc(1_797_532_277_999), "2026-12-17 18:31:17 UTC");
     }
 }

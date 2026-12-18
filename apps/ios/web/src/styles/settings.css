@@ -9,57 +9,12 @@
   background: var(--bg-base);
 }
 
-.settings-top {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: calc(var(--safe-t) + 6px) 12px 6px;
-  background: var(--bg-base);
-  border-bottom: 1px solid var(--line);
-}
-
-.settings-top .icon-btn--glass {
-  width: 40px;
-  height: 40px;
-  min-width: 40px;
-  background: transparent;
-  border: 0;
-  border-radius: var(--r-sm);
-  box-shadow: none;
-  color: var(--label-secondary);
-}
-
-.settings-top .icon-btn--glass:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--label-primary);
-}
-
-.settings-top .icon-btn--glass svg {
-  width: 20px;
-  height: 20px;
-}
-
-.settings-top-title {
-  flex: 1;
-  text-align: center;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.016em;
-  color: var(--label-primary);
-}
-
-.settings-top-spacer {
-  width: 40px;
-  flex: none;
-}
-
 .settings-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 0 20px;
+  padding: calc(var(--safe-t) + 10px) 20px 0;
 }
 
 .settings-scroll > * {
@@ -69,90 +24,15 @@
   margin-right: auto;
 }
 
-/* ── Cabeçalho do painel ──────────────────────────────────────────────── */
-.settings-hero {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 18px 0 2px;
-  animation: fadeUp 0.26s var(--ease) both;
-}
-
-.settings-hero .eyebrow {
-  display: none;
-}
-
-.settings-hero-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  flex: none;
-  margin-top: 1px;
-  border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  color: var(--label-primary);
-}
-
-.settings-hero-icon svg {
-  width: 18px;
-  height: 18px;
-  stroke-width: 1.75;
-}
-
-.settings-hero > div {
-  flex: 1;
-  min-width: 0;
-}
-
-.settings-title {
-  font-size: 18px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
-  color: var(--label-primary);
-}
-
-.settings-title-dot {
-  display: none;
-}
-
-.settings-lede {
-  margin-top: 2px;
-  font-size: 12.5px;
-  font-weight: 400;
-  line-height: 1.5;
-  color: var(--label-tertiary);
-  text-wrap: pretty;
-}
-
-.settings-demo-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 5px;
-  margin-top: 7px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--label-tertiary);
-}
-
-.settings-demo-note svg {
-  flex: none;
-  margin-top: 2px;
-}
-
-.settings-demo-note strong {
-  color: var(--label-secondary);
-  font-weight: 500;
-}
-
 /* ── Seções ───────────────────────────────────────────────────────────── */
 .settings-section {
   margin-top: 22px;
 }
 
-.settings-scroll > .settings-section:first-child {
+/* O cabeçalho da aba Ajustes é o mesmo das outras abas raiz (Home, Inventário,
+   Memória, Uso): marca + título + descrição (`.ext-top` / `.ext-hero` em
+   extensions.css) — não há mais barra própria com seta de voltar. */
+.settings-scroll > .settings-section:first-of-type {
   margin-top: 18px;
 }
 
@@ -1156,6 +1036,46 @@
   margin-top: 2px;
 }
 
+/* ── Aviso de demonstração dentro do cartão Sobre ──────────────────────── */
+.settings-demo-exit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 12px 12px 12px 14px;
+  border-radius: var(--r-sm);
+  background: var(--layer-2);
+  border: 1px solid var(--line-faint);
+}
+
+.settings-demo-exit > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-demo-exit strong {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.006em;
+  line-height: 1.35;
+  color: var(--label-primary);
+}
+
+.settings-demo-exit p {
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--label-tertiary);
+  text-wrap: pretty;
+}
+
+.settings-demo-exit .btn {
+  gap: 6px;
+}
+
 /* ── Rodapé ───────────────────────────────────────────────────────────── */
 .settings-foot {
   display: flex;
@@ -1220,10 +1140,6 @@
   .settings-scroll {
     padding-left: 16px;
     padding-right: 16px;
-  }
-  .settings-top {
-    padding-left: 6px;
-    padding-right: 6px;
   }
   .theme-seg-item {
     font-size: 11.5px;

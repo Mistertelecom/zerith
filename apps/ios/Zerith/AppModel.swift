@@ -1,6 +1,7 @@
 import AVFoundation
 import Darwin
 import Foundation
+import LocalAuthentication
 import Security
 import SwiftUI
 import UIKit
@@ -30,15 +31,20 @@ enum ScanOutcome: Equatable {
 /// `WKNavigationDelegate`, `WKUIDelegate`), `.onOpenURL`, notificações do
 /// ciclo de vida e callbacks do scanner despachados para a main. As únicas
 /// operações fora da main são a configuração/sessão da câmera (numa fila
-/// serial própria, ver `QRScannerView.swift`) e os completions do
-/// `UNUserNotificationCenter`, que voltam para a main via `resolve…`.
+/// serial própria, ver `QRScannerView.swift`), os completions do
+/// `UNUserNotificationCenter` e o completion do `LAContext`, que voltam para a
+/// main via `resolve…`/`DispatchQueue.main.async`.
 ///
 /// Retenção: o `WKUserContentController` retém o `WeakScriptMessageHandler`
 /// (proxy), que guarda `self` fracamente. `self` retém a `webView`. Não há
 /// ciclo de retenção; o modelo vive enquanto o app existir (`@StateObject`).
 final class AppModel: NSObject, ObservableObject {
     static let bridgeName = "zerith"
-    static let nativeVersion = "1.0.0"
+    /// Versão do contrato do bridge/shell. 1.1.0: adiciona `authenticate`,
+    /// `biometryAvailable`/`biometryType`/`passcodeAvailable` no
+    /// `getDeviceInfo`, escudo de privacidade nativo e Keychain
+    /// `WhenUnlockedThisDeviceOnly` (mudanças aditivas/compatíveis).
+    static let nativeVersion = "1.1.0"
 
     @Published var isWebReady = false
     @Published var loadError: String?
@@ -67,6 +73,17 @@ final class AppModel: NSObject, ObservableObject {
     private var deepLinkRetryCount = 0
     private static let maxDeepLinkRetries = 40
     private static let deepLinkRetryDelay: TimeInterval = 0.25
+
+    // Privacidade e autenticação do aparelho.
+    /// Janela própria com o escudo opaco (app switcher / tela capturada).
+    private let privacyShield = PrivacyShieldController()
+    /// `true` entre `didBecomeActive` e `willResignActive`/`didEnterBackground`.
+    private var isAppActive = true
+    /// `UIScreen.isCaptured`: espelhamento (AirPlay/QuickTime) ou gravação de tela.
+    private var isScreenCaptured = false
+    /// Evita dois prompts de Face ID/senha simultâneos.
+    private var isAuthenticating = false
+    private static let defaultAuthReason = "Desbloqueie o Zerith para continuar."
 
     // MARK: - Ciclo de vida
 
@@ -254,9 +271,65 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Ciclo de vida → JS
 
+    // MARK: - Ciclo de vida, escudo de privacidade e autenticação
+
+    /// `didBecomeActive`: o app voltou a ficar ativo. Reavalia a captura de
+    /// tela, remove o escudo de privacidade (salvo se a tela continuar sendo
+    /// espelhada/gravada), entrega deep link pendente e avisa o JS. O lock
+    /// screen por Face ID/senha (quando o `appLock` está ligado) é do app web.
     func handleAppDidBecomeActive() {
+        isAppActive = true
+        refreshScreenCaptureState()
         deliverPendingDeepLinks()
         notifyLifecycle("active")
+        updatePrivacyShield()
+    }
+
+    /// `willResignActive`: o app está prestes a sair de cena (app switcher,
+    /// central de controle, chamada, bloqueio…). O escudo opaco entra antes do
+    /// snapshot do sistema — o app switcher nunca captura o conteúdo — e o JS
+    /// recebe `"inactive"` para montar o lock screen.
+    func handleAppWillResignActive() {
+        isAppActive = false
+        updatePrivacyShield()
+        notifyLifecycle("inactive")
+    }
+
+    /// `didEnterBackground`: mantém o escudo e avisa o JS (`"background"`).
+    func handleAppDidEnterBackground() {
+        isAppActive = false
+        updatePrivacyShield()
+        notifyLifecycle("background")
+    }
+
+    /// Reavalia `UIScreen.isCaptured` (espelhamento/AirPlay/gravação de tela) e
+    /// atualiza o escudo. Chamado no `onAppear`, no `didBecomeActive` e a cada
+    /// `UIScreen.capturedDidChangeNotification`.
+    func refreshScreenCaptureState() {
+        let captured = AppModel.currentScreenIsCaptured()
+        if captured != isScreenCaptured {
+            isScreenCaptured = captured
+        }
+        // Garante que a janela do escudo já exista (oculta) antes de qualquer
+        // willResignActive: o snapshot do app switcher só alterna isHidden.
+        privacyShield.prepare()
+        updatePrivacyShield()
+    }
+
+    /// O escudo aparece quando o app NÃO está ativo **ou** quando a tela está
+    /// sendo capturada. Ao voltar a ativo (e sem captura) ele some — o shell
+    /// nunca prende o usuário; o bloqueio por biometria/senha é o lock screen
+    /// do app web, somente se o `appLock` estiver ligado.
+    private func updatePrivacyShield() {
+        privacyShield.setVisible(!isAppActive || isScreenCaptured)
+    }
+
+    /// `UIScreen.isCaptured` da cena em primeiro plano (sem a API global
+    /// deprecada no iOS 16). `false` se ainda não houver cena.
+    private static func currentScreenIsCaptured() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let screen = scenes.first(where: { $0.activationState == .foregroundActive })?.screen ?? scenes.first?.screen
+        return screen?.isCaptured ?? false
     }
 
     /// Chama `window.__zerithNativeLifecycle(state)` se o JS já tiver carregado
@@ -386,6 +459,11 @@ final class AppModel: NSObject, ObservableObject {
 
         case "clearBadge":
             updateBadge(count: 0, requestID: id)
+
+        case "authenticate":
+            // Face ID / Touch ID com fallback para a senha do aparelho
+            // (LAContext.evaluatePolicy(.deviceOwnerAuthentication)).
+            handleAuthenticate(id: id, params: params)
 
         case "appReady":
             // O JS registrou `__zerithDeepLink` e está pronto: entrega o que
@@ -528,6 +606,176 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Autenticação do aparelho (Face ID / Touch ID / senha)
+
+    /// Ação `authenticate` — autentica com `LAContext` e a política
+    /// `.deviceOwnerAuthentication` (Face ID/Touch ID com fallback automático
+    /// para a senha do aparelho). Roda na main thread; o completion do
+    /// LocalAuthentication pode chegar em outra fila, então sempre voltamos
+    /// para a main antes de responder ao bridge. Apenas um prompt por vez.
+    ///
+    /// Resposta (contrato v1.1, aditivo ao envelope padrão):
+    /// - sucesso: `{ok:true, biometryType:"faceId"|"touchId"|"passcode",
+    ///   value:{ok:true, biometryType}, data:{...}}`;
+    /// - falha: `{ok:false, error:{code,message}, code, message,
+    ///   biometryType:"faceId"|"touchId"|"none", cancelled:true?}` com
+    ///   `code` ∈ `cancelled|unavailable|denied|failed`.
+    private func handleAuthenticate(id: String, params: [String: Any]) {
+        guard !isAuthenticating else {
+            resolveAuthFailure(id: id, code: "failed", message: "Já existe uma autenticação em andamento.", biometryType: "none")
+            return
+        }
+
+        let requestedReason = ((params["reason"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = requestedReason.isEmpty ? AppModel.defaultAuthReason : String(requestedReason.prefix(180))
+        isAuthenticating = true
+
+        let context = LAContext()
+        // A primeira chamada popula `context.biometryType` (faceID/touchID/none).
+        var biometryError: NSError?
+        let biometryAvailable = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &biometryError)
+        // Tipo "utilizável": só reporta faceId/touchId quando a biometria está
+        // de fato disponível/inscrita; caso contrário "none". Assim o app web
+        // não habilita o bloqueio por biometria quando só há hardware sem
+        // inscrição (a senha do aparelho é coberta por `passcodeAvailable`).
+        let contextBiometryType = biometryAvailable ? AppModel.biometryTypeString(context.biometryType) : "none"
+        var policyError: NSError?
+        let canDeviceOwnerAuthentication = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError)
+
+        guard canDeviceOwnerAuthentication || biometryAvailable else {
+            isAuthenticating = false
+            let code = AppModel.authErrorCode(policyError)
+            let message = AppModel.authErrorMessage(for: code, error: policyError)
+            resolveAuthFailure(id: id, code: code, message: message, biometryType: contextBiometryType)
+            return
+        }
+
+        let completion: (Bool, Error?) -> Void = { [weak self] success, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isAuthenticating = false
+                if success {
+                    let usedType = AppModel.authenticatedBiometryType(context.biometryType, biometryAvailable: biometryAvailable)
+                    self.resolveAuthSuccess(id: id, biometryType: usedType)
+                } else {
+                    let code = AppModel.authErrorCode(error)
+                    let message = AppModel.authErrorMessage(for: code, error: error)
+                    self.resolveAuthFailure(id: id, code: code, message: message, biometryType: contextBiometryType)
+                }
+            }
+        }
+
+        // Política principal: `.deviceOwnerAuthentication` — Face ID/Touch ID
+        // com fallback para a senha do aparelho. Exceção restrita: aparelho/
+        // simulador com biometria inscrita mas SEM senha configurada, onde
+        // `.deviceOwnerAuthentication` fica indisponível (`passcodeNotSet`);
+        // aí autenticamos só com a biometria, que é o que existe. Em aparelho
+        // real com Face ID/Touch ID inscrito há senha, então a política
+        // principal é sempre a usada.
+        if canDeviceOwnerAuthentication {
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason, reply: completion)
+        } else {
+            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason, reply: completion)
+        }
+    }
+
+    /// Tipo de biometria do `LAContext` → string do contrato.
+    /// `.none` significa "sem biometria" (pode haver senha do aparelho).
+    private static func biometryTypeString(_ type: LABiometryType) -> String {
+        switch type {
+        case .faceID: return "faceId"
+        case .touchID: return "touchId"
+        case .none: return "none"
+        @unknown default: return "none"
+        }
+    }
+
+    /// Tipo reportado no SUCESSO: se a biometria não estava utilizável antes da
+    /// autenticação (`biometryAvailable == false`) — aparelho só com senha,
+    /// biometria não inscrita/bloqueada — o sucesso só pode ter vindo da senha
+    /// do aparelho → `"passcode"`. Com biometria disponível, reporta o tipo do
+    /// contexto (`faceId`/`touchId`); se o usuário cair no fallback manual de
+    /// senha, o iOS não expõe qual método foi usado e mantemos o tipo da
+    /// biometria. `"none"` nunca é sucesso.
+    private static func authenticatedBiometryType(_ type: LABiometryType, biometryAvailable: Bool) -> String {
+        guard biometryAvailable else { return "passcode" }
+        switch type {
+        case .faceID: return "faceId"
+        case .touchID: return "touchId"
+        case .none: return "passcode"
+        @unknown default: return "passcode"
+        }
+    }
+
+    /// Mapeia `LAError` para os códigos do contrato:
+    /// - `cancelled`: usuário/sistema cancelou (`userCancel`, `systemCancel`,
+    ///   `appCancel`, `userFallback`);
+    /// - `denied`: autenticação recusada/falhou (`authenticationFailed`);
+    /// - `unavailable`: não há como autenticar agora (`biometryNotAvailable`,
+    ///   `biometryNotEnrolled`, `biometryLockout`, `passcodeNotSet`,
+    ///   `invalidContext`, `notInteractive` e `canEvaluatePolicy == false`);
+    /// - `failed`: qualquer outro erro.
+    private static func authErrorCode(_ error: Error?) -> String {
+        guard let laError = error as? LAError else { return "failed" }
+        switch laError.code {
+        case .userCancel, .systemCancel, .appCancel, .userFallback:
+            return "cancelled"
+        case .authenticationFailed:
+            return "denied"
+        case .biometryNotAvailable, .biometryNotEnrolled, .biometryLockout, .passcodeNotSet, .invalidContext, .notInteractive:
+            return "unavailable"
+        default:
+            return "failed"
+        }
+    }
+
+    /// Mensagem legível em pt-BR para o erro de autenticação (o app web mostra
+    /// a mensagem; nunca inclui dados sensíveis).
+    private static func authErrorMessage(for code: String, error: Error?) -> String {
+        switch code {
+        case "cancelled":
+            return "Autenticação cancelada."
+        case "denied":
+            return "Autenticação não reconhecida. Tente novamente."
+        case "unavailable":
+            if let laError = error as? LAError {
+                switch laError.code {
+                case .passcodeNotSet:
+                    return "Nenhuma senha do aparelho configurada. Defina uma senha em Ajustes para usar o bloqueio do Zerith."
+                case .biometryNotEnrolled:
+                    return "Face ID/Touch ID não está configurado neste aparelho. Use a senha do aparelho ou configure a biometria em Ajustes."
+                case .biometryLockout:
+                    return "Biometria bloqueada após muitas tentativas. Use a senha do aparelho ou tente novamente mais tarde."
+                case .biometryNotAvailable:
+                    return "Face ID/Touch ID não está disponível neste aparelho. Use a senha do aparelho."
+                default:
+                    break
+                }
+            }
+            return "Autenticação indisponível neste aparelho. Configure Face ID, Touch ID ou uma senha em Ajustes."
+        default:
+            return "Não foi possível autenticar. Tente novamente."
+        }
+    }
+
+    /// Estado da autenticação do aparelho para `getDeviceInfo`:
+    /// - `available`: biometria utilizável agora (Face ID/Touch ID inscrito e
+    ///   não bloqueado) → `biometryAvailable`;
+    /// - `type`: `"faceId"` | `"touchId"` somente quando `available == true`;
+   /// - `authenticationAvailable`: existe senha do aparelho (biometria exige
+    ///   senha) → `passcodeAvailable`; é o que habilita o bloqueio do app.
+    private static func biometryInfo() -> (available: Bool, type: String, authenticationAvailable: Bool) {
+        let biometryContext = LAContext()
+        var biometryError: NSError?
+        let available = biometryContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &biometryError)
+        let type = available ? biometryTypeString(biometryContext.biometryType) : "none"
+
+        let authenticationContext = LAContext()
+        var authenticationError: NSError?
+        let authenticationAvailable = authenticationContext.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authenticationError)
+        return (available, type, authenticationAvailable)
+    }
+
     // MARK: - Ambiente / dispositivo
 
     private static func detectDemoMode() -> Bool {
@@ -575,6 +823,7 @@ final class AppModel: NSObject, ObservableObject {
         let version = bundleString("CFBundleShortVersionString", fallback: "1.0.0")
         let build = bundleString("CFBundleVersion", fallback: "1")
         let bundleID = bundle.bundleIdentifier ?? "com.zerith.mobile"
+        let biometry = biometryInfo()
         return [
             "native": true,
             "platform": "ios",
@@ -586,7 +835,13 @@ final class AppModel: NSObject, ObservableObject {
             "appVersion": version,
             "build": build,
             "bundleId": bundleID,
-            "locale": Locale.current.identifier
+            "locale": Locale.current.identifier,
+            // Autenticação do aparelho (contrato v1.1): o app web usa
+            // `biometryAvailable || passcodeAvailable` para habilitar o
+            // bloqueio do app; `biometryType` é "faceId" | "touchId" | "none".
+            "biometryAvailable": biometry.available,
+            "biometryType": biometry.type,
+            "passcodeAvailable": biometry.authenticationAvailable
         ]
     }
 
@@ -605,11 +860,18 @@ final class AppModel: NSObject, ObservableObject {
     // MARK: - Apresentação (UIKit a partir do SwiftUI)
 
     /// View controller mais acima na hierarquia (para share sheet, alerts de JS
-    /// e popover do iPad).
+    /// e popover do iPad). A janela do escudo de privacidade é sempre excluída:
+    /// alerts/share sheet são apresentados na janela do WebView (principal),
+    /// nunca na `UIWindow` do escudo.
     private func topPresenter() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let windows = scenes.flatMap { $0.windows }
-        guard var top = (windows.first(where: { $0.isKeyWindow }) ?? windows.first)?.rootViewController else {
+        let shieldWindow = privacyShield.overlayWindow
+        let presenterWindow = windows.first(where: { $0.isKeyWindow && $0 !== shieldWindow })
+            ?? webView.window
+            ?? windows.first(where: { $0 !== shieldWindow })
+            ?? windows.first
+        guard var top = presenterWindow?.rootViewController else {
             return nil
         }
         while let presented = top.presentedViewController, !presented.isBeingDismissed {
@@ -643,6 +905,36 @@ final class AppModel: NSObject, ObservableObject {
             "code": "cancelled",
             "message": message
         ])
+    }
+
+    /// Sucesso de `authenticate` (contrato v1.1, aditivo): envelope padrão com
+    /// `value`/`data` = `{ok:true, biometryType}` **e** `biometryType` no topo
+    /// (leitores que consomem o objeto cru também funcionam).
+    private func resolveAuthSuccess(id: String, biometryType: String) {
+        let result: [String: Any] = ["ok": true, "biometryType": biometryType]
+        resolvePayload(id: id, payload: [
+            "ok": true,
+            "biometryType": biometryType,
+            "value": result,
+            "data": result
+        ])
+    }
+
+    /// Falha de `authenticate`: erro estruturado + `biometryType` do contexto;
+    /// `cancelled:true` somente quando o código é `cancelled` (para o
+    /// `BridgeError.cancelled` do JS).
+    private func resolveAuthFailure(id: String, code: String, message: String, biometryType: String) {
+        var payload: [String: Any] = [
+            "ok": false,
+            "biometryType": biometryType,
+            "error": ["code": code, "message": message],
+            "code": code,
+            "message": message
+        ]
+        if code == "cancelled" {
+            payload["cancelled"] = true
+        }
+        resolvePayload(id: id, payload: payload)
     }
 
     private func resolvePayload(id: String, payload: [String: Any]) {

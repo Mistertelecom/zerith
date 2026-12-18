@@ -2,7 +2,9 @@
 
 App iPhone/iPad do Zerith: um shell **nativo de verdade** em SwiftUI que embute o
 app web (`apps/ios/web/dist`) num `WKWebView` e expõe as capacidades do iOS que
-uma PWA não tem — **Keychain**, hápticos, câmera/leitor de QR, share sheet,
+uma PWA não tem — **Keychain endurecido**, autenticação do aparelho (**Face ID /
+Touch ID / senha** via `LocalAuthentication`), **escudo de privacidade** no app
+switcher e contra captura de tela, hápticos, câmera/leitor de QR, share sheet,
 deep link `zerith://`, ícone/launch screen nativos e ícone na Home. O CI
 (`.github/workflows/ios.yml`) compila em runners macOS e entrega:
 
@@ -19,7 +21,9 @@ deep link `zerith://`, ícone/launch screen nativos e ícone na Home. O CI
 
 O contrato JS ⇄ Swift está em [`BRIDGE.md`](BRIDGE.md) (fonte única para o shell
 e para `apps/ios/web/src/lib/bridge.ts`). O contrato da API/gateway é
-[`docs/mobile-protocol.md`](../../docs/mobile-protocol.md).
+[`docs/mobile-protocol.md`](../../docs/mobile-protocol.md); as extensões de
+segurança v1.2 (bloqueio do app, dispositivos) estão em
+[`docs/mobile-extensions.md`](../../docs/mobile-extensions.md).
 
 ---
 
@@ -37,10 +41,14 @@ e para `apps/ios/web/src/lib/bridge.ts`). O contrato da API/gateway é
 │        │      window.__ZERITH_NATIVE__ = true (documentStart)                 │
 │        │      window.webkit.messageHandlers.zerith ⇄ window.__zerithBridgeResolve
 │        ├─ LoadErrorView (só se o bundle web faltar/falhar)                    │
-│        └─ .fullScreenCover → QRScannerView (AVFoundation)                     │
+│        ├─ .fullScreenCover → QRScannerView (AVFoundation)                     │
+│        └─ PrivacyShieldController ── UIWindow própria (nível alert+1, opaca)  │
+│               #08090C + Z monocromático + "Zerith bloqueado"                  │
+│               visível em willResignActive/didEnterBackground e isCaptured     │
 │                                                                               │
 │ AppModel (ObservableObject): WKScriptMessageHandler + WKNavigationDelegate    │
-│   + WKUIDelegate · deep links pendentes · ciclo de vida · share/openUrl/…     │
+│   + WKUIDelegate · deep links · ciclo de vida · share/openUrl · LAContext     │
+│   + escudo de privacidade (app inativo / UIScreen.isCaptured)                 │
 │ KeychainStore (Security.framework) · WeakScriptMessageHandler (sem ciclo)     │
 │ BundleSchemeHandler (WKURLSchemeHandler → Zerith.app/Web/)                    │
 └───────────────────────────────────────────────────────────────────────────────┘
@@ -52,8 +60,23 @@ e para `apps/ios/web/src/lib/bridge.ts`). O contrato da API/gateway é
 O que é **nativo** (fica no shell):
 
 - **Keychain** (`kSecClassGenericPassword`, service `com.zerith.mobile`,
-  `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) para `deviceToken`,
+  **`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`**) para `deviceToken`,
   `gatewayUrl`, metadados do dispositivo. Nada de segredo em `UserDefaults`.
+  Itens antigos são migrados de forma best-effort no primeiro acesso.
+- **Autenticação do aparelho** (`LocalAuthentication`, `LAContext`): ação de
+  bridge `authenticate({reason?})` com `evaluatePolicy(.deviceOwnerAuthentication)`
+  — Face ID/Touch ID com fallback para a senha do aparelho; resposta
+  `{ok:true, biometryType:"faceId|touchId|passcode"}` ou erro
+  `cancelled|unavailable|denied|failed`. `getDeviceInfo` informa
+  `biometryAvailable`, `biometryType` e `passcodeAvailable`. O lock screen em si
+  é a UI do app web; o shell só autentica. `NSFaceIDUsageDescription` no
+  `Info.plist`.
+- **Escudo de privacidade** (`PrivacyShield.swift`): `UIWindow` própria acima de
+  tudo (inclusive scanner/alerts/share sheet) com superfície **opaca** `#08090C`,
+  Z monocromático e o texto discreto "Zerith bloqueado"; aparece em
+  `willResignActive`/`didEnterBackground` e enquanto `UIScreen.isCaptured`
+  (espelhamento/gravação de tela), e some ao voltar a ativo. Protege o snapshot
+  do app switcher e não depende do `appLock` (não prende o usuário).
 - **Hápticos** (`UIImpactFeedbackGenerator`, `UINotificationFeedbackGenerator`,
   `UISelectionFeedbackGenerator`).
 - **Leitor de QR** com `AVCaptureSession` + `AVCaptureMetadataOutput` numa
@@ -74,7 +97,8 @@ O que é **nativo** (fica no shell):
   servidor HTTP local é iniciado; tudo continua embutido no app.
 - **Deep link** `zerith://pair?d=…` e `zerith://pair?url=…&code=…`: o shell só
   entrega a URL crua ao JS (`window.__zerithDeepLink`), com fila para cold start.
-- **Ciclo de vida** (`active`/`inactive`/`background`) → `window.__zerithNativeLifecycle`.
+- **Ciclo de vida** (`active`/`inactive`/`background`) → `window.__zerithNativeLifecycle`,
+  com o escudo de privacidade entrando antes do snapshot em `willResignActive`.
 - **Splash/launch screen** nativos: `UILaunchScreen` (fundo `LaunchBackground`
   #08090C + `LaunchLogo`), seguido de um `SplashView` idêntico que some (fade)
   no `didFinish` — sem flash branco e sem bloquear o carregamento.
@@ -106,9 +130,13 @@ de detecção (`window.__ZERITH_NATIVE__`, `__ZERITH_DEMO__`, versões) listados
    pendente, avisa `lifecycle("active")`.
 5. O app web chama `appReady` (opcional, recomendado) e lê o Keychain com
    `getSecret` para decidir onboarding × home.
-6. Background → `window.__zerithNativeLifecycle("background")`; o app web pausa
-   polling/SSE; ao voltar, `"active"` retoma. (Não há execução em background
-   nem push notifications: o iOS suspende o WebView.)
+6. Background → o **escudo de privacidade** entra antes do snapshot do app
+   switcher; `window.__zerithNativeLifecycle("inactive")` em `willResignActive`
+   e `"background"` em `didEnterBackground`; o app web pausa polling/SSE e monta
+   o lock screen se o bloqueio estiver ligado. Ao voltar, `didBecomeActive`
+   remove o escudo (se a tela não estiver capturada) e envia `"active"`; o lock
+   screen do web só sai depois de `authenticate` ter sucesso. (Não há execução
+   em background nem push notifications: o iOS suspende o WebView.)
 
 > **Por que não `loadFileURL` (como o brief sugeria)?** Testes e relatos
 > consistentes mostram que o WKWebView termina a navegação de uma página
@@ -133,7 +161,23 @@ de detecção (`window.__ZERITH_NATIVE__`, `__ZERITH_DEMO__`, versões) listados
 - **`WKWebView` criada uma única vez** em `AppModel.init` (não é recriada em
   atualizações do SwiftUI); `WebView.makeUIView` devolve essa instância.
 - **Sem dependências externas Swift** (nem SPM/CocoaPods): só Foundation,
-  SwiftUI, UIKit, WebKit, AVFoundation, Security, UserNotifications, Darwin.
+  SwiftUI, UIKit, WebKit, AVFoundation, Security, LocalAuthentication,
+  UserNotifications, Darwin (frameworks do sistema, autolink pelo `import`).
+- **Autenticação na main thread, sem prender o JS**: `handleBridgeMessage` roda
+  na main; `LAContext.evaluatePolicy(.deviceOwnerAuthentication)` é chamado ali
+  e o completion (`Error?` pode chegar em outra fila) é despachado com
+  `DispatchQueue.main.async` antes de `__zerithBridgeResolve`. O `LAContext` é
+  retido pelo closure até o completion; um flag `isAuthenticating` impede dois
+  prompts simultâneos. O `reason` é trim/limitado a 180 chars e nunca é logado.
+- **Escudo de privacidade em janela própria**: `PrivacyShieldController` cria
+  uma `UIWindow(windowScene:)` com `windowLevel = UIWindow.Level.alert.rawValue + 1`
+  e um `UIHostingController(rootView: PrivacyShieldView())`. Fica acima do
+  `fullScreenCover` do scanner, dos alerts e do share sheet; não chama
+  `makeKeyAndVisible` (a janela principal continua key → teclado/foco e
+  `topPresenter()` seguem corretos). Visibilidade =
+  `!isAppActive || isScreenCaptured`; `UIScreen.isCaptured` é lido da cena em
+  primeiro plano (sem `UIScreen.main`, deprecado no iOS 16) e reavaliado em
+  `UIScreen.capturedDidChangeNotification`.
 - **JS injetado com escape seguro**: `id`, URL de deep link e o JSON de resposta
   passam por `JSONSerialization` (`jsStringLiteral`); o JSON de resposta é
   validado (`isValidJSONObject`) antes de virar string. `U+2028/U+2029` são
@@ -159,6 +203,10 @@ de detecção (`window.__ZERITH_NATIVE__`, `__ZERITH_DEMO__`, versões) listados
 - `NSLocalNetworkUsageDescription` (prompt de rede local do iOS 14+ aparece só
   se o app tentar alcançar a rede local).
 - `NSCameraUsageDescription` (usada apenas quando o usuário toca em "Escanear QR").
+- `NSFaceIDUsageDescription` = "O Zerith usa Face ID para desbloquear o app e
+  proteger suas aprovações." (exigida pelo iOS para qualquer uso de Face ID via
+  `LocalAuthentication`; sem ela o sistema encerra o app ao apresentar o
+  prompt). Touch ID e senha do aparelho não têm chave própria.
 - `ITSAppUsesNonExemptEncryption = false` (só TLS padrão do sistema).
 - `CFBundleURLTypes` registra o scheme `zerith`.
 - `UIUserInterfaceStyle = Dark` + status bar `UIStatusBarStyleLightContent`
@@ -173,6 +221,104 @@ de detecção (`window.__ZERITH_NATIVE__`, `__ZERITH_DEMO__`, versões) listados
   gateway HTTPS são cross-origin e seguem CORS (o gateway responde
   `Access-Control-Allow-Origin: *`, que aceita a origem `zerithapp://localhost`
   desde que não se use `credentials: include`).
+
+### Segurança do app (v1.2): Face ID/senha, escudo e Keychain
+
+Implementação nativa em `AppModel.swift` (`handleAuthenticate`, `biometryInfo`,
+`handleAppWillResignActive`/`handleAppDidEnterBackground`/`handleAppDidBecomeActive`,
+`refreshScreenCaptureState`), `PrivacyShield.swift` e `KeychainStore.swift`.
+Contrato detalhado em [`BRIDGE.md`](BRIDGE.md#7-privacidade-nativa-escudo-de-app-switcher-e-captura-de-tela)
+e [`BRIDGE.md`](BRIDGE.md#authenticate--contrato-detalhado-110).
+
+**Bloqueio do app (`authenticate`).** O toggle "Bloqueio do app" e o lock
+screen são do app web; o shell só executa a autenticação do aparelho:
+
+- `LAContext.evaluatePolicy(.deviceOwnerAuthentication, localizedReason:)`:
+  Face ID/Touch ID com fallback automático para a senha do aparelho (funciona
+  em aparelho só com senha, sem biometria). `reason` vem do web (opcional;
+  padrão "Desbloqueie o Zerith para continuar."), limitado a 180 caracteres.
+  **Exceção restrita:** se `canEvaluatePolicy(.deviceOwnerAuthentication)` for
+  `false` (sem senha configurada) mas houver biometria inscrita
+  (`canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics) == true` —
+  típico do Simulador com *Features → Face ID → Enrolled*), o shell avalia
+  `.deviceOwnerAuthenticationWithBiometrics`. Em aparelho real com Face ID/Touch
+  ID inscrito há senha, e a política principal é sempre usada; sem nenhuma das
+  duas → `unavailable`.
+- Sucesso → `{ok:true, biometryType:"faceId"|"touchId"|"passcode"}` (envelope
+  `value`/`data` + campos no topo). `"passcode"` quando a biometria não estava
+  utilizável antes do prompt (aparelho só com senha, biometria não inscrita ou
+  bloqueada — o sucesso só pode ter vindo da senha); com biometria disponível
+  reporta `faceId`/`touchId` (se o usuário cair no fallback manual de senha, o
+  iOS não expõe qual método foi usado e mantemos o tipo da biometria).
+  `"none"` nunca é sucesso.
+- Falha → `{ok:false, error:{code,message}, code, message, cancelled?:true,
+  biometryType}`. Códigos: `cancelled` (usuário/sistema cancelou — o web mantém
+  o lock em silêncio), `unavailable` (sem biometria/senha configurada, biometria
+  bloqueada, sem interação, `canEvaluatePolicy == false`), `denied`
+  (`authenticationFailed` — não reconhecido), `failed` (outros, inclusive
+  chamada concorrente). Mensagens em pt-BR; o web pode exibir a `message` ou
+  texto próprio. Nada de segredo em log.
+- `getDeviceInfo` ganhou `biometryAvailable` (biometria utilizável agora),
+  `biometryType` (`"faceId"`/`"touchId"` **somente** quando `biometryAvailable`
+  é `true`; `"none"` quando não há biometria utilizável — hardware sem
+  inscrição, biometria bloqueada ou aparelho sem biometria) e
+  `passcodeAvailable` (`canEvaluatePolicy(.deviceOwnerAuthentication)` —
+  existe senha do aparelho). O web habilita o toggle com
+  `biometryAvailable || passcodeAvailable`; no
+  simulador sem Face ID/senha ambos são `false` (habilite em *Features → Face
+  ID → Enrolled* para testar; `passcodeAvailable` também fica `true` quando o
+  simulador tem senha).
+- O shell **não** guarda o estado do `appLock` nem decide quando pedir
+  autenticação — isso é do app web (`zerith.appLock` + lock screen). O shell
+  apenas fornece a biometria/senha e o escudo de privacidade.
+
+**Escudo de privacidade (app switcher + captura de tela).**
+
+- View `PrivacyShieldView`: `ZStack` com `ZerithPalette.obsidian` ocupando a
+  tela inteira (`ignoresSafeArea`, cor `#08090C` **opaca**), `Image("LaunchLogo")`
+  112 pt (o Z monocromático, o mesmo do ícone/launch) e, abaixo, um cadeado
+  discreto + `"Zerith bloqueado"` em `ZerithPalette.labelSecondary`; acessível
+  como "Zerith bloqueado".
+- Janela `UIWindow` própria, nível `alert + 1`, na cena ativa; reutilizada e
+  **pré-criada oculta** (`privacyShield.prepare()` no `onAppear`/
+  `refreshScreenCaptureState`) para que o primeiro `willResignActive` só
+  alterne `isHidden` — o snapshot do app switcher já encontra o escudo montado.
+  `isHidden = false` para mostrar e `true` para esconder. Não é key window.
+  O `topPresenter()` exclui `privacyShield.overlayWindow` e prioriza
+  `webView.window` — alerts de JS, share sheet e popover do iPad são sempre
+  apresentados na janela principal, nunca na do escudo.
+- Visível quando `!isAppActive || isScreenCaptured`:
+  - `willResignActive` → `isAppActive = false` → escudo visível **antes** do
+    snapshot do sistema (app switcher/central de controle/chamada/bloqueio);
+  - `didEnterBackground` → reforça o escudo e avisa o JS (`"background"`);
+  - `UIScreen.isCaptured` → espelhamento (AirPlay/QuickTime) ou gravação de
+    tela: escudo enquanto a captura durar, mesmo com o app ativo; reavaliado em
+  `UIScreen.capturedDidChangeNotification` (entrega na main via
+  `.receive(on: DispatchQueue.main)`) e no `onAppear`/`didBecomeActive`;
+  - `didBecomeActive` → `isAppActive = true`; se não capturada, o escudo some
+    imediatamente e o JS recebe `"active"`; se capturada, continua.
+- O escudo **não autentica** e não depende do `appLock`: com o bloqueio
+  desligado, o app volta direto ao conteúdo; com o bloqueio ligado, o lock
+  screen do web (montado em `inactive`/`background`) aparece por baixo e pede
+  `authenticate`. Não há evento JS de "captured" — o overlay é 100% nativo.
+- Limitação conhecida: capturas feitas pelo próprio sistema (ex.: screenshot
+  físico) podem incluir o instante anterior; o escudo cobre o app em
+  espelhamento/gravação declarados via `isCaptured`, é o mecanismo suportado
+  pelo iOS para esse caso.
+
+**Keychain endurecido.**
+
+- `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` em todo `SecItemAdd` e
+  `SecItemUpdate` (`KeychainStore.accessible`): o item só é legível com o
+  aparelho desbloqueado e não sai do dispositivo (sem backup local/iCloud).
+- O app não executa turnos/polling em background; ao voltar do background o
+  aparelho já está desbloqueado e `getSecret` funciona. Com o aparelho
+  bloqueado, o Keychain recusa a leitura (`keychain_error`) — o app web só lê
+  credenciais em foreground.
+- **Migração:** `read` bem-sucedido faz `SecItemUpdate` best-effort apenas do
+  atributo de acessibilidade em itens antigos (`AfterFirstUnlock…`); se o
+  sistema recusar, a leitura continua válida e o próximo `write` regrava com a
+  acessibilidade nova. Não há perda de token no upgrade.
 
 ### Acessibilidade
 
@@ -213,12 +359,13 @@ apps/ios/
 │   ├── src/…  dist/…                # build Vite com base './' → dist/index.html + dist/assets/*
 └── Zerith/
     ├── ZerithApp.swift              # @main SwiftUI App + .onOpenURL
-    ├── AppShellView.swift           # layout, splash, erro, fullScreenCover do scanner, lifecycle
-    ├── AppModel.swift               # WKWebView, bridge, deep link, share/openUrl, badge, delegates
+    ├── AppShellView.swift           # layout, splash, erro, fullScreenCover do scanner, lifecycle + captura de tela
+    ├── AppModel.swift               # WKWebView, bridge (authenticate/LAContext), deep link, ciclo de vida, share/openUrl, badge, escudo
+    ├── PrivacyShield.swift          # escudo de privacidade: UIWindow (nível alert+1) opaca #08090C + Z + "Zerith bloqueado"
     ├── BundleSchemeHandler.swift    # WKURLSchemeHandler: serve Web/ em zerithapp://localhost (ES modules)
-    ├── KeychainStore.swift          # Keychain (Security.framework)
+    ├── KeychainStore.swift          # Keychain (Security.framework), WhenUnlockedThisDeviceOnly + migração de itens antigos
     ├── QRScannerView.swift          # SwiftUI + ScannerViewController (AVFoundation)
-    ├── Info.plist                   # ATS, câmera, URL scheme, launch screen, orientação, status bar
+    ├── Info.plist                   # ATS, câmera, Face ID (NSFaceIDUsageDescription), URL scheme, launch screen, orientação, status bar
     ├── Assets.xcassets/
     │   ├── AppIcon.appiconset/      # 18 PNGs (20…1024, iPhone/iPad/marketing) + Contents.json — RGB sem alpha
 │   ├── LaunchLogo.imageset/     # 220/440/660 px RGB opaco: fundo #08090C + tile branco/Z escuro (#08090C)
@@ -557,13 +704,34 @@ SIMCTL_CHILD_ZERITH_DEMO=1 xcrun simctl launch booted com.zerith.mobile
 Captura local (macOS): `bash apps/ios/scripts/capture_screenshots.sh <Zerith.app> docs/screenshots/ios com.zerith.mobile`
 (com `ZERITH_CAPTURE_DEEPLINK=1` tenta também o `03-deep-link.png`).
 
-### Bridge / Keychain / câmera
+### Bridge / Keychain / câmera / segurança
 
-Roteiro manual completo em [`BRIDGE.md`](BRIDGE.md#9-roteiro-de-teste-manual-simuladoraparelho).
+Roteiro manual completo em [`BRIDGE.md`](BRIDGE.md#10-roteiro-de-teste-manual-simuladoraparelho).
 Resumo: no simulador, `getSecret` devolve `null` (sem token → onboarding) e
 `setSecret`/`getSecret`/`deleteSecret` persistem no Keychain do simulador; em
 aparelho físico, testar scanner negando/permitindo a câmera e pareando com um
 gateway real.
+
+Segurança v1.2 (detalhes em [`BRIDGE.md`](BRIDGE.md#7-privacidade-nativa-escudo-de-app-switcher-e-captura-de-tela)):
+
+- **Face ID/Touch ID/senha (`authenticate`)**: no simulador, *Features → Face ID
+  → Enrolled*; no app, Ajustes → Segurança → ligar "Bloqueio do app" (o toggle
+  só habilita com `biometryAvailable || passcodeAvailable`), mandar o app para
+  segundo plano e voltar; o lock screen pede autenticação. *Matching Face* →
+  sucesso (`biometryType:"faceId"`); *Non-matching Face* → `denied`; *Cancel* →
+  `cancelled` (o lock continua, sem mensagem). Sem Face ID/senha configurada,
+  `getDeviceInfo` traz `biometryAvailable:false`/`passcodeAvailable:false` e
+  `authenticate` responde `unavailable`. Em aparelho só com senha, o sucesso é
+  `biometryType:"passcode"`.
+- **Escudo de privacidade**: abra o app switcher (Home duas vezes / gesto) com
+  o app aberto → o cartão do Zerith mostra só `#08090C` + Z + "Zerith
+  bloqueado"; ao voltar, o escudo some. Inicie gravação de tela/espelhamento
+  (Centro de Controle ou QuickTime/AirPlay) → o app fica coberto enquanto a
+  captura durar; encerre para voltar ao conteúdo. Com o bloqueio desligado, o
+  app volta direto ao conteúdo (o escudo não autentica nem prende).
+- **Keychain**: `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`; itens antigos
+  migram no primeiro `read`/`write`. Com o aparelho bloqueado o Keychain recusa
+  leitura — o app lê credenciais só em foreground.
 
 ---
 
@@ -652,7 +820,8 @@ O que o `validate.py` verifica:
 
 - **`Info.plist`** (via `plistlib`): XML válido, identidade, ATS
   (`NSAllowsArbitraryLoads=false`, `NSAllowsLocalNetworking`, exceção só
-  `localhost`), `NSCameraUsageDescription`, `NSLocalNetworkUsageDescription`,
+  `localhost`), `NSCameraUsageDescription`, `NSFaceIDUsageDescription` (texto
+  exato de privacidade do Face ID), `NSLocalNetworkUsageDescription`,
   scheme `zerith`, `UILaunchScreen` (`LaunchBackground`/`LaunchLogo`),
   orientações iPhone/iPad, `UIRequiresFullScreen=false`, status bar clara,
   `UIUserInterfaceStyle=Dark`, `ITSAppUsesNonExemptEncryption=false`, cena
@@ -678,23 +847,43 @@ O que o `validate.py` verifica:
   assinatura; `screenshots` com `needs: build-ipa` (o IPA roda primeiro no
   runner; falha do simulador não derruba o IPA), `continue-on-error` e avisos;
   ausência de `${{ secrets.… }}`.
-- **Swift** (heurística, não é compilação): presença de ~95 marcadores de
-  API/contrato nos 6 arquivos (`BundleSchemeHandler`/`WKURLSchemeHandler`/
+- **Swift** (heurística, não é compilação): presença de 127 marcadores de
+  API/contrato nos 7 arquivos (`BundleSchemeHandler`/`WKURLSchemeHandler`/
   `setURLSchemeHandler`/`webView.load(URLRequest:)` e ausência de
   `webView.loadFileURL`, contenção de path traversal, `WeakScriptMessageHandler`
-  + `weak delegate`, todas as 11 ações do bridge, `window.__ZERITH_NATIVE__`,
+  + `weak delegate`, todas as 12 ações do bridge, `window.__ZERITH_NATIVE__`,
   `__zerithBridgeResolve`, `__zerithDeepLink`, `__zerithNativeLifecycle`,
   `AVCaptureSession`/`sessionQueue`/`startRunning`, Keychain com as constantes
   certas, chrome monocromático sem `sapphire`/azul hardcoded, `alert.view.tintColor
   = UIColor.white`…), ausência de `print(`/`UserDefaults`/`startRunning` no `AppModel`, e
   balanceamento de `{}`/`()`/`[]` ignorando comentários/strings (heurística).
+  **Segurança v1.2**: `import LocalAuthentication`, `LAContext`,
+  `canEvaluatePolicy`/`evaluatePolicy(.deviceOwnerAuthentication)`, `case
+  "authenticate"`, mapeamento de erros (`cancelled`/`denied`/`unavailable`/
+  `failed`), `biometryType` (`faceId`/`touchId`/`passcode`/`none`), `reason`
+  sanitizada (trim + 180 chars) com fallback, envelope de sucesso
+  (`value`/`data`/`biometryType`) e `cancelled:true` só no cancelamento;
+  `getDeviceInfo` com `biometryAvailable`/`biometryType`/`passcodeAvailable`;
+  `PrivacyShield.swift` com `PrivacyShieldView` opaca
+  (`ZerithPalette.obsidian.ignoresSafeArea`), `Text("Zerith bloqueado")`,
+  `Image("LaunchLogo")`, `UIWindow(windowScene:)` em nível
+  `alert.rawValue + 1` com `UIHostingController`, `isHidden` para mostrar/
+  esconder, sem `makeKeyAndVisible`; `AppModel` com
+  `privacyShield.setVisible(!isAppActive || isScreenCaptured)`,
+  `UIScreen.isCaptured` da cena (sem `UIScreen.main`), handlers de
+  `willResignActive`/`didEnterBackground`/`didBecomeActive` e ausência de
+  dependência do `appLock`; `AppShellView` observando
+  `UIScreen.capturedDidChangeNotification`; `KeychainStore` com
+  `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, sem `AfterFirstUnlock` em
+  nenhum Swift, `SecItemAdd`/`SecItemUpdate` com o atributo novo e migração
+  best-effort no `read`.
   Opcionalmente, se `tree_sitter` + `tree_sitter_swift` estiverem instalados
   (`pip install tree_sitter tree_sitter_swift`), o `validate.py` também faz o
   parse real da gramática Swift e falha se houver nó de erro de sintaxe — foi
-  o que rodou neste ambiente: 6 arquivos, 0 erros de sintaxe. Ainda assim não é
+  o que rodou neste ambiente: 7 arquivos, 0 erros de sintaxe. Ainda assim não é
   type-check: isso só o `swiftc`/Xcode no runner macOS faz.
 - **Scripts**: `bash -n` nos dois `.sh` (via Git Bash no Windows ou `bash` no
-  PATH); `py_compile` nos `.py`; teste funcional do `sync_web.py` (dist falso
+  PATH); `ast.parse` em memória nos `.py` (não cria `__pycache__`); teste funcional do `sync_web.py` (dist falso
   com `/assets/...` → cópia relativa correta, `--check`, dist ausente → erro
   claro); teste funcional do `select_simulator.py` (prefere runtime mais novo e
   iPhone padrão, ignora iPad/Watch/indisponíveis, erro sem iPhone); scripts
@@ -756,6 +945,39 @@ python apps/ios/scripts/validate.py
   polling param. O shell avisa `background`/`active` para o web pausar/retomar;
   não há background fetch, áudio ou push (APNs) — para isso seria preciso
   `UIBackgroundModes`/entitlements e backend de push.
+- **Bloqueio do app (Face ID/Touch ID/senha)**: o toggle, o estado `appLock` e
+  o lock screen são do app web; o shell só autentica (`authenticate`) e informa
+  o suporte (`getDeviceInfo`). Não há PIN próprio do Zerith — usa-se a
+  biometria/senha do aparelho via `LocalAuthentication`. Sem biometria inscrita
+  e sem senha do aparelho (`biometryAvailable` e `passcodeAvailable` falsos), o
+  toggle fica desabilitado e `authenticate` responde `unavailable`; no
+  simulador é preciso *Features → Face ID → Enrolled* (ou definir senha) para
+  testar. Como o lock screen é do web, o shell não tem como impedir que o
+  conteúdo apareça entre o `didBecomeActive` e a pintura do lock: o web monta o
+  lock em `inactive`/`background` (DOM já bloqueado quando o app volta) e o
+  escudo nativo cobre até o `didBecomeActive`. Se o bloqueio estiver desligado,
+  o app volta direto ao conteúdo (o escudo de privacidade não pede
+  autenticação). Não há timeout de reautenticação por inatividade no shell —
+  isso é política do web.
+- **Escudo de privacidade**: cobre o app switcher/snapshot, alerts, scanner e
+  share sheet (janela própria acima de tudo), e cobre o app enquanto
+  `UIScreen.isCaptured` (espelhamento AirPlay/QuickTime e gravação de tela pelo
+  Centro de Controle). Não é DRM: uma captura física (botões/botão lateral +
+  volume) não é sinalizada como `isCaptured` pelo iOS e pode incluir o instante
+  exibido; o escudo é a mitigação suportada para app switcher e captura
+  declarada. Enquanto a tela estiver sendo espelhada/gravada, o app fica
+  coberto mesmo em foreground — encerre a captura para usá-lo. O escudo não
+  substitui o lock screen: com o bloqueio desligado ele some ao voltar a ativo
+  sem pedir autenticação.
+- **Keychain `WhenUnlockedThisDeviceOnly`**: o item só é legível com o aparelho
+  desbloqueado e não sai do dispositivo (sem backup/iCloud). O app não roda em
+  background; com o aparelho bloqueado, `getSecret` pode falhar com
+  `keychain_error` (o web lê credenciais só em foreground). Itens gravados por
+  builds anteriores (acessibilidade `AfterFirstUnlock…`) são migrados de forma
+  best-effort no primeiro `read` bem-sucedido e em todo `write`; se a
+  atualização do atributo for recusada pelo sistema, o item continua legível
+  como antes até o próximo `setSecret`/logout+pareamento. Itens antigos que
+  nunca forem lidos/regravados permanecem com a acessibilidade antiga até lá.
 - **Origem `zerithapp://localhost` + CORS**: o bundle não roda em `file://`
   (ver §1); a origem é o esquema próprio do `WKURLSchemeHandler`. Chamadas ao
   gateway exigem CORS com `Access-Control-Allow-Origin: *` (o gateway do
@@ -824,6 +1046,12 @@ python apps/ios/scripts/validate.py
 | IPA instala mas o app fecha ao abrir | Assinatura/provisioning inválidos (certificado não confia, UDID fora do profile, bundle id diferente do profile, ou app não reassinado). Reassine com Sideloadly/AltStore/Feather/Xcode. |
 | Pareamento falha no app nativo com “erro de rede” | Gateway sem HTTPS válido ou CORS sem `Access-Control-Allow-Origin: *`/preflight; no simulador, `http://localhost` é permitido pelo ATS; IP de LAN em HTTP pode ser bloqueado (use HTTPS). Confira também a permissão de rede local. |
 | Keychain não persiste / `keychain_error` | Em aparelho físico, o app precisa estar assinado com entitlements válidos (Sideloadly/AltStore/Xcode geram). No simulador costuma funcionar; se o Keychain do simulador estiver corrompido, `xcrun simctl keychain <udid> reset` (isso apaga os segredos do simulador). |
+| `keychain_error` ao voltar do background / com o aparelho bloqueado | Esperado com `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`: o Keychain só é legível com o aparelho desbloqueado. Desbloqueie o aparelho e tente novamente; o app web lê credenciais em foreground. Se persistir com o aparelho desbloqueado, verifique a assinatura (item acima). |
+| `authenticate` retorna `unavailable` / o prompt de Face ID não aparece | Não há biometria utilizável nem senha do aparelho (ou a biometria está bloqueada). No simulador: *Features → Face ID → Enrolled* — com Face ID inscrito e sem senha o shell usa o fallback `.deviceOwnerAuthenticationWithBiometrics`; se quiser testar o fluxo de senha, defina uma senha em Ajustes do simulador. Em aparelho físico: configure Face ID/Touch ID e uma senha. Confira que o build tem `NSFaceIDUsageDescription` e `window.__ZERITH_NATIVE_VERSION__` ≥ 1.1.0. No modo demo o web pode simular o bloqueio sem chamar o nativo. |
+| Lock screen não sai / `authenticate` retorna `cancelled` | `cancelled` = usuário tocou Cancelar ou o sistema interrompeu (chamada, app foi para background, central de controle). O lock permanece por design; toque em "Desbloquear" de novo. `denied` = Face ID não reconhecido — tente novamente ou use a senha do aparelho. |
+| Toggle "Bloqueio do app" desabilitado em Ajustes → Segurança | O web habilita com `biometryAvailable || passcodeAvailable`; ambos falsos = aparelho/simulador sem Face ID/Touch ID inscrito e sem senha. Configure em Ajustes (ou *Features → Face ID → Enrolled* no simulador). Em navegador/PWA sem bridge nativo é esperado ficar desabilitado. |
+| Tela "Zerith bloqueado" não some ao voltar ao app | Se houver espelhamento (AirPlay/QuickTime) ou gravação de tela ativos, `UIScreen.isCaptured == true` e o escudo permanece por design — encerre a captura. Sem captura, o escudo some no `didBecomeActive`; se não sumir, verifique se o app está realmente ativo (não suspenso) e o log do simulador. |
+| Escudo aparece o tempo todo / pisca ao abrir o app switcher | Esperado: qualquer `willResignActive` (app switcher, central de controle, chamada, alerta do sistema) mostra o escudo opaco antes do snapshot; ele some em `didBecomeActive`. Em tela espelhada/gravada ele fica enquanto a captura durar. |
 | Simulador sem câmera / `scanQR` retorna `unavailable` | Esperado no simulador; teste em iPhone físico. |
 | `Screenshots` sem PNGs, job verde com aviso | O simulador/build do simulador falhou (runner sem runtime iOS, etc.). Veja `zerith-ios-simulator-logs` e o Step Summary; o IPA não é afetado. Rode novamente ou capture localmente num Mac. |
 | `xcodebuild` do simulador falhou por assinatura | O job tenta ad-hoc e, se falhar, repete com `CODE_SIGNING_ALLOWED=NO`; se ambos falharem, veja o log do simulador. |
@@ -837,6 +1065,7 @@ python apps/ios/scripts/validate.py
 
 - [`BRIDGE.md`](BRIDGE.md) — contrato JS ⇄ Swift (ações, envelopes, eventos, deep link, demo, segurança).
 - [`docs/mobile-protocol.md`](../../docs/mobile-protocol.md) — API do gateway, pareamento, SSE, deep link.
+- [`docs/mobile-extensions.md`](../../docs/mobile-extensions.md) — inventário, memória, uso e segurança v1.2 (dispositivos pareados, bloqueio do app, bridge).
 - [`apps/ios/web/README.md`](../web/README.md) — app web (UI, demo, bridge do lado JS; se ainda não existir, veja `src/lib/bridge.ts`).
 - `crates/zerith-desktop/icons/logo-white.svg` e `crates/zerith-desktop/frontend/src/styles/tokens.css` — marca e tokens usados como referência visual.
 - Workflow: [`.github/workflows/ios.yml`](../../.github/workflows/ios.yml).

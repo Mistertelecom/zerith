@@ -17,6 +17,7 @@ import type { DeviceInfo } from './types';
 export type HapticStyle = 'light' | 'medium' | 'heavy' | 'soft' | 'rigid' | 'success' | 'warning' | 'error' | 'selection';
 
 export type NativeAction =
+  | 'authenticate'
   | 'getSecret'
   | 'setSecret'
   | 'deleteSecret'
@@ -40,6 +41,48 @@ export interface NativeDeviceInfo {
   build: string;
   bundleId: string;
   locale: string;
+  /** v1.2 — biometria/senha do aparelho (campos extras; opcionais para shells antigos). */
+  biometryAvailable?: boolean;
+  biometryType?: 'faceId' | 'touchId' | 'none';
+  passcodeAvailable?: boolean;
+}
+
+// ── v1.2 — autenticação local (Face ID / Touch ID / senha do aparelho) ─────
+export type BiometryType = 'faceId' | 'touchId' | 'passcode' | 'none';
+export type AuthErrorCode = 'cancelled' | 'unavailable' | 'denied' | 'failed';
+
+export interface NativeAuthResult {
+  ok: boolean;
+  biometryType: BiometryType;
+  code?: AuthErrorCode;
+  message?: string;
+  cancelled?: boolean;
+}
+
+/**
+ * Pede autenticação local ao shell (LocalAuthentication `.deviceOwnerAuthentication`).
+ * Nunca lança: cancelamento → {ok:false, code:'cancelled'}; indisponível → 'unavailable'.
+ */
+export async function nativeAuthenticate(reason?: string): Promise<NativeAuthResult> {
+  if (!hasNativeBridge()) {
+    return { ok: false, code: 'unavailable', biometryType: 'none', message: 'Autenticação nativa indisponível.' };
+  }
+  try {
+    const res = await callNative<{ ok: boolean; biometryType: BiometryType }>('authenticate', reason ? { reason } : {}, 120_000);
+    return { ok: true, biometryType: res?.biometryType ?? 'passcode' };
+  } catch (err) {
+    if (err instanceof BridgeError) {
+      const code = (['cancelled', 'unavailable', 'denied', 'failed'].includes(err.code) ? err.code : 'failed') as AuthErrorCode;
+      return { ok: false, code, biometryType: 'none', message: err.message, cancelled: err.cancelled || err.code === 'cancelled' };
+    }
+    return { ok: false, code: 'failed', biometryType: 'none', message: 'Não foi possível autenticar.' };
+  }
+}
+
+export function authButtonLabel(biometry?: BiometryType | null): string {
+  if (biometry === 'faceId') return 'Desbloquear com Face ID';
+  if (biometry === 'touchId') return 'Desbloquear com Touch ID';
+  return 'Desbloquear';
 }
 
 export interface BridgeErrorShape {

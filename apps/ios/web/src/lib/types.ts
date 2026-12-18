@@ -280,6 +280,148 @@ export interface Credentials {
   deviceMeta?: DeviceInfo | null;
 }
 
+// ── Extensões v1.2 (docs/mobile-extensions.md) ──────────────────────────────
+// Somente leitura no PC. O app NUNCA renderiza secretRef/defaultSecretRef/etc.;
+// o detalhe do inventário usa apenas os campos abaixo (allowlist).
+
+export interface InventoryDevice {
+  id: string;
+  name: string;
+  client: string | null;
+  site?: string | null;
+  host: string;
+  port: number;
+  user?: string | null;
+  vendor?: string | null;
+  role?: string | null;
+  transport?: string | null;
+  jumpHost?: string | null;
+  vpn?: string | null;
+  tags?: string[];
+  description?: string | null;
+  observedHostname?: string | null;
+  detectedOs?: string | null;
+  lastReachable: boolean | null;
+  lastSeenAt: number | null;
+  lastRttMs?: number | null;
+  lastDetail?: string | null;
+  credentialConfigured?: boolean;
+}
+
+export interface InventoryClientGroup {
+  client: string | null;
+  total: number;
+  online: number;
+  offline: number;
+  unknown: number;
+  devices: InventoryDevice[];
+}
+
+export interface InventorySummary {
+  total: number;
+  online: number;
+  offline: number;
+  unknown: number;
+  clients: number;
+}
+
+export interface InventoryResponse {
+  generatedAt: number;
+  summary: InventorySummary;
+  clients: InventoryClientGroup[];
+}
+
+export type MemoryKind = 'preference' | 'fact' | 'decision' | 'project' | 'instruction' | 'entity';
+export type MemoryConfidence = 'confirmed' | 'inferred';
+
+export interface MemoryFact {
+  id: number;
+  kind: MemoryKind | string;
+  text: string;
+  confidence: MemoryConfidence | string;
+  proofCount: number;
+  source: string;
+  occurredAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  superseded: boolean;
+}
+
+export interface MemoryPage {
+  id: number;
+  slug: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+  dirty?: boolean;
+}
+
+export interface MemoryResponse {
+  scope: string;
+  paused: boolean;
+  facts: MemoryFact[];
+  pages: MemoryPage[];
+  counts: { facts: number; pages: number };
+}
+
+export interface UsageTotals {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  savedTokens: number;
+  requests: number;
+}
+
+export interface UsageAccount extends UsageTotals {
+  accountId: string;
+  provider: string;
+  lastModel?: string | null;
+  lastUsedAt?: number | null;
+  cooldownUntil?: number | null;
+}
+
+export interface UsageModel extends UsageTotals {
+  model: string;
+  provider: string;
+  roleKind?: string | null;
+}
+
+export interface UsageResponse {
+  hours: number;
+  generatedAt: number;
+  totals: UsageTotals;
+  activeAccount?: string | null;
+  activeModel?: string | null;
+  accounts: UsageAccount[];
+  models: UsageModel[];
+}
+
+export interface PairedDevice {
+  id: string;
+  name: string;
+  platform: string;
+  createdAt: number | string;
+  lastSeenAt?: number | string | null;
+  current: boolean;
+}
+
+export interface DevicesResponse {
+  devices: PairedDevice[];
+  currentDeviceId: string;
+}
+
+export interface RevokeDeviceResponse {
+  ok: boolean;
+  revokedCurrent: boolean;
+}
+
+export interface RevokeOthersResponse {
+  ok: boolean;
+  revoked: number;
+}
+
 /** Contrato comum entre GatewayClient (real) e DemoClient. */
 export interface ZerithClient {
   readonly mode: ClientMode;
@@ -299,4 +441,11 @@ export interface ZerithClient {
   answerQuestion(turnId: string, questionId: number, answers: string[]): Promise<{ ok: boolean }>;
   steer(turnId: string, text: string): Promise<{ ok: boolean }>;
   subscribeTurn(turnId: string, handlers: TurnSubscriptionHandlers): () => void;
+  /** v1.2 — extensões somente leitura + dispositivos pareados. */
+  getInventory(): Promise<InventoryResponse>;
+  getMemory(limit?: number): Promise<MemoryResponse>;
+  getUsage(hours: number): Promise<UsageResponse>;
+  listDevices(): Promise<DevicesResponse>;
+  revokeDevice(id: string): Promise<RevokeDeviceResponse>;
+  revokeOtherDevices(): Promise<RevokeOthersResponse>;
 }

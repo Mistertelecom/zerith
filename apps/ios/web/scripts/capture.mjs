@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /**
  * Captura screenshots reais do app (demo) com Edge headless via playwright-core.
  *
@@ -71,7 +71,8 @@ async function shot(page, name, opts = {}) {
   const file = path.join(OUT, `${name}.png`);
   await page.screenshot({ path: file, animations: 'disabled', caret: 'initial' });
   const size = await page.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight }));
-  results.push({ name, file, viewport: size });
+  // Manifesto portátil: caminho relativo à pasta de saída (nada de drive/diretório pessoal).
+  results.push({ name, file: `${name}.png`, viewport: size });
   console.log(`✓ ${name}.png (${size.w}×${size.h})`);
 }
 
@@ -287,6 +288,63 @@ if (want('07-ajustes') || want('08-nova-conversa') || want('09-tema-claro') || w
       } catch {}
     });
   }
+  await ctx.close();
+}
+
+// ── v1.2: tab bar + Inventário + Memória + Uso + Segurança + App Lock ──────
+{
+  const { ctx, page } = await newPage('standard');
+  await openDemo(page);
+  await shot(page, '28-tabbar-home', { settle: 450 });
+
+  await page.locator('.tabbar-item[aria-label="Inventário"]').click();
+  await page.waitForSelector('.inventory-screen .inv-row', { timeout: 10000 });
+  await shot(page, '23-inventario', { settle: 650 });
+  await page.locator('.inventory-screen .inv-row').filter({ hasText: 'edge-alfa-01' }).first().click();
+  await page.waitForSelector('.sheet--inventory-detail', { timeout: 6000 });
+  await shot(page, '24-inventario-detalhe', { settle: 550 });
+  await page.locator('.inv-close-btn').click();
+  await page.waitForSelector('.sheet--inventory-detail', { state: 'detached', timeout: 6000 });
+
+  await page.locator('.tabbar-item[aria-label="Memória"]').click();
+  await page.waitForSelector('.memory-screen .mem-fact', { timeout: 10000 });
+  await shot(page, '25-memoria', { settle: 650 });
+  await page.locator('#mem-tab-pages').click();
+  await page.waitForSelector('.mem-page', { timeout: 6000 });
+  await shot(page, '30-memoria-paginas', { settle: 600 });
+  await page.locator('#mem-tab-facts').click();
+  await page.waitForSelector('.mem-fact', { timeout: 6000 });
+
+  await page.locator('.tabbar-item[aria-label="Uso"]').click();
+  await page.waitForSelector('.usage-screen .usage-summary', { timeout: 10000 });
+  await shot(page, '26-uso', { settle: 650 });
+  await page.locator('.usage-seg .ext-seg-item', { hasText: '7 dias' }).click();
+  await page.waitForTimeout(900);
+  await shot(page, '31-uso-7dias', { settle: 450 });
+
+  await page.locator('.tabbar-item[aria-label="Ajustes"]').click();
+  await page.waitForSelector('.settings-screen .devices-card', { timeout: 10000 });
+  await page.locator('.devices-card').scrollIntoViewIfNeeded();
+  await page.waitForTimeout(700);
+  await shot(page, '27-seguranca', { settle: 550 });
+  await ctx.close();
+}
+
+// App Lock: preferência zerith.appLock=1 (no navegador sem bridge usa liberação local)
+{
+  const { ctx, page } = await newPage('standard');
+  await page.addInitScript(() => {
+    try {
+      window.localStorage.setItem('zerith.appLock', '1');
+    } catch {}
+  });
+  await openDemo(page);
+  await page.waitForSelector('.app-lock', { timeout: 8000 });
+  await shot(page, '29-app-lock', { settle: 650 });
+  await page.locator('.app-lock-unlock').click();
+  await page.waitForSelector('.app-lock', { state: 'detached', timeout: 6000 });
+  await page.waitForTimeout(350);
+  await shot(page, '32-app-lock-desbloqueado', { settle: 300 });
   await ctx.close();
 }
 

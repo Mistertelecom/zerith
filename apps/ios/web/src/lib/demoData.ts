@@ -21,32 +21,32 @@ export const MODEL_HINTS: Record<string, string> = {
 };
 
 export const DEMO_WORKSPACES: WorkspaceInfo[] = [
-  { path: 'D:\\NOC\\runbooks', name: 'runbooks' },
-  { path: 'D:\\PROJETO CONSOLIDADO\\zerith', name: 'zerith' },
-  { path: 'D:\\NOC\\automacao-olt', name: 'automacao-olt' },
-  { path: 'D:\\NOC\\relatorios', name: 'relatorios' },
-  { path: 'D:\\Projetos\\portal-clientes', name: 'portal-clientes' },
+  { path: 'C:\\NOC\\runbooks', name: 'runbooks' },
+  { path: 'C:\\NOC\\automacao-olt', name: 'automacao-olt' },
+  { path: 'C:\\NOC\\relatorios', name: 'relatorios' },
+  { path: 'C:\\dev\\portal-clientes', name: 'portal-clientes' },
+  { path: 'C:\\dev\\zerith', name: 'zerith' },
 ];
 
 export const DEMO_BOOTSTRAP: Bootstrap = {
   server: {
     name: 'Zerith',
     version: '0.4.99',
-    hostname: 'PC-JOAO',
+    hostname: 'PC-MARINA',
     os: 'windows',
     arch: 'x86_64',
   },
-  agent: { name: 'PC-João', workspace: 'D:\\PROJETO CONSOLIDADO\\zerith' },
-  defaultWorkspace: 'D:\\NOC\\runbooks',
+  agent: { name: 'PC-Marina', workspace: 'C:\\NOC\\runbooks' },
+  defaultWorkspace: 'C:\\NOC\\runbooks',
   workspaces: DEMO_WORKSPACES,
   models: DEMO_MODELS,
   defaultModel: 'claude:claude-opus-5-5',
   capabilities: { tools: true, approvals: true, questions: true, steer: true, attachments: false },
 };
 
-export const DEMO_AGENT_NAME = 'PC-João';
-export const DEMO_DEVICE_NAME = 'iPhone de João';
-export const DEMO_USER_FIRST_NAME = 'João';
+export const DEMO_AGENT_NAME = 'PC-Marina';
+export const DEMO_DEVICE_NAME = 'iPhone de Marina';
+export const DEMO_USER_FIRST_NAME = 'Marina';
 export const DEMO_GATEWAY_URL = 'https://demo.zerith.app';
 
 export const DEMO_SESSION_IDS = {
@@ -62,13 +62,13 @@ export function createDemoMe(now: number): MeResponse {
   return {
     device: { id: 'dev-demo-iphone', name: DEMO_DEVICE_NAME, platform: 'ios', createdAt: now - 14 * 24 * 3600 * 1000 },
     agent: {
-      id: 'pc-demo-joao',
+      id: 'pc-demo-marina',
       name: DEMO_AGENT_NAME,
       platform: 'windows',
       version: '0.4.99',
       online: true,
       lastSeenAt: now - 1200,
-      workspace: 'D:\\PROJETO CONSOLIDADO\\zerith',
+      workspace: 'C:\\NOC\\runbooks',
     },
     gateway: { url: DEMO_GATEWAY_URL, version: '1.0.0', time: new Date(now).toISOString() },
   };
@@ -101,7 +101,7 @@ export function createDemoDataset(now: number): DemoDataset {
         archived: false,
         model: 'claude:claude-opus-5-5',
         provider: 'anthropic',
-        workspace: 'D:\\NOC\\runbooks',
+        workspace: 'C:\\NOC\\runbooks',
         preview: 'Sessão normalizada após o hold-time de 90 s; monitor de flap ativo por 24 h no peer AS 64512.',
       },
       messages: [
@@ -198,7 +198,7 @@ export function createDemoDataset(now: number): DemoDataset {
         archived: false,
         model: 'openai:gpt-5.3-codex',
         provider: 'openai',
-        workspace: 'D:\\PROJETO CONSOLIDADO\\zerith',
+        workspace: 'C:\\dev\\zerith',
         preview: 'Encontrei uma condição de corrida no refresh do token; o patch sugerido já está pronto para revisão.',
       },
       messages: [
@@ -304,7 +304,7 @@ export function createDemoDataset(now: number): DemoDataset {
         archived: false,
         model: 'claude:claude-sonnet-4-6',
         provider: 'anthropic',
-        workspace: 'D:\\NOC\\automacao-olt',
+        workspace: 'C:\\NOC\\automacao-olt',
         preview: 'O playbook já cobre VLAN e perfil ONU; falta tratar o rollback quando a OLT não responde ao commit.',
       },
       messages: [
@@ -400,7 +400,7 @@ export function createDemoDataset(now: number): DemoDataset {
         archived: false,
         model: 'claude:claude-opus-5-5',
         provider: 'anthropic',
-        workspace: 'D:\\NOC\\runbooks',
+        workspace: 'C:\\NOC\\runbooks',
         preview: 'Analisando 18 alertas correlacionados em 3 hosts da região Sul…',
       },
       messages: [
@@ -423,7 +423,7 @@ export function createDemoDataset(now: number): DemoDataset {
         archived: true,
         model: 'google:gemini-3.1-pro',
         provider: 'google',
-        workspace: 'D:\\NOC\\relatorios',
+        workspace: 'C:\\NOC\\relatorios',
         preview: 'Consolidado o pico de 68% no enlace SP–RJ; sugiro antecipar o upgrade para fevereiro.',
       },
       messages: [
@@ -469,7 +469,7 @@ export function createDemoDataset(now: number): DemoDataset {
         archived: true,
         model: 'openai:gpt-5.3-codex',
         provider: 'openai',
-        workspace: 'D:\\PROJETO CONSOLIDADO\\zerith',
+        workspace: 'C:\\dev\\zerith',
         preview: 'Testes de integração passaram; resta ajustar o timeout do pool de conexões.',
       },
       messages: [

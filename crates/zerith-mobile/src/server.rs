@@ -139,10 +139,9 @@ fn handle_conn(hub: &MobileHub, mut stream: TcpStream) {
     let req = match http::read_request(&mut stream) {
         Ok(r) => r,
         Err(Some(e)) => {
-            let code = if e.status == 413 {
-                "bad_request"
-            } else {
-                "bad_request"
+            let code = match e.status {
+                403 => "forbidden",
+                _ => "bad_request",
             };
             let _ = http::write_json(
                 &mut stream,
@@ -154,6 +153,18 @@ fn handle_conn(hub: &MobileHub, mut stream: TcpStream) {
         }
         Err(None) => return,
     };
+    // The API is loopback-only and unauthenticated: refuse browser traffic
+    // (Origin/Sec-Fetch-Site) and non-loopback Host (DNS rebinding) before any
+    // route runs. See `http::validate_local_request`.
+    if let Err(e) = http::validate_local_request(&req) {
+        let _ = http::write_json(
+            &mut stream,
+            e.status,
+            &json!({"error": e.msg, "code": "forbidden"}),
+        );
+        finish(stream);
+        return;
+    }
     match api::handle(hub, &req) {
         RouteOutcome::Json { status, body } => {
             let _ = http::write_json(&mut stream, status, &body);

@@ -67,6 +67,7 @@ test('config.example.json: placeholder é rejeitado; com env token carrega com o
   assert.equal(config.agentTokenSource, 'env');
   assert.equal(config.pairTtlSeconds, 300);
   assert.equal(config.maxBodyBytes, 2097152);
+  assert.equal(config.maxDevices, 32, 'limite padrão de 32 dispositivos pareados');
   assert.equal(config.maxAgentRespondBytes, 2097152);
   assert.equal(config.tlsReloadIntervalMs, 5000);
   assert.equal(config.trustProxy, false);
@@ -194,6 +195,7 @@ test('números, booleanos, logLevel, maxAgentRespondBytes e campos desconhecidos
     ['agentPollMaxMs', -1], ['agentPresenceTtlMs', 0], ['forwardTimeoutMs', 0], ['sseHeartbeatMs', 0],
     ['streamTtlMs', 0], ['pairRateLimitMax', 0], ['maxActivePairingCodes', 0], ['tlsReloadIntervalMs', 0],
     ['sweepIntervalMs', 0], ['maxStreams', 0], ['maxAgentRespondBytes', 0],
+    ['maxDevices', 0], ['maxDevices', -1], ['maxDevices', '32'], ['maxDevices', 1.5],
   ]) {
     expectConfigError(dir, baseRaw({ [key]: value }), new RegExp(key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
@@ -205,7 +207,7 @@ test('números, booleanos, logLevel, maxAgentRespondBytes e campos desconhecidos
   assert.equal(loadRaw(dir, baseRaw({ logLevel: 'silent' })).config.logLevel, 'silent');
 
   const tuned = loadRaw(dir, baseRaw({
-    pairTtlSeconds: 120.5, maxBodyBytes: 4096, maxAgentRespondBytes: 8192, forwardTimeoutMs: 5000,
+    pairTtlSeconds: 120.5, maxBodyBytes: 4096, maxDevices: 7, maxAgentRespondBytes: 8192, forwardTimeoutMs: 5000,
     agentPollMaxMs: 1000, agentPresenceTtlMs: 2000, sseHeartbeatMs: 100, streamTtlMs: 5000, streamGcIntervalMs: 100,
     maxEventsPerStream: 50, maxStreamBytes: 100000, maxStreams: 10, maxSsePendingBytes: 50000,
     sseCloseOnTerminal: true, pairRateLimitMax: 3, pairRateLimitWindowMs: 500, maxActivePairingCodes: 2,
@@ -215,6 +217,7 @@ test('números, booleanos, logLevel, maxAgentRespondBytes e campos desconhecidos
   const c = tuned.config;
   assert.equal(c.pairTtlSeconds, 120.5);
   assert.equal(c.maxBodyBytes, 4096);
+  assert.equal(c.maxDevices, 7);
   assert.equal(c.maxAgentRespondBytes, 8192);
   assert.equal(c.forwardTimeoutMs, 5000);
   assert.equal(c.agentPollMaxMs, 1000);

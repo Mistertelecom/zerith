@@ -2,15 +2,18 @@
 """Validação estática LOCAL do projeto iOS do Zerith (sem Xcode/macOS).
 
 O que é verificado:
-  - Info.plist (plistlib): identidade, ATS, câmera, URL scheme, launch screen,
-    orientação, status bar, criptografia.
+  - Info.plist (plistlib): identidade, ATS, câmera, Face ID
+    (NSFaceIDUsageDescription), URL scheme, launch screen, orientação, status
+    bar, criptografia.
   - Assets.xcassets: JSONs, PNGs do AppIcon (tamanhos e RGB opaco sem alpha),
     LaunchLogo (RGB opaco, fundo #08090C), color sets (AccentColor branco,
     LaunchBackground #08090C) e checagem monocromática (sem tint azul).
   - project.yml e .github/workflows/ios.yml (YAML via PyYAML, se instalado):
     alvos, bundle id, iOS 16, sources, jobs, steps, artefatos, branches.
-  - Fontes Swift: presença das APIs/contrato do bridge, balanceamento
-    heurístico de chaves/parênteses/colchetes, retenção (proxy fraco), etc.
+  - Fontes Swift: presença das APIs/contrato do bridge (incluindo
+    `authenticate`/LocalAuthentication, escudo de privacidade e Keychain
+    `WhenUnlockedThisDeviceOnly`), balanceamento heurístico de
+    chaves/parênteses/colchetes, retenção (proxy fraco), etc.
   - Scripts: `bash -n` (se houver bash), teste funcional de sync_web.py
     (reescrita de caminhos absolutos) e select_simulator.py (escolha de iPhone).
   - Documentação: README.md / BRIDGE.md presentes e cobrindo os tópicos.
@@ -112,6 +115,12 @@ def check_plist() -> None:
 
     camera = info.get("NSCameraUsageDescription", "")
     check(isinstance(camera, str) and len(camera) > 20 and "QR" in camera, "NSCameraUsageDescription presente e explica o QR Code")
+    faceID = info.get("NSFaceIDUsageDescription", "")
+    check(
+        faceID == "O Zerith usa Face ID para desbloquear o app e proteger suas aprovações.",
+        "NSFaceIDUsageDescription presente com o texto de privacidade do Face ID",
+        repr(faceID),
+    )
     check(isinstance(info.get("NSLocalNetworkUsageDescription"), str) and len(info.get("NSLocalNetworkUsageDescription", "")) > 20, "NSLocalNetworkUsageDescription presente")
 
     launch = info.get("UILaunchScreen") or {}
@@ -449,7 +458,7 @@ def check_workflow(yaml_mod) -> None:
 # Swift
 # --------------------------------------------------------------------------- #
 
-SWIFT_FILES = ["ZerithApp.swift", "AppShellView.swift", "AppModel.swift", "KeychainStore.swift", "QRScannerView.swift", "BundleSchemeHandler.swift"]
+SWIFT_FILES = ["ZerithApp.swift", "AppShellView.swift", "AppModel.swift", "KeychainStore.swift", "QRScannerView.swift", "BundleSchemeHandler.swift", "PrivacyShield.swift"]
 
 
 def strip_swift_for_balance(text: str) -> str:
@@ -515,6 +524,11 @@ def check_swift() -> None:
         ("AppShellView.swift", "static let labelPrimary"),
         ("AppShellView.swift", ".tint(ZerithPalette.accent)"),
         ("AppShellView.swift", "didBecomeActiveNotification"),
+        ("AppShellView.swift", "model.handleAppDidBecomeActive()"),
+        ("AppShellView.swift", "model.handleAppWillResignActive()"),
+        ("AppShellView.swift", "model.handleAppDidEnterBackground()"),
+        ("AppShellView.swift", "UIScreen.capturedDidChangeNotification"),
+        ("AppShellView.swift", "model.refreshScreenCaptureState()"),
         ("AppModel.swift", "WKScriptMessageHandler"),
         ("AppModel.swift", "WKNavigationDelegate"),
         ("AppModel.swift", "WKUIDelegate"),
@@ -550,18 +564,39 @@ def check_swift() -> None:
         ("AppModel.swift", "unknown_action"),
         ("AppModel.swift", "forMainFrameOnly: true"),
         ("AppModel.swift", "alert.view.tintColor = UIColor.white"),
+        ("AppModel.swift", "import LocalAuthentication"),
+        ("AppModel.swift", "case \"authenticate\""),
+        ("AppModel.swift", "LAContext()"),
+        ("AppModel.swift", "context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError)"),
+        ("AppModel.swift", "context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason, reply: completion)"),
+        ("AppModel.swift", "context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason, reply: completion)"),
+        ("AppModel.swift", "AppModel.authErrorCode("),
+        ("AppModel.swift", "authenticatedBiometryType"),
+        ("AppModel.swift", "\"biometryAvailable\": biometry.available"),
+        ("AppModel.swift", "\"biometryType\": biometry.type"),
+        ("AppModel.swift", "\"passcodeAvailable\": biometry.authenticationAvailable"),
+        ("AppModel.swift", "resolveAuthSuccess"),
+        ("AppModel.swift", "resolveAuthFailure"),
+        ("AppModel.swift", "privacyShield.setVisible(!isAppActive || isScreenCaptured)"),
+        ("AppModel.swift", "let shieldWindow = privacyShield.overlayWindow"),
+        ("AppModel.swift", "?? webView.window"),
+        ("AppModel.swift", "handleAppWillResignActive()"),
+        ("AppModel.swift", "handleAppDidEnterBackground()"),
+        ("AppModel.swift", "refreshScreenCaptureState()"),
+        ("AppModel.swift", "screen?.isCaptured"),
         ("AppModel.swift", "allowsLinkPreview = false"),
         ("AppModel.swift", "scrollView.bounces = true"),
         ("AppModel.swift", "alwaysBounceVertical = true"),
         ("AppModel.swift", "contentInsetAdjustmentBehavior = .never"),
         ("KeychainStore.swift", "import Security"),
         ("KeychainStore.swift", "kSecClassGenericPassword"),
-        ("KeychainStore.swift", "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"),
+        ("KeychainStore.swift", "private static let accessible = kSecAttrAccessibleWhenUnlockedThisDeviceOnly"),
         ("KeychainStore.swift", "static let service = \"com.zerith.mobile\""),
         ("KeychainStore.swift", "SecItemCopyMatching"),
         ("KeychainStore.swift", "SecItemUpdate"),
         ("KeychainStore.swift", "SecItemAdd"),
         ("KeychainStore.swift", "SecItemDelete"),
+        ("KeychainStore.swift", "let hardening: [String: Any] = [kSecAttrAccessible as String: accessible]"),
         ("QRScannerView.swift", "import AVFoundation"),
         ("QRScannerView.swift", "AVCaptureSession"),
         ("QRScannerView.swift", "AVCaptureMetadataOutput"),
@@ -588,12 +623,24 @@ def check_swift() -> None:
         ("BundleSchemeHandler.swift", "hasPrefix(rootPrefix)"),
         ("BundleSchemeHandler.swift", "\"text/javascript\""),
         ("BundleSchemeHandler.swift", "\"application/manifest+json\""),
+        ("PrivacyShield.swift", "struct PrivacyShieldView: View"),
+        ("PrivacyShield.swift", "Text(\"Zerith bloqueado\")"),
+        ("PrivacyShield.swift", "Image(\"LaunchLogo\")"),
+        ("PrivacyShield.swift", "ZerithPalette.obsidian.ignoresSafeArea()"),
+        ("PrivacyShield.swift", "final class PrivacyShieldController"),
+        ("PrivacyShield.swift", "var overlayWindow: UIWindow? { window }"),
+        ("PrivacyShield.swift", "func prepare()"),
+        ("PrivacyShield.swift", "UIWindow(windowScene: scene)"),
+        ("PrivacyShield.swift", "shield.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)"),
+        ("PrivacyShield.swift", "shield.rootViewController = UIHostingController(rootView: PrivacyShieldView())"),
+        ("PrivacyShield.swift", "window.isHidden = false"),
+        ("PrivacyShield.swift", "window?.isHidden = true"),
     ]
     missing = [f"{name} ∌ {needle}" for name, needle in checks if needle not in sources.get(name, "")]
     check(not missing, f"Swift: {len(checks)} marcadores de API/contrato presentes", "; ".join(missing[:8]))
 
     # Contrato do bridge: todas as ações tratadas.
-    actions = ["getSecret", "setSecret", "deleteSecret", "haptic", "scanQR", "share", "openUrl", "getDeviceInfo", "setBadge", "clearBadge", "appReady"]
+    actions = ["getSecret", "setSecret", "deleteSecret", "haptic", "scanQR", "share", "openUrl", "getDeviceInfo", "setBadge", "clearBadge", "authenticate", "appReady"]
     missing_actions = [action for action in actions if f'case "{action}"' not in sources.get("AppModel.swift", "")]
     check(not missing_actions, f"AppModel: trata as {len(actions)} ações do bridge", repr(missing_actions))
 
@@ -615,9 +662,41 @@ def check_swift() -> None:
     # Câmera só em QRScannerView; AppModel não inicia sessão na main.
     check("startRunning" not in model_src, "AppModel: não chama startRunning (fica no scanner, em sessionQueue)")
 
+    # ── Segurança v1.2: Keychain endurecido, Face ID/senha e escudo de privacidade.
+    keychain_src = sources.get("KeychainStore.swift", "")
+    check("kSecAttrAccessibleWhenUnlockedThisDeviceOnly" in keychain_src, "Keychain: acessibilidade kSecAttrAccessibleWhenUnlockedThisDeviceOnly")
+    check("AfterFirstUnlock" not in keychain_src and "AfterFirstUnlock" not in all_swift, "Keychain: nenhum uso da acessibilidade antiga AfterFirstUnlock no Swift")
+    check("SecItemAdd(addQuery as CFDictionary, nil)" in keychain_src and "let addStatus = SecItemAdd" in keychain_src, "Keychain: escrita usa SecItemAdd com o atributo de acessibilidade endurecido")
+    check("_ = SecItemUpdate(baseQuery(account: key) as CFDictionary, hardening as CFDictionary)" in keychain_src, "Keychain: migração best-effort de itens antigos para WhenUnlocked no read")
+    check("// MARK: - Autenticação do aparelho" in model_src and "LAContext" in model_src, "AppModel: autenticação via LocalAuthentication (LAContext)")
+    check("guard canDeviceOwnerAuthentication || biometryAvailable else" in model_src and "evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason, reply: completion)" in model_src, "authenticate: fallback restrito à biometria quando há biometria inscrita mas não há senha (simulador)")
+    check("DispatchQueue.main.async {" in model_src and "self.isAuthenticating = false" in model_src, "authenticate: completion volta para a main queue e libera o lock de concorrência")
+    for code in ("cancelled", "denied", "unavailable", "failed"):
+        check(f'return "{code}"' in model_src, f"authenticate: mapeia erro LAError → code \"{code}\"")
+    for bio in ("faceId", "touchId", "passcode", "none"):
+        check(f'return "{bio}"' in model_src, f"authenticate/biometria: valor de contrato \"{bio}\"")
+    check("localizedReason: reason" in model_src and "String(requestedReason.prefix(180))" in model_src, "authenticate: reason opcional sanitizada (trim + limite de 180 chars) com fallback pt-BR")
+    check('"value": result' in model_src and '"data": result' in model_src and '"biometryType": biometryType' in model_src, "authenticate: sucesso inclui value/data {ok, biometryType} e biometryType no topo")
+    check("if code == \"cancelled\" {" in model_src and 'payload["cancelled"] = true' in model_src, "authenticate: cancelled:true somente no cancelamento")
+    shield_src = sources.get("PrivacyShield.swift", "")
+    check("struct PrivacyShieldView: View" in shield_src and "ZerithPalette.obsidian.ignoresSafeArea()" in shield_src, "Escudo de privacidade: view opaca #08090C")
+    check("Text(\"Zerith bloqueado\")" in shield_src and "Image(\"LaunchLogo\")" in shield_src, "Escudo de privacidade: Z monocromático (LaunchLogo) + texto \"Zerith bloqueado\"")
+    check("UIWindow.Level.alert.rawValue + 1" in shield_src and "UIHostingController(rootView: PrivacyShieldView())" in shield_src, "Escudo de privacidade: UIWindow própria acima de alerts/scanner/share sheet")
+    check("privacyShield.prepare()" in model_src and "func prepare()" in shield_src, "Escudo de privacidade: janela pré-criada oculta (prepare no onAppear/refresh) para o snapshot do app switcher")
+    check("makeKeyAndVisible" not in shield_src, "Escudo de privacidade: janela não rouba key window (teclado/alerts continuam na janela principal)")
+    check("let shieldWindow = privacyShield.overlayWindow" in model_src and "?? webView.window" in model_src, "Escudo de privacidade: topPresenter exclui a janela do escudo (alerts/share sheet sempre na janela principal)")
+    check("UIScreen.capturedDidChangeNotification" in sources.get("AppShellView.swift", ""), "Escudo de privacidade: reage a UIScreen.capturedDidChangeNotification")
+    check("screen?.isCaptured" in model_src and "UIScreen.main" not in model_src, "Escudo de privacidade: usa UIScreen.isCaptured da cena (sem UIScreen.main deprecado)")
+    check("privacyShield.setVisible(!isAppActive || isScreenCaptured)" in model_src, "Escudo de privacidade: visível quando app inativo OU tela capturada")
+    _shield_fn = model_src.split("private func updatePrivacyShield()")[1].split("private static func currentScreenIsCaptured")[0] if "private func updatePrivacyShield()" in model_src else ""
+    check("privacyShield.setVisible(!isAppActive || isScreenCaptured)" in _shield_fn and "appLock" not in _shield_fn and "UserDefaults" not in _shield_fn, "Escudo de privacidade: controlado só por ciclo de vida/captura (não depende do appLock do web nem de UserDefaults; não prende o usuário)")
+    check("handleAppDidBecomeActive()" in model_src and "isAppActive = true" in model_src and "updatePrivacyShield()" in model_src, "Escudo de privacidade: removido ao voltar a ativo (se não capturado)")
+    check("handleAppWillResignActive()" in sources.get("AppShellView.swift", "") and "notifyLifecycle(\"inactive\")" in model_src, "Lifecycle: willResignActive → escudo + JS \"inactive\"")
+    check("handleAppDidEnterBackground()" in sources.get("AppShellView.swift", "") and "notifyLifecycle(\"background\")" in model_src, "Lifecycle: didEnterBackground → escudo + JS \"background\"")
+    check("notifyLifecycle(\"active\")" in model_src and "deliverPendingDeepLinks()" in model_src, "Lifecycle: didBecomeActive → JS \"active\" + deep link pendente")
     # Chrome nativo monocromático (idioma do Zerith Desktop): sem azul/glow.
     chrome_blue_ok = True
-    for name in ("AppShellView.swift", "QRScannerView.swift", "AppModel.swift", "ZerithApp.swift", "BundleSchemeHandler.swift", "KeychainStore.swift"):
+    for name in ("AppShellView.swift", "QRScannerView.swift", "AppModel.swift", "ZerithApp.swift", "BundleSchemeHandler.swift", "KeychainStore.swift", "PrivacyShield.swift"):
         source = sources.get(name, "")
         if "sapphire" in source.lower():
             chrome_blue_ok = False
@@ -794,6 +873,9 @@ def check_docs() -> None:
         "ldid", "IPA não assinado", "não assinado", "zerith://pair", "simctl", "NSAllowsArbitraryLoads",
         "HTTPS", "Keychain", "NSCameraUsageDescription", "TARGETED_DEVICE_FAMILY", "UDID", "provisioning",
         "make_icon.py", "sync_web.py", "ZERITH_DEMO", "--demo", "ios.yml", "workflow_dispatch",
+        "Face ID", "NSFaceIDUsageDescription", "LocalAuthentication", "authenticate", "biometryAvailable",
+        "WhenUnlockedThisDeviceOnly", "isCaptured", "Zerith bloqueado", "PrivacyShield", "app switcher",
+        "LAContext", "escudo",
     ]
     missing = [term for term in readme_terms if term.lower() not in readme.lower()]
     check(not missing, f"README.md cobre {len(readme_terms)} tópicos obrigatórios", "faltando: " + ", ".join(missing[:8]))
@@ -801,8 +883,10 @@ def check_docs() -> None:
         "window.__ZERITH_NATIVE__", "window.webkit.messageHandlers.zerith.postMessage", "window.__zerithBridgeResolve",
         "window.__zerithDeepLink", "window.__zerithNativeLifecycle", "getSecret", "setSecret", "deleteSecret", "haptic",
         "scanQR", "share", "openUrl", "getDeviceInfo", "setBadge", "clearBadge", "appReady", "com.zerith.mobile",
-        "AfterFirstUnlockThisDeviceOnly", "kSecClassGenericPassword", "zerith://pair?d=", "resultJson", "unknown_action",
-        "permission_denied", "unavailable", "cancelled", "request timeout",
+        "authenticate", "biometryType", "biometryAvailable", "passcodeAvailable", "WhenUnlockedThisDeviceOnly",
+        "kSecClassGenericPassword", "zerith://pair?d=", "resultJson", "unknown_action",
+        "permission_denied", "unavailable", "cancelled", "denied", "request timeout", "LocalAuthentication",
+        "LAContext", "Face ID", "Zerith bloqueado", "isCaptured", "escudo",
     ]
     missing = [term for term in bridge_terms if term.lower() not in bridge.lower()]
     check(not missing, f"BRIDGE.md cobre {len(bridge_terms)} termos do contrato", "faltando: " + ", ".join(missing[:8]))

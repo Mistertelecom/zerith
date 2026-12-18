@@ -208,12 +208,14 @@ pub async fn media_key(state: State<'_, AppState>, check: bool) -> Result<KeyVie
 #[tauri::command]
 pub async fn media_save_key(key: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let k = key.trim();
-        if k.is_empty() {
-            return zerith_core::secrets::set_secret(zerith_core::secrets::OPENROUTER_ENTRY, "")
-                .map_err(|e| e.to_string());
-        }
-        zerith_core::secrets::set_secret(zerith_core::secrets::OPENROUTER_ENTRY, k)
+        let Some(k) = zerith_core::secrets::normalize_api_key(&key) else {
+            return match zerith_core::secrets::delete_secret(zerith_core::secrets::OPENROUTER_ENTRY)
+            {
+                Ok(()) | Err(zerith_core::secrets::SecretError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+        };
+        zerith_core::secrets::set_secret(zerith_core::secrets::OPENROUTER_ENTRY, &k)
             .map_err(|e| e.to_string())
     })
     .await

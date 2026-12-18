@@ -1265,7 +1265,9 @@ fn resolve_account_key(
     if let Some(k) = read(key_ref) {
         return Some(k);
     }
-    if acc.api_key_ref.is_none() {
+    let uses_default_ref =
+        acc.api_key_ref.is_none() || acc.api_key_ref.as_deref() == Some(acc.id.as_str());
+    if uses_default_ref {
         if let Some(k) = read(None) {
             return Some(k);
         }
@@ -4527,5 +4529,55 @@ mod gateway_tests {
         assert!(skill_hint(&lib, task, "olt parks ont", &none).is_some());
         let loaded: std::collections::HashSet<String> = ["earnings-preview".to_string()].into();
         assert!(skill_hint(&lib, task, "olt parks ont", &loaded).is_none());
+    }
+
+    #[test]
+    fn openrouter_account_with_default_api_key_ref_falls_back_to_provider_key() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use zerith_core::secrets::{SecretError, SecretStore};
+
+        struct MemStore(Mutex<HashMap<String, String>>);
+        impl SecretStore for MemStore {
+            fn get(&self, n: &str) -> std::result::Result<String, SecretError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(n)
+                    .cloned()
+                    .ok_or_else(|| SecretError::NotFound(n.into()))
+            }
+            fn set(&self, n: &str, v: &str) -> std::result::Result<(), SecretError> {
+                self.0.lock().unwrap().insert(n.into(), v.into());
+                Ok(())
+            }
+            fn delete(&self, n: &str) -> std::result::Result<(), SecretError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .remove(n)
+                    .map(|_| ())
+                    .ok_or_else(|| SecretError::NotFound(n.into()))
+            }
+        }
+
+        let store = MemStore(Mutex::default());
+        store.set("openrouter", "sk-or-provider-key").unwrap();
+
+        let acc = AccountEntry {
+            id: "openrouter-work".into(),
+            provider: "openrouter".into(),
+            api_key_ref: Some("openrouter-work".into()),
+            ..Default::default()
+        };
+        let fb = ProviderConfig::new(ProviderKind::OpenAi);
+        let cand = candidate_from_account_with(
+            &Settings::default(),
+            &acc,
+            "anthropic/claude-sonnet-4",
+            &fb,
+            &store,
+        );
+        assert_eq!(cand.config.api_key.as_deref(), Some("sk-or-provider-key"));
     }
 }

@@ -286,7 +286,7 @@ pub async fn account_save(
         },
         ..previous
     };
-    wire::save_account(&root, &entry, form.key.as_deref())?;
+    wire::save_account(&root, &entry, trimmed(&form.key).as_deref())?;
     Ok(wire::configured_accounts(&root))
 }
 
@@ -326,13 +326,27 @@ pub async fn account_test(state: tauri::State<'_, AppState>, form: AccountForm) 
             None => {}
         },
     }
-    cfg.api_key = trimmed(&form.key).or_else(|| {
-        let saved = saved.as_ref()?;
-        let key_ref = saved.api_key_ref.as_deref().unwrap_or(&saved.id);
-        zerith_core::secrets::get_secret(key_ref)
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-    });
+    cfg.api_key = form
+        .key
+        .as_deref()
+        .and_then(zerith_core::secrets::normalize_api_key)
+        .or_else(|| {
+            let key_ref = saved
+                .as_ref()
+                .and_then(|s| s.api_key_ref.as_deref().or(Some(s.id.as_str())));
+            zerith_core::secrets::resolve_api_key(&cfg.name, key_ref)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    key_ref
+                        .filter(|r| !r.eq_ignore_ascii_case(&cfg.name))
+                        .and_then(|_| {
+                            zerith_core::secrets::resolve_api_key(&cfg.name, None)
+                                .ok()
+                                .flatten()
+                        })
+                })
+        });
     tauri::async_runtime::spawn_blocking(move || {
         Client::new(cfg)
             .map(|c| ProbeView::of(&c.probe()))

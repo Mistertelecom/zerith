@@ -206,10 +206,15 @@ impl Client {
                 }
             }
             _ => {
-                if let Some(key) = &self.cfg.api_key {
+                if let Some(key) = self
+                    .cfg
+                    .api_key
+                    .as_deref()
+                    .and_then(crate::config::normalize_api_key)
+                {
                     match self.cfg.protocol {
                         Protocol::Anthropic => {
-                            h.insert("x-api-key".into(), key.clone());
+                            h.insert("x-api-key".into(), key);
                         }
                         // Responses takes the same Bearer the OpenAI path takes.
                         Protocol::OpenAi | Protocol::Responses | Protocol::Gemini => {
@@ -313,7 +318,12 @@ impl Client {
         let has_oauth = self.cfg.auth == AuthMode::Oauth && self.cfg.oauth.is_some();
         if self.cfg.kind.needs_key()
             && !has_oauth
-            && self.cfg.api_key.as_deref().unwrap_or("").is_empty()
+            && self
+                .cfg
+                .api_key
+                .as_deref()
+                .and_then(crate::config::normalize_api_key)
+                .is_none()
         {
             return Err(ProviderError::NoKey);
         }
@@ -339,6 +349,48 @@ impl Client {
             };
         }
         let started = std::time::Instant::now();
+        if self.cfg.kind == ProviderKind::OpenRouter {
+            if self.ensure_key().is_err() {
+                return Probe {
+                    ok: false,
+                    status: 401,
+                    latency_ms: 0,
+                    models: Vec::new(),
+                    detail: "Chave de API do OpenRouter ausente.".into(),
+                };
+            }
+            let key_url = self.endpoint("key");
+            match self.request(&key_url).call() {
+                Ok(r) if !(200..300).contains(&r.status()) => {
+                    return Probe {
+                        ok: false,
+                        status: r.status(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        models: Vec::new(),
+                        detail: r.into_string().unwrap_or_default(),
+                    };
+                }
+                Ok(_) => {}
+                Err(ureq::Error::Status(status, r)) => {
+                    return Probe {
+                        ok: false,
+                        status,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        models: Vec::new(),
+                        detail: r.into_string().unwrap_or_else(|_| "no body".into()),
+                    };
+                }
+                Err(e) => {
+                    return Probe {
+                        ok: false,
+                        status: 0,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        models: Vec::new(),
+                        detail: e.to_string(),
+                    };
+                }
+            }
+        }
         let url = self.endpoint("models");
         let resp = self.request(&url).call();
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -948,5 +1000,107 @@ mod tests {
                 "expected temperature retained for {model}: {b}"
             );
         }
+    }
+
+    #[test]
+    fn headers_strip_whitespace_and_bearer_prefix_and_ensure_key_rejects_blank() {
+        let mut cfg = ProviderConfig::new(ProviderKind::OpenRouter).with_key("  Bearer sk-or-clean \n");
+        cfg.base_url = "http://127.0.0.1:9".into();
+        let client = Client::new(cfg).unwrap();
+        let h = client.headers();
+        assert_eq!(
+            h.get("authorization").map(String::as_str),
+            Some("Bearer sk-or-clean")
+        );
+        assert!(client.ensure_key().is_ok());
+
+        let mut ant = ProviderConfig::new(ProviderKind::Anthropic).with_key("Bearer sk-ant-clean ");
+        ant.base_url = "http://127.0.0.1:9".into();
+        let ant_h = Client::new(ant).unwrap().headers();
+        assert_eq!(
+            ant_h.get("x-api-key").map(String::as_str),
+            Some("sk-ant-clean")
+        );
+
+        let blank = Client::new(ProviderConfig::new(ProviderKind::OpenRouter).with_key("   \t")).unwrap();
+        assert!(matches!(blank.ensure_key(), Err(ProviderError::NoKey)));
+
+        let bare_bearer =
+            Client::new(ProviderConfig::new(ProviderKind::OpenRouter).with_key("Bearer  ")).unwrap();
+        assert!(matches!(bare_bearer.ensure_key(), Err(ProviderError::NoKey)));
+    }
+
+    #[test]
+    fn openrouter_probe_validates_key_endpoint_even_when_models_is_public() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_mock(key_status: u16, key_body: &'static str, expected: usize) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                for _ in 0..expected {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status_line, body) = if path.ends_with("/key") {
+                        let line = if key_status == 200 {
+                            "200 OK"
+                        } else {
+                            "401 Unauthorized"
+                        };
+                        (line, key_body)
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"data":[{"id":"anthropic/claude-sonnet-4"}]}"#,
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            (format!("http://{addr}/api/v1"), handle)
+        }
+
+        // Missing key fails immediately without hitting the server.
+        let mut missing_cfg = ProviderConfig::new(ProviderKind::OpenRouter);
+        missing_cfg.base_url = "http://127.0.0.1:9/api/v1".into();
+        let missing_probe = Client::new(missing_cfg).unwrap().probe();
+        assert!(!missing_probe.ok);
+        assert_eq!(missing_probe.status, 401);
+
+        // Invalid key returns 401 from /key even though /models would return 200.
+        let (bad_url, h1) = spawn_mock(
+            401,
+            r#"{"error":{"message":"User not found.","code":401}}"#,
+            1,
+        );
+        let mut bad_cfg = ProviderConfig::new(ProviderKind::OpenRouter).with_key("sk-or-bad");
+        bad_cfg.base_url = bad_url;
+        let bad_probe = Client::new(bad_cfg).unwrap().probe();
+        h1.join().unwrap();
+        assert!(!bad_probe.ok);
+        assert_eq!(bad_probe.status, 401);
+        assert!(bad_probe.detail.contains("User not found."), "{}", bad_probe.detail);
+
+        // Valid key passes /key and returns models from /models.
+        let (ok_url, h2) = spawn_mock(200, r#"{"data":{"label":"ok"}}"#, 2);
+        let mut ok_cfg = ProviderConfig::new(ProviderKind::OpenRouter).with_key("sk-or-good");
+        ok_cfg.base_url = ok_url;
+        let ok_probe = Client::new(ok_cfg).unwrap().probe();
+        h2.join().unwrap();
+        assert!(ok_probe.ok, "{}", ok_probe.detail);
+        assert_eq!(ok_probe.status, 200);
+        assert_eq!(ok_probe.models, vec!["anthropic/claude-sonnet-4".to_string()]);
     }
 }

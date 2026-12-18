@@ -328,6 +328,21 @@ impl Default for ProviderConfig {
     }
 }
 
+/// Trims whitespace and removes an accidental `"Bearer "` prefix.
+pub(crate) fn normalize_api_key(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+    {
+        s = s[7..].trim();
+    }
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 impl ProviderConfig {
     pub fn new(kind: ProviderKind) -> Self {
         Self {
@@ -390,9 +405,18 @@ impl ProviderConfig {
                 cfg.base_url = url;
             }
         }
-        if let Ok(key) = std::env::var("ZERITH_API_KEY") {
-            if !key.trim().is_empty() {
-                cfg.api_key = Some(key);
+        if kind == ProviderKind::OpenRouter {
+            if let Ok(key) = std::env::var("OPENROUTER_API_KEY") {
+                if let Some(clean) = normalize_api_key(&key) {
+                    cfg.api_key = Some(clean);
+                }
+            }
+        }
+        if cfg.api_key.is_none() {
+            if let Ok(key) = std::env::var("ZERITH_API_KEY") {
+                if let Some(clean) = normalize_api_key(&key) {
+                    cfg.api_key = Some(clean);
+                }
             }
         }
         if let Ok(model) = std::env::var("ZERITH_MODEL") {
@@ -413,7 +437,13 @@ impl ProviderConfig {
         if self.base_url.trim().is_empty() {
             return Err(crate::ProviderError::NoEndpoint);
         }
-        if self.kind.needs_key() && self.api_key.as_deref().unwrap_or("").is_empty() {
+        if self.kind.needs_key()
+            && self
+                .api_key
+                .as_deref()
+                .and_then(normalize_api_key)
+                .is_none()
+        {
             return Err(crate::ProviderError::NoKey);
         }
         Ok(())
@@ -530,6 +560,45 @@ mod tests {
         std::env::set_var("ZERITH_PROVIDER", "custom-local");
         let custom = ProviderConfig::from_env();
         assert_eq!(custom.kind, ProviderKind::Custom);
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn from_env_prefers_openrouter_api_key_for_openrouter_and_normalizes() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let keys = [
+            "ZERITH_PROVIDER",
+            "ZERITH_BASE_URL",
+            "ZERITH_API_KEY",
+            "OPENROUTER_API_KEY",
+            "ZERITH_MODEL",
+            "ZERITH_ACCOUNT_ID",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        std::env::set_var("ZERITH_PROVIDER", "openrouter");
+        std::env::set_var("ZERITH_API_KEY", "sk-chat");
+        std::env::set_var("OPENROUTER_API_KEY", "  Bearer sk-or-123  ");
+        let cfg = ProviderConfig::from_env();
+        assert_eq!(cfg.kind, ProviderKind::OpenRouter);
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-or-123"));
+
+        std::env::remove_var("OPENROUTER_API_KEY");
+        let fallback = ProviderConfig::from_env();
+        assert_eq!(fallback.api_key.as_deref(), Some("sk-chat"));
+
+        let blank_key = ProviderConfig::new(ProviderKind::OpenRouter).with_key("   ");
+        assert!(matches!(blank_key.validate(), Err(crate::ProviderError::NoKey)));
 
         for (k, v) in saved {
             match v {

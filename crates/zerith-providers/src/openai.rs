@@ -1004,7 +1004,8 @@ mod tests {
 
     #[test]
     fn headers_strip_whitespace_and_bearer_prefix_and_ensure_key_rejects_blank() {
-        let mut cfg = ProviderConfig::new(ProviderKind::OpenRouter).with_key("  Bearer sk-or-clean \n");
+        let mut cfg =
+            ProviderConfig::new(ProviderKind::OpenRouter).with_key("  Bearer sk-or-clean \n");
         cfg.base_url = "http://127.0.0.1:9".into();
         let client = Client::new(cfg).unwrap();
         let h = client.headers();
@@ -1022,12 +1023,17 @@ mod tests {
             Some("sk-ant-clean")
         );
 
-        let blank = Client::new(ProviderConfig::new(ProviderKind::OpenRouter).with_key("   \t")).unwrap();
+        let blank =
+            Client::new(ProviderConfig::new(ProviderKind::OpenRouter).with_key("   \t")).unwrap();
         assert!(matches!(blank.ensure_key(), Err(ProviderError::NoKey)));
 
         let bare_bearer =
-            Client::new(ProviderConfig::new(ProviderKind::OpenRouter).with_key("Bearer  ")).unwrap();
-        assert!(matches!(bare_bearer.ensure_key(), Err(ProviderError::NoKey)));
+            Client::new(ProviderConfig::new(ProviderKind::OpenRouter).with_key("Bearer  "))
+                .unwrap();
+        assert!(matches!(
+            bare_bearer.ensure_key(),
+            Err(ProviderError::NoKey)
+        ));
     }
 
     #[test]
@@ -1035,7 +1041,11 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        fn spawn_mock(key_status: u16, key_body: &'static str, expected: usize) -> (String, std::thread::JoinHandle<()>) {
+        fn spawn_mock(
+            key_status: u16,
+            key_body: &'static str,
+            expected: usize,
+        ) -> (String, std::thread::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let handle = std::thread::spawn(move || {
@@ -1057,10 +1067,7 @@ mod tests {
                         };
                         (line, key_body)
                     } else {
-                        (
-                            "200 OK",
-                            r#"{"data":[{"id":"anthropic/claude-sonnet-4"}]}"#,
-                        )
+                        ("200 OK", r#"{"data":[{"id":"anthropic/claude-sonnet-4"}]}"#)
                     };
                     let resp = format!(
                         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1091,7 +1098,11 @@ mod tests {
         h1.join().unwrap();
         assert!(!bad_probe.ok);
         assert_eq!(bad_probe.status, 401);
-        assert!(bad_probe.detail.contains("User not found."), "{}", bad_probe.detail);
+        assert!(
+            bad_probe.detail.contains("User not found."),
+            "{}",
+            bad_probe.detail
+        );
 
         // Valid key passes /key and returns models from /models.
         let (ok_url, h2) = spawn_mock(200, r#"{"data":{"label":"ok"}}"#, 2);
@@ -1101,6 +1112,9 @@ mod tests {
         h2.join().unwrap();
         assert!(ok_probe.ok, "{}", ok_probe.detail);
         assert_eq!(ok_probe.status, 200);
-        assert_eq!(ok_probe.models, vec!["anthropic/claude-sonnet-4".to_string()]);
+        assert_eq!(
+            ok_probe.models,
+            vec!["anthropic/claude-sonnet-4".to_string()]
+        );
     }
 }

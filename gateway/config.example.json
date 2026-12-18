@@ -1,0 +1,12 @@
+{
+  "bind": "0.0.0.0",
+  "port": 8443,
+  "publicUrl": "https://seu-host:8443",
+  "agentId": "pc-principal",
+  "agentToken": "<gere-com-openssl-rand-hex-32>",
+  "stateFile": "/var/lib/zerith-gateway/state.json",
+  "tlsCert": "/etc/zerith-gateway/tls/fullchain.pem",
+  "tlsKey": "/etc/zerith-gateway/tls/privkey.pem",
+  "pairTtlSeconds": 300,
+  "maxBodyBytes": 2097152
+}

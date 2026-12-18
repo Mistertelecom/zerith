@@ -3687,16 +3687,16 @@ fn a_stopped_transfer_reports_its_phase_and_progress() {
 #[test]
 fn jump_host_password_target_parsing_handles_user_port_and_ipv6() {
     assert_eq!(
-        parse_jump_host_target("joao72991@45.232.64.142:9090"),
-        (Some("joao72991".into()), "45.232.64.142".into(), Some(9090))
+        parse_jump_host_target("netops@198.51.100.10:9090"),
+        (Some("netops".into()), "198.51.100.10".into(), Some(9090))
     );
     assert_eq!(
         parse_jump_host_target("198.18.251.1"),
         (None, "198.18.251.1".into(), None)
     );
     assert_eq!(
-        parse_jump_host_target("noc@amauri-borda-jump"),
-        (Some("noc".into()), "amauri-borda-jump".into(), None)
+        parse_jump_host_target("noc@alfa-borda-jump"),
+        (Some("noc".into()), "alfa-borda-jump".into(), None)
     );
     assert_eq!(
         parse_jump_host_target("noc@[2001:db8::1]:2222"),
@@ -3710,9 +3710,9 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     let (mut uj, mut ut) = (false, false);
     assert_eq!(
         choose_password_for_prompt(
-            "joao72991@45.232.64.142's password:",
-            "10.68.68.2",
-            Some("joao72991@45.232.64.142:9090"),
+            "netops@198.51.100.10's password:",
+            "192.0.2.11",
+            Some("netops@198.51.100.10:9090"),
             Some("jump_pw"),
             Some("target_pw"),
             &mut uj,
@@ -3723,9 +3723,9 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     assert!(uj && !ut);
     assert_eq!(
         choose_password_for_prompt(
-            "noc@10.68.68.2's password:",
-            "10.68.68.2",
-            Some("joao72991@45.232.64.142:9090"),
+            "noc@192.0.2.11's password:",
+            "192.0.2.11",
+            Some("netops@198.51.100.10:9090"),
             Some("jump_pw"),
             Some("target_pw"),
             &mut uj,
@@ -3737,8 +3737,8 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     assert_eq!(
         choose_password_for_prompt(
             "Password:",
-            "10.68.68.2",
-            Some("joao72991@45.232.64.142:9090"),
+            "192.0.2.11",
+            Some("netops@198.51.100.10:9090"),
             Some("jump_pw"),
             Some("target_pw"),
             &mut uj,
@@ -3751,9 +3751,9 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     let (mut uj, mut ut) = (false, false);
     assert_eq!(
         choose_password_for_prompt(
-            "cisco@10.68.68.2's password:",
-            "10.68.68.2",
-            Some("amauri-borda-jump"),
+            "cisco@192.0.2.11's password:",
+            "192.0.2.11",
+            Some("alfa-borda-jump"),
             Some("jump_pw"),
             Some("target_pw"),
             &mut uj,
@@ -3768,8 +3768,8 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     assert_eq!(
         choose_password_for_prompt(
             "Password:",
-            "10.68.68.2",
-            Some("45.232.64.142"),
+            "192.0.2.11",
+            Some("198.51.100.10"),
             None,
             Some("shared_pw"),
             &mut uj,
@@ -3780,8 +3780,8 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     assert_eq!(
         choose_password_for_prompt(
             "Password:",
-            "10.68.68.2",
-            Some("45.232.64.142"),
+            "192.0.2.11",
+            Some("198.51.100.10"),
             None,
             Some("shared_pw"),
             &mut uj,
@@ -3795,7 +3795,7 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     assert_eq!(
         choose_password_for_prompt(
             "Password:",
-            "10.68.68.2",
+            "192.0.2.11",
             None,
             Some("unused_jump"),
             Some("target_pw"),
@@ -3807,7 +3807,7 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
     assert_eq!(
         choose_password_for_prompt(
             "Password:",
-            "10.68.68.2",
+            "192.0.2.11",
             None,
             Some("unused_jump"),
             Some("target_pw"),

@@ -1,0 +1,100 @@
+# Especificação XcodeGen do app iOS nativo do Zerith.
+#
+# Gere o .xcodeproj (não versionado) com:
+#   cd apps/ios && xcodegen generate
+#
+# O bundle web precisa existir em `Zerith/Web/` antes de gerar/compilar
+# (o workflow `.github/workflows/ios.yml` copia `apps/ios/web/dist` para lá).
+# `Zerith/Web` é opcional na geração para permitir `xcodegen generate` num
+# checkout limpo; sem ele o app compila, mas mostra a tela de erro nativa.
+name: Zerith
+
+options:
+  minimumXcodeGenVersion: "2.40.0"
+  bundleIdPrefix: com.zerith
+  deploymentTarget:
+    iOS: "16.0"
+  developmentLanguage: pt-BR
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+# Configurações comuns a todos os targets. As mesmas chaves também aparecem
+# no target para ficarem explícitas no .xcodeproj gerado.
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "2"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  Zerith:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+
+    sources:
+      # Fontes Swift, Assets.xcassets e (se existir) nada de Web aqui: a pasta
+      # Web entra como folder reference separada, logo abaixo.
+      - path: Zerith
+        excludes:
+          - "Info.plist"
+          - "Web"
+          - "Web/**"
+      # Bundle web (apps/ios/web/dist copiado para Zerith/Web). Vira uma folder
+      # reference azul no Xcode e é copiada inteira para Zerith.app/Web/.
+      # `optional: true` permite gerar o projeto antes do build web existir.
+      - path: Zerith/Web
+        type: folder
+        buildPhase: resources
+        optional: true
+
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zerith.mobile
+        PRODUCT_NAME: Zerith
+        INFOPLIST_FILE: Zerith/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # iPhone (1) + iPad (2). Para gerar só para iPhone, troque por "1"
+        # (e remova UISupportedInterfaceOrientations~ipad do Info.plist se quiser).
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        ENABLE_PREVIEWS: NO
+        SWIFT_EMIT_LOC_STRINGS: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        # Assinatura: o projeto não fixa time. No Xcode, escolha o seu time em
+        # Signing & Capabilities; no CI o IPA é gerado sem assinatura
+        # (CODE_SIGNING_ALLOWED=NO). Para builds assinados localmente, veja o README.
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        Debug:
+          ONLY_ACTIVE_ARCH: YES
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+        Release:
+          ONLY_ACTIVE_ARCH: NO
+
+schemes:
+  Zerith:
+    build:
+      targets:
+        Zerith: all
+      parallelizeBuild: true
+      buildImplicitDependencies: true
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

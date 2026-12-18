@@ -530,7 +530,14 @@ pub fn account_quota(root: &Path, account: &str) -> Result<zerith_providers::oau
         _ => {}
     }
     let cred = zerith_runtime::fresh_oauth(account)?;
-    zerith_providers::oauth::fetch_quota_for(&cred).map_err(|e| e.to_string())
+    match zerith_providers::oauth::fetch_quota_for(&cred) {
+        Ok(q) => Ok(q),
+        Err(zerith_providers::oauth::OAuthError::LoginLost) => {
+            let refreshed = zerith_runtime::force_refresh_oauth(account)?;
+            zerith_providers::oauth::fetch_quota_for(&refreshed).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The live model list of an OAuth account (Antigravity publishes one).

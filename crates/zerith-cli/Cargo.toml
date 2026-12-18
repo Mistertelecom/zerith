@@ -22,6 +22,7 @@ zerith-plugins = { path = "../zerith-plugins" }
 zerith-mcp = { path = "../zerith-mcp" }
 zerith-security = { path = "../zerith-security" }
 zerith-workflows = { path = "../zerith-workflows" }
+zerith-mobile = { path = "../zerith-mobile" }
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

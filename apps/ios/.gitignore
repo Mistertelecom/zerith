@@ -1,0 +1,17 @@
+# Gerados localmente / no CI — não versionar.
+web/node_modules/
+web/dist/
+Zerith/Web/
+Zerith.xcodeproj/
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+dist/
+*.ipa
+*.dSYM.zip
+*.mobileprovision
+*.p12
+__pycache__/
+*.pyc
+.DS_Store

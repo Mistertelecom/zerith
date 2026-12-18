@@ -1,0 +1,81 @@
+//! Pairing helpers used by `zerith mobile pair`: the deep link payload and an
+//! ASCII/Unicode QR for the terminal (pure Rust, `qrcode` crate without image
+//! or svg features).
+
+/// Renders `text` as a terminal QR code using Unicode half blocks
+/// (`▀▄█`), one character per two vertical modules, with the quiet zone.
+/// Returns an error only if the text is too long for a QR symbol.
+pub fn qr_ascii(text: &str) -> Result<String, String> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| format!("não foi possível gerar o QR: {e}"))?;
+    let rendered = code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .build();
+    Ok(rendered)
+}
+
+/// The pairing payload as shown to a person: code, gateway URL and deep link.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairingDisplay {
+    pub code: String,
+    pub gateway_url: String,
+    pub deep_link: String,
+    pub qr: String,
+}
+
+/// Builds everything `zerith mobile pair` prints from the local API's answer.
+pub fn pairing_display(
+    code: &str,
+    gateway_url: &str,
+    deep_link: &str,
+) -> Result<PairingDisplay, String> {
+    Ok(PairingDisplay {
+        code: crate::util::format_pair_code(code),
+        gateway_url: gateway_url.to_string(),
+        deep_link: deep_link.to_string(),
+        qr: qr_ascii(deep_link)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_is_rendered_as_block_graphics_with_quiet_zone() {
+        let link = crate::util::pairing_deep_link("https://pc.example:8443", "ABCD-EFGH");
+        let qr = qr_ascii(&link).unwrap();
+        assert!(
+            qr.chars().any(|c| matches!(c, '▀' | '▄' | '█')),
+            "sem blocos: {qr}"
+        );
+        let lines: Vec<&str> = qr.lines().collect();
+        assert!(lines.len() >= 10, "QR pequeno demais: {}", lines.len());
+        // Quiet zone: the first column is blank on every line.
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with(' ') || l.starts_with('　') || l.starts_with('\u{3000}')),
+            "sem margem: {lines:?}"
+        );
+        // Every line has the same width (terminal cells).
+        let width = lines[0].chars().count();
+        assert!(lines.iter().all(|l| l.chars().count() == width));
+    }
+
+    #[test]
+    fn pairing_display_formats_the_code_and_keeps_the_link() {
+        let link = crate::util::pairing_deep_link("https://gw", "abcd-efgh");
+        let d = pairing_display("abcd-efgh", "https://gw", &link).unwrap();
+        assert_eq!(d.code, "ABCD-EFGH");
+        assert_eq!(d.gateway_url, "https://gw");
+        assert_eq!(d.deep_link, link);
+        assert!(!d.qr.is_empty());
+    }
+
+    #[test]
+    fn qr_generation_fails_gracefully_for_absurd_input() {
+        assert!(qr_ascii(&"x".repeat(10_000)).is_err());
+    }
+}

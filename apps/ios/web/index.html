@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#08090c" />
+    <meta
+      name="description"
+      content="Zerith — seu agente no computador. Acompanhe, aprove e direcione o trabalho do seu agente de onde estiver."
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Zerith" />
+    <meta name="format-detection" content="telephone=no" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <title>Zerith — seu agente no computador</title>
+    <style>
+      /* primeiro paint no obsidiana do desktop (#08090c): evita flash branco no WKWebView */
+      html, body { margin: 0; background: #08090c; color: #f1f3f7; }
+      #root { min-height: 100dvh; }
+      @media (prefers-color-scheme: light) {
+        html:not([data-theme='dark']), html:not([data-theme='dark']) body { background: #ffffff; color: #0a0a0a; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>O Zerith precisa de JavaScript para funcionar.</noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

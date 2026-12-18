@@ -11,8 +11,11 @@ use crate::config::{OAuthCredential, OAuthTool};
 use base64::Engine as _;
 use ring::digest::{digest, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
@@ -657,19 +660,28 @@ fn parse_token(body: &str, enc: Encoding) -> Result<OAuthCredential> {
     })
 }
 
-/// Extracts `chatgpt_account_id` from a JWT (`id_token` or `access_token`)
-/// without verifying signature; the claim is only routing info for headers.
-fn jwt_chatgpt_account_id(jwt: &str) -> Option<String> {
+fn jwt_claims(jwt: &str) -> Option<serde_json::Value> {
     let payload = jwt.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Extracts `chatgpt_account_id` from a JWT (`id_token` or `access_token`)
+/// without verifying signature; the claim is only routing info for headers.
+fn jwt_chatgpt_account_id(jwt: &str) -> Option<String> {
+    let claims = jwt_claims(jwt)?;
     claims
         .pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
         .or_else(|| claims.get("chatgpt_account_id"))
         .and_then(|a| a.as_str())
         .map(str::to_string)
+}
+
+/// Extracts the JWT `exp` (Unix seconds) without verifying signature.
+fn jwt_exp(jwt: &str) -> Option<i64> {
+    jwt_claims(jwt)?.get("exp")?.as_i64()
 }
 
 /// The ChatGPT account a Codex token response's `id_token` names.
@@ -941,6 +953,10 @@ pub struct Quota {
     /// Every limit the plan reports, one bar each on the Cotas screen
     /// (Antigravity has one per model family, Claude splits Opus/Sonnet weekly).
     pub buckets: Vec<QuotaBucket>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rate_limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_notice: Option<String>,
 }
 
 /// One named limit: "Semanal · Opus", "Claude Sonnet 5.5 (High)", …
@@ -975,6 +991,30 @@ pub fn fetch_quota(tool: OAuthTool, access_token: &str) -> Result<Quota> {
     fetch_quota_with(tool, access_token, None)
 }
 
+fn quota_cache() -> &'static Mutex<HashMap<String, Quota>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Quota>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn quota_cache_key(tool: OAuthTool, access_token: &str, account_id: Option<&str>) -> String {
+    if let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{}:{id}", tool.as_str());
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    access_token.hash(&mut hasher);
+    format!("{}:tok:{:016x}", tool.as_str(), hasher.finish())
+}
+
+fn rate_limited_quota(cached: Option<Quota>) -> Quota {
+    let mut q = cached.unwrap_or_default();
+    q.rate_limited = true;
+    q.rate_limit_notice = Some(
+        "Limite do plano atingido no momento. Aguarde a janela resetar ou tente atualizar em instantes."
+            .into(),
+    );
+    q
+}
+
 fn fetch_quota_with(
     tool: OAuthTool,
     access_token: &str,
@@ -984,7 +1024,8 @@ fn fetch_quota_with(
         OAuthError::Http(401, _) => OAuthError::LoginLost,
         other => other,
     };
-    match tool {
+    let cache_key = quota_cache_key(tool, access_token, account_id);
+    let res = match tool {
         OAuthTool::ClaudeCode => {
             let get_claude = |url: &str| -> Result<String> {
                 read_body(
@@ -996,11 +1037,13 @@ fn fetch_quota_with(
                         .call(),
                 )
             };
-            let usage =
-                get_claude("https://api.anthropic.com/api/oauth/usage").map_err(map_unauth)?;
-            // the profile is only a label; a failure there must not lose the numbers
-            let profile = get_claude("https://api.anthropic.com/api/oauth/profile").ok();
-            Ok(parse_claude_quota(&usage, profile.as_deref()))
+            get_claude("https://api.anthropic.com/api/oauth/usage")
+                .map_err(map_unauth)
+                .map(|usage| {
+                    // the profile is only a label; a failure there must not lose the numbers
+                    let profile = get_claude("https://api.anthropic.com/api/oauth/profile").ok();
+                    parse_claude_quota(&usage, profile.as_deref())
+                })
         }
         OAuthTool::Codex => {
             let resolved_acct = account_id
@@ -1017,8 +1060,9 @@ fn fetch_quota_with(
             if let Some(id) = resolved_acct.as_deref() {
                 req = req.set("chatgpt-account-id", id);
             }
-            let body = read_body(req.call()).map_err(map_unauth)?;
-            Ok(parse_codex_quota(&body))
+            read_body(req.call())
+                .map_err(map_unauth)
+                .map(|body| parse_codex_quota(&body))
         }
         OAuthTool::Antigravity => Ok(Quota::default()),
         OAuthTool::Muse => crate::muse::fetch_quota(
@@ -1032,6 +1076,22 @@ fn fetch_quota_with(
             },
             false,
         ),
+    };
+    match res {
+        Ok(q) => {
+            if let Ok(mut guard) = quota_cache().lock() {
+                guard.insert(cache_key, q.clone());
+            }
+            Ok(q)
+        }
+        Err(OAuthError::Http(429, _)) => {
+            let cached = quota_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cache_key).cloned());
+            Ok(rate_limited_quota(cached))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1134,14 +1194,15 @@ pub fn parse_codex_credentials(raw: &str) -> Option<OAuthCredential> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     let tokens = v.get("tokens")?;
     let access = tokens.get("access_token")?.as_str()?.to_string();
+    let expires_at = jwt_exp(&access).unwrap_or(0);
     Some(OAuthCredential {
         access_token: access,
         refresh_token: tokens
             .get("refresh_token")
             .and_then(|t| t.as_str())
             .map(str::to_string),
-        // the file has no `expires_in`: treat as expired so the refresh decides
-        expires_at: 0,
+        // Read `exp` from the access JWT when available, else 0.
+        expires_at,
         account_id: tokens
             .get("account_id")
             .and_then(|t| t.as_str())
@@ -1630,5 +1691,22 @@ mod tests {
         assert!(validate_browser_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_browser_url("ms-settings:privacy").is_err());
         assert!(validate_browser_url("https://example.com/\r\nbad").is_err());
+    }
+
+    #[test]
+    fn codex_import_reads_jwt_exp_and_quota_serializes_rate_limited() {
+        let claims = r#"{"exp":1893456000}"#;
+        let jwt = format!("h.{}.sig", b64url(claims.as_bytes()));
+        let raw = format!(
+            r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"{jwt}","refresh_token":"RT","account_id":"acc_exp"}}}}"#
+        );
+        let cred = parse_codex_credentials(&raw).unwrap();
+        assert_eq!(cred.expires_at, 1_893_456_000);
+
+        let q = rate_limited_quota(None);
+        assert!(q.rate_limited);
+        let json = serde_json::to_value(&q).unwrap();
+        assert_eq!(json["rate_limited"], true);
+        assert!(json["rate_limit_notice"].as_str().is_some());
     }
 }

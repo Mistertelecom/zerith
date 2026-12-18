@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Mark do Zerith Desktop (logo-white.svg): quadrado arredondado com o Z. Monocromático. -->
+  <rect width="64" height="64" rx="18" fill="#08090c"/>
+  <rect x="8" y="8" width="48" height="48" rx="13.5" fill="#ffffff"/>
+  <path d="M20 21.5h24L20 42.5h24" fill="none" stroke="#08090c" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

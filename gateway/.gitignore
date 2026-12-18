@@ -1,0 +1,14 @@
+# Nunca versionar segredos/estado local do gateway.
+config.json
+gateway.env
+*.local.json
+state.json
+state.json.tmp-*
+state.json.*
+tls/
+certs/
+var/
+*.pem
+*.key
+# Os certificados de teste são gerados em tempo de execução (openssl) em os.tmpdir();
+# nenhuma chave privada é versionada.

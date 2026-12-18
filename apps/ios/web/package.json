@@ -1,0 +1,34 @@
+{
+  "name": "zerith-mobile-web",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Zerith para iPhone — UI móvel (React 18 + TypeScript + Vite), embutida no shell SwiftUI/WKWebView e instalável como PWA.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 8795 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "capture": "node scripts/capture.mjs",
+    "e2e": "node scripts/e2e.mjs",
+    "test:real": "node scripts/test-real.mjs",
+    "icons": "python scripts/gen_icons.py"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.1.1",
+    "@fontsource-variable/jetbrains-mono": "^5.1.1",
+    "dompurify": "^3.2.4",
+    "lucide-react": "^0.475.0",
+    "marked": "^15.0.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "playwright-core": "^1.50.1",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

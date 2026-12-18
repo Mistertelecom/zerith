@@ -1,0 +1,19 @@
+{
+  "name": "zerith-gateway",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Gateway de nuvem autocontido do Zerith Mobile (Node.js >= 20, ESM, sem dependências externas)",
+  "type": "module",
+  "main": "zerith-gateway.mjs",
+  "bin": {
+    "zerith-gateway": "zerith-gateway.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node zerith-gateway.mjs --config ./config.json",
+    "test": "node --test test/"
+  },
+  "license": "MIT"
+}

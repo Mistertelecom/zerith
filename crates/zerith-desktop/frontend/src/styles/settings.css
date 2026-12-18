@@ -1332,6 +1332,19 @@ button.item-row {
   margin-left: auto;
   color: var(--label-primary);
 }
+.quota-limit-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 16px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--warn, #e9ad3f) 32%, var(--line));
+  background: color-mix(in srgb, var(--warn, #e9ad3f) 10%, transparent);
+  color: var(--warn-text, var(--label-secondary));
+  font-size: var(--fs-small);
+  line-height: 1.45;
+}
 .quota-group {
   padding: 4px 16px 14px;
 }

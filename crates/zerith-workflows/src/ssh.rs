@@ -926,32 +926,32 @@ host = "198.18.10.2"
             dir.path().join("inventory.toml"),
             r#"
 [[clients]]
-name = "Amauri"
+name = "Alfa"
 user = "noc"
-jump_host = "jump-zerith@45.232.64.142:9090"
+jump_host = "jump-zerith@198.51.100.10:9090"
 
 [[devices]]
 name = "borda-jump"
-client = "Amauri"
-host = "45.232.64.142"
+client = "Alfa"
+host = "198.51.100.10"
 port = 9090
-secret_ref = "amauri_borda_pw"
+secret_ref = "alfa_borda_pw"
 
 [[devices]]
 name = "concentrador"
-client = "Amauri"
-host = "10.68.68.1"
-secret_ref = "amauri_conc_pw"
+client = "Alfa"
+host = "192.0.2.10"
+secret_ref = "alfa_conc_pw"
 "#,
         )
         .unwrap();
-        let t = target(&json!({"device": "Amauri/concentrador"}), dir.path()).unwrap();
+        let t = target(&json!({"device": "Alfa/concentrador"}), dir.path()).unwrap();
         assert_eq!(
             t.jump_host.as_deref(),
-            Some("jump-zerith@45.232.64.142:9090")
+            Some("jump-zerith@198.51.100.10:9090")
         );
-        assert_eq!(t.jump_password_secret.as_deref(), Some("amauri_borda_pw"));
-        assert_eq!(t.password_secret.as_deref(), Some("amauri_conc_pw"));
+        assert_eq!(t.jump_password_secret.as_deref(), Some("alfa_borda_pw"));
+        assert_eq!(t.password_secret.as_deref(), Some("alfa_conc_pw"));
     }
 
     #[test]

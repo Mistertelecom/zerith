@@ -1,0 +1,439 @@
+# Build do app iOS nativo do Zerith (SwiftUI + WKWebView) em runners macOS.
+#
+# O que este workflow produz:
+#   1. job `build-ipa`   → `zerith-ios-ipa` (dist/Zerith-unsigned.ipa): app
+#      Release iphoneos (arm64) SEM assinatura, com o bundle web embutido em
+#      Web/. O usuário assina com o próprio certificado antes de instalar
+#      (Sideloadly/AltStore/Feather/Xcode — ver apps/ios/README.md).
+#   2. job `screenshots` (OPCIONAL, somente em workflow_dispatch com
+#      `screenshots=true`) → `zerith-ios-screenshots` (docs/screenshots/ios/*.png):
+#      screenshots reais tirados de um iPhone no Simulador iOS (onboarding e
+#      home em modo demo). Roda DEPOIS do `build-ipa` (`needs: build-ipa`).
+#      Em push o job nem é agendado: o run termina verde com o IPA e não fica
+#      preso na fila do runner macOS. Para capturar:
+#        gh workflow run ios.yml --ref feat/ios-app -f screenshots=true
+#
+# Não usa segredos, certificados nem provisioning profiles. Nada é publicado.
+#
+# Disparo:
+#   - workflow_dispatch (manual, em qualquer branch)
+#   - push em feat/ios-app, feat/ios-mobile, feat/ios-* ou ios/** que toque em
+#     apps/ios/**, neste workflow ou em docs/mobile-protocol.md.
+name: iOS — IPA não assinado + screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      screenshots:
+        description: "Rodar também os screenshots no Simulador iOS (best-effort, fila macOS)"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - feat/ios-app
+      - feat/ios-mobile
+      - "feat/ios-*"
+      - "ios/**"
+    paths:
+      - "apps/ios/**"
+      - ".github/workflows/ios.yml"
+      - "docs/mobile-protocol.md"
+
+permissions:
+  contents: read
+
+# Um build por branch: push novo cancela o anterior (economiza minutos macOS).
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  XCODE_PROJECT: apps/ios/Zerith.xcodeproj
+  XCODE_SCHEME: Zerith
+  BUNDLE_ID: com.zerith.mobile
+  DERIVED_DIR: apps/ios/build
+  IPA_PATH: dist/Zerith-unsigned.ipa
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 1 — IPA não assinado (iphoneos, Release, arm64)
+  # ───────────────────────────────────────────────────────────────────────────
+  build-ipa:
+    name: Build IPA não assinado
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Diagnóstico do ambiente Xcode
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          xcrun simctl list runtimes || true
+
+      - name: Node.js 22 (cache npm quando há package-lock.json)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: ${{ hashFiles('apps/ios/web/package-lock.json') != '' && 'npm' || '' }}
+          cache-dependency-path: apps/ios/web/package-lock.json
+
+      - name: Instalar dependências web
+        working-directory: apps/ios/web
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            echo "package-lock.json encontrado → npm ci"
+            npm ci --no-audit --no-fund
+          else
+            echo "package-lock.json ausente → npm install"
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build web (Vite → apps/ios/web/dist)
+        working-directory: apps/ios/web
+        run: |
+          set -euo pipefail
+          npm run build
+          test -f dist/index.html || { echo "ERRO: dist/index.html não foi gerado"; exit 1; }
+          echo "dist/index.html: $(wc -c < dist/index.html) bytes"
+          ls -la dist dist/assets
+
+      - name: Embutir bundle web no app (Zerith/Web)
+        run: python3 apps/ios/scripts/sync_web.py
+
+      - name: Instalar XcodeGen (Homebrew, com fallback release oficial)
+        run: |
+          set -euo pipefail
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "XcodeGen já disponível: $(xcodegen --version)"
+            exit 0
+          fi
+          if brew install xcodegen; then
+            echo "XcodeGen instalado via Homebrew: $(xcodegen --version)"
+            exit 0
+          fi
+          echo "::warning::brew install xcodegen falhou; usando release oficial 2.49.1 como fallback."
+          XCODEGEN_VERSION="2.49.1"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          rm -rf "$RUNNER_TEMP/xcodegen-dist"
+          mkdir -p "$RUNNER_TEMP/xcodegen-dist"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          XCODEGEN_BIN="$(find "$RUNNER_TEMP/xcodegen-dist" -type f -name xcodegen | head -n 1)"
+          [ -n "$XCODEGEN_BIN" ] || { echo "ERRO: binário xcodegen não encontrado no zip."; exit 1; }
+          chmod +x "$XCODEGEN_BIN"
+          XCODEGEN_DIR="$(dirname "$XCODEGEN_BIN")"
+          echo "$XCODEGEN_DIR" >> "$GITHUB_PATH"
+          export PATH="$XCODEGEN_DIR:$PATH"
+          xcodegen --version
+
+      - name: Gerar projeto Xcode (XcodeGen)
+        working-directory: apps/ios
+        run: |
+          set -euo pipefail
+          test -f Zerith/Web/index.html || { echo "ERRO: Zerith/Web/index.html ausente"; exit 1; }
+          xcodegen generate --spec project.yml
+          test -d Zerith.xcodeproj || { echo "ERRO: Zerith.xcodeproj não foi gerado"; exit 1; }
+          ls -la Zerith.xcodeproj
+          grep -c "Web" Zerith.xcodeproj/project.pbxproj || true
+
+      - name: Build Release para iphoneos (sem assinatura)
+        run: |
+          set -euo pipefail
+          mkdir -p "$DERIVED_DIR/logs"
+          LOG="$DERIVED_DIR/logs/xcodebuild-device.log"
+          set +e
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DIR/device" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build > "$LOG" 2>&1
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::xcodebuild (iphoneos) falhou com código $STATUS"
+            echo "::group::Últimas 220 linhas do log"
+            tail -n 220 "$LOG" || true
+            echo "::endgroup::"
+            exit "$STATUS"
+          fi
+          echo "xcodebuild OK"
+          grep -E "BUILD SUCCEEDED|warning:" "$LOG" | tail -n 25 || true
+
+      - name: Validar bundle, empacotar IPA e registrar SHA-256
+        id: package
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find "$DERIVED_DIR/device/Build/Products" -maxdepth 2 -type d -name 'Zerith.app' | head -n 1)"
+          [ -n "$APP_PATH" ] || { echo "ERRO: Zerith.app não encontrado em $DERIVED_DIR/device/Build/Products"; exit 1; }
+          echo "Zerith.app: $APP_PATH ($(du -sh "$APP_PATH" | awk '{print $1}'))"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          EXPECTED_BUNDLE_ID="$BUNDLE_ID" bash apps/ios/scripts/package_ipa.sh "$APP_PATH" "$IPA_PATH"
+          SHA="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          echo "IPA_SHA256=$SHA" >> "$GITHUB_ENV"
+          echo "SHA-256 do IPA: $SHA"
+
+      - name: Upload do IPA (artifact `zerith-ios-ipa`, 30 dias)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerith-ios-ipa
+          path: dist/Zerith-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload dos logs de build (em falha)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerith-ios-build-logs
+          path: apps/ios/build/logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Resumo no GitHub Step Summary
+        if: success()
+        run: |
+          set -euo pipefail
+          APP_PATH="${APP_PATH:-}"
+          INFO="$APP_PATH/Info.plist"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO" 2>/dev/null || echo '1.0.0')"
+          BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO" 2>/dev/null || echo '1')"
+          ARCH="$(lipo -info "$APP_PATH/Zerith" 2>&1 || true)"
+          SIZE="$(du -h "$IPA_PATH" | awk '{print $1}')"
+          BYTES="$(wc -c < "$IPA_PATH" | tr -d ' ')"
+          SHA="${IPA_SHA256:-$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')}"
+          {
+            echo "## 📱 Zerith iOS — IPA não assinado"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "| --- | --- |"
+            echo "| App | Zerith (SwiftUI + WKWebView) |"
+            echo "| Bundle id | \`${BUNDLE_ID}\` |"
+            echo "| Versão / build | \`${VERSION}\` / \`${BUILD_NUM}\` |"
+            echo "| Deployment target | iOS 16.0 |"
+            echo "| Arquitetura | \`${ARCH}\` |"
+            echo "| IPA | \`${IPA_PATH}\` (${SIZE}; ${BYTES} bytes) |"
+            echo "| SHA-256 | \`${SHA}\` |"
+            echo "| Artefato | \`zerith-ios-ipa\` (retenção: 30 dias) |"
+            echo "| Assinatura | **nenhuma** — assine com seu certificado antes de instalar |"
+            echo "| Runner | ${ImageOS:-macos-15} / Xcode $(xcodebuild -version | head -n 1 | sed 's/^Xcode //') |"
+            echo ""
+            echo "### Como instalar (o IPA NÃO é assinado)"
+            echo ""
+            echo "O iOS só executa apps assinados com um certificado seu (Apple ID free/Developer, Ad Hoc ou Enterprise) e um provisioning profile que inclua o UDID do aparelho. Este artefato é o \`.app\` compilado e empacotado em \`Payload/Zerith.app\` — assine antes de instalar:"
+            echo ""
+            echo "- **Sideloadly** (Windows/macOS): arraste o IPA, entre com seu Apple ID (free ou developer), aguarde a assinatura e instale no iPhone."
+            echo "- **AltStore / SideStore**: adicione o IPA e instale; com Apple ID free a assinatura expira em ~7 dias."
+            echo "- **Feather**: importe o IPA e assine com certificado \`.p12\` + provisioning profile (ou certificado Enterprise)."
+            echo "- **Xcode (Mac)**: abra \`apps/ios/Zerith.xcodeproj\` (gerado por \`xcodegen generate\`), escolha seu Team em Signing & Capabilities e rode em um iPhone; ou descompacte o IPA e reassine com \`codesign\` + instale via \`ios-deploy\`/Xcode."
+            echo ""
+            echo "Sem certificado, você ainda pode testar no Simulador iOS de um Mac: \`xcodebuild -project apps/ios/Zerith.xcodeproj -scheme Zerith -configuration Debug -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 16' build\` (o bundle web precisa estar em \`apps/ios/Zerith/Web\`)."
+            echo ""
+            echo "> Para builds assinados direto no CI seria preciso configurar certificado/provisioning como secrets — não incluído de propósito. Detalhes em [\`apps/ios/README.md\`](apps/ios/README.md) e contrato do bridge em [\`apps/ios/BRIDGE.md\`](apps/ios/BRIDGE.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 2 — Screenshots reais no Simulador iOS (roda após o IPA; best-effort).
+  # `needs: build-ipa` garante prioridade ao IPA no runner macOS: se o runner
+  # for limitado a 1 job por vez, o IPA termina e é publicado antes de o
+  # simulador começar; se o build-ipa falhar, este job é pulado.
+  # ───────────────────────────────────────────────────────────────────────────
+  screenshots:
+    name: Screenshots no Simulador iOS
+    if: github.event_name == 'workflow_dispatch' && inputs.screenshots == true
+    runs-on: macos-15
+    needs: build-ipa
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Diagnóstico do ambiente Xcode / simuladores
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          xcrun simctl list runtimes || true
+          xcrun simctl list devices available | head -n 40 || true
+
+      - name: Node.js 22 (cache npm quando há package-lock.json)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: ${{ hashFiles('apps/ios/web/package-lock.json') != '' && 'npm' || '' }}
+          cache-dependency-path: apps/ios/web/package-lock.json
+
+      - name: Instalar dependências web
+        working-directory: apps/ios/web
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            echo "package-lock.json encontrado → npm ci"
+            npm ci --no-audit --no-fund
+          else
+            echo "package-lock.json ausente → npm install"
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build web (Vite → apps/ios/web/dist)
+        working-directory: apps/ios/web
+        run: |
+          set -euo pipefail
+          npm run build
+          test -f dist/index.html || { echo "ERRO: dist/index.html não foi gerado"; exit 1; }
+
+      - name: Embutir bundle web no app (Zerith/Web)
+        run: python3 apps/ios/scripts/sync_web.py
+
+      - name: Instalar XcodeGen (Homebrew, com fallback release oficial)
+        run: |
+          set -euo pipefail
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "XcodeGen já disponível: $(xcodegen --version)"
+            exit 0
+          fi
+          if brew install xcodegen; then
+            echo "XcodeGen instalado via Homebrew: $(xcodegen --version)"
+            exit 0
+          fi
+          echo "::warning::brew install xcodegen falhou; usando release oficial 2.49.1 como fallback."
+          XCODEGEN_VERSION="2.49.1"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          rm -rf "$RUNNER_TEMP/xcodegen-dist"
+          mkdir -p "$RUNNER_TEMP/xcodegen-dist"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          XCODEGEN_BIN="$(find "$RUNNER_TEMP/xcodegen-dist" -type f -name xcodegen | head -n 1)"
+          [ -n "$XCODEGEN_BIN" ] || { echo "ERRO: binário xcodegen não encontrado no zip."; exit 1; }
+          chmod +x "$XCODEGEN_BIN"
+          XCODEGEN_DIR="$(dirname "$XCODEGEN_BIN")"
+          echo "$XCODEGEN_DIR" >> "$GITHUB_PATH"
+          export PATH="$XCODEGEN_DIR:$PATH"
+          xcodegen --version
+
+      - name: Gerar projeto Xcode (XcodeGen)
+        working-directory: apps/ios
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          test -d Zerith.xcodeproj
+
+      - name: Build Debug para o Simulador (iphonesimulator)
+        id: build_sim
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$DERIVED_DIR/logs"
+          LOG="$DERIVED_DIR/logs/xcodebuild-simulator.log"
+          # 1ª tentativa: assinatura ad-hoc padrão do simulador (sem time).
+          set +e
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$DERIVED_DIR/simulator" \
+            build > "$LOG" 2>&1
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::warning::Build do simulador com assinatura ad-hoc falhou; tentando sem assinatura (CODE_SIGNING_ALLOWED=NO)."
+            cp "$LOG" "$DERIVED_DIR/logs/xcodebuild-simulator-adhoc.log" || true
+            set +e
+            xcodebuild \
+              -project "$XCODE_PROJECT" \
+              -scheme "$XCODE_SCHEME" \
+              -configuration Debug \
+              -sdk iphonesimulator \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "$DERIVED_DIR/simulator" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build > "$LOG" 2>&1
+            STATUS=$?
+            set -e
+          fi
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::xcodebuild (iphonesimulator) falhou com código $STATUS"
+            tail -n 180 "$LOG" || true
+            exit "$STATUS"
+          fi
+          echo "xcodebuild (simulador) OK"
+          APP_PATH="$(find "$DERIVED_DIR/simulator/Build/Products" -maxdepth 2 -type d -name 'Zerith.app' | head -n 1)"
+          [ -n "$APP_PATH" ] || { echo "ERRO: Zerith.app (simulador) não encontrado em $DERIVED_DIR/simulator/Build/Products"; exit 1; }
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          echo "App do simulador: $APP_PATH"
+
+      - name: Capturar screenshots no Simulador iPhone
+        id: capture
+        if: steps.build_sim.outcome == 'success'
+        continue-on-error: true
+        env:
+          ZERITH_WAIT_ONBOARDING: "10"
+          ZERITH_WAIT_DEMO: "10"
+          # 1 = tenta também `simctl openurl zerith://pair?d=...` (03-deep-link.png).
+          # Mantido desligado por padrão: o payload de exemplo aponta para um gateway
+          # fictício e o resultado depende do estado de pareamento do app web.
+          ZERITH_CAPTURE_DEEPLINK: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p docs/screenshots/ios
+          bash apps/ios/scripts/capture_screenshots.sh "$APP_PATH" docs/screenshots/ios "$BUNDLE_ID"
+
+      - name: Upload dos screenshots (artifact `zerith-ios-screenshots`, 30 dias)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerith-ios-screenshots
+          path: docs/screenshots/ios/*.png
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload dos logs do simulador (em falha)
+        if: always() && (steps.build_sim.outcome == 'failure' || steps.capture.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerith-ios-simulator-logs
+          path: apps/ios/build/logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Resumo dos screenshots (aviso se o simulador falhar)
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## 📸 Zerith iOS — screenshots no simulador"
+            echo ""
+            if ls docs/screenshots/ios/*.png >/dev/null 2>&1; then
+              echo "Screenshots reais capturados de um iPhone no Simulador iOS (build Debug com o bundle web embutido):"
+              echo ""
+              for f in docs/screenshots/ios/*.png; do
+                echo "- \`$f\` ($(du -h "$f" | awk '{print $1}'))"
+              done
+              echo ""
+              echo "Artefato: \`zerith-ios-screenshots\` (retenção: 30 dias). O IPA não assinado é gerado no job \`build-ipa\` (\`zerith-ios-ipa\`)."
+            else
+              echo "⚠️ **Não foi possível capturar os screenshots nesta execução** (simulador indisponível ou build do simulador falhou)."
+              echo ""
+              echo "O job \`build-ipa\` é independente e não foi afetado. Veja os logs em \`zerith-ios-simulator-logs\` (ou rode o workflow novamente)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.capture.outcome }}" != "success" ]; then
+            echo "::warning::Screenshots do simulador não foram capturados (veja o job 'screenshots' e o artefato zerith-ios-simulator-logs). O IPA do job 'build-ipa' não é afetado."
+          fi

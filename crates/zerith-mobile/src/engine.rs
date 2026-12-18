@@ -1,0 +1,872 @@
+//! The turn engine: one agent turn, wired the way `zerith-desktop/src/turn.rs`
+//! wires it (Store, SqliteMemory, skills, plugins, MCP, policy, tools, guards,
+//! approvals, questions, inbox, cancel) but without Tauri. Providers and
+//! accounts resolve through [`crate::wire::configured_providers_from`], copied
+//! from `zerith-desktop/src/wire.rs`.
+//!
+//! [`TurnExecutor`] is the seam the HTTP layer talks to. The real
+//! implementation is [`RuntimeExecutor`]; tests inject a scripted executor and
+//! exercise the whole HTTP/SSE surface without calling a model.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use zerith_memory::{MemoryBackend, SqliteMemory};
+use zerith_providers::{explain, Cancel, Client, ProviderError};
+use zerith_runtime::{
+    run_agent_turn, AgentOptions, ApprovalGate, InboxReceiver, QuestionGate, RunError, RunEvent,
+    TurnContext,
+};
+use zerith_security::{Mode, ModeHandle, Policy};
+use zerith_sessions::Store;
+use zerith_tools::Registry;
+
+/// Everything the engine needs from the request, resolved by the hub.
+#[derive(Debug, Clone)]
+pub struct TurnJob {
+    pub turn_id: String,
+    pub session_id: String,
+    /// User text as received (trimmed by the hub).
+    pub text: String,
+    /// Effective model spec (`account:model`, `provider/model`, combo name,
+    /// bare model). Empty when nothing is configured: the engine then falls
+    /// back to the provider's default or fails with a readable message.
+    pub model: String,
+    /// Effective permission mode. The hub guarantees this is never `Bypass`
+    /// for a mobile request; `Plan` / `AcceptEdits` / `Default` / `DontAsk`
+    /// (the last only when the local configuration chose it).
+    pub mode: Mode,
+    pub reasoning_effort: Option<String>,
+    /// Zerith data root: `zerith.db`, `settings.toml`, `skills/`, `plugins/`.
+    pub root: PathBuf,
+    /// Workspace for sessions without a folder of their own.
+    pub default_workspace: PathBuf,
+}
+
+/// The channels a running turn exposes to the host: cancel, approval answers,
+/// question answers and steering messages. Created by the hub for each turn.
+pub struct TurnIo {
+    pub cancel: Cancel,
+    pub approvals: ApprovalGate,
+    pub questions: QuestionGate,
+    pub inbox: Option<InboxReceiver>,
+}
+
+/// How a turn ended. The hub turns this into the single terminal SSE event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecOutcome {
+    Done(crate::types::DoneReport),
+    Failed(String),
+    Cancelled,
+}
+
+/// Executes one turn, emitting non-terminal events as `(type, data)` pairs in
+/// the order they happen. The executor must not emit `done`, `failed` or
+/// `cancelled`; it returns the outcome and the hub publishes the terminal
+/// event exactly once.
+pub trait TurnExecutor: Send + Sync {
+    fn execute(&self, job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value))
+        -> ExecOutcome;
+}
+
+/// The production executor: the real Zerith runtime with tools, providers and
+/// persistence.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeExecutor;
+
+impl TurnExecutor for RuntimeExecutor {
+    fn execute(
+        &self,
+        job: &TurnJob,
+        io: &TurnIo,
+        emit: &mut dyn FnMut(&str, Value),
+    ) -> ExecOutcome {
+        run_runtime_turn(job, io, emit)
+    }
+}
+
+/// Mobile permission modes accepted from the app. `bypass` (and anything
+/// else, including `accept-edits`/`dontAsk` spellings) is refused: the phone
+/// may ask for `default`, `acceptEdits` or `plan` only.
+pub const APP_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+/// Resolves the effective mode of a turn.
+///
+/// - `requested` present: must be one of [`APP_MODES`]; everything else is an
+///   error (the HTTP layer answers 400 `bad_request`).
+/// - `requested` absent: the mode configured in the local permissions
+///   (`Policy::from_settings`), clamped so the mobile backend never runs in
+///   `Bypass`. `DontAsk` is kept: it is stricter than `default`, not wider.
+pub fn resolve_mode(requested: Option<&str>, configured: Mode) -> Result<Mode, String> {
+    match requested {
+        Some(raw) => match raw {
+            "default" => Ok(Mode::Default),
+            "acceptEdits" => Ok(Mode::AcceptEdits),
+            "plan" => Ok(Mode::Plan),
+            "bypass" | "bypassPermissions" | "dontAsk" | "dont-ask" => Err(format!(
+                "modo {raw:?} não é permitido no app móvel; use default, acceptEdits ou plan"
+            )),
+            other => Err(format!(
+                "modo inválido {other:?}; use default, acceptEdits ou plan"
+            )),
+        },
+        None => Ok(match configured {
+            Mode::Bypass => Mode::Default,
+            other => other,
+        }),
+    }
+}
+
+/// `reasoningEffort` accepts `low`, `medium`, `high` (or absent/empty).
+pub fn validate_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v @ ("low" | "medium" | "high")) => Ok(Some(v.to_string())),
+        Some(other) => Err(format!(
+            "reasoningEffort inválido {other:?}; use low, medium ou high"
+        )),
+    }
+}
+
+/// Maps the runtime's [`RunEvent`] to the mobile protocol's `(type, data)`.
+/// `Done` and `SubagentUsage` are internal and have no SSE event; the hub
+/// publishes the terminal `done`/`failed`/`cancelled` from the real report.
+pub fn run_event_to_mobile(ev: RunEvent) -> Option<(&'static str, Value)> {
+    Some(match ev {
+        RunEvent::Delta(text) => ("delta", json!({ "text": text })),
+        RunEvent::Reasoning(text) => ("reasoning", json!({ "text": text })),
+        RunEvent::Done { .. } | RunEvent::SubagentUsage { .. } => return None,
+        RunEvent::Step { n } => ("step", json!({ "n": n })),
+        RunEvent::ToolCall { id, name, args } => {
+            ("tool_call", json!({ "id": id, "name": name, "args": args }))
+        }
+        RunEvent::ToolResult {
+            id,
+            name,
+            ok,
+            output_preview,
+        } => (
+            "tool_result",
+            json!({
+                "id": id,
+                "name": name,
+                "ok": ok,
+                // The runtime caps previews at 4000 chars; the contract lets the
+                // backend cap at 8000 so it always fits the relay.
+                "preview": crate::util::truncate_chars(&output_preview, 8000),
+            }),
+        ),
+        RunEvent::ApprovalNeeded {
+            id,
+            tool,
+            summary,
+            always,
+        } => (
+            "approval",
+            json!({ "id": id, "tool": tool, "summary": summary, "always": always }),
+        ),
+        RunEvent::Notice { text } => ("notice", json!({ "text": text })),
+        RunEvent::Usage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            ttft_ms,
+            window,
+        } => (
+            "usage",
+            json!({
+                "input": input,
+                "output": output,
+                "cacheRead": cache_read,
+                "cacheWrite": cache_write,
+                "ttftMs": ttft_ms,
+                "window": window,
+            }),
+        ),
+        RunEvent::Compacted { before, after } => {
+            ("compacted", json!({ "before": before, "after": after }))
+        }
+        RunEvent::Tasks { items } => {
+            let items: Vec<Value> = items
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "sessionId": t.session_id,
+                        "subject": t.subject,
+                        "description": t.description,
+                        "status": t.status.as_str(),
+                        "blocks": t.blocks,
+                        "blockedBy": t.blocked_by,
+                        "createdAt": t.created_at,
+                        "updatedAt": t.updated_at,
+                    })
+                })
+                .collect();
+            ("tasks", json!({ "items": items }))
+        }
+        RunEvent::Subagent {
+            id,
+            name,
+            state,
+            summary,
+            model,
+        } => (
+            "subagent",
+            json!({
+                "id": id,
+                "name": name,
+                "state": state,
+                "summary": summary,
+                "model": model,
+            }),
+        ),
+        RunEvent::SubagentChange { id, change } => (
+            "subagent_change",
+            json!({ "id": id, "change": serde_json::to_value(&change).unwrap_or(Value::Null) }),
+        ),
+        RunEvent::Question { id, questions } => {
+            let questions: Vec<Value> = questions
+                .iter()
+                .map(|q| {
+                    json!({
+                        "question": q.question,
+                        "header": q.header,
+                        "options": q.options.iter().map(|o| json!({
+                            "label": o.label,
+                            "description": o.description,
+                        })).collect::<Vec<_>>(),
+                        "multiSelect": q.multi_select,
+                    })
+                })
+                .collect();
+            ("question", json!({ "id": id, "questions": questions }))
+        }
+        RunEvent::Route {
+            account_id,
+            provider,
+            model,
+            attempts,
+        } => (
+            "route",
+            json!({
+                "accountId": account_id,
+                "provider": provider,
+                "model": model,
+                "attempts": attempts,
+            }),
+        ),
+        RunEvent::TokenSaved {
+            tool,
+            before_bytes,
+            after_bytes,
+            ..
+        } => (
+            "token_saved",
+            json!({
+                "tool": tool,
+                "beforeBytes": before_bytes,
+                "afterBytes": after_bytes,
+            }),
+        ),
+        RunEvent::ToolProgress {
+            tool_call_id,
+            tool,
+            chunk,
+        } => (
+            "tool_progress",
+            json!({ "toolCallId": tool_call_id, "tool": tool, "chunk": chunk }),
+        ),
+        RunEvent::Steered { text } => ("steered", json!({ "text": text })),
+        RunEvent::SkillsLoaded { names } => ("skills_loaded", json!({ "names": names })),
+    })
+}
+
+/// The folder a turn runs in: the session's own folder when it still exists,
+/// else `default`. Also returns the missing folder so the turn can say so.
+pub fn session_workspace(
+    store: &Store,
+    session_id: &str,
+    default: &std::path::Path,
+) -> (PathBuf, Option<PathBuf>) {
+    match store
+        .workspace(session_id)
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(saved) if saved.is_dir() => (saved, None),
+        Some(saved) => (default.to_path_buf(), Some(saved)),
+        None => (default.to_path_buf(), None),
+    }
+}
+
+/// Automatic title for the first user message, with the placeholder check.
+pub fn should_auto_title(store: &Store, session_id: &str) -> bool {
+    let Ok(Some(session)) = store.session(session_id) else {
+        return false;
+    };
+    if !crate::util::is_placeholder_title(&session.title) {
+        return false;
+    }
+    store
+        .user_texts(Some(session_id))
+        .map(|v| v.is_empty())
+        .unwrap_or(false)
+}
+
+fn memory_paused(db: &std::path::Path) -> bool {
+    SqliteMemory::open(db)
+        .ok()
+        .and_then(|m| m.is_paused().ok())
+        .unwrap_or(false)
+}
+
+/// Runs the real turn. Every failure becomes a readable [`ExecOutcome`]; this
+/// function never unwinds on an expected error.
+fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value)) -> ExecOutcome {
+    let db = job.root.join("zerith.db");
+    let paths = zerith_core::Paths::with_root(&job.root);
+    let store = match Store::open(&db) {
+        Ok(s) => s,
+        Err(e) => {
+            return ExecOutcome::Failed(format!("Não foi possível abrir o banco de sessões: {e}"))
+        }
+    };
+    let (workspace, gone) = session_workspace(&store, &job.session_id, &job.default_workspace);
+    if let Some(gone) = gone {
+        emit(
+            "notice",
+            json!({
+                "text": format!(
+                    "A pasta desta conversa ({}) não existe mais: este turno roda em {}. Se não for essa, escolha a pasta certa para a conversa.",
+                    gone.display(),
+                    workspace.display()
+                )
+            }),
+        );
+    }
+    if io.cancel.is_cancelled() {
+        return ExecOutcome::Cancelled;
+    }
+
+    let loaded = zerith_core::Settings::load(&paths, Some(&workspace));
+    for e in &loaded.errors {
+        eprintln!("zerith mobile: aviso de configuração: {e}");
+    }
+    let mut settings = loaded.settings;
+    zerith_runtime::bili::ensure(&job.root, settings.context.billion_context, false);
+
+    // The explicit memory request ("/memorizar ...", "grave isso na memória"):
+    // saved without calling a model, exactly as the desktop does.
+    let memory = if memory_paused(&db) {
+        None
+    } else {
+        SqliteMemory::open(&db).ok()
+    };
+    if let Some(payload) = zerith_runtime::memory_request::payload(&job.text) {
+        if io.cancel.is_cancelled() {
+            return ExecOutcome::Cancelled;
+        }
+        let scope = zerith_memory::Scope::workspace(&workspace);
+        return match zerith_runtime::memory_request::save_turn(
+            &store,
+            memory.as_ref().map(|m| m as &dyn MemoryBackend),
+            Some(&scope),
+            &job.session_id,
+            &job.text,
+            payload,
+        ) {
+            Ok(report) => {
+                emit("delta", json!({ "text": report.text }));
+                finish_done(&store, &settings, job, report)
+            }
+            Err(e) => ExecOutcome::Failed(format!("Não foi possível salvar na memória: {e}")),
+        };
+    }
+
+    // Providers/accounts/OAuth: the same resolution the desktop window uses.
+    let provider = match crate::wire::configured_providers_from(&settings)
+        .into_iter()
+        .next()
+    {
+        Some(p) => p,
+        None => {
+            return ExecOutcome::Failed(
+                "Nenhum provedor configurado neste computador. Configure uma conta no Zerith e tente novamente."
+                    .to_string(),
+            )
+        }
+    };
+    let client = match Client::new(provider) {
+        Ok(c) => c,
+        Err(e) => return ExecOutcome::Failed(explain::headline(&e)),
+    };
+    let model = if job.model.trim().is_empty() {
+        client
+            .config()
+            .default_model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| client.config().known_models.first().cloned())
+            .unwrap_or_default()
+    } else {
+        job.model.trim().to_string()
+    };
+    if model.is_empty() {
+        return ExecOutcome::Failed(
+            "Nenhum modelo configurado. Defina routing.main_model ou escolha um modelo no app."
+                .to_string(),
+        );
+    }
+
+    let limits = settings.profile.limits();
+    let history = limits.history_window;
+    let scope = zerith_memory::Scope::workspace(&workspace);
+    let contrib = zerith_plugins::Library::open(&job.root.join("plugins"))
+        .and_then(|l| l.contributions())
+        .ok();
+    if let Some(c) = &contrib {
+        c.apply_hooks(&mut settings);
+    }
+
+    // A broken permission rule fails the turn out loud instead of silently
+    // running with no tools.
+    let mut policy = Some(match Policy::from_settings(&settings, &workspace) {
+        Ok(p) => p.with_handle(ModeHandle::new(job.mode)),
+        Err(e) => {
+            return ExecOutcome::Failed(format!("Permissões inválidas nas configurações: {e}"))
+        }
+    });
+
+    let mut tools = Registry::new();
+    let mut reg = zerith_mcp::McpRegistry::load(&paths, Some(&workspace));
+    if let Some(c) = &contrib {
+        reg.extend(c.mcp.iter().map(|(_, s)| s.clone()).collect());
+    }
+    let mcp: Arc<zerith_mcp::McpRegistry> = Arc::new(reg);
+    let _ = mcp.register_into(&mut tools);
+    let prompt = if mcp.is_empty() {
+        job.text.clone()
+    } else {
+        let (expanded, errors) = mcp.expand_mentions(&job.text);
+        for e in &errors {
+            eprintln!("zerith mobile: {e}");
+        }
+        expanded
+    };
+    let prompt = zerith_tools::expand_file_mentions(&prompt, &workspace);
+
+    let guards = policy
+        .as_mut()
+        .map(|p| zerith_runtime::guards::Guards::new(settings.clone(), p, job.session_id.clone()));
+    if let Some(g) = &guards {
+        tools.register(g.enter_plan_mode_tool());
+        tools.register(g.exit_plan_mode_tool());
+    }
+    {
+        let have: Vec<String> = tools.specs().iter().map(|s| s.name.clone()).collect();
+        let mode_name = policy
+            .as_ref()
+            .map(|p| p.mode().settings_name().to_string())
+            .unwrap_or_else(|| job.mode.settings_name().to_string());
+        for t in zerith_tools::authoring_tools(zerith_tools::Authoring {
+            paths: paths.clone(),
+            project_dir: Some(workspace.clone()),
+            tools: have,
+            mode: mode_name,
+        }) {
+            tools.register(t);
+        }
+    }
+    let skills = zerith_skills::Library::open(job.root.join("skills"))
+        .ok()
+        .map(|l| match &contrib {
+            Some(c) => l.with_extra(c.skill_dirs()),
+            None => l,
+        });
+
+    if io.cancel.is_cancelled() {
+        return ExecOutcome::Cancelled;
+    }
+
+    // Optional auto-compaction before the turn, as the desktop does. It never
+    // fails the turn: the runtime still trims under pressure.
+    let routed_ctx_limit = zerith_runtime::resolve_gateway(&settings, &model, client.config())
+        .0
+        .candidates
+        .into_iter()
+        .next()
+        .and_then(|c| c.config.context_limit);
+    match zerith_runtime::compact::auto_compact_routed(
+        &store,
+        &settings,
+        &client,
+        &job.session_id,
+        &model,
+        history,
+        &io.cancel,
+    ) {
+        Ok(Some(r)) => emit(
+            "compacted",
+            json!({ "before": r.tokens_before, "after": r.tokens_after }),
+        ),
+        Ok(None) => {}
+        Err(e) => eprintln!("zerith mobile: resumo automático falhou: {e}"),
+    }
+    if io.cancel.is_cancelled() {
+        return ExecOutcome::Cancelled;
+    }
+    // Kept for parity with the desktop's post-turn compaction hint; the mobile
+    // backend does not spawn background pre-compaction between turns.
+    let _ = routed_ctx_limit;
+
+    let result = run_agent_turn(
+        &store,
+        &client,
+        TurnContext {
+            memory: memory.as_ref().map(|m| m as &dyn MemoryBackend),
+            scope: Some(&scope),
+            skills: skills.as_ref(),
+            agent: None,
+            settings: Some(&settings),
+            project_dir: Some(&workspace),
+            no_project_instructions: false,
+        },
+        AgentOptions {
+            tools: policy.is_some().then_some(&tools),
+            policy: policy.as_ref(),
+            approvals: Some(&io.approvals),
+            questions: Some(&io.questions),
+            middleware: guards
+                .into_iter()
+                .map(|g| Box::new(g) as Box<dyn zerith_runtime::Middleware + Send + Sync>)
+                .collect(),
+            spill_dir: Some(job.root.join("spill")),
+            history,
+            max_steps: limits.max_steps,
+            inbox: io.inbox.as_ref(),
+            reasoning_effort: io_reasoning(job),
+            orchestrator: false,
+            executor_model: None,
+            ..AgentOptions::default()
+        },
+        &job.session_id,
+        &model,
+        &prompt,
+        &io.cancel,
+        |ev| {
+            if let Some((kind, data)) = run_event_to_mobile(ev) {
+                emit(kind, data);
+            }
+        },
+    );
+
+    match result {
+        Ok(report) => finish_done(&store, &settings, job, report),
+        Err(RunError::Provider(ProviderError::Cancelled)) => ExecOutcome::Cancelled,
+        // A stop requested by the person wins over whatever error the loop
+        // happened to surface while unwinding: the app shows "cancelado".
+        Err(_) if io.cancel.is_cancelled() => ExecOutcome::Cancelled,
+        Err(e) => {
+            let msg = match &e {
+                RunError::Provider(p) => explain::headline(p),
+                other => other.to_string(),
+            };
+            ExecOutcome::Failed(zerith_security::redact(&msg))
+        }
+    }
+}
+
+fn io_reasoning(job: &TurnJob) -> Option<String> {
+    job.reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Builds the real `done` report and records the model that actually answered
+/// on the session (in the same `account:model` shape the model picker uses).
+fn finish_done(
+    store: &Store,
+    settings: &zerith_core::Settings,
+    job: &TurnJob,
+    report: zerith_runtime::TurnReport,
+) -> ExecOutcome {
+    let account_provider = report
+        .account_id
+        .as_deref()
+        .and_then(|id| settings.account(id))
+        .map(|a| a.provider.clone());
+    if let Some(used) = report
+        .model_used
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        let canonical = match report.account_id.as_deref().filter(|a| !a.is_empty()) {
+            Some(acc) if !used.starts_with(&format!("{acc}:")) => format!("{acc}:{used}"),
+            _ => used.to_string(),
+        };
+        let provider = account_provider
+            .clone()
+            .or_else(|| crate::wire::provider_for_model(settings, &canonical));
+        if let Err(e) =
+            store.set_session_model(&job.session_id, Some(&canonical), provider.as_deref())
+        {
+            eprintln!("zerith mobile: não foi possível registrar o modelo da sessão: {e}");
+        }
+    }
+    ExecOutcome::Done(crate::types::DoneReport {
+        turn_id: job.turn_id.clone(),
+        session_id: job.session_id.clone(),
+        message_id: Some(report.message_id),
+        user_message_id: report.user_message_id,
+        text: report.text,
+        prompt_tokens: report.prompt_tokens,
+        completion_tokens: report.completion_tokens,
+        cache_read_tokens: report.cache_read_tokens,
+        cache_write_tokens: report.cache_write_tokens,
+        saved_tokens: report.saved_tokens,
+        model_used: report.model_used,
+        account_id: report.account_id,
+        stop_reason: report.stop_reason.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_modes_allow_only_default_accept_edits_and_plan() {
+        assert_eq!(
+            resolve_mode(Some("default"), Mode::Bypass),
+            Ok(Mode::Default)
+        );
+        assert_eq!(
+            resolve_mode(Some("acceptEdits"), Mode::Plan),
+            Ok(Mode::AcceptEdits)
+        );
+        assert_eq!(resolve_mode(Some("plan"), Mode::Default), Ok(Mode::Plan));
+        for bad in [
+            "bypass",
+            "bypassPermissions",
+            "dontAsk",
+            "accept-edits",
+            "auto",
+            "",
+        ] {
+            assert!(resolve_mode(Some(bad), Mode::Default).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn absent_mode_follows_permissions_but_never_bypasses() {
+        assert_eq!(resolve_mode(None, Mode::Default), Ok(Mode::Default));
+        assert_eq!(resolve_mode(None, Mode::AcceptEdits), Ok(Mode::AcceptEdits));
+        assert_eq!(resolve_mode(None, Mode::Plan), Ok(Mode::Plan));
+        assert_eq!(resolve_mode(None, Mode::DontAsk), Ok(Mode::DontAsk));
+        assert_eq!(resolve_mode(None, Mode::Bypass), Ok(Mode::Default));
+    }
+
+    #[test]
+    fn reasoning_effort_is_validated() {
+        assert_eq!(validate_reasoning_effort(None), Ok(None));
+        assert_eq!(validate_reasoning_effort(Some("  ")), Ok(None));
+        for ok in ["low", "medium", "high"] {
+            assert_eq!(
+                validate_reasoning_effort(Some(ok)),
+                Ok(Some(ok.to_string()))
+            );
+        }
+        assert!(validate_reasoning_effort(Some("extreme")).is_err());
+    }
+
+    #[test]
+    fn runtime_events_map_to_the_contract_shapes() {
+        let cases: Vec<(RunEvent, &str, Value)> = vec![
+            (RunEvent::Delta("oi".into()), "delta", json!({"text": "oi"})),
+            (
+                RunEvent::Reasoning("penso".into()),
+                "reasoning",
+                json!({"text": "penso"}),
+            ),
+            (RunEvent::Step { n: 2 }, "step", json!({"n": 2})),
+            (
+                RunEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    args: "{\"cmd\":\"ls\"}".into(),
+                },
+                "tool_call",
+                json!({"id": "c1", "name": "shell", "args": "{\"cmd\":\"ls\"}"}),
+            ),
+            (
+                RunEvent::ToolResult {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    ok: true,
+                    output_preview: "ok".into(),
+                },
+                "tool_result",
+                json!({"id": "c1", "name": "shell", "ok": true, "preview": "ok"}),
+            ),
+            (
+                RunEvent::ApprovalNeeded {
+                    id: 9,
+                    tool: "shell".into(),
+                    summary: "rm -rf x".into(),
+                    always: Some("shell(rm *)".into()),
+                },
+                "approval",
+                json!({"id": 9, "tool": "shell", "summary": "rm -rf x", "always": "shell(rm *)"}),
+            ),
+            (
+                RunEvent::Notice {
+                    text: "regra salva".into(),
+                },
+                "notice",
+                json!({"text": "regra salva"}),
+            ),
+            (
+                RunEvent::Usage {
+                    input: 100,
+                    output: 20,
+                    cache_read: 3,
+                    cache_write: 4,
+                    ttft_ms: 250,
+                    window: 200000,
+                },
+                "usage",
+                json!({"input": 100, "output": 20, "cacheRead": 3, "cacheWrite": 4, "ttftMs": 250, "window": 200000}),
+            ),
+            (
+                RunEvent::Compacted {
+                    before: 9000,
+                    after: 1200,
+                },
+                "compacted",
+                json!({"before": 9000, "after": 1200}),
+            ),
+            (
+                RunEvent::Subagent {
+                    id: "a1".into(),
+                    name: "pesquisa".into(),
+                    state: "running".into(),
+                    summary: "lendo".into(),
+                    model: "m".into(),
+                },
+                "subagent",
+                json!({"id": "a1", "name": "pesquisa", "state": "running", "summary": "lendo", "model": "m"}),
+            ),
+            (
+                RunEvent::Route {
+                    account_id: "claude".into(),
+                    provider: "anthropic".into(),
+                    model: "claude-opus-5-5".into(),
+                    attempts: 1,
+                },
+                "route",
+                json!({"accountId": "claude", "provider": "anthropic", "model": "claude-opus-5-5", "attempts": 1}),
+            ),
+            (
+                RunEvent::TokenSaved {
+                    tool: "shell".into(),
+                    before_bytes: 5000,
+                    after_bytes: 800,
+                    filter: Some("rtk".into()),
+                },
+                "token_saved",
+                json!({"tool": "shell", "beforeBytes": 5000, "afterBytes": 800}),
+            ),
+            (
+                RunEvent::ToolProgress {
+                    tool_call_id: Some("c1".into()),
+                    tool: "shell".into(),
+                    chunk: "linha\n".into(),
+                },
+                "tool_progress",
+                json!({"toolCallId": "c1", "tool": "shell", "chunk": "linha\n"}),
+            ),
+            (
+                RunEvent::Steered {
+                    text: "pare".into(),
+                },
+                "steered",
+                json!({"text": "pare"}),
+            ),
+            (
+                RunEvent::SkillsLoaded {
+                    names: vec!["deploy".into()],
+                },
+                "skills_loaded",
+                json!({"names": ["deploy"]}),
+            ),
+        ];
+        for (ev, kind, data) in cases {
+            let (got_kind, got_data) = run_event_to_mobile(ev).expect("evento deveria virar SSE");
+            assert_eq!(got_kind, kind);
+            assert_eq!(got_data, data);
+        }
+        assert!(run_event_to_mobile(RunEvent::Done { stored: Some(1) }).is_none());
+        assert!(run_event_to_mobile(RunEvent::SubagentUsage {
+            input: 1,
+            output: 2,
+            cache_read: 0,
+            cache_write: 0
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn question_and_tasks_events_use_camel_case() {
+        let q = zerith_tools::Question {
+            question: "Qual banco?".into(),
+            header: "Banco".into(),
+            options: vec![
+                zerith_tools::QuestionOption {
+                    label: "SQLite".into(),
+                    description: "local".into(),
+                },
+                zerith_tools::QuestionOption {
+                    label: "Postgres".into(),
+                    description: "servidor".into(),
+                },
+            ],
+            multi_select: true,
+        };
+        let (kind, data) = run_event_to_mobile(RunEvent::Question {
+            id: 3,
+            questions: vec![q],
+        })
+        .unwrap();
+        assert_eq!(kind, "question");
+        assert_eq!(
+            data,
+            json!({"id": 3, "questions": [{"question": "Qual banco?", "header": "Banco", "options": [{"label": "SQLite", "description": "local"}, {"label": "Postgres", "description": "servidor"}], "multiSelect": true}]})
+        );
+
+        let todo = zerith_sessions::Todo {
+            id: 5,
+            session_id: "s1".into(),
+            subject: "testar".into(),
+            description: "rodar testes".into(),
+            status: zerith_sessions::TodoStatus::InProgress,
+            blocks: vec![6],
+            blocked_by: vec![4],
+            created_at: 100,
+            updated_at: 200,
+        };
+        let (kind, data) = run_event_to_mobile(RunEvent::Tasks { items: vec![todo] }).unwrap();
+        assert_eq!(kind, "tasks");
+        assert_eq!(
+            data,
+            json!({"items": [{"id": 5, "sessionId": "s1", "subject": "testar", "description": "rodar testes", "status": "in_progress", "blocks": [6], "blockedBy": [4], "createdAt": 100, "updatedAt": 200}]})
+        );
+    }
+}

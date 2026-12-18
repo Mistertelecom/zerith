@@ -9,6 +9,7 @@ mod daemon;
 mod daemon_workflows;
 mod headless;
 mod media_cmd;
+mod mobile;
 mod net_events;
 mod schema;
 mod server;
@@ -228,6 +229,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("gateway", _) => telegram::cmd(&paths, args)?,
         ("remote", _) => remote_cmd(&paths, args)?,
         ("media", _) => media_cmd::run(&paths, args)?,
+        ("mobile", _) => mobile::run(&paths, args)?,
         _ => {
             println!("{}", ui::render_usage(ui::ColorMode::detect()));
             return Err(format!("unknown command: {cmd}").into());

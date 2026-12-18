@@ -124,7 +124,7 @@ mod tests {
         assert!(fuzzy_score("acao", "Ação-Roteador", false).is_some());
 
         let devices = vec![
-            "Core/borda-amauri".to_string(),
+            "Core/borda-alfa".to_string(),
             "AlphanNet/sw-playnet-10g".to_string(),
             "AlphanNet/concentrador-pppoe".to_string(),
         ];

@@ -1580,11 +1580,11 @@ mod tests {
     fn ssh_config_parser_handles_aliases_wildcards_proxyjump_and_proxycommand() {
         let cfg = r#"
 # Comentário inicial
-Host amauri-borda-jump
-    HostName 45.232.64.142
+Host alfa-borda-jump
+    HostName 198.51.100.10
     Port 9090
     User jump-zerith
-    IdentityFile ~/.ssh/id_rsa_amauri_jump
+    IdentityFile ~/.ssh/id_rsa_alfa_jump
     ServerAliveInterval 30
 
 Host legacy-proxy
@@ -1593,28 +1593,28 @@ Host legacy-proxy
 
 Host hop-chain
     HostName 10.20.30.40
-    ProxyJump amauri-borda-jump
+    ProxyJump alfa-borda-jump
 
 Host *
     User fallback-user
     Port 2222
 "#;
 
-        let amauri = parse_ssh_config_str(cfg, "amauri-borda-jump");
-        assert_eq!(amauri.hostname.as_deref(), Some("45.232.64.142"));
-        assert_eq!(amauri.port, Some(9090));
-        assert_eq!(amauri.user.as_deref(), Some("jump-zerith"));
-        assert!(amauri
+        let alfa = parse_ssh_config_str(cfg, "alfa-borda-jump");
+        assert_eq!(alfa.hostname.as_deref(), Some("198.51.100.10"));
+        assert_eq!(alfa.port, Some(9090));
+        assert_eq!(alfa.user.as_deref(), Some("jump-zerith"));
+        assert!(alfa
             .identity_file
             .as_ref()
-            .is_some_and(|p| p.ends_with("id_rsa_amauri_jump")));
-        assert!(!amauri.has_proxy_command);
+            .is_some_and(|p| p.ends_with("id_rsa_alfa_jump")));
+        assert!(!alfa.has_proxy_command);
 
         let proxied = parse_ssh_config_str(cfg, "legacy-proxy");
         assert!(proxied.has_proxy_command);
 
         let chained = parse_ssh_config_str(cfg, "hop-chain");
-        assert_eq!(chained.proxy_jump.as_deref(), Some("amauri-borda-jump"));
+        assert_eq!(chained.proxy_jump.as_deref(), Some("alfa-borda-jump"));
         assert_eq!(chained.user.as_deref(), Some("fallback-user"));
         assert_eq!(chained.port, Some(2222));
     }
@@ -1999,8 +1999,8 @@ Host *
             });
 
             let mut fwd = HashMap::new();
-            fwd.insert("10.68.68.1:22".to_string(), format!("127.0.0.1:{t_port}"));
-            fwd.insert("10.68.68.2:22".to_string(), format!("127.0.0.1:{b_port}"));
+            fwd.insert("192.0.2.10:22".to_string(), format!("127.0.0.1:{t_port}"));
+            fwd.insert("192.0.2.11:22".to_string(), format!("127.0.0.1:{b_port}"));
 
             let j_port = spawn_mock_ssh(MockSshServer {
                 expected_user: "jump-user".into(),
@@ -2023,7 +2023,7 @@ Host *
             Some("jump-secret-abc".into()),
             "fallback",
             None,
-            "10.68.68.2",
+            "192.0.2.11",
             22,
             Duration::from_secs(5),
         );
@@ -2043,7 +2043,7 @@ Host *
             Some("wrong-jump-pw".into()),
             "fallback",
             None,
-            "10.68.68.2",
+            "192.0.2.11",
             22,
             Duration::from_secs(5),
         );
@@ -2058,7 +2058,7 @@ Host *
             Some("jump-secret-abc".into()),
             "fallback",
             SshHop {
-                host: "10.68.68.1".into(),
+                host: "192.0.2.10".into(),
                 port: 22,
                 user: "router-admin".into(),
                 password: Some("target-secret-xyz".into()),

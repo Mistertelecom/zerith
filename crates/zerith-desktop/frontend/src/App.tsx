@@ -807,6 +807,82 @@ export default function App() {
     };
   }, [loadHistory]);
 
+  const lastFocusSyncRef = useRef(0);
+  useEffect(() => {
+    let disposed = false;
+    const syncOnFocus = () => {
+      if (disposed || document.hidden) return;
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 2500) return;
+      lastFocusSyncRef.current = now;
+
+      void api
+        .listSessions()
+        .then((next) => {
+          if (disposed) return;
+          setSessions((prev) => {
+            if (
+              prev.length === next.length &&
+              prev.every(
+                (s, i) =>
+                  s.id === next[i]?.id &&
+                  s.title === next[i]?.title &&
+                  s.updated_at === next[i]?.updated_at &&
+                  s.archived === next[i]?.archived,
+              )
+            ) {
+              return prev;
+            }
+            return next;
+          });
+        })
+        .catch(() => undefined);
+
+      const sid = selectedRef.current;
+      if (!sid || turnsRef.current[sid]?.busy) return;
+      const epoch = sessionEpochRef.current[sid];
+      void api
+        .sessionMessages(sid, histLimitRef.current)
+        .then((rows) => {
+          if (
+            disposed ||
+            selectedRef.current !== sid ||
+            epoch !== sessionEpochRef.current[sid] ||
+            turnsRef.current[sid]?.busy
+          ) {
+            return;
+          }
+          const next = toBlocks(rows);
+          const blockBody = (b: Block | undefined) =>
+            !b ? "" : b.kind === "subagent" ? b.summary : b.text;
+          setMessages((prev) => {
+            if (prev.length === next.length) {
+              const pLast = prev[prev.length - 1];
+              const nLast = next[next.length - 1];
+              if (
+                pLast?.kind === nLast?.kind &&
+                blockBody(pLast) === blockBody(nLast)
+              ) {
+                return prev;
+              }
+            }
+            return next;
+          });
+        })
+        .catch(() => undefined);
+    };
+    const onVisibility = () => {
+      if (!document.hidden) syncOnFocus();
+    };
+    window.addEventListener("focus", syncOnFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", syncOnFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [setMessages]);
+
   useEffect(() => {
     if (!selected) {
       setSessionUsage(null);

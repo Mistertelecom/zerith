@@ -467,11 +467,11 @@ mod tests {
 
     #[test]
     fn parses_rfc3164_and_rfc5424_syslog_and_classifies_noc_alerts() {
-        let rfc3164_bgp = b"<187>Dec 16 01:02:03 borda-amauri bgpd[412]: %BGP-5-ADJCHANGE: neighbor 172.16.0.2 Down BGP Notification sent";
+        let rfc3164_bgp = b"<187>Dec 16 01:02:03 borda-alfa bgpd[412]: %BGP-5-ADJCHANGE: neighbor 172.16.0.2 Down BGP Notification sent";
         let ev1 = parse_syslog_packet(dummy_src(), rfc3164_bgp).unwrap();
         assert_eq!(ev1.kind, "syslog");
         assert_eq!(ev1.severity, "err");
-        assert!(ev1.source.contains("borda-amauri"), "{}", ev1.source);
+        assert!(ev1.source.contains("borda-alfa"), "{}", ev1.source);
         assert!(ev1.alert);
 
         let rfc5424_olt =

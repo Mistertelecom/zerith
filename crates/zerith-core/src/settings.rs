@@ -875,7 +875,7 @@ impl Default for MemorySettings {
     fn default() -> Self {
         Self {
             paused: false,
-            budget_chars: 2000,
+            budget_chars: 10_000,
             curate_every_days: 0,
         }
     }

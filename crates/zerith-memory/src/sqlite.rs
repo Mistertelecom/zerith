@@ -288,7 +288,36 @@ impl SqliteMemory {
         }
         let _ = mem.archive_stale_zerith_facts();
         let _ = mem.reclassify_imported_profile();
+        let _ = mem.repair_orphan_user_scope();
         Ok(mem)
+    }
+
+    /// Migrates legacy rows saved with bare `scope = 'user'` (invisible to
+    /// `Scope::workspace`, which queries `user:local`) into the active default
+    /// user scope, skipping rows that would collide with an existing duplicate.
+    pub fn repair_orphan_user_scope(&self) -> Result<usize> {
+        let target = crate::default_scope();
+        let ids: Vec<i64> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT id FROM memory_facts WHERE scope = 'user' AND deleted = 0")?;
+            let it = st.query_map([], |r| r.get(0))?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let mut moved = 0usize;
+        for id in ids {
+            if self
+                .conn
+                .execute(
+                    "UPDATE memory_facts SET scope = ?1 WHERE id = ?2",
+                    params![target.as_str(), id],
+                )
+                .is_ok()
+            {
+                moved += 1;
+            }
+        }
+        Ok(moved)
     }
 
     /// Once per database: the lines imported from a `USER.md` that the old

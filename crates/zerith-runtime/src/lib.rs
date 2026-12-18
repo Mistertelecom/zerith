@@ -203,9 +203,9 @@ pub const HISTORY_LIMIT: usize = 40;
 
 /// How much of the prompt may be spent on recalled facts. A rough 4 chars per
 /// token, so the number stays predictable without a tokenizer dependency.
-pub const MEMORY_BUDGET_CHARS: usize = 2000;
+pub const MEMORY_BUDGET_CHARS: usize = 10_000;
 /// The per-turn `<system-reminder>`, at most (whole parts are dropped).
-pub const REMINDER_MAX_CHARS: usize = 6000;
+pub const REMINDER_MAX_CHARS: usize = 16_000;
 
 /// Confirmed preferences (how the person wants to be served) always ride,
 /// even when the request does not mention them: they are the "user profile"
@@ -216,7 +216,7 @@ pub const PROFILE_BUDGET_CHARS: usize = 800;
 
 /// How many facts one turn asks the backend for. Recall is a ranking, not a
 /// dump; the budget trims what the ranking offered.
-pub const MEMORY_HITS: usize = 12;
+pub const MEMORY_HITS: usize = 24;
 
 /// Facts read when building a turn's memory block: every active one in any
 /// real library, so no rule falls out by age.
@@ -389,12 +389,9 @@ pub const SKILLS_TOP_K: usize = 12;
 /// debugging, review, TDD, brainstorming) are optional: the old "even in
 /// part, MUST; when in doubt, load" for every skill made the model follow
 /// their rituals over its own judgment.
-const SKILLS_HEADER: &str = "# Skills disponíveis\nRede e infraestrutura (roteador, switch, OLT, \
-firewall, servidor, MikroTik, Huawei, Cisco, Proxmox, BGP, VLAN…): havendo skill do equipamento, \
-sistema ou protocolo, você DEVE carregá-la com `skill` antes do primeiro comando ou diagnóstico, \
-mesmo sabendo fazer.\nOutras tarefas: a skill do trabalho que vai fazer (interface, gráfico, \
-documento, formato) é carregada antes dessa parte; as de método (planejamento, depuração, revisão, \
-TDD) são opcionais.";
+const SKILLS_HEADER: &str = "# Skills disponíveis\nRede e infraestrutura (MikroTik, Huawei, Cisco, OLT, \
+Proxmox, BGP…): DEVE carregá-la com `skill` antes do primeiro comando.\nOutras: carregue skills \
+aprendidas (`ai-created`) ou em \"Skills mais prováveis\" antes de agir; as de método são opcionais.";
 
 /// A request about networks or infrastructure: two network words, one
 /// platform, vendor or protocol name (MikroTik, OLT, BGP, Proxmox…), or a
@@ -437,11 +434,11 @@ pub const SKILLS_FULL_MAX: usize = 400;
 
 /// Target size of the full catalog. Over it, descriptions get shorter (see
 /// [`CATALOG_DESC_WIDTHS`]); no skill is dropped.
-pub const SKILLS_FULL_CHARS: usize = 12_000;
+pub const SKILLS_FULL_CHARS: usize = 20_000;
 
 /// Description widths tried in order until the catalog fits
 /// [`SKILLS_FULL_CHARS`]; the last one is used even if it does not.
-const CATALOG_DESC_WIDTHS: &[usize] = &[80, 70, 60, 50, 40];
+const CATALOG_DESC_WIDTHS: &[usize] = &[120, 100, 80, 60, 40];
 
 /// Everything a turn may consult besides the conversation itself.
 ///
@@ -948,7 +945,7 @@ pub fn build_prompt_context_with_skill_query(
                         let how = if is_network_turn(skill_query, &devices) {
                             "Pedido de rede/infraestrutura: antes do primeiro comando, configuração ou diagnóstico, carregue com `skill` as skills acima que correspondem ao equipamento, sistema ou protocolo envolvido."
                         } else {
-                            "Antes de fazer cada parte, carregue com `skill` a que corresponder ao trabalho dela."
+                            "Antes de executar comandos ou editar código, carregue com `skill` as que se aplicarem diretamente ao pedido (especialmente skills aprendidas em sessões anteriores)."
                         };
                         dyn_parts.push(format!(
                             "Skills mais prováveis para este pedido: {}\n{how}",
@@ -1089,25 +1086,31 @@ pub(crate) fn recall_block_within(
     ]
     .iter()
     .any(|kw| q_low.contains(kw));
-    // Rules ride on every turn, the ones the model saved too: blocking them
-    // until confirmed broke the learning the person relies on. A rule the
-    // model saved is marked as such below, so a planted one shows its origin.
-    // Confirmed rules first, so a tight budget cuts the inferred ones.
-    let mut rules: Vec<&zerith_memory::Fact> = recent
-        .iter()
-        .filter(|f| asks_profile || matches!(f.kind, zerith_memory::FactKind::Instruction))
-        .collect();
-    rules.sort_by_key(|f| f.confidence != zerith_memory::Confidence::Confirmed);
-    // Preferences the person confirmed are the profile: short, stable and
-    // worth every turn, after what the request matched. Inferred ones still
-    // need a matching request, and so do imported ones: the profile notes
-    // brought from another agent mixed side projects and hobbies (a game, a
-    // 3D printer, a video channel) in with the person's way of working.
-    let profile = recent.iter().filter(|f| {
-        matches!(f.kind, zerith_memory::FactKind::Preference)
-            && f.confidence == zerith_memory::Confidence::Confirmed
-            && !f.source.as_deref().is_some_and(is_imported_source)
+    // Confirmed rules always ride first so the user's explicit guardrails are
+    // never starved. Query-matched hits come next (before inferred rules), so
+    // a handful of long inferred instructions can never crowd out facts about
+    // the exact client/device the user is asking for (e.g. how to access a
+    // specific OLT). Inferred rules and profile preferences fill the rest.
+    let confirmed_rules = recent.iter().filter(|f| {
+        f.confidence == zerith_memory::Confidence::Confirmed
+            && (asks_profile || matches!(f.kind, zerith_memory::FactKind::Instruction))
     });
+    let inferred_rules = recent.iter().filter(|f| {
+        f.confidence != zerith_memory::Confidence::Confirmed
+            && (asks_profile || matches!(f.kind, zerith_memory::FactKind::Instruction))
+    });
+    // Preferences (confirmed first, then inferred learned by Zerith) are the
+    // user profile: short, stable and worth every turn, after what the request
+    // matched. Imported profile notes stay gated on matching the request,
+    // because other agents' notes mixed unrelated hobbies with work style.
+    let mut profile: Vec<&zerith_memory::Fact> = recent
+        .iter()
+        .filter(|f| {
+            matches!(f.kind, zerith_memory::FactKind::Preference)
+                && !f.source.as_deref().is_some_and(is_imported_source)
+        })
+        .collect();
+    profile.sort_by_key(|f| f.confidence != zerith_memory::Confidence::Confirmed);
     let hits = relevant_hits(
         query,
         memory.recall(scope, query, MEMORY_HITS).unwrap_or_default(),
@@ -1135,12 +1138,12 @@ pub(crate) fn recall_block_within(
 
     let mut profile_used = 0usize;
     let mut injected = Vec::new();
-    let facts = rules
-        .into_iter()
+    let facts = confirmed_rules
         .cloned()
         .map(|f| (f, false))
         .chain(hits.into_iter().map(|h| (h.fact, false)))
-        .chain(profile.cloned().map(|f| (f, true)));
+        .chain(inferred_rules.cloned().map(|f| (f, false)))
+        .chain(profile.into_iter().cloned().map(|f| (f, true)));
     for (fact, is_profile) in facts {
         if fact.superseded_by.is_some() || !seen.insert(fact.id) {
             continue;
@@ -2154,20 +2157,45 @@ mod tests {
     }
 
     #[test]
-    fn inferred_preferences_still_need_a_matching_request() {
+    fn inferred_preferences_ride_in_profile_after_confirmed() {
         let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
         let s = Scope::user("t");
         mem.remember(
             &s,
             FactKind::Preference,
-            "talvez prefira respostas em tópicos",
+            "prefere respostas em tópicos",
             zerith_memory::Confidence::Inferred,
-            None,
+            Some("session-1"),
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "sempre responda em português",
+            zerith_memory::Confidence::Confirmed,
+            Some("user"),
+        )
+        .unwrap();
+        mem.remember(
+            &s,
+            FactKind::Preference,
+            "gosta de impressora 3d",
+            zerith_memory::Confidence::Inferred,
+            Some("hermes:USER.md"),
         )
         .unwrap();
         let block = recall_block(&mem, &s, "acesse o switch cisco");
-        assert!(!block.contains("tópicos"), "{block}");
-        assert!(recall_block(&mem, &s, "respostas em tópicos").contains("tópicos"));
+        let c_pos = block
+            .find("sempre responda em português")
+            .expect("confirmed preference must ride");
+        let i_pos = block
+            .find("prefere respostas em tópicos")
+            .expect("inferred Zerith preference must ride");
+        assert!(c_pos < i_pos, "confirmed must precede inferred: {block}");
+        assert!(
+            !block.contains("impressora 3d"),
+            "imported preferences stay gated on matching: {block}"
+        );
     }
 
     #[test]
@@ -2182,6 +2210,44 @@ mod tests {
         let mem = Fixed(vec![big; 20]);
         let block = recall_block(&mem, &Scope::user("t"), "x");
         assert!(block.len() <= MEMORY_BUDGET_CHARS + 128, "{}", block.len());
+    }
+
+    #[test]
+    fn confirmed_rules_and_query_hits_are_never_starved_by_inferred_rules() {
+        let mem = zerith_memory::SqliteMemory::open_in_memory().unwrap();
+        let s = Scope::user("t");
+        mem.remember(
+            &s,
+            FactKind::Instruction,
+            "regra confirmada global",
+            zerith_memory::Confidence::Confirmed,
+            Some("user"),
+        )
+        .unwrap();
+        for i in 0..12 {
+            mem.remember(
+                &s,
+                FactKind::Instruction,
+                &format!("regra inferida numero {i}: {}", "detalhe ".repeat(40)),
+                zerith_memory::Confidence::Inferred,
+                Some("session-x"),
+            )
+            .unwrap();
+        }
+        mem.remember(
+            &s,
+            FactKind::Entity,
+            "OLT Parks do Amauri alcançada por telnet via túnel SSH no jump 192.0.2.10:9090",
+            zerith_memory::Confidence::Inferred,
+            Some("session-y"),
+        )
+        .unwrap();
+        let block = recall_block(&mem, &s, "autenticar ont na parks do cliente amauri");
+        assert!(block.contains("regra confirmada global"), "{block}");
+        assert!(
+            block.contains("OLT Parks do Amauri alcançada por telnet"),
+            "query hit must not be starved by inferred rules: {block}"
+        );
     }
 }
 
@@ -2518,27 +2584,53 @@ fn auto_inline_skills(
     pinned: &[String],
     budget: usize,
 ) -> String {
-    let mut chosen: Vec<String> = pinned
+    let mut chosen: Vec<(String, usize)> = pinned
         .iter()
         .filter(|n| catalog.iter().any(|(c, _)| c == *n))
         .cloned()
+        .map(|n| (n, budget))
         .collect();
-    let named: Vec<String> = catalog
+    let named: Vec<(String, usize)> = catalog
         .iter()
-        .filter(|(n, _)| names_skill(prompt, n) && !chosen.contains(n))
-        .map(|(n, _)| n.clone())
+        .filter(|(n, _)| names_skill(prompt, n) && !chosen.iter().any(|(c, _)| c == n))
         .take(2)
+        .map(|(n, _)| (n.clone(), budget))
         .collect();
     chosen.extend(named);
+    // Learned (`ai-created:`) skills rarely get called manually once a library
+    // grows past ~100 entries. Preload at most ONE strongly matching learned
+    // skill with a compact body cap, without ever auto-inlining bundled skills
+    // (like a 22 KB `security-audit` on every "fix the failing tests").
+    const AI_PRELOAD_MAX_CHARS: usize = 1400;
+    const AI_PRELOAD_MIN_SCORE: f64 = 4.0;
+    if let Ok(enabled) = lib.enabled() {
+        let ai_names: HashSet<String> = enabled
+            .into_iter()
+            .filter(|s| s.source.starts_with(zerith_skills::author::AI_SOURCE))
+            .map(|s| s.name)
+            .collect();
+        if !ai_names.is_empty() && !chosen.iter().any(|(c, _)| ai_names.contains(c)) {
+            if let Some(hit) = zerith_skills::search::search(lib, prompt, 5)
+                .into_iter()
+                .find(|h| {
+                    ai_names.contains(&h.name)
+                        && h.matched.len() >= 2
+                        && h.score >= AI_PRELOAD_MIN_SCORE
+                })
+            {
+                chosen.push((hit.name, AI_PRELOAD_MAX_CHARS));
+            }
+        }
+    }
     if chosen.is_empty() {
         return String::new();
     }
     let mut out = String::from(PRELOADED_SKILLS_HEADER);
     let mut spent = out.len();
     let mut added = false;
-    for name in &chosen {
+    for (name, cap) in &chosen {
         if let Some(body) = lib.skill_body(name) {
-            let room = budget.saturating_sub(spent);
+            let room = budget.saturating_sub(spent).min(*cap);
             if room < 160 {
                 break;
             }
@@ -3591,6 +3683,37 @@ CORPO-{name}
         assert_eq!(preloaded_skill_names(&pinned), ["security-audit"]);
     }
 
+    #[test]
+    fn ai_created_skill_is_auto_preloaded_on_strong_match_only() {
+        let tmp = tempfile::tempdir_in(scratch()).unwrap();
+        let src = tmp.path().join("src");
+        let lib = zerith_skills::Library::open(tmp.path().join("skills")).unwrap();
+        let d = src.join("sqlite-migration-unique-index");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            "---\nname: sqlite-migration-unique-index\ndescription: \"Use when fixing SQLite partial unique index migrations in Rust.\"\n---\n\nCORPO-AI-SQLITE\n",
+        )
+        .unwrap();
+        lib.install(&d, "ai-created:test-session").unwrap();
+        let catalog: Vec<(String, String)> = lib
+            .enabled()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect();
+        let hit = auto_inline_skills(
+            &lib,
+            &catalog,
+            "Preciso corrigir a migration de partial unique index no SQLite",
+            &[],
+            3600,
+        );
+        assert!(hit.contains("CORPO-AI-SQLITE"), "{hit}");
+        let miss = auto_inline_skills(&lib, &catalog, "mude a cor do botão", &[], 3600);
+        assert!(miss.is_empty(), "{miss}");
+    }
+
     /// Every skill, grouped and sorted, cut at a word, same text every turn.
     #[test]
     fn the_full_catalog_lists_every_skill_in_a_stable_order() {
@@ -3624,7 +3747,7 @@ CORPO-{name}
         assert!(cat.starts_with("\n## geral\n- filler-00: "), "{cat}");
         assert!(cat.contains("- video-subtitles: Use when generating subtitles for video files."));
         let filler = cat.lines().nth(2).unwrap();
-        assert!(filler.ends_with('…') && filler.len() < 110, "{filler}");
+        assert!(filler.ends_with('…') && filler.len() < 150, "{filler}");
         assert_eq!(clip_words("abc def ghi", 9), "abc def…");
         assert_eq!(clip_words("abc", 9), "abc");
     }

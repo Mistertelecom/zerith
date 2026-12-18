@@ -551,10 +551,18 @@ pub async fn btw_ask(
         }) {
             tools.register(t);
         }
+        let memory = (!crate::wire::memory_paused(&db))
+            .then(|| zerith_memory::SqliteMemory::open(&db).ok())
+            .flatten();
+        let scope = zerith_memory::Scope::workspace(&workspace);
         let a = zerith_runtime::btw::ask(
             &store,
             &client,
             zerith_runtime::TurnContext {
+                memory: memory
+                    .as_ref()
+                    .map(|m| m as &dyn zerith_memory::MemoryBackend),
+                scope: Some(&scope),
                 skills: skills.as_ref(),
                 agent: agent.as_ref(),
                 settings: Some(&settings),

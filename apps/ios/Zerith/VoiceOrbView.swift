@@ -398,93 +398,97 @@ struct FluidVoiceOrb: View {
         TimelineView(.animation) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, canvasSize in
-                let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
-                let baseRadius = min(canvasSize.width, canvasSize.height) * 0.41
-                let energy = max(0, min(1, level))
-                let pulseSpeed = phase == .listening || phase == .speaking ? 3.2 : (phase == .thinking || phase == .acting ? 2.1 : 1.0)
-                let breath = 1.0 + 0.03 * sin(t * pulseSpeed) + energy * 0.14
-                let r = baseRadius * breath
-
-                let accentColor = orbAccentColor
-
-                // Halo difuso externo discreto
-                let haloRect = CGRect(x: center.x - r * 1.45, y: center.y - r * 1.45, width: r * 2.9, height: r * 2.9)
-                context.fill(
-                    Path(ellipseIn: haloRect),
-                    with: .radialGradient(
-                        Gradient(colors: [
-                            accentColor.opacity(phase == .idle ? 0.10 : 0.22 + energy * 0.18),
-                            accentColor.opacity(0.0)
-                        ]),
-                        center: center,
-                        startRadius: r * 0.55,
-                        endRadius: r * 1.45
-                    )
-                )
-
-                // Corpo fluido interno (3 lóbulos orbitando dentro da esfera)
-                let orbRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-                let spherePath = Path(ellipseIn: orbRect)
-                context.saveGState()
-                context.clip(to: spherePath)
-
-                context.fill(
-                    spherePath,
-                    with: .radialGradient(
-                        Gradient(colors: coreGradientColors),
-                        center: CGPoint(x: center.x - r * 0.25, y: center.y - r * 0.28),
-                        startRadius: r * 0.05,
-                        endRadius: r * 1.15
-                    )
-                )
-
-                for i in 0..<3 {
-                    let phaseAngle = t * (0.9 + Double(i) * 0.42) * (phase == .acting ? 1.8 : 1.0) + Double(i) * 2.1
-                    let orbit = r * (0.20 + energy * 0.16)
-                    let bx = center.x + cos(phaseAngle) * orbit
-                    let by = center.y + sin(phaseAngle * 1.18) * orbit
-                    let br = r * (0.58 + 0.12 * sin(t * 1.7 + Double(i)) + energy * 0.10)
-                    let blobRect = CGRect(x: bx - br, y: by - br, width: br * 2, height: br * 2)
-                    context.fill(
-                        Path(ellipseIn: blobRect),
-                        with: .radialGradient(
-                            Gradient(colors: [
-                                accentColor.opacity(0.32 + energy * 0.22),
-                                accentColor.opacity(0.0)
-                            ]),
-                            center: CGPoint(x: bx, y: by),
-                            startRadius: 0,
-                            endRadius: br
-                        )
-                    )
-                }
-                context.restoreGState()
-
-                // Borda vítrea fina
-                context.stroke(
-                    spherePath,
-                    with: .color(accentColor.opacity(phase == .idle ? 0.28 : 0.65)),
-                    lineWidth: max(1, size * 0.012)
-                )
-
-                // Arco orbital quando pensando/executando
-                if phase == .thinking || phase == .acting {
-                    let startDeg = (t * (phase == .acting ? 240 : 150)).truncatingRemainder(dividingBy: 360)
-                    var arc = Path()
-                    arc.addArc(
-                        center: center,
-                        radius: r * 1.12,
-                        startAngle: .degrees(startDeg),
-                        endAngle: .degrees(startDeg + 95),
-                        clockwise: false
-                    )
-                    context.stroke(
-                        arc,
-                        with: .color(Color.white.opacity(0.85)),
-                        style: StrokeStyle(lineWidth: max(1.5, size * 0.018), lineCap: .round)
-                    )
-                }
+                drawOrb(into: context, canvasSize: canvasSize, t: t)
             }
+        }
+    }
+
+    private func drawOrb(into context: GraphicsContext, canvasSize: CGSize, t: TimeInterval) {
+        let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+        let baseRadius = min(canvasSize.width, canvasSize.height) * 0.41
+        let energy = max(0, min(1, level))
+        let pulseSpeed: Double = (phase == .listening || phase == .speaking) ? 3.2 : ((phase == .thinking || phase == .acting) ? 2.1 : 1.0)
+        let breath = 1.0 + 0.03 * sin(t * pulseSpeed) + energy * 0.14
+        let r = baseRadius * breath
+        let accentColor = orbAccentColor
+
+        // Halo difuso externo discreto
+        let haloRect = CGRect(x: center.x - r * 1.45, y: center.y - r * 1.45, width: r * 2.9, height: r * 2.9)
+        context.fill(
+            Path(ellipseIn: haloRect),
+            with: .radialGradient(
+                Gradient(colors: [
+                    accentColor.opacity(phase == .idle ? 0.10 : 0.22 + energy * 0.18),
+                    accentColor.opacity(0.0)
+                ]),
+                center: center,
+                startRadius: r * 0.55,
+                endRadius: r * 1.45
+            )
+        )
+
+        // Corpo fluido interno (cópia do GraphicsContext clipada na esfera)
+        let orbRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+        let spherePath = Path(ellipseIn: orbRect)
+        var clipped = context
+        clipped.clip(to: spherePath)
+
+        clipped.fill(
+            spherePath,
+            with: .radialGradient(
+                Gradient(colors: coreGradientColors),
+                center: CGPoint(x: center.x - r * 0.25, y: center.y - r * 0.28),
+                startRadius: r * 0.05,
+                endRadius: r * 1.15
+            )
+        )
+
+        for i in 0..<3 {
+            let speedMult: Double = phase == .acting ? 1.8 : 1.0
+            let phaseAngle = t * (0.9 + Double(i) * 0.42) * speedMult + Double(i) * 2.1
+            let orbit = r * (0.20 + energy * 0.16)
+            let bx = center.x + cos(phaseAngle) * orbit
+            let by = center.y + sin(phaseAngle * 1.18) * orbit
+            let br = r * (0.58 + 0.12 * sin(t * 1.7 + Double(i)) + energy * 0.10)
+            let blobRect = CGRect(x: bx - br, y: by - br, width: br * 2, height: br * 2)
+            clipped.fill(
+                Path(ellipseIn: blobRect),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        accentColor.opacity(0.32 + energy * 0.22),
+                        accentColor.opacity(0.0)
+                    ]),
+                    center: CGPoint(x: bx, y: by),
+                    startRadius: 0,
+                    endRadius: br
+                )
+            )
+        }
+
+        // Borda vítrea fina
+        context.stroke(
+            spherePath,
+            with: .color(accentColor.opacity(phase == .idle ? 0.28 : 0.65)),
+            lineWidth: max(1, size * 0.012)
+        )
+
+        // Arco orbital quando pensando/executando
+        if phase == .thinking || phase == .acting {
+            let degSpeed: Double = phase == .acting ? 240 : 150
+            let startDeg = (t * degSpeed).truncatingRemainder(dividingBy: 360)
+            var arc = Path()
+            arc.addArc(
+                center: center,
+                radius: r * 1.12,
+                startAngle: .degrees(startDeg),
+                endAngle: .degrees(startDeg + 95),
+                clockwise: false
+            )
+            context.stroke(
+                arc,
+                with: .color(Color.white.opacity(0.85)),
+                style: StrokeStyle(lineWidth: max(1.5, size * 0.018), lineCap: .round)
+            )
         }
     }
 

@@ -645,7 +645,11 @@ final class VoiceEngine: NSObject, ObservableObject {
         approval = nil
         phase = .thinking
         statusText = decision == "approve" ? "Aprovado — executando..." : "Cancelado..."
-        triggerHaptic(decision == "approve" ? .success : .light)
+        if decision == "approve" {
+            triggerHaptic(.success)
+        } else {
+            triggerHaptic(.light)
+        }
         onApprovalDecision?(current.turnId, current.approvalId, decision)
     }
 
@@ -654,7 +658,9 @@ final class VoiceEngine: NSObject, ObservableObject {
         if isMuted {
             cancelSpeechInternal()
         }
-        triggerHaptic(.selection)
+        let gen = UISelectionFeedbackGenerator()
+        gen.prepare()
+        gen.selectionChanged()
     }
 
     func resetAll() {

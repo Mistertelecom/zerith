@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Combine
 import Foundation
@@ -36,8 +37,15 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var spokenCaption: String = ""
     @Published var errorMessage: String?
     @Published var audioLevel: Double = 0
+    @Published var bassLevel: Double = 0
+    @Published var midLevel: Double = 0
+    @Published var trebleLevel: Double = 0
     @Published var isMuted: Bool = false
+    @Published var continuousMode: Bool = false
     @Published var approval: VoiceApprovalRequest?
+
+    /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
+    var isOverlayExpanded: Bool = false
 
     /// Callbacks conectados pelo `AppModel` para despachar eventos ao JS.
     var onFinalTranscript: ((String) -> Void)?
@@ -45,10 +53,13 @@ final class VoiceEngine: NSObject, ObservableObject {
     var onInterrupt: (() -> Void)?
     var onSpeechDone: (() -> Void)?
     var onApprovalDecision: ((String, Int, String) -> Void)?
+    var onContinuousModeChanged: ((Bool) -> Void)?
     var onOpenSession: (() -> Void)?
 
     /// Quando `true`, grava também o clip `.m4a` para transcrição via OpenRouter STT.
     var useCloudStt: Bool = false
+
+    private var dynamicContextualTerms: [String] = []
 
     private let speechRecognizer: SFSpeechRecognizer? =
         SFSpeechRecognizer(locale: Locale(identifier: "pt-BR")) ?? SFSpeechRecognizer()
@@ -159,6 +170,36 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
     }
 
+    func setDynamicContextualTerms(_ rawTerms: [String]) {
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        for term in rawTerms {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count < 2 || trimmed.count > 32 { continue }
+            let key = trimmed.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            cleaned.append(trimmed)
+            if cleaned.count >= 60 { break }
+        }
+        DispatchQueue.main.async {
+            self.dynamicContextualTerms = cleaned
+        }
+    }
+
+    private func mergedContextualStrings() -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for term in VoiceEngine.contextualTerms + dynamicContextualTerms {
+            let key = term.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            out.append(term)
+            if out.count >= 80 { break }
+        }
+        return out
+    }
+
     private func beginCapture() {
         stopListeningInternal(clearTranscript: true)
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
@@ -186,7 +227,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             // que tem baixa precisão para pt-BR e termos técnicos de rede.
             request.requiresOnDeviceRecognition = false
         }
-        request.contextualStrings = VoiceEngine.contextualTerms
+        request.contextualStrings = mergedContextualStrings()
         if #available(iOS 16, *) {
             request.addsPunctuation = true
         }
@@ -205,11 +246,15 @@ final class VoiceEngine: NSObject, ObservableObject {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
             request.append(buffer)
-            let level = VoiceEngine.normalizedRMS(from: buffer)
+            let bands = VoiceEngine.computeFrequencyBands(from: buffer)
+            let level = bands.energy
             DispatchQueue.main.async {
                 // Suaviza subidas e quedas para deixar o orb orgânico.
                 let alpha = level > self.audioLevel ? 0.35 : 0.14
                 self.audioLevel = self.audioLevel * (1.0 - alpha) + level * alpha
+                self.bassLevel = self.bassLevel * (1.0 - alpha) + bands.bass * alpha
+                self.midLevel = self.midLevel * (1.0 - alpha) + bands.mid * alpha
+                self.trebleLevel = self.trebleLevel * (1.0 - alpha) + bands.treble * alpha
                 if level > VoiceEngine.speechThreshold {
                     self.hasHeardSpeech = true
                     self.lastVoiceAt = Date()
@@ -418,6 +463,9 @@ final class VoiceEngine: NSObject, ObservableObject {
         recognitionTask?.cancel()
         recognitionTask = nil
         audioLevel = 0
+        bassLevel = 0
+        midLevel = 0
+        trebleLevel = 0
         if clearTranscript {
             transcript = ""
         }
@@ -485,6 +533,9 @@ final class VoiceEngine: NSObject, ObservableObject {
         speakWaveTimer?.invalidate()
         speakWaveTimer = nil
         audioLevel = 0
+        bassLevel = 0
+        midLevel = 0
+        trebleLevel = 0
         if pendingVoiceApprovalListen, let req = approval, req.allowVoiceConfirm {
             pendingVoiceApprovalListen = false
             isListeningForApproval = true
@@ -496,6 +547,16 @@ final class VoiceEngine: NSObject, ObservableObject {
             statusText = "Toque para falar"
         }
         onSpeechDone?()
+        if continuousMode && isOverlayExpanded && approval == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self = self,
+                      self.continuousMode,
+                      self.isOverlayExpanded,
+                      self.approval == nil,
+                      self.phase == .idle else { return }
+                self.beginCapture()
+            }
+        }
     }
 
     func cancelSpeech() {
@@ -532,6 +593,9 @@ final class VoiceEngine: NSObject, ObservableObject {
         speakWaveTimer?.invalidate()
         speakWaveTimer = nil
         audioLevel = 0
+        bassLevel = 0
+        midLevel = 0
+        trebleLevel = 0
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -562,8 +626,14 @@ final class VoiceEngine: NSObject, ObservableObject {
         speakWaveTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self = self, self.phase == .speaking else { return }
             self.speakWavePhase += 0.24
-            let wave = 0.35 + 0.32 * abs(sin(self.speakWavePhase)) + 0.14 * sin(self.speakWavePhase * 2.3)
-            self.audioLevel = max(0.08, min(0.95, wave))
+            let p = self.speakWavePhase
+            let bass = 0.32 + 0.38 * abs(sin(p * 0.85))
+            let mid = 0.28 + 0.42 * abs(sin(p * 1.45 + 0.9))
+            let treble = 0.20 + 0.36 * abs(sin(p * 2.35 + 1.7))
+            self.bassLevel = max(0.06, min(0.95, bass))
+            self.midLevel = max(0.06, min(0.95, mid))
+            self.trebleLevel = max(0.05, min(0.90, treble))
+            self.audioLevel = max(0.08, min(0.95, 0.35 * bass + 0.45 * mid + 0.20 * treble))
         }
     }
 
@@ -668,6 +738,14 @@ final class VoiceEngine: NSObject, ObservableObject {
         gen.selectionChanged()
     }
 
+    func toggleContinuousMode() {
+        continuousMode.toggle()
+        let gen = UISelectionFeedbackGenerator()
+        gen.prepare()
+        gen.selectionChanged()
+        onContinuousModeChanged?(continuousMode)
+    }
+
     func resetAll() {
         DispatchQueue.main.async {
             self.stopListeningInternal(clearTranscript: true)
@@ -692,19 +770,40 @@ final class VoiceEngine: NSObject, ObservableObject {
         gen.impactOccurred()
     }
 
-    private static func normalizedRMS(from buffer: AVAudioPCMBuffer) -> Double {
-        guard let channelData = buffer.floatChannelData?[0] else { return 0 }
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<frameCount {
-            let sample = channelData[i]
-            sum += sample * sample
+    /// Calcula energia total + 3 bandas aproximadas (graves/médios/agudos) usando `vDSP`,
+    /// seguro para qualquer tamanho de buffer sem exigir potência de 2.
+    private static func computeFrequencyBands(
+        from buffer: AVAudioPCMBuffer
+    ) -> (energy: Double, bass: Double, mid: Double, treble: Double) {
+        guard let channelData = buffer.floatChannelData?[0] else {
+            return (0, 0, 0, 0)
         }
-        let rms = sqrt(sum / Float(frameCount))
-        // Converte faixa típica de fala (0.005 ... 0.25) para 0 ... 1.
-        let scaled = Double((rms - 0.004) / 0.16)
-        return max(0, min(1, scaled))
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 4 else { return (0, 0, 0, 0) }
+
+        let count = vDSP_Length(frameCount)
+        var overallRms: Float = 0
+        vDSP_rmsqv(channelData, 1, &overallRms, count)
+
+        // Primeira derivada (sensível a médios/agudos) e segunda derivada (sensível a agudos).
+        var diffSum: Float = 0
+        var accelSum: Float = 0
+        for i in 1..<frameCount {
+            let d1 = channelData[i] - channelData[i - 1]
+            diffSum += d1 * d1
+            if i >= 2 {
+                let d2 = channelData[i] - 2 * channelData[i - 1] + channelData[i - 2]
+                accelSum += d2 * d2
+            }
+        }
+        let diffRms = sqrt(diffSum / Float(max(1, frameCount - 1)))
+        let accelRms = sqrt(accelSum / Float(max(1, frameCount - 2)))
+
+        let energy = max(0, min(1, Double((overallRms - 0.004) / 0.16)))
+        let treble = max(0, min(1, Double((accelRms - 0.002) / 0.08)))
+        let mid = max(0, min(1, Double((diffRms - 0.003) / 0.11)))
+        let bass = max(0, min(1, energy * 1.15 - treble * 0.25))
+        return (energy, bass, mid, treble)
     }
 }
 

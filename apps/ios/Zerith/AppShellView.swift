@@ -52,6 +52,9 @@ struct AppShellView: View {
                     .transition(.opacity)
                     .zIndex(3)
             }
+
+            AppVersionWatermark()
+                .zIndex(4)
         }
         .background(ZerithPalette.obsidian.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -97,6 +100,32 @@ struct WebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         // Nada a sincronizar: o conteúdo e o estado vivem no bundle web.
+    }
+}
+
+/// Marca d'água sutil e permanente com a versão do app em todas as telas.
+private struct AppVersionWatermark: View {
+    private var versionText: String {
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "v\(ver?.isEmpty == false ? ver! : "0.3.0")"
+    }
+
+    var body: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Text(versionText)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.32))
+                    .shadow(color: Color.black.opacity(0.55), radius: 2, x: 0, y: 1)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 2)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

@@ -8,7 +8,7 @@ import {
   onVoiceEvent,
 } from './bridge';
 import { friendlyError } from './errors';
-import { getPref, PREF_KEYS } from './storage';
+import { getPref, PREF_KEYS, setPref } from './storage';
 import { cleanForSpeech, SentenceSplitter } from './voiceSentences';
 import type { ApprovalEventData, ZerithClient } from './types';
 
@@ -28,6 +28,7 @@ function canConfirmByVoice(tool: string, summary: string): boolean {
 
 function minCharsForTtsModel(model: string): number {
   if (model === 'local:ios-speech') return 24;
+  if (model.startsWith('edge:')) return 60;
   if (model.endsWith(':free')) return 220;
   return 90;
 }
@@ -71,7 +72,11 @@ export class VoiceController {
 
   start(): void {
     if (this.unsubscribeNative) return;
-    nativeVoiceSetConfig({ useCloudStt: this.sttModel !== 'local:ios-speech' });
+    nativeVoiceSetConfig({
+      useCloudStt: this.sttModel !== 'local:ios-speech',
+      continuousMode: getPref(PREF_KEYS.voiceContinuous) === '1',
+    });
+    void this.syncInventoryContextualTerms();
     this.unsubscribeNative = onVoiceEvent((ev) => {
       if (this.disposed) return;
       switch (ev.type) {
@@ -89,6 +94,9 @@ export class VoiceController {
         case 'approval':
           void this.handleApproval(ev.turnId, ev.approvalId, ev.decision);
           break;
+        case 'continuousChanged':
+          setPref(PREF_KEYS.voiceContinuous, ev.enabled ? '1' : '0');
+          break;
         case 'openSession':
           void this.openVoiceSession();
           break;
@@ -99,6 +107,40 @@ export class VoiceController {
           break;
       }
     });
+  }
+
+  private async syncInventoryContextualTerms(): Promise<void> {
+    try {
+      const inv = await this.deps.client.getInventory();
+      if (this.disposed) return;
+      const seen = new Set<string>();
+      const terms: string[] = [];
+      const push = (raw?: string | null) => {
+        if (!raw) return;
+        const clean = raw.trim();
+        if (clean.length < 2 || clean.length > 32) return;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        terms.push(clean);
+      };
+      for (const group of inv.clients ?? []) {
+        push(group.client);
+        for (const dev of group.devices ?? []) {
+          push(dev.name);
+          push(dev.site);
+          push(dev.vendor);
+          push(dev.role);
+          if (terms.length >= 60) break;
+        }
+        if (terms.length >= 60) break;
+      }
+      if (terms.length > 0 && !this.disposed) {
+        nativeVoiceSetConfig({ contextualTerms: terms.slice(0, 60) });
+      }
+    } catch {
+      // Inventário opcional: segue apenas com os termos base.
+    }
   }
 
   dispose(): void {

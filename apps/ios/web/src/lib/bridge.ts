@@ -388,6 +388,7 @@ export type NativeVoiceEvent =
   | { type: 'interrupt' }
   | { type: 'speechDone' }
   | { type: 'approval'; turnId: string; approvalId: number; decision: 'approve' | 'deny' }
+  | { type: 'continuousChanged'; enabled: boolean }
   | { type: 'openSession' };
 
 const voiceListeners = new Set<(ev: NativeVoiceEvent) => void>();
@@ -435,7 +436,11 @@ export function nativeVoicePlayAudio(audioBase64: string, caption?: string): voi
   callNative('voicePlayAudio', { audioBase64, ...(caption ? { caption } : {}) }, 8000).catch(() => undefined);
 }
 
-export function nativeVoiceSetConfig(cfg: { useCloudStt: boolean }): void {
+export function nativeVoiceSetConfig(cfg: {
+  useCloudStt?: boolean;
+  continuousMode?: boolean;
+  contextualTerms?: string[];
+}): void {
   if (!hasNativeBridge()) return;
   callNative('voiceSetConfig', cfg, 5000).catch(() => undefined);
 }

@@ -470,6 +470,7 @@ export interface VoiceModelInfo {
 
 export interface VoiceModelsResponse {
   configured: boolean;
+  edgeTtsAvailable?: boolean;
   defaults: { tts: string; stt: string };
   ttsModels: VoiceModelInfo[];
   sttModels: VoiceModelInfo[];

@@ -116,6 +116,7 @@ struct VoiceOrbOverlay: View {
                 }
             }
             .onAppear {
+                voice.isOverlayExpanded = model.isVoiceExpanded
                 if !hasPlacedOrb {
                     orbPosition = defaultPosition(in: bounds, safe: safe)
                     hasPlacedOrb = true
@@ -123,6 +124,9 @@ struct VoiceOrbOverlay: View {
             }
         }
         .animation(.spring(response: 0.36, dampingFraction: 0.86), value: model.isVoiceExpanded)
+        .onChange(of: model.isVoiceExpanded) { expanded in
+            voice.isOverlayExpanded = expanded
+        }
         .onChange(of: voice.phase) { newPhase in
             // Se chegar uma aprovação com o orb recolhido, expande automaticamente.
             if newPhase == .approval && !model.isVoiceExpanded {
@@ -289,10 +293,13 @@ private struct CompactWaveformGlyph: View {
     }
 }
 
-/// Visualizador de 5 barras reativo exibido abaixo do orb em tela cheia.
+/// Visualizador de 5 barras reativo às bandas reais (graves/médios/agudos).
 private struct VoiceBarsVisualizer: View {
     let phase: VoicePhase
     let level: Double
+    let bass: Double
+    let mid: Double
+    let treble: Double
 
     var body: some View {
         let palette = VoicePhasePalette.forPhase(phase)
@@ -317,14 +324,15 @@ private struct VoiceBarsVisualizer: View {
     }
 
     private func barHeight(index: Int, t: TimeInterval) -> CGFloat {
-        let weights: [Double] = [0.46, 0.80, 1.0, 0.80, 0.46]
+        let bandValues: [Double] = [bass, mid, max(level, (bass + mid) * 0.55), mid, treble]
+        let weights: [Double] = [0.68, 0.90, 1.0, 0.90, 0.72]
+        let band = max(0, min(1, bandValues[index]))
         let w = weights[index]
-        let energy = max(0, min(1, level))
 
         switch phase {
         case .listening, .speaking:
             let wave = abs(sin(t * 6.0 + Double(index) * 0.82))
-            return CGFloat(5.0 + (8.0 + energy * 18.0) * w * (0.38 + 0.62 * wave))
+            return CGFloat(5.0 + (6.0 + band * 21.0) * w * (0.42 + 0.58 * wave))
         case .thinking, .acting:
             let speed = phase == .acting ? 4.8 : 3.0
             let wave = 0.5 + 0.5 * sin(t * speed + Double(index) * 0.75)
@@ -446,19 +454,37 @@ private struct VoiceFullscreenView: View {
 
                 Spacer()
 
-                // Orb central volumétrico
+                // Orb central volumétrico (Metal em runtime; fallback automático para Canvas)
                 Button {
                     handlePrimaryOrbTap()
                 } label: {
-                    FluidVoiceOrb(phase: voice.phase, level: voice.audioLevel, size: 230)
-                        .frame(width: 270, height: 270)
+                    Group {
+                        if MetalVoiceOrbView.isSupported {
+                            MetalVoiceOrbView(
+                                phase: voice.phase,
+                                level: voice.audioLevel,
+                                bass: voice.bassLevel,
+                                mid: voice.midLevel,
+                                treble: voice.trebleLevel
+                            )
+                        } else {
+                            FluidVoiceOrb(phase: voice.phase, level: voice.audioLevel, size: 230)
+                        }
+                    }
+                    .frame(width: 270, height: 270)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(voice.statusText)
 
                 // Visualizador de ondas ao vivo logo abaixo do orb
-                VoiceBarsVisualizer(phase: voice.phase, level: voice.audioLevel)
-                    .padding(.top, 6)
+                VoiceBarsVisualizer(
+                    phase: voice.phase,
+                    level: voice.audioLevel,
+                    bass: voice.bassLevel,
+                    mid: voice.midLevel,
+                    treble: voice.trebleLevel
+                )
+                .padding(.top, 6)
 
                 // Status + legenda viva
                 VStack(spacing: 12) {
@@ -548,6 +574,32 @@ private struct VoiceFullscreenView: View {
                 }
 
                 Spacer()
+
+                // Toggle rápido de Modo Contínuo (mãos-livres)
+                Button {
+                    voice.toggleContinuousMode()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "infinity")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(voice.continuousMode ? "Modo contínuo ativo" : "Modo contínuo")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(voice.continuousMode ? palette.primary : ZerithPalette.labelSecondary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(voice.continuousMode ? palette.primary.opacity(0.14) : Color.white.opacity(0.05))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(voice.continuousMode ? palette.primary.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 12)
+                .accessibilityLabel("Alternar modo contínuo mãos-livres")
 
                 // Dock inferior em vidro fosco
                 HStack(spacing: 22) {

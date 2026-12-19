@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronRight, Loader2, Mic, Play, ShieldAlert, Volume2 } from 'lucide-react';
+import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, ShieldAlert, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BottomSheet } from './Sheet';
 import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak } from '../lib/bridge';
@@ -27,6 +27,9 @@ export function VoiceSettingsSection() {
   );
   const [voiceApproval, setVoiceApproval] = useState<boolean>(
     () => getPref(PREF_KEYS.voiceApproval) !== '0',
+  );
+  const [continuousMode, setContinuousMode] = useState<boolean>(
+    () => getPref(PREF_KEYS.voiceContinuous) === '1',
   );
 
   useEffect(() => {
@@ -79,6 +82,14 @@ export function VoiceSettingsSection() {
     app.haptic('selection');
   };
 
+  const toggleContinuousMode = () => {
+    const next = !continuousMode;
+    setContinuousMode(next);
+    setPref(PREF_KEYS.voiceContinuous, next ? '1' : '0');
+    nativeVoiceSetConfig({ continuousMode: next });
+    app.haptic('selection');
+  };
+
   const testVoice = async () => {
     if (testing) return;
     setTesting(true);
@@ -101,6 +112,8 @@ export function VoiceSettingsSection() {
       nativeVoiceSpeak(sample);
       if (isRateLimitError(err)) {
         app.toast('Limite de requisições atingido neste modelo — usando voz nativa do iPhone', 'warning');
+      } else if (ttsModelId.startsWith('edge:')) {
+        app.toast('Instale "pip install edge-tts" no PC para usar voz neural grátis — usando iPhone', 'warning');
       } else {
         app.toast('OpenRouter indisponível — usando voz nativa do iPhone', 'warning');
       }
@@ -131,10 +144,20 @@ export function VoiceSettingsSection() {
           style={{
             fontSize: 11,
             fontWeight: 500,
-            color: loading ? 'var(--label-tertiary)' : catalog?.configured ? 'var(--ok-text)' : 'var(--label-secondary)',
+            color: loading
+              ? 'var(--label-tertiary)'
+              : catalog?.edgeTtsAvailable || catalog?.configured
+                ? 'var(--ok-text)'
+                : 'var(--label-secondary)',
           }}
         >
-          {loading ? 'Carregando…' : catalog?.configured ? 'OpenRouter pronto' : 'Voz local'}
+          {loading
+            ? 'Carregando…'
+            : catalog?.edgeTtsAvailable
+              ? 'Neural PC pronto'
+              : catalog?.configured
+                ? 'OpenRouter pronto'
+                : 'Voz local'}
         </span>
       </div>
 
@@ -184,6 +207,34 @@ export function VoiceSettingsSection() {
           </span>
           <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
         </button>
+
+        <div className="setting-divider" role="separator" />
+
+        <div className="setting-row">
+          <span className="setting-label-icon" aria-hidden="true">
+            <InfinityIcon size={16} />
+          </span>
+          <div className="setting-row-text">
+            <strong className="setting-label" id="voice-continuous-label">
+              Modo contínuo (mãos-livres)
+            </strong>
+            <p className="setting-desc">
+              {continuousMode
+                ? 'Volta a ouvir automaticamente após o Zerith terminar de falar.'
+                : 'Toque no orb para falar novamente após cada resposta.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={continuousMode}
+            aria-labelledby="voice-continuous-label"
+            className={`switch ${continuousMode ? 'is-on' : ''}`}
+            onClick={toggleContinuousMode}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
 
         <div className="setting-divider" role="separator" />
 

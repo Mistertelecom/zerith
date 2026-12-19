@@ -515,8 +515,15 @@ final class AppModel: NSObject, ObservableObject {
             resolve(id, value: true)
 
         case "voiceSetConfig":
-            let useCloudStt = (params["useCloudStt"] as? Bool) ?? false
-            voiceEngine.useCloudStt = useCloudStt
+            if let useCloudStt = params["useCloudStt"] as? Bool {
+                voiceEngine.useCloudStt = useCloudStt
+            }
+            if let continuousMode = params["continuousMode"] as? Bool {
+                voiceEngine.continuousMode = continuousMode
+            }
+            if let terms = params["contextualTerms"] as? [String] {
+                voiceEngine.setDynamicContextualTerms(terms)
+            }
             resolve(id, value: true)
 
         case "voiceCancelSpeech":
@@ -593,6 +600,9 @@ final class AppModel: NSObject, ObservableObject {
                 "approvalId": approvalId,
                 "decision": decision,
             ])
+        }
+        voiceEngine.onContinuousModeChanged = { [weak self] enabled in
+            self?.emitVoiceEvent(["type": "continuousChanged", "enabled": enabled])
         }
         voiceEngine.onOpenSession = { [weak self] in
             self?.emitVoiceEvent(["type": "openSession"])

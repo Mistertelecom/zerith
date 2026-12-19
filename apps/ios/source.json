@@ -1,0 +1,51 @@
+{
+  "name": "Zerith",
+  "identifier": "com.mistertelecom.zerith.source",
+  "subtitle": "Seu agente no computador, no seu iPhone.",
+  "description": "Repositório oficial de atualizações do app Zerith para iOS (compatível com ESign, AltStore, SideStore e Feather).",
+  "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+  "website": "https://github.com/Mistertelecom/zerith",
+  "tintColor": "#4CC9F0",
+  "featuredApps": [
+    "com.zerith.mobile"
+  ],
+  "apps": [
+    {
+      "name": "Zerith",
+      "bundleIdentifier": "com.zerith.mobile",
+      "developerName": "Mistertelecom",
+      "subtitle": "Controle e converse por voz com seu agente no PC",
+      "localizedDescription": "Zerith conecta seu iPhone ao agente Zerith rodando no seu computador via gateway seguro, com chat em tempo real, aprovações com Face ID, inventário, memória e Modo de Voz com orb animado.",
+      "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+      "tintColor": "#4CC9F0",
+      "category": "developer",
+      "version": "0.2.0",
+      "versionDate": "2026-12-19",
+      "versionDescription": "Modo de Voz redesenhado: orb volumétrico animado sem ícone de microfone, Ajustes de Voz corrigidos, reconhecimento pt-BR aprimorado, áudio no alto-falante corrigido e proteção contra limite 429.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.6/Zerith-v0.2.0-unsigned.ipa",
+      "size": 952820,
+      "versions": [
+        {
+          "version": "0.2.0",
+          "buildVersion": "3",
+          "date": "2026-12-19",
+          "localizedDescription": "Modo de Voz redesenhado: orb volumétrico animado sem ícone de microfone, Ajustes de Voz corrigidos, reconhecimento pt-BR aprimorado, áudio no alto-falante corrigido e proteção contra limite 429.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.6/Zerith-v0.2.0-unsigned.ipa",
+          "size": 952820,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "O Zerith usa a câmera apenas para ler o QR Code de pareamento exibido no seu computador.",
+          "NSMicrophoneUsageDescription": "O Zerith usa o microfone para ouvir seus comandos no Modo de Voz.",
+          "NSSpeechRecognitionUsageDescription": "O Zerith transcreve sua fala para enviar seus comandos no Modo de Voz.",
+          "NSFaceIDUsageDescription": "O Zerith usa Face ID para desbloquear o app e proteger suas aprovações.",
+          "NSLocalNetworkUsageDescription": "O Zerith usa a rede local somente para alcançar um gateway de testes rodando na sua rede."
+        }
+      }
+    }
+  ],
+  "news": []
+}

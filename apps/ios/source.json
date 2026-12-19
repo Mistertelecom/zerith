@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.8.0",
+      "version": "1.9.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "Silero VAD v6 neural no Apple Neural Engine (paean-ai/silero-vad-swift), tratamento proativo de goAway + toolCallCancellation no Gemini 4 Live e 3 estilos AIOrb em Metal (Fluid, Constellation, Kinetic Cubes).",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.11/Zerith-v1-8-0-unsigned.ipa",
-      "size": 1904475,
+      "versionDescription": "Foto sob demanda no Gemini 4 Live e anexo de câmera no Chat, auto-reconexão Wi-Fi/4G (NWPathMonitor), contador de tempo/custo estimado no orb, controles de campo (mudo de mic, PTT e progresso de ferramentas ao vivo), viewer de Terminal ANSI nativo (SwiftTerm) e busca na conversa.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.12/Zerith-v1-9-0-unsigned.ipa",
+      "size": 2874933,
       "versions": [
+        {
+          "version": "1.9.0",
+          "buildVersion": "15",
+          "date": "2026-12-19",
+          "localizedDescription": "Foto sob demanda no Gemini 4 Live e anexo de câmera no Chat, auto-reconexão Wi-Fi/4G (NWPathMonitor), contador de tempo/custo estimado no orb, controles de campo (mudo de mic, PTT e progresso de ferramentas ao vivo), viewer de Terminal ANSI nativo (SwiftTerm) e busca na conversa.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.12/Zerith-v1-9-0-unsigned.ipa",
+          "size": 2874933,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.8.0",
           "buildVersion": "14",

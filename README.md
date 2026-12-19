@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.5" src="https://img.shields.io/badge/release-v0.5.5-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.6" src="https://img.shields.io/badge/release-v0.5.6-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.5 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.6 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,12 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.5`
+## What's New in `v0.5.6`
+
+- **iOS Voice Mode Redesign & Fixes (`apps/ios`):** Redesigned the floating voice trigger into a living obsidian-glass orb with animated waveform bars (no generic mic icon) and upgraded the fullscreen Voice Mode with an ambient phase-reactive backdrop, volumetric `.plusLighter` plasma orb, expanding ripples, 5-bar waveform visualizer, and frosted glass dock. Fixed Voice Settings CSS classes and picker sheet layout, defaulted TTS to `local:ios-speech` while batching OpenRouter `:free` chunks to prevent 429 rate limits (with automatic local fallback), enabled Apple's full cloud `pt-BR` recognizer with ISP contextual terms and `1.65s` silence timeout, and kept `AVAudioSession` consistently in `.playAndRecord` with speaker override to fix silent playback on real iPhones.
+- **Desktop QR Connected Animation & Paired Devices List (`gateway`, `zerith-mobile`, `zerith-desktop`):** Added `GET /agent/devices` and `GET /v1/paired-devices` (returning public metadata only) with 2s polling while the QR code is open, transitioning smoothly to an animated green pulse checkmark when the phone pairs and showing the paired devices list directly under **Ajustes → Dispositivos**.
+
+### Previous (`v0.5.5`)
 
 - **Live API Model Display Names (`zerith-providers`, `zerith-desktop`):** Preserves `name`/`display_name` returned alongside `id` by OpenAI-compatible `/models` endpoints (such as OpenCode Go returning `DeepSeek V4.1 Flash 1214` for `deepseek-v4.1-flash`) and prefers those live names over static catalog guesses in Accounts and model pickers.
 - **Persistent Permission Mode (`zerith-desktop`):** Remembers the user's selected permission mode (`Padrão`, `Aceitar edições`, `Plano`, `Bypass`) across app restarts via `zerith.mode` in `localStorage`, while keeping backend `event.mode` updates temporary so agent-entered `plan` mode never overwrites the saved preference.

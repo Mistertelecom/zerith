@@ -44,6 +44,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var continuousMode: Bool = false
     @Published var isHoldToTalk: Bool = false
     @Published var isLiveModeActive: Bool = false
+    @Published var turnMode: String = "default"
     @Published var approval: VoiceApprovalRequest?
 
     /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
@@ -126,7 +127,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             options: [.defaultToSpeaker, .allowBluetooth, .duckOthers]
         )
         try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
-        if preferSpeaker {
+        if preferSpeaker && !GeminiLiveClient.hasExternalAudioOutput() {
             try? audioSession.overrideOutputAudioPort(.speaker)
         }
     }
@@ -174,6 +175,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             guard let self = self else { return }
             let wasLive = self.isLiveModeActive
             self.isLiveModeActive = false
+            UIApplication.shared.isIdleTimerDisabled = false
             self.audioLevel = 0
             self.bassLevel = 0
             self.midLevel = 0
@@ -217,6 +219,7 @@ final class VoiceEngine: NSObject, ObservableObject {
                     }
                     self.liveClient.isMuted = self.isMuted
                     self.isLiveModeActive = true
+                    UIApplication.shared.isIdleTimerDisabled = true
                     self.phase = .thinking
                     self.statusText = "Conectando Live..."
                     self.spokenCaption = ""
@@ -236,6 +239,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             self.liveClient.disconnect()
             if self.isLiveModeActive {
                 self.isLiveModeActive = false
+                UIApplication.shared.isIdleTimerDisabled = false
                 self.audioLevel = 0
                 self.bassLevel = 0
                 self.midLevel = 0
@@ -249,6 +253,27 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     // MARK: - Permissões e captura
+
+    func startListeningFallback() {
+        DispatchQueue.main.async {
+            self.errorMessage = nil
+            self.approval = nil
+            self.cancelSpeechInternal()
+            self.requestPermissions { [weak self] granted, message in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    if granted {
+                        self.beginCapture()
+                    } else {
+                        self.phase = .error
+                        self.statusText = "Permissão necessária"
+                        self.errorMessage = message ?? "Permita microfone e reconhecimento de fala nos Ajustes do iOS."
+                        self.triggerHaptic(.error)
+                    }
+                }
+            }
+        }
+    }
 
     func startListening() {
         DispatchQueue.main.async {
@@ -1033,6 +1058,7 @@ final class VoiceEngine: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.liveClient.disconnect()
             self.isLiveModeActive = false
+            UIApplication.shared.isIdleTimerDisabled = false
             self.stopListeningInternal(clearTranscript: true)
             self.cancelSpeechInternal()
             self.approval = nil

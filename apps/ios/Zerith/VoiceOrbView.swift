@@ -602,31 +602,52 @@ private struct VoiceFullscreenView: View {
 
                 Spacer()
 
-                // Toggle rápido de Modo Contínuo (mãos-livres)
-                Button {
-                    voice.toggleContinuousMode()
-                } label: {
+                // Toggle rápido de Modo Contínuo (mãos-livres) — oculto em Live (já é full-duplex).
+                if voice.isLiveModeActive {
                     HStack(spacing: 6) {
-                        Image(systemName: "infinity")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(voice.continuousMode ? "Modo contínuo ativo" : "Modo contínuo")
+                        Image(systemName: voice.turnMode == "autoSafe" ? "checkmark.shield.fill" : "waveform.path")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(voice.turnMode == "autoSafe" ? "Autônomo · Travas ativas" : "Full-Duplex · Eco protegido")
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    .foregroundColor(voice.continuousMode ? palette.primary : ZerithPalette.labelSecondary)
+                    .foregroundColor(voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76) : ZerithPalette.labelSecondary)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 7)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(voice.continuousMode ? palette.primary.opacity(0.14) : Color.white.opacity(0.05))
+                            .fill(voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76).opacity(0.12) : Color.white.opacity(0.05))
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .stroke(voice.continuousMode ? palette.primary.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+                            .stroke(voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76).opacity(0.35) : Color.white.opacity(0.10), lineWidth: 1)
                     )
+                    .padding(.bottom, 12)
+                } else {
+                    Button {
+                        voice.toggleContinuousMode()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "infinity")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(voice.continuousMode ? "Modo contínuo ativo" : "Modo contínuo")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(voice.continuousMode ? palette.primary : ZerithPalette.labelSecondary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(voice.continuousMode ? palette.primary.opacity(0.14) : Color.white.opacity(0.05))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(voice.continuousMode ? palette.primary.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 12)
+                    .accessibilityLabel("Alternar modo contínuo mãos-livres")
                 }
-                .buttonStyle(.plain)
-                .padding(.bottom, 12)
-                .accessibilityLabel("Alternar modo contínuo mãos-livres")
 
                 // Dock inferior em vidro fosco
                 HStack(spacing: 22) {
@@ -688,6 +709,9 @@ private struct VoiceFullscreenView: View {
                 .shadow(color: Color.black.opacity(0.45), radius: 22, x: 0, y: 10)
                 .padding(.bottom, 30)
             }
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
         }
     }
 

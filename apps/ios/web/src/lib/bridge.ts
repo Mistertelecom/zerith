@@ -442,9 +442,9 @@ export function nativeVoicePlayAudio(audioBase64: string, caption?: string): voi
   callNative('voicePlayAudio', { audioBase64, ...(caption ? { caption } : {}) }, 8000).catch(() => undefined);
 }
 
-export function nativeVoiceStart(): void {
+export function nativeVoiceStart(opts?: { forceFallback?: boolean }): void {
   if (!hasNativeBridge()) return;
-  callNative('voiceStart', {}, 5000).catch(() => undefined);
+  callNative('voiceStart', opts?.forceFallback ? { forceFallback: true } : {}, 5000).catch(() => undefined);
 }
 
 export function nativeVoiceStartLive(cfg: {
@@ -470,6 +470,7 @@ export function nativeVoiceSetConfig(cfg: {
   useCloudStt?: boolean;
   continuousMode?: boolean;
   preferGeminiLive?: boolean;
+  turnMode?: string;
   contextualTerms?: string[];
 }): void {
   if (!hasNativeBridge()) return;

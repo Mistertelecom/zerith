@@ -65,6 +65,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var lastActivityAt: Date = Date()
     private var activeToolCalls: Int = 0
     private var idleTimer: Timer?
+    private var audioObservers: [NSObjectProtocol] = []
 
     private lazy var outputFormat: AVAudioFormat? = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -241,6 +242,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.removeAudioSessionObservers()
             self.idleTimer?.invalidate()
             self.idleTimer = nil
             self.onAudioLevel?(0, 0, 0, 0)
@@ -408,6 +410,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
+                self.installAudioSessionObservers()
                 self.startIdleWatchdog()
                 self.onPhaseChanged?(.listening, "Live · Ouvindo...")
             }
@@ -508,6 +511,65 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: - Áudio Full-Duplex (16 kHz entrada / 24 kHz saída)
 
+    deinit {
+        removeAudioSessionObservers()
+    }
+
+    static func hasExternalAudioOutput() -> Bool {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        for out in outputs {
+            switch out.portType {
+            case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .headphones, .usbAudio, .carAudio:
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    private func installAudioSessionObservers() {
+        removeAudioSessionObservers()
+        let nc = NotificationCenter.default
+        let interruptObs = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self, self.isConnected, !self.isDisconnecting else { return }
+            let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            if let type = AVAudioSession.InterruptionType(rawValue: rawType), type == .began {
+                self.disconnect(
+                    reason: "Áudio interrompido pelo sistema — toque para retomar",
+                    notify: true
+                )
+            }
+        }
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self, self.isConnected, self.isSetupComplete, !self.isDisconnecting else { return }
+            let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
+            guard let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+            if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+                self.audioQueue.async { [weak self] in
+                    self?.startAudioEngineInternal()
+                }
+            }
+        }
+        audioObservers = [interruptObs, routeObs]
+    }
+
+    private func removeAudioSessionObservers() {
+        let nc = NotificationCenter.default
+        for obs in audioObservers {
+            nc.removeObserver(obs)
+        }
+        audioObservers.removeAll()
+    }
+
     private func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
@@ -516,7 +578,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             options: [.defaultToSpeaker, .allowBluetooth, .duckOthers]
         )
         try session.setActive(true, options: .notifyOthersOnDeactivation)
-        try? session.overrideOutputAudioPort(.speaker)
+        if !GeminiLiveClient.hasExternalAudioOutput() {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
     }
 
     private func startAudioEngineInternal() {

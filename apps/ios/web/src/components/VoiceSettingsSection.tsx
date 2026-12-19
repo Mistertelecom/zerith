@@ -2,9 +2,17 @@ import { useEffect, useState } from 'react';
 import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, ShieldCheck, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BottomSheet } from './Sheet';
-import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak } from '../lib/bridge';
+import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak, onNativeLifecycle } from '../lib/bridge';
 import { getPref, PREF_KEYS, setPref } from '../lib/storage';
 import type { VoiceModelInfo, VoiceModelsResponse } from '../lib/types';
+
+const GEMINI_LIVE_VOICES: Array<{ id: string; label: string; note: string }> = [
+  { id: 'Aoede', label: 'Aoede', note: 'Feminina natural, equilibrada e conversacional (padrão).' },
+  { id: 'Kore', label: 'Kore', note: 'Feminina clara e firme, ótima para comandos técnicos.' },
+  { id: 'Puck', label: 'Puck', note: 'Masculina ágil e expressiva.' },
+  { id: 'Charon', label: 'Charon', note: 'Masculina calma e grave.' },
+  { id: 'Fenrir', label: 'Fenrir', note: 'Masculina direta e energética.' },
+];
 
 function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -16,8 +24,12 @@ export function VoiceSettingsSection() {
   const client = app.client;
   const [catalog, setCatalog] = useState<VoiceModelsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [picker, setPicker] = useState<'tts' | 'stt' | null>(null);
+  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | null>(null);
   const [testing, setTesting] = useState(false);
+
+  const [geminiVoice, setGeminiVoice] = useState<string>(
+    () => getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede',
+  );
 
   const [ttsModelId, setTtsModelId] = useState<string>(
     () => getPref(PREF_KEYS.voiceTtsModel) || 'local:ios-speech',
@@ -40,26 +52,33 @@ export function VoiceSettingsSection() {
 
   useEffect(() => {
     let alive = true;
-    setLoading(true);
-    client
-      .getVoiceModels()
-      .then((res) => {
-        if (!alive) return;
-        setCatalog(res);
-        // Se o usuário ainda não escolheu uma voz e o PC tem Edge Neural grátis, seleciona automaticamente.
-        if (!getPref(PREF_KEYS.voiceTtsModel) && res.edgeTtsAvailable) {
-          setTtsModelId('edge:pt-BR-FranciscaNeural');
-        }
-      })
-      .catch(() => {
-        if (!alive) return;
-        setCatalog(null);
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
+    const loadModels = (showSpinner: boolean) => {
+      if (showSpinner) setLoading(true);
+      client
+        .getVoiceModels()
+        .then((res) => {
+          if (!alive) return;
+          setCatalog(res);
+          // Se o usuário ainda não escolheu uma voz e o PC tem Edge Neural grátis, seleciona automaticamente.
+          if (!getPref(PREF_KEYS.voiceTtsModel) && res.edgeTtsAvailable) {
+            setTtsModelId('edge:pt-BR-FranciscaNeural');
+          }
+        })
+        .catch(() => {
+          if (!alive) return;
+          if (showSpinner) setCatalog(null);
+        })
+        .finally(() => {
+          if (alive && showSpinner) setLoading(false);
+        });
+    };
+    loadModels(true);
+    const off = onNativeLifecycle((state) => {
+      if (state === 'active') loadModels(false);
+    });
     return () => {
       alive = false;
+      off();
     };
   }, [client]);
 
@@ -113,7 +132,9 @@ export function VoiceSettingsSection() {
   const toggleAutoSafe = () => {
     const next = !autoSafeEnabled;
     setAutoSafeEnabled(next);
-    setPref(PREF_KEYS.turnMode, next ? 'autoSafe' : 'default');
+    const nextMode = next ? 'autoSafe' : 'default';
+    setPref(PREF_KEYS.turnMode, nextMode);
+    nativeVoiceSetConfig({ turnMode: nextMode });
     app.haptic('selection');
     app.toast(
       next
@@ -121,6 +142,14 @@ export function VoiceSettingsSection() {
         : 'Modo Padrão restaurado — ações pedem confirmação.',
       'info',
     );
+  };
+
+  const chooseGeminiVoice = (voiceId: string) => {
+    setGeminiVoice(voiceId);
+    setPref(PREF_KEYS.voiceGeminiVoice, voiceId);
+    app.haptic('selection');
+    setPicker(null);
+    app.toast(`Voz Gemini 4 Live: ${voiceId}`, 'success');
   };
 
   const testVoice = async () => {
@@ -229,6 +258,26 @@ export function VoiceSettingsSection() {
             <span className="switch-thumb" />
           </button>
         </div>
+
+        <div className="setting-divider" role="separator" />
+
+        <button
+          type="button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
+          onClick={() => setPicker('geminiVoice')}
+        >
+          <span className="setting-label-icon" aria-hidden="true">
+            <Radio size={16} />
+          </span>
+          <span className="setting-row-text">
+            <span className="setting-label">Voz do Gemini 4 Live</span>
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {GEMINI_LIVE_VOICES.find((v) => v.id === geminiVoice)?.label || geminiVoice} · usada na sessão Full-Duplex
+            </span>
+          </span>
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+        </button>
 
         <div className="setting-divider" role="separator" />
 
@@ -389,7 +438,55 @@ export function VoiceSettingsSection() {
         </button>
       </div>
 
-      {picker !== null ? (
+      {picker === 'geminiVoice' ? (
+        <BottomSheet
+          dismissible
+          ariaLabel="Voz do Gemini 4 Live"
+          initialFocus=".picker-item.is-selected, .picker-item"
+          className="sheet--picker"
+          layerClassName="sheet-layer--picker"
+          onDismiss={() => setPicker(null)}
+        >
+          <div className="picker-head">
+            <span className="eyebrow">Gemini 4 Live · Full-Duplex</span>
+            <h2 className="picker-title">Escolha a voz ao vivo</h2>
+            <p className="picker-desc">
+              Aplicada na próxima conexão Live. Todas as vozes falam português brasileiro naturalmente.
+            </p>
+          </div>
+          <div className="picker-list" role="listbox" aria-label="Vozes do Gemini 4 Live">
+            {GEMINI_LIVE_VOICES.map((v) => {
+              const active = geminiVoice === v.id;
+              return (
+                <button
+                  key={v.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`picker-item picker-item--model ${active ? 'is-selected' : ''}`}
+                  onClick={() => chooseGeminiVoice(v.id)}
+                >
+                  <span className="picker-item-icon picker-item-icon--model" aria-hidden="true">
+                    <Radio size={16} />
+                  </span>
+                  <span className="picker-item-text">
+                    <strong>{v.label}</strong>
+                    <small>{v.note}</small>
+                  </span>
+                  {active ? (
+                    <span className="picker-check" aria-hidden="true">
+                      <Check size={15} strokeWidth={2.6} />
+                    </span>
+                  ) : (
+                    <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div className="sheet-safe-space" />
+        </BottomSheet>
+      ) : picker !== null ? (
         <BottomSheet
           dismissible
           ariaLabel={picker === 'tts' ? 'Modelos de Voz (TTS)' : 'Modelos de Transcrição (STT)'}

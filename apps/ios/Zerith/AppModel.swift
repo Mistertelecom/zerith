@@ -487,10 +487,15 @@ final class AppModel: NSObject, ObservableObject {
             resolve(id, value: true)
 
         case "voiceStart":
+            let forceFallback = (params["forceFallback"] as? Bool) ?? false
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.isVoiceExpanded = true
-                self.voiceEngine.startListening()
+                if forceFallback {
+                    self.voiceEngine.startListeningFallback()
+                } else {
+                    self.voiceEngine.startListening()
+                }
             }
             resolve(id, value: true)
 
@@ -524,6 +529,9 @@ final class AppModel: NSObject, ObservableObject {
             }
             if let preferGeminiLive = params["preferGeminiLive"] as? Bool {
                 voiceEngine.preferGeminiLive = preferGeminiLive
+            }
+            if let turnMode = params["turnMode"] as? String {
+                voiceEngine.turnMode = turnMode
             }
             if let terms = params["contextualTerms"] as? [String] {
                 voiceEngine.setDynamicContextualTerms(terms)

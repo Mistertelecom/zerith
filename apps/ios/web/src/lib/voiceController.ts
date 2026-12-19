@@ -9,6 +9,7 @@ import {
   nativeVoiceStart,
   nativeVoiceStartLive,
   nativeVoiceStopLive,
+  onNativeLifecycle,
   onVoiceEvent,
 } from './bridge';
 import { friendlyError } from './errors';
@@ -55,6 +56,8 @@ export class VoiceController {
   private activeTurnId: string | null = null;
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeNative: (() => void) | null = null;
+  private unsubscribeLifecycle: (() => void) | null = null;
+  private lastSpokenNorm = '';
   private splitter = new SentenceSplitter(24);
   private ttsChain: Promise<void> = Promise.resolve();
   private ttsEpoch = 0;
@@ -98,9 +101,17 @@ export class VoiceController {
     nativeVoiceSetConfig({
       useCloudStt: this.sttModel !== 'local:ios-speech',
       continuousMode: getPref(PREF_KEYS.voiceContinuous) === '1',
+      turnMode: getTurnMode(),
     });
     void this.syncInventoryContextualTerms();
     void this.syncVoiceCapabilities();
+    if (!this.unsubscribeLifecycle) {
+      this.unsubscribeLifecycle = onNativeLifecycle((state) => {
+        if (state === 'active' && !this.disposed) {
+          void this.syncVoiceCapabilities();
+        }
+      });
+    }
     this.unsubscribeNative = onVoiceEvent((ev) => {
       if (this.disposed) return;
       switch (ev.type) {
@@ -151,7 +162,10 @@ export class VoiceController {
       this.defaultAutoTts = models.edgeTtsAvailable ? 'edge:pt-BR-FranciscaNeural' : null;
       this.conciergeAvailable = Boolean(models.conciergeProvider);
       this.geminiLiveAvailable = Boolean(models.geminiLiveAvailable);
-      nativeVoiceSetConfig({ preferGeminiLive: this.shouldUseGeminiLive() });
+      nativeVoiceSetConfig({
+        preferGeminiLive: this.shouldUseGeminiLive(),
+        turnMode: getTurnMode(),
+      });
     } catch {
       // Silencioso: mantém voz local e tenta o fluxo normal.
     }
@@ -159,13 +173,13 @@ export class VoiceController {
 
   private async handleLiveStartRequested(): Promise<void> {
     if (!this.shouldUseGeminiLive()) {
-      nativeVoiceSetConfig({ preferGeminiLive: false });
-      nativeVoiceStart();
+      nativeVoiceStart({ forceFallback: true });
       return;
     }
     nativeVoiceSetState('thinking', { status: 'Obtendo sessão Live...' });
     try {
-      const live = await this.deps.client.createVoiceLiveToken();
+      const voice = getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede';
+      const live = await this.deps.client.createVoiceLiveToken(voice);
       if (this.disposed) return;
       nativeVoiceStartLive({
         wsUrl: live.wsUrl,
@@ -174,12 +188,12 @@ export class VoiceController {
       });
     } catch {
       if (this.disposed) return;
-      nativeVoiceSetConfig({ preferGeminiLive: false });
+      // Não desliga preferGeminiLive permanentemente: falha pontual cai no fallback só desta vez.
       this.deps.pushToast(
-        'Gemini Live indisponível — usando Concierge + voz neural.',
+        'Gemini Live indisponível agora — usando Concierge + voz neural.',
         'warning',
       );
-      nativeVoiceStart();
+      nativeVoiceStart({ forceFallback: true });
     }
   }
 
@@ -332,6 +346,8 @@ export class VoiceController {
     nativeVoiceStopLive();
     this.unsubscribeNative?.();
     this.unsubscribeNative = null;
+    this.unsubscribeLifecycle?.();
+    this.unsubscribeLifecycle = null;
     this.cleanupStream();
   }
 
@@ -407,6 +423,7 @@ export class VoiceController {
     this.ttsChain = Promise.resolve();
     this.cleanupStream();
     this.splitter.reset();
+    this.lastSpokenNorm = '';
     nativeVoiceCancelSpeech();
     nativeVoiceSetApproval(null);
     if (turnId) {
@@ -417,6 +434,17 @@ export class VoiceController {
   private enqueueSentence(sentence: string): void {
     const cleaned = cleanForSpeech(sentence);
     if (!cleaned) return;
+    const norm = cleaned
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]/g, '');
+    if (norm && norm === this.lastSpokenNorm) {
+      return;
+    }
+    if (norm) {
+      this.lastSpokenNorm = norm;
+    }
     const model = this.ttsModel;
     if (model === 'local:ios-speech') {
       nativeVoiceSpeak(cleaned);

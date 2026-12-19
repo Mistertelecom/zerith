@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "Orb em Metal com 3 bandas (vDSP), Modo Contínuo mãos-livres, termos do inventário no reconhecimento pt-BR, vozes neurais grátis Edge TTS via PC, indicador sutil de versão (v1.3.0), build 5 sem pontos extras no nome do IPA para compatibilidade total com ESign.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.7/Zerith-v1-3-0-unsigned.ipa",
-      "size": 977624,
+      "versionDescription": "VAD adaptativo (ruído ambiente), envio automático em 1.45s, acúmulo de frases sem cortes, normalizador fonético pt-BR para termos de rede (OLT/ONT/GPON/VLAN/PPPoE/Parks/MikroTik), captura WAV sem conflito, timeout inicial 6s, teto 40s e Segurar o Orb para falar (Push-to-Talk).",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.8/Zerith-v1-4-0-unsigned.ipa",
+      "size": 987234,
       "versions": [
+        {
+          "version": "1.4.0",
+          "buildVersion": "6",
+          "date": "2026-12-19",
+          "localizedDescription": "VAD adaptativo (ruído ambiente), envio automático em 1.45s, acúmulo de frases sem cortes, normalizador fonético pt-BR para termos de rede (OLT/ONT/GPON/VLAN/PPPoE/Parks/MikroTik), captura WAV sem conflito, timeout inicial 6s, teto 40s e Segurar o Orb para falar (Push-to-Talk).",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.8/Zerith-v1-4-0-unsigned.ipa",
+          "size": 987234,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.3.0",
           "buildVersion": "5",

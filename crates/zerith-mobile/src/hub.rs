@@ -911,6 +911,13 @@ impl MobileHub {
 
     /// `POST /v1/pairing` (local only): asks the gateway for a pairing code
     /// and wraps it with the deep link.
+    pub fn list_paired_devices(&self) -> Result<Value, ApiError> {
+        if !self.config.connector_configured() {
+            return Ok(json!({ "devices": [], "supported": false }));
+        }
+        crate::gateway::list_devices(&self.config).map_err(ApiError::gateway_unavailable)
+    }
+
     pub fn create_pairing(&self) -> Result<Value, ApiError> {
         if !self.config.connector_configured() {
             return Err(ApiError::gateway_unavailable(

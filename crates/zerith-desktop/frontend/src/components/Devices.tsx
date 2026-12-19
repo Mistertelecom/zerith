@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -11,7 +11,12 @@ import {
   Square,
   TriangleAlert,
 } from "lucide-react";
-import { mobileApi, type MobilePairing, type MobileStatus } from "../lib/api";
+import {
+  mobileApi,
+  type MobilePairing,
+  type MobileStatus,
+  type PairedDeviceView,
+} from "../lib/api";
 import { Card, Field } from "./ui";
 
 function stateBadge(state: string): { label: string; color: string; bg: string } {
@@ -29,6 +34,18 @@ function stateBadge(state: string): { label: string; color: string; bg: string }
   }
 }
 
+function relativeSeen(ts: number): string {
+  if (!ts) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 15) return "agora";
+  if (diffSec < 60) return `há ${diffSec}s`;
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `há ${min} min`;
+  const hrs = Math.floor(min / 60);
+  if (hrs < 24) return `há ${hrs} h`;
+  return `há ${Math.floor(hrs / 24)} d`;
+}
+
 export function DevicesTab() {
   const [status, setStatus] = useState<MobileStatus | null>(null);
   const [gateway, setGateway] = useState("");
@@ -39,7 +56,14 @@ export function DevicesTab() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pairing, setPairing] = useState<MobilePairing | null>(null);
+  const [pairingFading, setPairingFading] = useState(false);
+  const [connectedDevice, setConnectedDevice] = useState<PairedDeviceView | null>(null);
+  const [devices, setDevices] = useState<PairedDeviceView[]>([]);
+  const [devicesSupported, setDevicesSupported] = useState<boolean>(true);
   const [copied, setCopied] = useState<"code" | "link" | null>(null);
+
+  const baselineIdsRef = useRef<Set<string>>(new Set());
+  const pairingStartedAtRef = useRef<number>(0);
 
   const applyStatus = useCallback((st: MobileStatus, syncInputs: boolean) => {
     setStatus(st);
@@ -50,16 +74,32 @@ export function DevicesTab() {
     }
   }, []);
 
+  const refreshDevices = useCallback(async () => {
+    try {
+      const res = await mobileApi.pairedDevices();
+      setDevices(res.devices);
+      setDevicesSupported(res.supported);
+      return res;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const refresh = useCallback(
     async (syncInputs = false) => {
       try {
         const st = await mobileApi.status();
         applyStatus(st, syncInputs);
+        if (st.running) {
+          await refreshDevices();
+        } else {
+          setDevices([]);
+        }
       } catch (e) {
         setError(String(e));
       }
     },
-    [applyStatus],
+    [applyStatus, refreshDevices],
   );
 
   useEffect(() => {
@@ -69,6 +109,40 @@ export function DevicesTab() {
     }, 5000);
     return () => window.clearInterval(id);
   }, [refresh]);
+
+  // Enquanto o QR estiver aberto, consulta a cada 2 s para detectar o pareamento na hora.
+  useEffect(() => {
+    if (!pairing || connectedDevice) return;
+    let cancelled = false;
+    const poll = async () => {
+      const res = await refreshDevices();
+      if (cancelled || !res || !res.supported) return;
+      const newcomer = res.devices.find(
+        (d) =>
+          !baselineIdsRef.current.has(d.id) ||
+          d.createdAt >= pairingStartedAtRef.current - 2000,
+      );
+      if (newcomer) {
+        setPairingFading(true);
+        window.setTimeout(() => {
+          if (cancelled) return;
+          setPairing(null);
+          setPairingFading(false);
+          setConnectedDevice(newcomer);
+          window.setTimeout(() => {
+            if (!cancelled) setConnectedDevice(null);
+          }, 7000);
+        }, 280);
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pairing, connectedDevice, refreshDevices]);
 
   const handleSave = async () => {
     setBusy("save");
@@ -96,7 +170,6 @@ export function DevicesTab() {
     setError(null);
     setNotice(null);
     try {
-      // Salva ajustes pendentes antes de subir o conector.
       await mobileApi.saveConfig({
         gateway,
         token: token.trim() ? token : undefined,
@@ -123,6 +196,7 @@ export function DevicesTab() {
     setError(null);
     setNotice(null);
     setPairing(null);
+    setConnectedDevice(null);
     try {
       const st = await mobileApi.stop();
       applyStatus(st, false);
@@ -138,7 +212,12 @@ export function DevicesTab() {
     setBusy("pair");
     setError(null);
     setNotice(null);
+    setConnectedDevice(null);
+    setPairingFading(false);
     try {
+      const before = await refreshDevices();
+      baselineIdsRef.current = new Set((before?.devices ?? []).map((d) => d.id));
+      pairingStartedAtRef.current = Date.now();
       const res = await mobileApi.pair();
       setPairing(res);
     } catch (e) {
@@ -165,6 +244,22 @@ export function DevicesTab() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <style>{`
+        @keyframes z-pair-pulse {
+          0% { transform: scale(0.85); opacity: 0.7; }
+          70% { transform: scale(1.45); opacity: 0; }
+          100% { transform: scale(1.45); opacity: 0; }
+        }
+        @keyframes z-pair-pop {
+          0% { transform: scale(0.6); opacity: 0; }
+          65% { transform: scale(1.08); opacity: 1; }
+          100% { transform: scale(1); opacity: 1; }
+        }
+        @keyframes z-pair-check {
+          to { stroke-dashoffset: 0; }
+        }
+      `}</style>
+
       <Card>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -259,9 +354,85 @@ export function DevicesTab() {
         ) : null}
       </Card>
 
+      {connectedDevice ? (
+        <Card>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 16,
+              padding: "8px 4px",
+              animation: "z-pair-pop 0.36s cubic-bezier(0.22, 1, 0.36, 1) forwards",
+            }}
+          >
+            <div style={{ position: "relative", width: 56, height: 56, flexShrink: 0 }}>
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  borderRadius: "50%",
+                  background: "rgba(76, 199, 100, 0.32)",
+                  animation: "z-pair-pulse 1.5s ease-out infinite",
+                }}
+              />
+              <div
+                style={{
+                  position: "relative",
+                  width: 56,
+                  height: 56,
+                  borderRadius: "50%",
+                  background: "rgba(76, 199, 100, 0.18)",
+                  border: "1.5px solid #4cc764",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path
+                    d="M5 12.5l4.5 4.5L19 7.5"
+                    stroke="#6fd987"
+                    strokeWidth="2.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    style={{
+                      strokeDasharray: 24,
+                      strokeDashoffset: 24,
+                      animation: "z-pair-check 0.42s 0.12s ease-out forwards",
+                    }}
+                  />
+                </svg>
+              </div>
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 15, fontWeight: 700, color: "#6fd987" }}>
+                Celular conectado!
+              </div>
+              <div style={{ fontSize: 13, marginTop: 2 }}>
+                <strong>{connectedDevice.name}</strong> ({connectedDevice.platform}) pareado com sucesso.
+              </div>
+              <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>
+                Já está pronto para conversar e usar o Modo de Voz no app iOS.
+              </div>
+            </div>
+          </div>
+        </Card>
+      ) : null}
+
       {pairing && qrDataUrl ? (
         <Card>
-          <div style={{ display: "flex", gap: 20, alignItems: "center", flexWrap: "wrap" }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 20,
+              alignItems: "center",
+              flexWrap: "wrap",
+              opacity: pairingFading ? 0 : 1,
+              transform: pairingFading ? "scale(0.94)" : "scale(1)",
+              transition: "opacity 260ms ease, transform 260ms ease",
+            }}
+          >
             <div
               style={{
                 background: "#ffffff",
@@ -281,7 +452,15 @@ export function DevicesTab() {
             </div>
 
             <div style={{ flex: 1, minWidth: 220, display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>Escaneie no app Zerith (iOS)</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>Escaneie no app Zerith (iOS)</span>
+                {devicesSupported ? (
+                  <span style={{ fontSize: 11, opacity: 0.68, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Loader2 size={11} className="spin" />
+                    Aguardando conexão…
+                  </span>
+                ) : null}
+              </div>
               <div style={{ fontSize: 12, opacity: 0.78, lineHeight: 1.45 }}>
                 Abra o app Zerith no celular e toque em <strong>Escanear QR Code</strong> (ou digite o código manualmente).
               </div>
@@ -322,6 +501,51 @@ export function DevicesTab() {
                 Gateway: <code>{pairing.gatewayUrl}</code>
               </div>
             </div>
+          </div>
+        </Card>
+      ) : null}
+
+      {status?.running && devicesSupported && devices.length > 0 ? (
+        <Card>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: 13, fontWeight: 600 }}>
+              Dispositivos pareados ({devices.length})
+            </div>
+            {devices.map((d) => (
+              <div
+                key={d.id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: "rgba(255,255,255,0.04)",
+                  border: "1px solid rgba(255,255,255,0.08)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: "50%",
+                      background: "#4cc764",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{d.name}</div>
+                    <div style={{ fontSize: 11.5, opacity: 0.68 }}>{d.platform}</div>
+                  </div>
+                </div>
+                <span style={{ fontSize: 11.5, opacity: 0.65 }}>
+                  {relativeSeen(d.lastSeenAt || d.createdAt)}
+                </span>
+              </div>
+            ))}
           </div>
         </Card>
       ) : null}

@@ -342,6 +342,7 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
         ("POST", ["v1", "voice", "tts"]) => voice_tts(hub, req),
         ("POST", ["v1", "voice", "stt"]) => voice_stt(hub, req),
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
+        ("GET", ["v1", "paired-devices"]) => hub.list_paired_devices().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
         ("POST", ["v1", "sessions"]) => create_session(hub, req),
         ("GET", ["v1", "sessions", id]) => get_session(hub, id, req),

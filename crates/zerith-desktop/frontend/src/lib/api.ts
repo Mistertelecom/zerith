@@ -2037,10 +2037,24 @@ export interface MobilePairing {
   qrSvg: string;
 }
 
+export interface PairedDeviceView {
+  id: string;
+  name: string;
+  platform: string;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
+export interface PairedDevicesResponse {
+  devices: PairedDeviceView[];
+  supported: boolean;
+}
+
 export const mobileApi = {
   status: () => invoke<MobileStatus>("mobile_status"),
   saveConfig: (input: MobileConfigInput) => invoke<MobileStatus>("mobile_save_config", { input }),
   start: () => invoke<MobileStatus>("mobile_start"),
   stop: () => invoke<MobileStatus>("mobile_stop"),
   pair: () => invoke<MobilePairing>("mobile_pair"),
+  pairedDevices: () => invoke<PairedDevicesResponse>("mobile_paired_devices"),
 };

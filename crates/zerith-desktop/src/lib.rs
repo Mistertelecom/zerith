@@ -421,6 +421,7 @@ pub fn run() {
             mobile::mobile_start,
             mobile::mobile_stop,
             mobile::mobile_pair,
+            mobile::mobile_paired_devices,
             update::update_check,
             update::update_install,
         ])

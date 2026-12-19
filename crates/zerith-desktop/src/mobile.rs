@@ -352,3 +352,65 @@ pub fn mobile_pair() -> Result<MobilePairingView, String> {
         qr_svg: svg,
     })
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDeviceView {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDevicesResponse {
+    pub devices: Vec<PairedDeviceView>,
+    pub supported: bool,
+}
+
+#[tauri::command]
+pub fn mobile_paired_devices() -> Result<PairedDevicesResponse, String> {
+    let paths = Paths::with_root(crate::data_root());
+    let status = build_status(&paths)?;
+    if !status.running {
+        return Ok(PairedDevicesResponse {
+            devices: Vec::new(),
+            supported: false,
+        });
+    }
+    let endpoint = format!(
+        "{}/v1/paired-devices",
+        status.server_url.trim_end_matches('/')
+    );
+    let Ok((http_status, raw)) = local_request("GET", &endpoint, None) else {
+        return Ok(PairedDevicesResponse {
+            devices: Vec::new(),
+            supported: false,
+        });
+    };
+    if http_status == 404 {
+        return Ok(PairedDevicesResponse {
+            devices: Vec::new(),
+            supported: false,
+        });
+    }
+    if http_status >= 400 {
+        return Err(error_from_body(http_status, &raw));
+    }
+    let body: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("resposta inválida do conector local: {e}"))?;
+    let supported = body["supported"].as_bool().unwrap_or(true);
+    let devices = body["devices"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| serde_json::from_value::<PairedDeviceView>(d.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PairedDevicesResponse { devices, supported })
+}

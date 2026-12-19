@@ -218,6 +218,26 @@ impl GatewayClient {
         &self.token
     }
 
+    fn get(&self, agent: &ureq::Agent, path: &str) -> HttpResult {
+        let url = self.endpoint(path);
+        let response = agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Accept", "application/json")
+            .call();
+        match response {
+            Ok(resp) => HttpResult::Ok {
+                status: resp.status(),
+                body: resp.into_string().unwrap_or_default(),
+            },
+            Err(ureq::Error::Status(status, resp)) => HttpResult::Status {
+                status,
+                body: resp.into_string().unwrap_or_default(),
+            },
+            Err(ureq::Error::Transport(t)) => HttpResult::Transport(t.to_string()),
+        }
+    }
+
     fn post(&self, agent: &ureq::Agent, path: &str, body: &Value) -> HttpResult {
         let url = self.endpoint(path);
         let payload = body.to_string();
@@ -359,6 +379,34 @@ impl GatewayClient {
             )),
         }
     }
+
+    /// `GET /agent/devices` (Bearer of the agent): public list of paired phones.
+    /// Older gateways without this route return `404`, mapped to `supported: false`.
+    pub fn list_devices(&self) -> Result<Value, String> {
+        match self.get(&self.short_agent, "/agent/devices") {
+            HttpResult::Ok { status, body } | HttpResult::Status { status, body }
+                if (200..300).contains(&status) =>
+            {
+                let mut v: Value = serde_json::from_str(&body)
+                    .map_err(|e| format!("resposta inválida do gateway em /agent/devices: {e}"))?;
+                if v.get("supported").is_none() {
+                    v["supported"] = json!(true);
+                }
+                Ok(v)
+            }
+            HttpResult::Status { status: 404, .. } => Ok(json!({
+                "devices": [],
+                "supported": false,
+            })),
+            HttpResult::Ok { status, body } | HttpResult::Status { status, body } => {
+                Err(gateway_error_text(status, &body))
+            }
+            HttpResult::Transport(t) => Err(format!(
+                "não foi possível contatar o gateway: {}",
+                ellipsize(&t, 200)
+            )),
+        }
+    }
 }
 
 /// Classifies a `/agent/events` answer: 2xx delivered; 409 already terminal
@@ -401,6 +449,12 @@ pub fn request_pairing(config: &MobileConfig) -> Result<PairingCode, String> {
     let client = GatewayClient::new(config)
         .ok_or_else(|| "gateway/token do agente não configurados".to_string())?;
     client.request_pairing()
+}
+
+pub fn list_devices(config: &MobileConfig) -> Result<Value, String> {
+    let client = GatewayClient::new(config)
+        .ok_or_else(|| "gateway/token do agente não configurados".to_string())?;
+    client.list_devices()
 }
 
 /// Identity sent in `/agent/poll`.

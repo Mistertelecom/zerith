@@ -446,6 +446,13 @@ export class Gateway {
         await this._handleSse(req, res, ctx, sseMatch[1]);
         return;
       }
+      if (pathname === '/agent/devices') {
+        if (method !== 'GET') { this._methodNotAllowed(res, ['GET']); return; }
+        if (!this._authAgent(req, res, ctx)) return;
+        const devices = this.store.listPublicDevices(null).map(({ current: _c, ...rest }) => rest);
+        sendJson(res, 200, { devices, supported: true });
+        return;
+      }
       if (pathname === '/agent/poll' || pathname === '/agent/respond' || pathname === '/agent/events') {
         if (method !== 'POST') { this._methodNotAllowed(res, ['POST']); return; }
         if (pathname === '/agent/poll') await this._handleAgentPoll(req, res, ctx);
@@ -454,7 +461,7 @@ export class Gateway {
         return;
       }
       // Rotas exclusivas da API local do PC: o gateway NÃO encaminha.
-      if (pathname === '/v1/health' || pathname === '/v1/pairing') {
+      if (pathname === '/v1/health' || pathname === '/v1/pairing' || pathname === '/v1/paired-devices') {
         sendJson(res, 404, ERR.notFound('Esta rota existe apenas na API local do computador e não é encaminhada pelo gateway.'));
         return;
       }

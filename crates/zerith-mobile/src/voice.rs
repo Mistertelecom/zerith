@@ -23,6 +23,12 @@ const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions"
 const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 const OPENCODE_GO_CHAT_URL: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
 const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+const GEMINI_AUTH_TOKENS_URL: &str =
+    "https://generativelanguage.googleapis.com/v1alpha/auth_tokens";
+const GEMINI_LIVE_WS_BASE: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained";
+pub const GEMINI_LIVE_MODEL: &str = "models/gemini-4-live";
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Aoede";
+pub const ALLOWED_GEMINI_LIVE_VOICES: &[&str] = &["Aoede", "Puck", "Charon", "Kore", "Fenrir"];
 const CONCIERGE_TIMEOUT: Duration = Duration::from_secs(6);
 const NETWORK_STT_PROMPT: &str = "Zerith, ONT, OLT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, ASN, SNMP, Zabbix, Proxmox, Amauri";
 const MAX_TTS_CHARS: usize = 1500;
@@ -405,6 +411,157 @@ pub fn resolve_opencode_go_key(hub: &MobileHub) -> Option<String> {
     None
 }
 
+/// Resolves the Gemini / Google AI Studio API key strictly on the PC side. Never logged or sent out.
+pub fn resolve_gemini_key(hub: &MobileHub) -> Option<String> {
+    let settings = Settings::load(&hub.paths, Some(&hub.default_workspace)).settings;
+    let key_ref = settings
+        .providers
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("gemini") || p.name.eq_ignore_ascii_case("google"))
+        .and_then(|p| p.api_key_ref.clone())
+        .or_else(|| {
+            settings
+                .accounts
+                .iter()
+                .find(|a| {
+                    (a.provider.eq_ignore_ascii_case("gemini")
+                        || a.provider.eq_ignore_ascii_case("google"))
+                        && a.enabled
+                })
+                .map(|a| a.api_key_ref.clone().unwrap_or_else(|| a.id.clone()))
+        });
+    for name in ["gemini", "google"] {
+        if let Ok(Some(k)) = zerith_core::secrets::resolve_api_key(name, key_ref.as_deref()) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    for var in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Ok(k) = std::env::var(var) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Formats a Unix timestamp (seconds since epoch) as RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+fn rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
+    let second = tod % 60;
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn validate_gemini_live_voice(voice_opt: Option<&str>) -> Result<&'static str, ApiError> {
+    let Some(raw) = voice_opt.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(DEFAULT_GEMINI_LIVE_VOICE);
+    };
+    ALLOWED_GEMINI_LIVE_VOICES
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(raw))
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Voz Gemini Live inválida: '{raw}'. Use uma de: {}.",
+                ALLOWED_GEMINI_LIVE_VOICES.join(", ")
+            ))
+        })
+}
+
+/// Requests a short-lived ephemeral Gemini Live token on the PC so the master
+/// `GEMINI_API_KEY` never leaves the host.
+pub fn create_live_token(hub: &MobileHub, voice_opt: Option<&str>) -> Result<Value, ApiError> {
+    let voice_name = validate_gemini_live_voice(voice_opt)?;
+    let api_key = resolve_gemini_key(hub).ok_or_else(|| {
+        ApiError::new(
+            503,
+            "gemini_not_configured",
+            "Chave da Gemini / Google AI Studio não configurada no PC (defina GEMINI_API_KEY ou adicione o provedor gemini).",
+        )
+    })?;
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let expire_time = rfc3339_utc(now_secs.saturating_add(30 * 60));
+    let new_session_expire_time = rfc3339_utc(now_secs.saturating_add(2 * 60));
+
+    let body = json!({
+        "uses": 1,
+        "expireTime": expire_time,
+        "newSessionExpireTime": new_session_expire_time,
+    });
+
+    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let resp = agent
+        .post(GEMINI_AUTH_TOKENS_URL)
+        .set("x-goog-api-key", &api_key)
+        .set("Content-Type", "application/json")
+        .send_json(body);
+
+    match resp {
+        Ok(r) => {
+            let v: Value = r.into_json().map_err(|e| {
+                ApiError::new(
+                    502,
+                    "gemini_token_parse_failed",
+                    format!("Resposta inválida ao gerar token Gemini Live: {e}"),
+                )
+            })?;
+            let token = v["name"].as_str().map(str::trim).unwrap_or("");
+            if token.is_empty() {
+                return Err(ApiError::new(
+                    502,
+                    "gemini_token_empty",
+                    "Gemini não retornou o token efêmero esperado.",
+                ));
+            }
+            let ws_url = format!("{GEMINI_LIVE_WS_BASE}?access_token={token}");
+            Ok(json!({
+                "ok": true,
+                "token": token,
+                "wsUrl": ws_url,
+                "model": GEMINI_LIVE_MODEL,
+                "voiceName": voice_name,
+            }))
+        }
+        Err(ureq::Error::Status(status, r)) => {
+            let msg = r.into_string().unwrap_or_default();
+            let short: String = msg.chars().take(240).collect();
+            Err(ApiError::new(
+                502,
+                "gemini_token_upstream_error",
+                format!("Gemini auth_tokens HTTP {status}: {short}"),
+            ))
+        }
+        Err(ureq::Error::Transport(_)) => Err(ApiError::new(
+            502,
+            "gemini_token_network_error",
+            "Falha de conexão com a API Gemini ao gerar token efêmero.",
+        )),
+    }
+}
+
 struct ConciergeProvider {
     name: &'static str,
     url: &'static str,
@@ -619,6 +776,7 @@ pub fn models_view(hub: &MobileHub) -> Value {
     let configured = resolve_openrouter_key(hub).is_some();
     let edge_tts_available = edge_tts_command().is_some();
     let groq_stt_available = resolve_groq_key(hub).is_some();
+    let gemini_live_available = resolve_gemini_key(hub).is_some();
     let concierge_provider = resolve_fast_concierge_provider(hub).map(|p| p.name);
     let default_tts = if edge_tts_available {
         DEFAULT_EDGE_TTS_MODEL
@@ -629,6 +787,7 @@ pub fn models_view(hub: &MobileHub) -> Value {
         "configured": configured,
         "edgeTtsAvailable": edge_tts_available,
         "groqSttAvailable": groq_stt_available,
+        "geminiLiveAvailable": gemini_live_available,
         "conciergeProvider": concierge_provider,
         "defaults": {
             "tts": default_tts,
@@ -1208,5 +1367,21 @@ mod tests {
         let (a3, r3) = parse_concierge_route_json("Verificando agora mesmo", "fallback");
         assert_eq!(a3, "delegate");
         assert_eq!(r3, "Verificando agora mesmo");
+    }
+
+    #[test]
+    fn gemini_live_rfc3339_and_voice_allowlist() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z"); // leap day
+        assert_eq!(rfc3339_utc(1_735_689_599), "2024-12-31T23:59:59Z");
+        assert_eq!(rfc3339_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+
+        assert_eq!(validate_gemini_live_voice(None).unwrap(), "Aoede");
+        assert_eq!(validate_gemini_live_voice(Some("  ")).unwrap(), "Aoede");
+        assert_eq!(validate_gemini_live_voice(Some("puck")).unwrap(), "Puck");
+        for voice in ALLOWED_GEMINI_LIVE_VOICES {
+            assert_eq!(validate_gemini_live_voice(Some(voice)).unwrap(), *voice);
+        }
+        assert!(validate_gemini_live_voice(Some("InvalidVoice")).is_err());
     }
 }

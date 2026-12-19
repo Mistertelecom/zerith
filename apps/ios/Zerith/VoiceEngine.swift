@@ -43,6 +43,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var isMuted: Bool = false
     @Published var continuousMode: Bool = false
     @Published var isHoldToTalk: Bool = false
+    @Published var isLiveModeActive: Bool = false
     @Published var approval: VoiceApprovalRequest?
 
     /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
@@ -56,10 +57,16 @@ final class VoiceEngine: NSObject, ObservableObject {
     var onApprovalDecision: ((String, Int, String) -> Void)?
     var onContinuousModeChanged: ((Bool) -> Void)?
     var onOpenSession: (() -> Void)?
+    var onLiveStartRequested: (() -> Void)?
+    var onLiveToolCall: ((String, String) -> Void)?
+    var onLiveDisconnected: ((String?) -> Void)?
 
     /// Quando `true`, grava também o clip `.m4a` para transcrição via OpenRouter STT.
     var useCloudStt: Bool = false
+    /// Quando `true`, ao tocar para falar o shell pede ao JS um token efêmero Gemini Live.
+    var preferGeminiLive: Bool = false
 
+    private let liveClient = GeminiLiveClient()
     private var dynamicContextualTerms: [String] = []
 
     private let speechRecognizer: SFSpeechRecognizer? =
@@ -127,17 +134,134 @@ final class VoiceEngine: NSObject, ObservableObject {
     override init() {
         super.init()
         synthesizer.delegate = self
+        wireLiveCallbacks()
+    }
+
+    private func wireLiveCallbacks() {
+        liveClient.onPhaseChanged = { [weak self] newPhase, status in
+            guard let self = self, self.isLiveModeActive else { return }
+            if self.approval != nil && newPhase != .approval {
+                return
+            }
+            self.phase = newPhase
+            self.statusText = status
+        }
+        liveClient.onInputTranscript = { [weak self] text in
+            guard let self = self, self.isLiveModeActive else { return }
+            self.transcript = text
+        }
+        liveClient.onOutputTranscript = { [weak self] text in
+            guard let self = self, self.isLiveModeActive else { return }
+            self.spokenCaption = text
+        }
+        liveClient.onAudioLevel = { [weak self] energy, bass, mid, treble in
+            guard let self = self, self.isLiveModeActive else { return }
+            let alpha = energy > self.audioLevel ? 0.42 : 0.18
+            self.audioLevel = self.audioLevel * (1.0 - alpha) + energy * alpha
+            self.bassLevel = self.bassLevel * (1.0 - alpha) + bass * alpha
+            self.midLevel = self.midLevel * (1.0 - alpha) + mid * alpha
+            self.trebleLevel = self.trebleLevel * (1.0 - alpha) + treble * alpha
+        }
+        liveClient.onToolCall = { [weak self] callId, pedido in
+            guard let self = self else { return }
+            self.onLiveToolCall?(callId, pedido)
+        }
+        liveClient.onError = { [weak self] message in
+            guard let self = self, self.isLiveModeActive else { return }
+            self.errorMessage = message
+        }
+        liveClient.onDisconnected = { [weak self] reason in
+            guard let self = self else { return }
+            let wasLive = self.isLiveModeActive
+            self.isLiveModeActive = false
+            self.audioLevel = 0
+            self.bassLevel = 0
+            self.midLevel = 0
+            self.trebleLevel = 0
+            if wasLive {
+                self.phase = reason == nil ? .idle : .error
+                self.statusText = reason == nil ? "Toque para falar" : "Live desconectado"
+                if let reason = reason, !reason.isEmpty {
+                    self.errorMessage = reason
+                }
+                self.onLiveDisconnected?(reason)
+            }
+        }
     }
 
     deinit {
+        liveClient.disconnect()
         stopListeningInternal(clearTranscript: false)
         cancelSpeechInternal()
+    }
+
+    // MARK: - Gemini Live (Full-Duplex)
+
+    func startGeminiLive(wsUrl: String, model: String, voiceName: String) {
+        DispatchQueue.main.async {
+            self.errorMessage = nil
+            self.approval = nil
+            self.cancelSpeechInternal()
+            self.stopListeningInternal(clearTranscript: true)
+            let session = AVAudioSession.sharedInstance()
+            session.requestRecordPermission { [weak self] micGranted in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    guard micGranted else {
+                        self.isLiveModeActive = false
+                        self.phase = .error
+                        self.statusText = "Permissão necessária"
+                        self.errorMessage = "Acesso ao microfone negado. Ative em Ajustes > Zerith."
+                        self.triggerHaptic(.error)
+                        return
+                    }
+                    self.liveClient.isMuted = self.isMuted
+                    self.isLiveModeActive = true
+                    self.phase = .thinking
+                    self.statusText = "Conectando Live..."
+                    self.spokenCaption = ""
+                    self.liveClient.connect(wsUrl: wsUrl, model: model, voiceName: voiceName)
+                    self.triggerHaptic(.light)
+                }
+            }
+        }
+    }
+
+    func sendGeminiToolResponse(callId: String, result: String) {
+        liveClient.sendToolResponse(callId: callId, result: result)
+    }
+
+    func stopGeminiLive() {
+        DispatchQueue.main.async {
+            self.liveClient.disconnect()
+            if self.isLiveModeActive {
+                self.isLiveModeActive = false
+                self.audioLevel = 0
+                self.bassLevel = 0
+                self.midLevel = 0
+                self.trebleLevel = 0
+                if self.phase != .approval {
+                    self.phase = .idle
+                    self.statusText = "Toque para falar"
+                }
+            }
+        }
     }
 
     // MARK: - Permissões e captura
 
     func startListening() {
         DispatchQueue.main.async {
+            if self.preferGeminiLive && !self.isHoldToTalk && !self.isListeningForApproval {
+                if self.isLiveModeActive { return }
+                self.errorMessage = nil
+                self.approval = nil
+                self.cancelSpeechInternal()
+                self.phase = .thinking
+                self.statusText = "Iniciando Live..."
+                self.onLiveStartRequested?()
+                return
+            }
             self.errorMessage = nil
             self.approval = nil
             self.cancelSpeechInternal()
@@ -725,6 +849,9 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func interrupt() {
         DispatchQueue.main.async {
+            if self.isLiveModeActive {
+                self.stopGeminiLive()
+            }
             self.cancelSpeechInternal()
             self.stopListeningInternal(clearTranscript: false)
             self.approval = nil
@@ -841,13 +968,14 @@ final class VoiceEngine: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.approval = req
             if let req = req {
+                let voiceConfirmAllowed = req.allowVoiceConfirm && !self.isLiveModeActive
                 self.phase = .approval
-                self.statusText = req.allowVoiceConfirm
+                self.statusText = voiceConfirmAllowed
                     ? "Confirme (toque ou diga \"aprovar\")"
                     : "Ação crítica — confirme no botão"
-                self.pendingVoiceApprovalListen = req.allowVoiceConfirm
+                self.pendingVoiceApprovalListen = voiceConfirmAllowed
                 self.triggerHaptic(.warning)
-                if req.allowVoiceConfirm {
+                if voiceConfirmAllowed {
                     let targetId = req.approvalId
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                         guard let self = self,
@@ -884,6 +1012,7 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func toggleMute() {
         isMuted.toggle()
+        liveClient.isMuted = isMuted
         if isMuted {
             cancelSpeechInternal()
         }
@@ -902,6 +1031,8 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func resetAll() {
         DispatchQueue.main.async {
+            self.liveClient.disconnect()
+            self.isLiveModeActive = false
             self.stopListeningInternal(clearTranscript: true)
             self.cancelSpeechInternal()
             self.approval = nil
@@ -926,7 +1057,7 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     /// Calcula energia total + 3 bandas aproximadas (graves/médios/agudos) usando `vDSP`,
     /// seguro para qualquer tamanho de buffer sem exigir potência de 2.
-    private static func computeFrequencyBands(
+    static func computeFrequencyBands(
         from buffer: AVAudioPCMBuffer
     ) -> (energy: Double, bass: Double, mid: Double, treble: Double) {
         guard let channelData = buffer.floatChannelData?[0] else {

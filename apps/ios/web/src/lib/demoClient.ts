@@ -65,6 +65,7 @@ import type {
   UsageInfo,
   VoiceConciergeRequest,
   VoiceConciergeResponse,
+  VoiceLiveTokenResponse,
   VoiceModelsResponse,
   VoiceSttResponse,
   VoiceTtsResponse,
@@ -752,6 +753,14 @@ export class DemoClient implements ZerithClient {
       provider: 'demo',
       model: 'demo-fast',
     };
+  }
+
+  async createVoiceLiveToken(): Promise<VoiceLiveTokenResponse> {
+    throw new GatewayError(
+      'gemini_not_configured',
+      'No modo demonstração, o Gemini Live não está disponível (usa o fluxo local).',
+      503,
+    );
   }
 
   async listDevices(): Promise<DevicesResponse> {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, ShieldAlert, Volume2 } from 'lucide-react';
+import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BottomSheet } from './Sheet';
 import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak } from '../lib/bridge';
@@ -30,6 +30,9 @@ export function VoiceSettingsSection() {
   );
   const [continuousMode, setContinuousMode] = useState<boolean>(
     () => getPref(PREF_KEYS.voiceContinuous) === '1',
+  );
+  const [geminiLiveEnabled, setGeminiLiveEnabled] = useState<boolean>(
+    () => getPref(PREF_KEYS.voiceGeminiLive) !== '0',
   );
 
   useEffect(() => {
@@ -91,6 +94,16 @@ export function VoiceSettingsSection() {
     setContinuousMode(next);
     setPref(PREF_KEYS.voiceContinuous, next ? '1' : '0');
     nativeVoiceSetConfig({ continuousMode: next });
+    app.haptic('selection');
+  };
+
+  const toggleGeminiLive = () => {
+    const next = !geminiLiveEnabled;
+    setGeminiLiveEnabled(next);
+    setPref(PREF_KEYS.voiceGeminiLive, next ? '1' : '0');
+    nativeVoiceSetConfig({
+      preferGeminiLive: next && Boolean(catalog?.geminiLiveAvailable),
+    });
     app.haptic('selection');
   };
 
@@ -157,17 +170,52 @@ export function VoiceSettingsSection() {
         >
           {loading
             ? 'Carregando…'
-            : catalog?.conciergeProvider
-              ? `Concierge (${catalog.conciergeProvider})`
-              : catalog?.edgeTtsAvailable
-                ? 'Neural PC pronto'
-                : catalog?.configured
-                  ? 'OpenRouter pronto'
-                  : 'Voz local'}
+            : catalog?.geminiLiveAvailable && geminiLiveEnabled
+              ? 'Gemini Live pronto'
+              : catalog?.conciergeProvider
+                ? `Concierge (${catalog.conciergeProvider})`
+                : catalog?.edgeTtsAvailable
+                  ? 'Neural PC pronto'
+                  : catalog?.configured
+                    ? 'OpenRouter pronto'
+                    : 'Voz local'}
         </span>
       </div>
 
       <div className="settings-card glass">
+        <div className="setting-row">
+          <span className="setting-label-icon" aria-hidden="true">
+            <Radio size={16} />
+          </span>
+          <div className="setting-row-text">
+            <strong className="setting-label" id="voice-gemini-live-label" style={labelWithBadgesStyle}>
+              <span>Gemini Live (Full-Duplex ~300 ms)</span>
+              <span style={catalog?.geminiLiveAvailable ? freeBadgeStyle : localBadgeStyle}>
+                {catalog?.geminiLiveAvailable ? 'PRONTA' : 'CHAVE NO PC'}
+              </span>
+            </strong>
+            <p className="setting-desc">
+              {catalog?.geminiLiveAvailable
+                ? geminiLiveEnabled
+                  ? 'Conversa natural em tempo real via token efêmero; ações técnicas vão ao Zerith.'
+                  : 'Desativado — usando modo Concierge + voz neural / iPhone.'
+                : 'Configure GEMINI_API_KEY no PC para ativar voz Full-Duplex (fallback automático ativo).'}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={geminiLiveEnabled}
+            aria-labelledby="voice-gemini-live-label"
+            className={`switch ${geminiLiveEnabled ? 'is-on' : ''}`}
+            onClick={toggleGeminiLive}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-divider" role="separator" />
+
         <button
           type="button"
           className="setting-row setting-row--link"

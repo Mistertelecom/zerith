@@ -37,6 +37,9 @@ export type NativeAction =
   | 'voiceCancelSpeech'
   | 'voiceSetState'
   | 'voiceSetApproval'
+  | 'voiceStartLive'
+  | 'voiceStopLive'
+  | 'voiceLiveToolResult'
   | 'appReady';
 
 export interface NativeDeviceInfo {
@@ -389,7 +392,10 @@ export type NativeVoiceEvent =
   | { type: 'speechDone' }
   | { type: 'approval'; turnId: string; approvalId: number; decision: 'approve' | 'deny' }
   | { type: 'continuousChanged'; enabled: boolean }
-  | { type: 'openSession' };
+  | { type: 'openSession' }
+  | { type: 'liveStartRequested' }
+  | { type: 'liveToolCall'; callId: string; pedido: string }
+  | { type: 'liveDisconnected'; reason?: string };
 
 const voiceListeners = new Set<(ev: NativeVoiceEvent) => void>();
 
@@ -436,9 +442,34 @@ export function nativeVoicePlayAudio(audioBase64: string, caption?: string): voi
   callNative('voicePlayAudio', { audioBase64, ...(caption ? { caption } : {}) }, 8000).catch(() => undefined);
 }
 
+export function nativeVoiceStart(): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceStart', {}, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceStartLive(cfg: {
+  wsUrl: string;
+  model: string;
+  voiceName: string;
+}): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceStartLive', cfg, 8000).catch(() => undefined);
+}
+
+export function nativeVoiceStopLive(): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceStopLive', {}, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceLiveToolResult(callId: string, result: string): void {
+  if (!hasNativeBridge() || !callId) return;
+  callNative('voiceLiveToolResult', { callId, result }, 5000).catch(() => undefined);
+}
+
 export function nativeVoiceSetConfig(cfg: {
   useCloudStt?: boolean;
   continuousMode?: boolean;
+  preferGeminiLive?: boolean;
   contextualTerms?: string[];
 }): void {
   if (!hasNativeBridge()) return;

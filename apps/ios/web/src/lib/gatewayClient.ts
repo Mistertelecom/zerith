@@ -26,6 +26,7 @@ import type {
   UsageResponse,
   VoiceConciergeRequest,
   VoiceConciergeResponse,
+  VoiceLiveTokenResponse,
   VoiceModelsResponse,
   VoiceSttResponse,
   VoiceTtsResponse,
@@ -402,6 +403,14 @@ export class GatewayClient implements ZerithClient {
       method: 'POST',
       body: input,
       timeoutMs: 6_500,
+    });
+  }
+
+  createVoiceLiveToken(voice?: string): Promise<VoiceLiveTokenResponse> {
+    return this.request<VoiceLiveTokenResponse>('/v1/voice/live-token', {
+      method: 'POST',
+      body: voice ? { voice } : {},
+      timeoutMs: 12_000,
     });
   }
 

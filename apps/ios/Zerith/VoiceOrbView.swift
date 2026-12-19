@@ -229,7 +229,9 @@ struct VoiceOrbOverlay: View {
 
     private func closeExpanded() {
         model.isVoiceExpanded = false
-        if voice.phase == .listening {
+        if voice.isLiveModeActive {
+            voice.stopGeminiLive()
+        } else if voice.phase == .listening {
             voice.stopListening(clearTranscript: false)
         }
     }
@@ -427,10 +429,10 @@ private struct VoiceFullscreenView: View {
 
                     HStack(spacing: 7) {
                         Circle()
-                            .fill(palette.primary)
+                            .fill(voice.isLiveModeActive ? Color(red: 0.26, green: 0.94, blue: 0.76) : palette.primary)
                             .frame(width: 7, height: 7)
-                            .shadow(color: palette.primary.opacity(0.85), radius: 5, x: 0, y: 0)
-                        Text("Zerith Voz")
+                            .shadow(color: (voice.isLiveModeActive ? Color(red: 0.26, green: 0.94, blue: 0.76) : palette.primary).opacity(0.85), radius: 5, x: 0, y: 0)
+                        Text(voice.isLiveModeActive ? "Live · Duplex" : "Zerith Voz")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(Color.white.opacity(0.92))
                     }
@@ -690,6 +692,10 @@ private struct VoiceFullscreenView: View {
     }
 
     private func handlePrimaryOrbTap() {
+        if voice.isLiveModeActive && voice.phase != .approval {
+            voice.stopGeminiLive()
+            return
+        }
         switch voice.phase {
         case .listening:
             if voice.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

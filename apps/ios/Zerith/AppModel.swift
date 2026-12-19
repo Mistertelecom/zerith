@@ -304,6 +304,7 @@ final class AppModel: NSObject, ObservableObject {
     /// `didEnterBackground`: mantém o escudo e avisa o JS (`"background"`).
     func handleAppDidEnterBackground() {
         isAppActive = false
+        voiceEngine.stopGeminiLive()
         voiceEngine.stopListening(clearTranscript: false)
         voiceEngine.cancelSpeech()
         updatePrivacyShield()
@@ -521,9 +522,39 @@ final class AppModel: NSObject, ObservableObject {
             if let continuousMode = params["continuousMode"] as? Bool {
                 voiceEngine.continuousMode = continuousMode
             }
+            if let preferGeminiLive = params["preferGeminiLive"] as? Bool {
+                voiceEngine.preferGeminiLive = preferGeminiLive
+            }
             if let terms = params["contextualTerms"] as? [String] {
                 voiceEngine.setDynamicContextualTerms(terms)
             }
+            resolve(id, value: true)
+
+        case "voiceStartLive":
+            guard let wsUrl = AppModel.nonEmptyString(params["wsUrl"]),
+                  let model = AppModel.nonEmptyString(params["model"]),
+                  let voiceName = AppModel.nonEmptyString(params["voiceName"]) else {
+                resolveError(id, code: "invalid_params", message: "voiceStartLive exige wsUrl, model e voiceName.")
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isVoiceExpanded = true
+                self.voiceEngine.startGeminiLive(wsUrl: wsUrl, model: model, voiceName: voiceName)
+            }
+            resolve(id, value: true)
+
+        case "voiceStopLive":
+            voiceEngine.stopGeminiLive()
+            resolve(id, value: true)
+
+        case "voiceLiveToolResult":
+            guard let callId = AppModel.nonEmptyString(params["callId"]) else {
+                resolveError(id, code: "invalid_params", message: "voiceLiveToolResult exige callId.")
+                return
+            }
+            let result = (params["result"] as? String) ?? ""
+            voiceEngine.sendGeminiToolResponse(callId: callId, result: result)
             resolve(id, value: true)
 
         case "voiceCancelSpeech":
@@ -606,6 +637,23 @@ final class AppModel: NSObject, ObservableObject {
         }
         voiceEngine.onOpenSession = { [weak self] in
             self?.emitVoiceEvent(["type": "openSession"])
+        }
+        voiceEngine.onLiveStartRequested = { [weak self] in
+            self?.emitVoiceEvent(["type": "liveStartRequested"])
+        }
+        voiceEngine.onLiveToolCall = { [weak self] callId, pedido in
+            self?.emitVoiceEvent([
+                "type": "liveToolCall",
+                "callId": callId,
+                "pedido": pedido,
+            ])
+        }
+        voiceEngine.onLiveDisconnected = { [weak self] reason in
+            var payload: [String: Any] = ["type": "liveDisconnected"]
+            if let reason = reason {
+                payload["reason"] = reason
+            }
+            self?.emitVoiceEvent(payload)
         }
     }
 

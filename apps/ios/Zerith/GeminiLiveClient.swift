@@ -1,0 +1,723 @@
+import Accelerate
+import AVFoundation
+import Foundation
+
+/// Cliente Full-Duplex para o Gemini Live (`BidiGenerateContentConstrained`) em Swift 5 / iOS 16+.
+///
+/// Funciona exclusivamente como ponte conversacional de voz natural:
+/// - Envia áudio PCM 16 kHz Int16 mono via WebSocket;
+/// - Reproduz áudio PCM 24 kHz Int16 mono em streaming no `AVAudioPlayerNode` (com barge-in imediato);
+/// - Usa `.playAndRecord` + `mode: .voiceChat` para cancelamento acústico de eco em hardware;
+/// - Delega qualquer ação técnica/rede/PC/memória ao agente completo Zerith via tool call `NON_BLOCKING`
+///   `executar_no_zerith(pedido)`.
+final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
+    var onPhaseChanged: ((VoicePhase, String) -> Void)?
+    var onInputTranscript: ((String) -> Void)?
+    var onOutputTranscript: ((String) -> Void)?
+    var onAudioLevel: ((Double, Double, Double, Double) -> Void)?
+    var onToolCall: ((String, String) -> Void)?
+    var onDisconnected: ((String?) -> Void)?
+    var onError: ((String) -> Void)?
+
+    var isMuted: Bool = false {
+        didSet {
+            if isMuted {
+                stopPlaybackNow()
+            }
+        }
+    }
+
+    private(set) var isConnected: Bool = false
+
+    private let audioQueue = DispatchQueue(label: "com.zerith.mobile.gemini-live-audio")
+    private var urlSession: URLSession?
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var model: String = "models/gemini-4-live"
+    private var voiceName: String = "Aoede"
+
+    private let audioEngine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private var isPlayerAttached = false
+    private var isTapInstalled = false
+    private var isAudioRunning = false
+    private var isSetupComplete = false
+    private var isDisconnecting = false
+    private var didEmitDisconnect = false
+    private var pendingPlaybackBuffers = 0
+
+    private var accumulatedInputTranscript = ""
+    private var accumulatedOutputTranscript = ""
+    private var lastMicSendTime: TimeInterval = 0
+
+    // Economia de créditos sem perda de qualidade:
+    // - Gate adaptativo com pre-roll (~350ms) para nunca cortar a 1ª sílaba;
+    // - `audioStreamEnd` ao detectar silêncio > 1,2s (para de cobrar ruído ambiente);
+    // - Auto-desconexão após 45s ocioso (quando não há áudio tocando nem tool em andamento).
+    private var noiseFloor: Double = 0.02
+    private var isStreamingSpeech = false
+    private var lastSpeechDetectedAt: TimeInterval = 0
+    private var preRollChunks: [String] = []
+    private static let maxPreRollChunks = 6
+    private static let silenceHangover: TimeInterval = 1.2
+    private static let idleTimeoutSeconds: TimeInterval = 45.0
+    private let stateLock = NSLock()
+    private var lastActivityAt: Date = Date()
+    private var activeToolCalls: Int = 0
+    private var idleTimer: Timer?
+
+    private lazy var outputFormat: AVAudioFormat? = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 24000,
+        channels: 1,
+        interleaved: false
+    )
+    private lazy var captureTargetFormat: AVAudioFormat? = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: 16000,
+        channels: 1,
+        interleaved: true
+    )
+    private var micConverter: AVAudioConverter?
+
+    private static let systemPrompt = """
+    Você é a voz em tempo real do Zerith, assistente técnico de um provedor de internet (ISP) no Brasil.
+    Fale sempre em português brasileiro natural, fluido, direto e cordial, como uma conversa rápida por telefone.
+    Regras obrigatórias:
+    1. Você é apenas a interface de conversa. Você NÃO tem acesso direto a OLTs, ONTs, SSH, clientes, inventário, memória, arquivos, código ou ao PC.
+    2. Para QUALQUER pedido técnico, consulta de cliente, rede (OLT, ONT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, memória, inventário, arquivos ou tarefa no PC, chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo e claro (preserve nomes de clientes, modelos e detalhes).
+    3. Como `executar_no_zerith` é assíncrona (`NON_BLOCKING`), avise rapidamente de forma natural (em 1 frase curta) que já mandou o Zerith verificar/executar e continue conversando naturalmente enquanto espera o resultado.
+    4. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código).
+    5. Nunca invente resultados técnicos ou finja que executou algo sem o retorno de `executar_no_zerith`.
+    6. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
+    """
+
+    func connect(wsUrl: String, model: String, voiceName: String) {
+        disconnect(reason: nil, notify: false)
+
+        guard let url = URL(string: wsUrl) else {
+            DispatchQueue.main.async {
+                self.onError?("URL do WebSocket Gemini Live inválida.")
+                self.onDisconnected?("URL inválida")
+            }
+            return
+        }
+
+        self.model = model
+        self.voiceName = voiceName
+        self.isDisconnecting = false
+        self.didEmitDisconnect = false
+        self.isSetupComplete = false
+        self.accumulatedInputTranscript = ""
+        self.accumulatedOutputTranscript = ""
+        self.pendingPlaybackBuffers = 0
+        self.noiseFloor = 0.02
+        self.isStreamingSpeech = false
+        self.lastSpeechDetectedAt = 0
+        self.preRollChunks.removeAll()
+        self.stateLock.lock()
+        self.lastActivityAt = Date()
+        self.activeToolCalls = 0
+        self.stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.onPhaseChanged?(.thinking, "Conectando Live...")
+        }
+
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        self.urlSession = session
+        let task = session.webSocketTask(with: url)
+        self.webSocketTask = task
+        task.resume()
+        receiveNext()
+    }
+
+    private func touchActivity() {
+        stateLock.lock()
+        lastActivityAt = Date()
+        stateLock.unlock()
+    }
+
+    private func incrementToolCalls() {
+        stateLock.lock()
+        activeToolCalls += 1
+        lastActivityAt = Date()
+        stateLock.unlock()
+    }
+
+    private func decrementToolCalls() {
+        stateLock.lock()
+        if activeToolCalls > 0 { activeToolCalls -= 1 }
+        lastActivityAt = Date()
+        stateLock.unlock()
+    }
+
+    private func readIdleSnapshot() -> (activeTools: Int, idleFor: TimeInterval) {
+        stateLock.lock()
+        let tools = activeToolCalls
+        let idle = Date().timeIntervalSince(lastActivityAt)
+        stateLock.unlock()
+        return (tools, idle)
+    }
+
+    func sendToolResponse(callId: String, result: String) {
+        decrementToolCalls()
+        let payload: [String: Any] = [
+            "toolResponse": [
+                "functionResponses": [
+                    [
+                        "id": callId,
+                        "name": "executar_no_zerith",
+                        "response": [
+                            "result": result,
+                            "scheduling": "WHEN_IDLE",
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        sendJSON(payload)
+    }
+
+    func disconnect() {
+        disconnect(reason: nil, notify: false)
+    }
+
+    private func disconnect(reason: String?, notify: Bool) {
+        if isDisconnecting { return }
+        isDisconnecting = true
+        isConnected = false
+        isSetupComplete = false
+
+        let task = webSocketTask
+        webSocketTask = nil
+        task?.cancel(with: .normalClosure, reason: nil)
+
+        let session = urlSession
+        urlSession = nil
+        session?.invalidateAndCancel()
+
+        audioQueue.async { [weak self] in
+            self?.stopAudioEngineInternal()
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.idleTimer?.invalidate()
+            self.idleTimer = nil
+            self.onAudioLevel?(0, 0, 0, 0)
+            if notify && !self.didEmitDisconnect {
+                self.didEmitDisconnect = true
+                self.onDisconnected?(reason)
+            }
+            self.isDisconnecting = false
+        }
+    }
+
+    // MARK: - URLSessionWebSocketDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        guard webSocketTask === self.webSocketTask else { return }
+        isConnected = true
+        sendSetupMessage()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        guard webSocketTask === self.webSocketTask else { return }
+        let reasonText: String?
+        if let reason = reason, let str = String(data: reason, encoding: .utf8), !str.isEmpty {
+            reasonText = str
+        } else if closeCode == .normalClosure {
+            reasonText = nil
+        } else {
+            reasonText = "Conexão Live encerrada (\(closeCode.rawValue))."
+        }
+        disconnect(reason: reasonText, notify: true)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let ws = self.webSocketTask, task === ws else { return }
+        if isDisconnecting { return }
+        let message = error?.localizedDescription ?? "Conexão Live perdida."
+        DispatchQueue.main.async {
+            self.onError?(message)
+        }
+        disconnect(reason: message, notify: true)
+    }
+
+    // MARK: - Protocolo BidiGenerateContentConstrained
+
+    private func sendSetupMessage() {
+        let setup: [String: Any] = [
+            "setup": [
+                "model": model,
+                "generationConfig": [
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": [
+                        "voiceConfig": [
+                            "prebuiltVoiceConfig": [
+                                "voiceName": voiceName,
+                            ],
+                        ],
+                    ],
+                ],
+                "systemInstruction": [
+                    "parts": [
+                        ["text": GeminiLiveClient.systemPrompt],
+                    ],
+                ],
+                "inputAudioTranscription": [String: Any](),
+                "outputAudioTranscription": [String: Any](),
+                "contextWindowCompression": [
+                    "slidingWindow": [
+                        "triggerTokens": 12000,
+                        "targetTokens": 6000,
+                    ],
+                ],
+                "tools": [
+                    [
+                        "functionDeclarations": [
+                            [
+                                "name": "executar_no_zerith",
+                                "description": "Executa qualquer pedido técnico, de rede (OLT, ONT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, consulta de cliente/inventário, memória, arquivos, código ou ação no PC usando o agente completo Zerith.",
+                                "behavior": "NON_BLOCKING",
+                                "parameters": [
+                                    "type": "OBJECT",
+                                    "properties": [
+                                        "pedido": [
+                                            "type": "STRING",
+                                            "description": "Descrição clara e completa do pedido para o Zerith executar, preservando nomes de clientes, modelos e detalhes.",
+                                        ],
+                                    ],
+                                    "required": ["pedido"],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        sendJSON(setup)
+    }
+
+    private func sendJSON(_ object: [String: Any]) {
+        guard let task = webSocketTask,
+              JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        task.send(.string(text)) { [weak self] error in
+            guard let self = self, let error = error, !self.isDisconnecting else { return }
+            let msg = "Falha ao enviar áudio/mensagem ao Gemini Live: \(error.localizedDescription)"
+            DispatchQueue.main.async {
+                self.onError?(msg)
+            }
+            self.disconnect(reason: msg, notify: true)
+        }
+    }
+
+    private func receiveNext() {
+        guard let task = webSocketTask else { return }
+        task.receive { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let text):
+                    if let data = text.data(using: .utf8) {
+                        self.handleServerData(data)
+                    }
+                case .data(let data):
+                    self.handleServerData(data)
+                @unknown default:
+                    break
+                }
+                if !self.isDisconnecting {
+                    self.receiveNext()
+                }
+            case .failure(let error):
+                if !self.isDisconnecting {
+                    let msg = error.localizedDescription
+                    DispatchQueue.main.async {
+                        self.onError?(msg)
+                    }
+                    self.disconnect(reason: msg, notify: true)
+                }
+            }
+        }
+    }
+
+    private func handleServerData(_ data: Data) {
+        guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return
+        }
+
+        if json["setupComplete"] != nil {
+            isSetupComplete = true
+            touchActivity()
+            audioQueue.async { [weak self] in
+                self?.startAudioEngineInternal()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.startIdleWatchdog()
+                self.onPhaseChanged?(.listening, "Live · Ouvindo...")
+            }
+            return
+        }
+
+        if let toolCall = json["toolCall"] as? [String: Any],
+           let functionCalls = toolCall["functionCalls"] as? [[String: Any]] {
+            for call in functionCalls {
+                let name = (call["name"] as? String) ?? ""
+                let callId = (call["id"] as? String) ?? UUID().uuidString
+                if name == "executar_no_zerith" {
+                    let args = (call["args"] as? [String: Any]) ?? [:]
+                    let pedido = ((args["pedido"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !pedido.isEmpty {
+                        incrementToolCalls()
+                        DispatchQueue.main.async {
+                            self.onPhaseChanged?(.acting, "Zerith executando...")
+                            self.onToolCall?(callId, pedido)
+                        }
+                    } else {
+                        sendToolResponse(callId: callId, result: "Erro: parâmetro 'pedido' vazio.")
+                    }
+                }
+            }
+        }
+
+        if let serverContent = json["serverContent"] as? [String: Any] {
+            if let interrupted = serverContent["interrupted"] as? Bool, interrupted {
+                audioQueue.async { [weak self] in
+                    self?.stopPlaybackNow()
+                }
+                accumulatedOutputTranscript = ""
+                DispatchQueue.main.async {
+                    self.onAudioLevel?(0, 0, 0, 0)
+                    self.onPhaseChanged?(.listening, "Live · Ouvindo...")
+                }
+                return
+            }
+
+            if let inputTx = serverContent["inputTranscription"] as? [String: Any],
+               let chunk = inputTx["text"] as? String, !chunk.isEmpty {
+                accumulatedInputTranscript += chunk
+                let current = accumulatedInputTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !current.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onInputTranscript?(current)
+                    }
+                }
+            }
+
+            if let outputTx = serverContent["outputTranscription"] as? [String: Any],
+               let chunk = outputTx["text"] as? String, !chunk.isEmpty {
+                accumulatedOutputTranscript += chunk
+                let current = accumulatedOutputTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !current.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onOutputTranscript?(current)
+                    }
+                }
+            }
+
+            if let modelTurn = serverContent["modelTurn"] as? [String: Any],
+               let parts = modelTurn["parts"] as? [[String: Any]] {
+                for part in parts {
+                    guard let inlineData = part["inlineData"] as? [String: Any],
+                          let b64 = inlineData["data"] as? String,
+                          let mime = inlineData["mimeType"] as? String,
+                          mime.lowercased().hasPrefix("audio/pcm"),
+                          let pcmData = Data(base64Encoded: b64),
+                          !pcmData.isEmpty else {
+                        continue
+                    }
+                    audioQueue.async { [weak self] in
+                        self?.enqueuePlaybackPCM24k(pcmData)
+                    }
+                }
+            }
+
+            if let turnComplete = serverContent["turnComplete"] as? Bool, turnComplete {
+                accumulatedInputTranscript = ""
+                accumulatedOutputTranscript = ""
+                audioQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    if self.pendingPlaybackBuffers <= 0 {
+                        DispatchQueue.main.async {
+                            if self.isConnected && !self.isDisconnecting {
+                                self.onAudioLevel?(0, 0, 0, 0)
+                                self.onPhaseChanged?(.listening, "Live · Ouvindo...")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Áudio Full-Duplex (16 kHz entrada / 24 kHz saída)
+
+    private func configureAudioSession() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: [.defaultToSpeaker, .allowBluetooth, .duckOthers]
+        )
+        try session.setActive(true, options: .notifyOthersOnDeactivation)
+        try? session.overrideOutputAudioPort(.speaker)
+    }
+
+    private func startAudioEngineInternal() {
+        guard isSetupComplete, !isDisconnecting else { return }
+        stopAudioEngineInternal()
+
+        do {
+            try configureAudioSession()
+        } catch {
+            DispatchQueue.main.async {
+                self.onError?("Não foi possível configurar o áudio Full-Duplex.")
+            }
+            disconnect(reason: "Erro de áudio", notify: true)
+            return
+        }
+
+        if !isPlayerAttached {
+            audioEngine.attach(playerNode)
+            isPlayerAttached = true
+        }
+        if let outFmt = outputFormat {
+            audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: outFmt)
+        }
+
+        let inputNode = audioEngine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let targetFmt = captureTargetFormat else {
+            DispatchQueue.main.async {
+                self.onError?("Microfone indisponível neste aparelho.")
+            }
+            disconnect(reason: "Microfone indisponível", notify: true)
+            return
+        }
+
+        micConverter = AVAudioConverter(from: inputFormat, to: targetFmt)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+            self?.handleMicBuffer(buffer)
+        }
+        isTapInstalled = true
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+            isAudioRunning = true
+            if !playerNode.isPlaying {
+                playerNode.play()
+            }
+        } catch {
+            stopAudioEngineInternal()
+            DispatchQueue.main.async {
+                self.onError?("Falha ao iniciar motor de áudio Live.")
+            }
+            disconnect(reason: "Erro ao iniciar áudio", notify: true)
+        }
+    }
+
+    private func stopAudioEngineInternal() {
+        pendingPlaybackBuffers = 0
+        if isPlayerAttached {
+            playerNode.stop()
+            playerNode.reset()
+        }
+        if isTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            isTapInstalled = false
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioEngine.reset()
+        isAudioRunning = false
+        micConverter = nil
+        isStreamingSpeech = false
+        preRollChunks.removeAll()
+    }
+
+    private func stopPlaybackNow() {
+        pendingPlaybackBuffers = 0
+        if isPlayerAttached {
+            playerNode.stop()
+            playerNode.reset()
+            if isAudioRunning && !playerNode.isPlaying {
+                playerNode.play()
+            }
+        }
+    }
+
+    private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard isConnected, isSetupComplete, !isDisconnecting else { return }
+
+        let bands = VoiceEngine.computeFrequencyBands(from: buffer)
+        if pendingPlaybackBuffers <= 0 {
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - lastMicSendTime >= 0.03 {
+                lastMicSendTime = now
+                DispatchQueue.main.async {
+                    self.onAudioLevel?(bands.energy, bands.bass, bands.mid, bands.treble)
+                }
+            }
+        }
+
+        guard let converter = micConverter, let targetFmt = captureTargetFormat else { return }
+        let ratio = targetFmt.sampleRate / buffer.format.sampleRate
+        let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 16.0)
+        guard outFrames > 0,
+              let converted = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else {
+            return
+        }
+
+        var didSupply = false
+        var conversionError: NSError?
+        converter.convert(to: converted, error: &conversionError) { _, outStatus in
+            if didSupply {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            didSupply = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+
+        guard conversionError == nil,
+              converted.frameLength > 0,
+              let channelPtr = converted.int16ChannelData?[0] else {
+            return
+        }
+
+        let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
+        let pcmData = Data(bytes: channelPtr, count: byteCount)
+        let b64 = pcmData.base64EncodedString()
+
+        // Gate adaptativo de silêncio com pre-roll (~350ms):
+        // evita enviar ruído ambiente contínuo (economizando créditos de áudio)
+        // sem cortar a primeira sílaba da fala.
+        let now = Date().timeIntervalSinceReferenceDate
+        if bands.energy < 0.14 {
+            noiseFloor = noiseFloor * 0.95 + bands.energy * 0.05
+        }
+        let speechGate = max(0.055, noiseFloor * 2.4)
+        if bands.energy > speechGate {
+            lastSpeechDetectedAt = now
+            touchActivity()
+            if !isStreamingSpeech {
+                isStreamingSpeech = true
+                for cached in preRollChunks {
+                    sendMicChunk(cached)
+                }
+                preRollChunks.removeAll()
+            }
+            sendMicChunk(b64)
+        } else if isStreamingSpeech {
+            if now - lastSpeechDetectedAt <= GeminiLiveClient.silenceHangover {
+                sendMicChunk(b64)
+            } else {
+                isStreamingSpeech = false
+                sendJSON([
+                    "realtimeInput": [
+                        "audioStreamEnd": true,
+                    ],
+                ])
+            }
+        } else {
+            preRollChunks.append(b64)
+            if preRollChunks.count > GeminiLiveClient.maxPreRollChunks {
+                preRollChunks.removeFirst(preRollChunks.count - GeminiLiveClient.maxPreRollChunks)
+            }
+        }
+    }
+
+    private func sendMicChunk(_ b64: String) {
+        sendJSON([
+            "realtimeInput": [
+                "mediaChunks": [
+                    [
+                        "mimeType": "audio/pcm;rate=16000",
+                        "data": b64,
+                    ],
+                ],
+            ],
+        ])
+    }
+
+    private func startIdleWatchdog() {
+        idleTimer?.invalidate()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isConnected, !self.isDisconnecting else { return }
+            let snapshot = self.readIdleSnapshot()
+            if snapshot.activeTools == 0 && self.pendingPlaybackBuffers == 0 && snapshot.idleFor >= GeminiLiveClient.idleTimeoutSeconds {
+                self.disconnect(
+                    reason: "Live pausado por inatividade (economia de créditos) — toque para retomar",
+                    notify: true
+                )
+            }
+        }
+    }
+
+    private func enqueuePlaybackPCM24k(_ pcmData: Data) {
+        guard isAudioRunning, !isMuted, !isDisconnecting, let outFmt = outputFormat else { return }
+        let sampleCount = pcmData.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let dst = buffer.floatChannelData?[0] else {
+            return
+        }
+        buffer.frameLength = AVAudioFrameCount(sampleCount)
+
+        pcmData.withUnsafeBytes { rawBytes in
+            let src = rawBytes.bindMemory(to: Int16.self)
+            for i in 0..<sampleCount {
+                let sample = Int16(littleEndian: src[i])
+                dst[i] = Float(sample) / 32768.0
+            }
+        }
+
+        let bands = VoiceEngine.computeFrequencyBands(from: buffer)
+        pendingPlaybackBuffers += 1
+        touchActivity()
+        DispatchQueue.main.async {
+            self.onPhaseChanged?(.speaking, "Live · Falando...")
+            self.onAudioLevel?(bands.energy, bands.bass, bands.mid, bands.treble)
+        }
+
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        playerNode.scheduleBuffer(buffer) { [weak self] in
+            guard let self = self else { return }
+            self.audioQueue.async {
+                if self.pendingPlaybackBuffers > 0 {
+                    self.pendingPlaybackBuffers -= 1
+                }
+                if self.pendingPlaybackBuffers == 0 {
+                    DispatchQueue.main.async {
+                        if self.isConnected && !self.isDisconnecting {
+                            self.onAudioLevel?(0, 0, 0, 0)
+                            self.onPhaseChanged?(.listening, "Live · Ouvindo...")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

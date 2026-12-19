@@ -342,6 +342,7 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
         ("POST", ["v1", "voice", "tts"]) => voice_tts(hub, req),
         ("POST", ["v1", "voice", "stt"]) => voice_stt(hub, req),
         ("POST", ["v1", "voice", "concierge"]) => voice_concierge(hub, req),
+        ("POST", ["v1", "voice", "live-token"]) => voice_live_token(hub, req),
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
         ("GET", ["v1", "paired-devices"]) => hub.list_paired_devices().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
@@ -385,6 +386,7 @@ fn known_path(seg: &[&str]) -> bool {
             | ["v1", "memory"]
             | ["v1", "usage"]
             | ["v1", "quotas"]
+            | ["v1", "voice", "live-token"]
             | ["v1", "pairing"]
             | ["v1", "sessions"]
             | ["v1", "sessions", _]
@@ -860,6 +862,13 @@ fn voice_concierge(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiEr
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let body = voice::voice_concierge(hub, &mode, &text, agent_reply.as_deref(), history)?;
+    Ok(RouteOutcome::ok(body))
+}
+
+fn voice_live_token(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
+    let map = body_object(req, true)?;
+    let voice_name = opt_string(&map, "voice")?;
+    let body = voice::create_live_token(hub, voice_name.as_deref())?;
     Ok(RouteOutcome::ok(body))
 }
 

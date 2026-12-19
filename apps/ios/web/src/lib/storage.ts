@@ -34,6 +34,7 @@ export const PREF_KEYS = {
   voiceSttModel: 'zerith.voice.sttModel',
   voiceApproval: 'zerith.voice.approval',
   voiceContinuous: 'zerith.voice.continuous',
+  voiceGeminiLive: 'zerith.voice.geminiLive',
   voiceSessionId: 'zerith.voice.sessionId',
 } as const;
 

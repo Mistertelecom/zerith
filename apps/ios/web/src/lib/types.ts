@@ -472,11 +472,20 @@ export interface VoiceModelsResponse {
   configured: boolean;
   edgeTtsAvailable?: boolean;
   groqSttAvailable?: boolean;
+  geminiLiveAvailable?: boolean;
   conciergeProvider?: string | null;
   defaults: { tts: string; stt: string };
   ttsModels: VoiceModelInfo[];
   sttModels: VoiceModelInfo[];
   sttNote?: string;
+}
+
+export interface VoiceLiveTokenResponse {
+  ok: boolean;
+  token: string;
+  wsUrl: string;
+  model: string;
+  voiceName: string;
 }
 
 export interface VoiceConciergeRequest {
@@ -537,6 +546,7 @@ export interface ZerithClient {
   voiceTts(input: { text: string; model?: string; voice?: string; speed?: number }): Promise<VoiceTtsResponse>;
   voiceStt(input: { audioBase64: string; format?: string; model?: string; language?: string }): Promise<VoiceSttResponse>;
   voiceConcierge(input: VoiceConciergeRequest): Promise<VoiceConciergeResponse>;
+  createVoiceLiveToken(voice?: string): Promise<VoiceLiveTokenResponse>;
   listDevices(): Promise<DevicesResponse>;
   revokeDevice(id: string): Promise<RevokeDeviceResponse>;
   revokeOtherDevices(): Promise<RevokeOthersResponse>;

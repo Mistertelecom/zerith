@@ -1,10 +1,14 @@
 import {
   nativeVoiceCancelSpeech,
+  nativeVoiceLiveToolResult,
   nativeVoicePlayAudio,
   nativeVoiceSetApproval,
   nativeVoiceSetConfig,
   nativeVoiceSetState,
   nativeVoiceSpeak,
+  nativeVoiceStart,
+  nativeVoiceStartLive,
+  nativeVoiceStopLive,
   onVoiceEvent,
 } from './bridge';
 import { friendlyError } from './errors';
@@ -59,6 +63,7 @@ export class VoiceController {
   private notifiedTtsFallback = false;
   private defaultAutoTts: string | null = null;
   private conciergeAvailable: boolean | null = null;
+  private geminiLiveAvailable: boolean | null = null;
   private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
   private disposed = false;
 
@@ -73,6 +78,10 @@ export class VoiceController {
 
   private get sttModel(): string {
     return getPref(PREF_KEYS.voiceSttModel) || 'local:ios-speech';
+  }
+
+  private shouldUseGeminiLive(): boolean {
+    return this.geminiLiveAvailable === true && getPref(PREF_KEYS.voiceGeminiLive) !== '0';
   }
 
   private rememberTurn(role: 'user' | 'assistant', text: string): void {
@@ -115,6 +124,17 @@ export class VoiceController {
         case 'openSession':
           void this.openVoiceSession();
           break;
+        case 'liveStartRequested':
+          void this.handleLiveStartRequested();
+          break;
+        case 'liveToolCall':
+          void this.handleLiveToolCall(ev.callId, ev.pedido);
+          break;
+        case 'liveDisconnected':
+          if (ev.reason) {
+            this.deps.pushToast('Gemini Live encerrado — toque para reconectar ou usar Concierge.', 'warning');
+          }
+          break;
         case 'speechDone':
           if (!this.activeTurnId) {
             nativeVoiceSetState('idle', { status: 'Toque para falar' });
@@ -130,9 +150,145 @@ export class VoiceController {
       if (this.disposed) return;
       this.defaultAutoTts = models.edgeTtsAvailable ? 'edge:pt-BR-FranciscaNeural' : null;
       this.conciergeAvailable = Boolean(models.conciergeProvider);
+      this.geminiLiveAvailable = Boolean(models.geminiLiveAvailable);
+      nativeVoiceSetConfig({ preferGeminiLive: this.shouldUseGeminiLive() });
     } catch {
       // Silencioso: mantém voz local e tenta o fluxo normal.
     }
+  }
+
+  private async handleLiveStartRequested(): Promise<void> {
+    if (!this.shouldUseGeminiLive()) {
+      nativeVoiceSetConfig({ preferGeminiLive: false });
+      nativeVoiceStart();
+      return;
+    }
+    nativeVoiceSetState('thinking', { status: 'Obtendo sessão Live...' });
+    try {
+      const live = await this.deps.client.createVoiceLiveToken();
+      if (this.disposed) return;
+      nativeVoiceStartLive({
+        wsUrl: live.wsUrl,
+        model: live.model,
+        voiceName: live.voiceName,
+      });
+    } catch {
+      if (this.disposed) return;
+      nativeVoiceSetConfig({ preferGeminiLive: false });
+      this.deps.pushToast(
+        'Gemini Live indisponível — usando Concierge + voz neural.',
+        'warning',
+      );
+      nativeVoiceStart();
+    }
+  }
+
+  private async handleLiveToolCall(callId: string, pedido: string): Promise<void> {
+    const cleanPedido = pedido.trim();
+    if (!cleanPedido) {
+      nativeVoiceLiveToolResult(callId, 'Erro: pedido vazio.');
+      return;
+    }
+    this.rememberTurn('user', cleanPedido);
+    nativeVoiceSetState('acting', { status: 'Acionando o Zerith...' });
+
+    let sessionId: string;
+    try {
+      sessionId = await this.ensureSession();
+    } catch (err) {
+      const msg = friendlyError(err);
+      nativeVoiceLiveToolResult(callId, `Não foi possível acessar a sessão do Zerith: ${msg}`);
+      return;
+    }
+
+    let started: { turnId: string };
+    try {
+      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido });
+    } catch {
+      this.clearVoiceSessionId();
+      try {
+        sessionId = await this.ensureSession();
+        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido });
+      } catch (err2) {
+        const msg = friendlyError(err2);
+        nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${msg}`);
+        return;
+      }
+    }
+
+    const turnId = started.turnId;
+    this.activeTurnId = turnId;
+    let partialText = '';
+    let settled = false;
+
+    const finish = (resultText: string) => {
+      if (settled) return;
+      settled = true;
+      nativeVoiceSetApproval(null);
+      if (this.activeTurnId === turnId) {
+        this.activeTurnId = null;
+      }
+      this.cleanupStream();
+      const compact = resultText
+        .replace(/```[\s\S]*?```/g, ' [bloco de código omitido] ')
+        .replace(/^\|[\s|:-]+\|$/gm, '')
+        .replace(/[*`#]+/g, '')
+        .replace(/\n{2,}/g, '\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+      const clipped = compact.slice(0, 1200) || 'Tarefa concluída sem texto de retorno.';
+      nativeVoiceLiveToolResult(callId, clipped);
+    };
+
+    this.cleanupStream();
+    this.unsubscribeStream = this.deps.client.subscribeTurn(turnId, {
+      onEvent: (ev) => {
+        if (this.disposed || this.activeTurnId !== turnId) return;
+        switch (ev.type) {
+          case 'delta': {
+            const chunk = typeof ev.data?.text === 'string' ? ev.data.text : '';
+            if (chunk) partialText += chunk;
+            break;
+          }
+          case 'tool_call': {
+            const toolName = String(ev.data?.name || ev.data?.tool || 'ferramenta');
+            nativeVoiceSetState('acting', { status: `Usando ${toolName}...` });
+            break;
+          }
+          case 'approval': {
+            const data = (ev.data || {}) as ApprovalEventData;
+            if (typeof data.id === 'number') {
+              const title = data.tool ? `Aprovar ${data.tool}?` : 'Aprovação necessária';
+              const detail = data.summary || 'Confirme para continuar esta ação.';
+              const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
+              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });
+            }
+            break;
+          }
+          case 'done': {
+            const finalRaw =
+              (typeof ev.data?.text === 'string' && ev.data.text.trim()) || partialText.trim();
+            if (finalRaw) this.rememberTurn('assistant', cleanForSpeech(finalRaw));
+            finish(finalRaw);
+            break;
+          }
+          case 'failed': {
+            const msg = String(ev.data?.message || ev.data?.error || 'Falha ao executar no Zerith.');
+            finish(`Falha no Zerith: ${msg}`);
+            break;
+          }
+          case 'cancelled': {
+            finish('A tarefa foi cancelada pelo usuário.');
+            break;
+          }
+        }
+      },
+      onStatus: (status) => {
+        if (status === 'error' && this.activeTurnId === turnId) {
+          finish('Conexão perdida enquanto o Zerith executava a tarefa.');
+        }
+      },
+    });
   }
 
   private async syncInventoryContextualTerms(): Promise<void> {
@@ -172,6 +328,7 @@ export class VoiceController {
   dispose(): void {
     this.disposed = true;
     this.ttsEpoch += 1;
+    nativeVoiceStopLive();
     this.unsubscribeNative?.();
     this.unsubscribeNative = null;
     this.cleanupStream();

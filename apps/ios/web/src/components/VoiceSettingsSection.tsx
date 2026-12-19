@@ -1,10 +1,15 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronRight, Loader2, Mic, ShieldAlert, Volume2 } from 'lucide-react';
+import { Check, ChevronRight, Loader2, Mic, Play, ShieldAlert, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BottomSheet } from './Sheet';
 import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak } from '../lib/bridge';
 import { getPref, PREF_KEYS, setPref } from '../lib/storage';
 import type { VoiceModelInfo, VoiceModelsResponse } from '../lib/types';
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\b429\b|rate[\s_-]?limit|too many requests|limite de requisi|quota/i.test(msg);
+}
 
 export function VoiceSettingsSection() {
   const app = useApp();
@@ -15,7 +20,7 @@ export function VoiceSettingsSection() {
   const [testing, setTesting] = useState(false);
 
   const [ttsModelId, setTtsModelId] = useState<string>(
-    () => getPref(PREF_KEYS.voiceTtsModel) || 'fish-audio/s3-pro:free',
+    () => getPref(PREF_KEYS.voiceTtsModel) || 'local:ios-speech',
   );
   const [sttModelId, setSttModelId] = useState<string>(
     () => getPref(PREF_KEYS.voiceSttModel) || 'local:ios-speech',
@@ -55,7 +60,7 @@ export function VoiceSettingsSection() {
     setPref(PREF_KEYS.voiceTtsModel, m.id);
     app.haptic('selection');
     setPicker(null);
-    app.toast(`Voz: ${m.label}${m.isFree ? ' (Grátis)' : ''}`, 'success');
+    app.toast(`Voz: ${m.label}${m.isLocal ? ' (Sem limite)' : m.isFree ? ' (Grátis)' : ''}`, 'success');
   };
 
   const chooseStt = (m: VoiceModelInfo) => {
@@ -64,7 +69,7 @@ export function VoiceSettingsSection() {
     nativeVoiceSetConfig({ useCloudStt: m.id !== 'local:ios-speech' });
     app.haptic('selection');
     setPicker(null);
-    app.toast(`Transcrição: ${m.label}${m.isFree ? ' (Grátis)' : ''}`, 'success');
+    app.toast(`Transcrição: ${m.label}${m.isLocal ? ' (Sem limite)' : m.isFree ? ' (Grátis)' : ''}`, 'success');
   };
 
   const toggleVoiceApproval = () => {
@@ -87,11 +92,18 @@ export function VoiceSettingsSection() {
         if (res.audioBase64) {
           nativeVoicePlayAudio(res.audioBase64, sample);
           app.toast(`Reproduzindo ${currentTts?.label || ttsModelId}`, 'success');
+        } else {
+          nativeVoiceSpeak(sample);
+          app.toast('Áudio vazio — usando voz nativa do iPhone', 'warning');
         }
       }
-    } catch {
+    } catch (err) {
       nativeVoiceSpeak(sample);
-      app.toast('OpenRouter indisponível — usando voz nativa do iPhone', 'warning');
+      if (isRateLimitError(err)) {
+        app.toast('Limite de requisições atingido neste modelo — usando voz nativa do iPhone', 'warning');
+      } else {
+        app.toast('OpenRouter indisponível — usando voz nativa do iPhone', 'warning');
+      }
     } finally {
       setTesting(false);
     }
@@ -99,109 +111,129 @@ export function VoiceSettingsSection() {
 
   const listForPicker = picker === 'tts' ? ttsList : picker === 'stt' ? sttList : [];
 
+  const renderBadges = (m: VoiceModelInfo | null) => {
+    if (!m) return null;
+    return (
+      <>
+        {m.isFree ? <span style={freeBadgeStyle}>GRÁTIS</span> : <span style={paidBadgeStyle}>PAGO</span>}
+        {m.isLocal ? <span style={localBadgeStyle}>SEM LIMITE</span> : null}
+      </>
+    );
+  };
+
   return (
     <section className="settings-section" aria-labelledby="sec-voice">
       <div className="settings-section-head">
         <h2 id="sec-voice" className="settings-section-title">
           Modo de Voz
         </h2>
-        <span className="settings-section-meta">
-          {loading ? 'Carregando…' : catalog?.configured ? 'OpenRouter ok' : 'Voz local'}
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 500,
+            color: loading ? 'var(--label-tertiary)' : catalog?.configured ? 'var(--ok-text)' : 'var(--label-secondary)',
+          }}
+        >
+          {loading ? 'Carregando…' : catalog?.configured ? 'OpenRouter pronto' : 'Voz local'}
         </span>
       </div>
 
-      <div className="settings-card">
+      <div className="settings-card glass">
         <button
           type="button"
-          className="settings-row settings-row--button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
           onClick={() => setPicker('tts')}
           disabled={!ttsList.length}
         >
-          <span className="settings-row-icon" aria-hidden="true">
-            <Volume2 size={17} strokeWidth={1.75} />
+          <span className="setting-label-icon" aria-hidden="true">
+            <Volume2 size={16} />
           </span>
-          <span className="settings-row-body">
-            <span className="settings-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span className="setting-row-text">
+            <span className="setting-label" style={labelWithBadgesStyle}>
               <span>Voz (TTS)</span>
-              {currentTts?.isFree ? (
-                <span style={freeBadgeStyle}>GRÁTIS</span>
-              ) : null}
+              {renderBadges(currentTts)}
             </span>
-            <span className="settings-row-sub">
-              {currentTts ? `${currentTts.label} · ${currentTts.priceLabel}` : ttsModelId}
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {currentTts ? `${currentTts.label} · ${currentTts.priceLabel}` : ttsModelId === 'local:ios-speech' ? 'Voz nativa do iPhone · Sem limite' : ttsModelId}
             </span>
           </span>
-          <ChevronRight size={16} className="settings-row-chev" aria-hidden="true" />
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
         </button>
+
+        <div className="setting-divider" role="separator" />
 
         <button
           type="button"
-          className="settings-row settings-row--button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
           onClick={() => setPicker('stt')}
           disabled={!sttList.length}
         >
-          <span className="settings-row-icon" aria-hidden="true">
-            <Mic size={17} strokeWidth={1.75} />
+          <span className="setting-label-icon" aria-hidden="true">
+            <Mic size={16} />
           </span>
-          <span className="settings-row-body">
-            <span className="settings-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span className="setting-row-text">
+            <span className="setting-label" style={labelWithBadgesStyle}>
               <span>Transcrição (STT)</span>
-              {currentStt?.isFree ? (
-                <span style={freeBadgeStyle}>GRÁTIS</span>
-              ) : null}
+              {renderBadges(currentStt)}
             </span>
-            <span className="settings-row-sub">
-              {currentStt ? `${currentStt.label} · ${currentStt.priceLabel}` : sttModelId}
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {currentStt ? `${currentStt.label} · ${currentStt.priceLabel}` : sttModelId === 'local:ios-speech' ? 'Apple Speech pt-BR · Sem limite' : sttModelId}
             </span>
           </span>
-          <ChevronRight size={16} className="settings-row-chev" aria-hidden="true" />
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
         </button>
 
-        <button
-          type="button"
-          className="settings-row settings-row--button"
-          onClick={toggleVoiceApproval}
-        >
-          <span className="settings-row-icon" aria-hidden="true">
-            <ShieldAlert size={17} strokeWidth={1.75} />
+        <div className="setting-divider" role="separator" />
+
+        <div className="setting-row">
+          <span className="setting-label-icon" aria-hidden="true">
+            <ShieldAlert size={16} />
           </span>
-          <span className="settings-row-body">
-            <span className="settings-row-title">Aprovação por voz</span>
-            <span className="settings-row-sub">
+          <div className="setting-row-text">
+            <strong className="setting-label" id="voice-approval-label">
+              Aprovação por voz
+            </strong>
+            <p className="setting-desc">
               {voiceApproval
-                ? 'Ativa para ações simples (ex.: "aprovar"/"cancelar"). Críticas pedem toque.'
+                ? 'Ativa para ações simples ("aprovar"/"cancelar"). Críticas pedem toque.'
                 : 'Desativada — toda aprovação exige toque no botão.'}
-            </span>
-          </span>
-          <span
-            aria-hidden="true"
-            style={{
-              fontSize: 12,
-              fontWeight: 600,
-              color: voiceApproval ? 'var(--ok-text)' : 'var(--label-tertiary)',
-            }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={voiceApproval}
+            aria-labelledby="voice-approval-label"
+            className={`switch ${voiceApproval ? 'is-on' : ''}`}
+            onClick={toggleVoiceApproval}
           >
-            {voiceApproval ? 'ON' : 'OFF'}
-          </span>
-        </button>
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-divider" role="separator" />
 
         <button
           type="button"
-          className="settings-row settings-row--button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
           onClick={testVoice}
           disabled={testing}
         >
-          <span className="settings-row-icon" aria-hidden="true">
-            {testing ? <Loader2 size={16} className="spin" /> : <Volume2 size={16} strokeWidth={1.75} />}
+          <span className="setting-label-icon" aria-hidden="true">
+            {testing ? <Loader2 size={16} className="spin" /> : <Play size={15} />}
           </span>
-          <span className="settings-row-body">
-            <span className="settings-row-title">Testar voz selecionada</span>
-            <span className="settings-row-sub">
+          <span className="setting-row-text">
+            <span className="setting-label">Testar voz selecionada</span>
+            <span className="setting-desc" style={{ display: 'block' }}>
               {catalog?.configured
-                ? 'A chave OpenRouter fica só no seu PC (fallback automático para o iPhone).'
-                : 'Configure a OpenRouter no PC para usar as vozes neurais; fallback local ativo.'}
+                ? 'Chave OpenRouter protegida no PC, com fallback automático para o iPhone.'
+                : 'Fallback local ativo; configure a OpenRouter no PC para usar vozes neurais.'}
             </span>
           </span>
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
         </button>
       </div>
 
@@ -209,89 +241,116 @@ export function VoiceSettingsSection() {
         <BottomSheet
           dismissible
           ariaLabel={picker === 'tts' ? 'Modelos de Voz (TTS)' : 'Modelos de Transcrição (STT)'}
+          initialFocus=".picker-item.is-selected, .picker-item"
+          className="sheet--picker"
+          layerClassName="sheet-layer--picker"
           onDismiss={() => setPicker(null)}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: 8 }}>
-            <h3 style={{ margin: '0 0 4px', fontSize: 16, fontWeight: 600 }}>
+          <div className="picker-head">
+            <span className="eyebrow">{picker === 'tts' ? 'Saída de áudio' : 'Entrada de áudio'}</span>
+            <h2 className="picker-title">
               {picker === 'tts' ? 'Modelos de Voz (TTS)' : 'Modelos de Transcrição (STT)'}
-            </h3>
-            {picker === 'stt' && catalog?.sttNote ? (
-              <p style={{ margin: '0 0 6px', fontSize: 12.5, lineHeight: 1.45, color: 'var(--label-secondary)' }}>
-                {catalog.sttNote}
-              </p>
-            ) : null}
+            </h2>
+            <p className="picker-desc">
+              {picker === 'stt' && catalog?.sttNote
+                ? catalog.sttNote
+                : picker === 'tts'
+                  ? 'A voz nativa do iPhone não tem limite de requisições. Modelos OpenRouter grátis podem sofrer limite por minuto.'
+                  : 'Escolha entre o reconhecimento nativo do iOS ou modelos de transcrição na nuvem.'}
+            </p>
+          </div>
+          <div className="picker-list" role="listbox" aria-label={picker === 'tts' ? 'Modelos de voz disponíveis' : 'Modelos de transcrição disponíveis'}>
             {listForPicker.map((m) => {
               const active = (picker === 'tts' ? ttsModelId : sttModelId) === m.id;
               return (
                 <button
                   key={m.id}
                   type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`picker-item picker-item--model ${active ? 'is-selected' : ''}`}
                   onClick={() => (picker === 'tts' ? chooseTts(m) : chooseStt(m))}
-                  style={{
-                    textAlign: 'left',
-                    padding: '12px 14px',
-                    borderRadius: 12,
-                    background: active ? 'rgba(255,255,255,0.09)' : 'rgba(255,255,255,0.035)',
-                    border: active ? '1px solid rgba(255,255,255,0.28)' : '1px solid var(--line)',
-                    color: 'var(--label-primary)',
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: 10,
-                  }}
                 >
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 14, fontWeight: 600 }}>{m.label}</span>
-                      {m.isFree ? <span style={freeBadgeStyle}>GRÁTIS</span> : <span style={paidBadgeStyle}>PAGO</span>}
-                      {m.isLocal ? <span style={localBadgeStyle}>OFFLINE</span> : null}
-                    </div>
-                    <div style={{ fontSize: 12, color: m.isFree ? 'var(--ok-text)' : 'var(--warn-text)', marginTop: 3, fontWeight: 600 }}>
+                  <span className="picker-item-icon picker-item-icon--model" aria-hidden="true">
+                    {picker === 'tts' ? <Volume2 size={16} /> : <Mic size={16} />}
+                  </span>
+                  <span className="picker-item-text">
+                    <strong style={{ flexWrap: 'wrap' }}>
+                      <span>{m.label}</span>
+                      {renderBadges(m)}
+                    </strong>
+                    <small style={{ color: m.isFree ? 'var(--ok-text)' : 'var(--warn-text)', fontWeight: 550 }}>
                       {m.priceLabel}
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--label-secondary)', marginTop: 2, lineHeight: 1.35 }}>
-                      {m.note}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--label-tertiary)', marginTop: 3, fontFamily: 'var(--mono)' }}>
-                      {m.id}
-                    </div>
-                  </div>
-                  {active ? <Check size={17} style={{ flexShrink: 0, marginTop: 2 }} /> : null}
+                    </small>
+                    <small>{m.note}</small>
+                    <small className="mono">{m.id}</small>
+                  </span>
+                  {active ? (
+                    <span className="picker-check" aria-hidden="true">
+                      <Check size={15} strokeWidth={2.6} />
+                    </span>
+                  ) : (
+                    <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+                  )}
                 </button>
               );
             })}
           </div>
+          <div className="sheet-safe-space" />
         </BottomSheet>
       ) : null}
     </section>
   );
 }
 
+const linkRowStyle = {
+  width: '100%',
+  textAlign: 'left',
+} as const;
+
+const labelWithBadgesStyle = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 6,
+  flexWrap: 'wrap',
+} as const;
+
 const freeBadgeStyle = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  height: 17,
   fontSize: 10,
   fontWeight: 700,
-  letterSpacing: 0.4,
-  padding: '2px 6px',
+  letterSpacing: '0.04em',
+  padding: '0 6px',
   borderRadius: 999,
   background: 'var(--ok-soft)',
   color: 'var(--ok-text)',
 } as const;
 
 const paidBadgeStyle = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  height: 17,
   fontSize: 10,
   fontWeight: 700,
-  letterSpacing: 0.4,
-  padding: '2px 6px',
+  letterSpacing: '0.04em',
+  padding: '0 6px',
   borderRadius: 999,
   background: 'var(--warn-soft)',
   color: 'var(--warn-text)',
 } as const;
 
 const localBadgeStyle = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  height: 17,
   fontSize: 10,
   fontWeight: 700,
-  letterSpacing: 0.4,
-  padding: '2px 6px',
+  letterSpacing: '0.04em',
+  padding: '0 6px',
   borderRadius: 999,
-  background: 'rgba(255,255,255,0.08)',
+  background: 'var(--layer-2)',
+  border: '1px solid var(--line)',
   color: 'var(--label-secondary)',
 } as const;

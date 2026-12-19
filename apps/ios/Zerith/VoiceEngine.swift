@@ -25,10 +25,10 @@ struct VoiceApprovalRequest: Equatable {
 }
 
 /// Motor nativo de voz do Zerith iOS:
-/// - STT em tempo real (`AVAudioEngine` + `SFSpeechRecognizer`, `pt-BR`, on-device quando disponível);
+/// - STT em tempo real (`AVAudioEngine` + `SFSpeechRecognizer`, `pt-BR`, reconhecedor Siri na nuvem);
 /// - Nível de áudio suavizado (RMS 0...1) para animar o orb em 60/120 fps;
-/// - VAD simples de silêncio (~0,85 s após fala) para envio automático;
-/// - TTS em fila de frases (`AVSpeechSynthesizer`) com cancelamento instantâneo (barge-in).
+/// - VAD simples de silêncio (~1,65 s após fala) para envio automático;
+/// - TTS em fila de frases (`AVSpeechSynthesizer` / `AVAudioPlayer`) com roteamento consistente no alto-falante.
 final class VoiceEngine: NSObject, ObservableObject {
     @Published var phase: VoicePhase = .idle
     @Published var statusText: String = "Toque para falar"
@@ -80,7 +80,29 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     // Configurações de VAD
     private static let speechThreshold: Double = 0.06
-    private static let silenceTimeout: TimeInterval = 0.85
+    private static let silenceTimeout: TimeInterval = 1.65
+
+    private static let contextualTerms: [String] = [
+        "Zerith", "ONT", "OLT", "GPON", "PPPoE", "VLAN",
+        "Parks", "Huawei", "ZTE", "Fiberhome", "MikroTik",
+        "BGP", "OSPF", "Amauri", "aprovar", "cancelar",
+    ]
+
+    /// Mantém a sessão consistentemente em `.playAndRecord` (evita o bug do iOS
+    /// onde alternar `.measurement` <-> `.playback` silencia o TTS ou joga o áudio
+    /// para a cápsula de ouvido em aparelhos reais).
+    private func configureAudioSessionForVoice(preferSpeaker: Bool) throws {
+        let audioSession = AVAudioSession.sharedInstance()
+        try audioSession.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetooth, .duckOthers]
+        )
+        try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        if preferSpeaker {
+            try? audioSession.overrideOutputAudioPort(.speaker)
+        }
+    }
 
     override init() {
         super.init()
@@ -147,14 +169,8 @@ final class VoiceEngine: NSObject, ObservableObject {
             return
         }
 
-        let audioSession = AVAudioSession.sharedInstance()
         do {
-            try audioSession.setCategory(
-                .playAndRecord,
-                mode: .measurement,
-                options: [.defaultToSpeaker, .allowBluetooth, .duckOthers]
-            )
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            try configureAudioSessionForVoice(preferSpeaker: false)
         } catch {
             phase = .error
             statusText = "Erro de áudio"
@@ -165,9 +181,12 @@ final class VoiceEngine: NSObject, ObservableObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if #available(iOS 13, *), recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
+        if #available(iOS 13, *) {
+            // Usa o reconhecedor Siri completo da Apple (grátis) em vez do modelo offline reduzido,
+            // que tem baixa precisão para pt-BR e termos técnicos de rede.
+            request.requiresOnDeviceRecognition = false
         }
+        request.contextualStrings = VoiceEngine.contextualTerms
         if #available(iOS 16, *) {
             request.addsPunctuation = true
         }
@@ -393,6 +412,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             audioEngine.inputNode.removeTap(onBus: 0)
             isTapInstalled = false
         }
+        audioEngine.reset()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
@@ -440,11 +460,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     private func pumpAudioQueue() {
         guard !isPlayingAudio, !isSynthesizing, !audioQueue.isEmpty else { return }
         stopListeningInternal(clearTranscript: false)
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            try audioSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
-        } catch {}
+        try? configureAudioSessionForVoice(preferSpeaker: true)
 
         let data = audioQueue.removeFirst()
         do {
@@ -524,18 +540,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     private func pumpSpeechQueue() {
         guard !isSynthesizing, !speechQueue.isEmpty else { return }
         stopListeningInternal(clearTranscript: false)
-
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            try audioSession.setCategory(
-                .playback,
-                mode: .spokenAudio,
-                options: [.duckOthers]
-            )
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
-        } catch {
-            // Segue mesmo se a troca de modo falhar; alguns simuladores ignoram.
-        }
+        try? configureAudioSessionForVoice(preferSpeaker: true)
 
         let sentence = speechQueue.removeFirst()
         let utterance = AVSpeechUtterance(string: sentence)

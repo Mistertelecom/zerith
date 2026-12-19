@@ -24,6 +24,15 @@ export function cleanForSpeech(raw: string): string {
 export class SentenceSplitter {
   private buffer = '';
   private inFence = false;
+  private minChars: number;
+
+  constructor(minChars = 24) {
+    this.minChars = minChars;
+  }
+
+  setMinChars(minChars: number): void {
+    this.minChars = minChars;
+  }
 
   push(delta: string): string[] {
     if (!delta) return [];
@@ -51,12 +60,17 @@ export class SentenceSplitter {
       return out;
     }
 
-    // Quebra em fronteira natural de frase (. ? ! \n) após pelo menos 18 chars.
+    // Quebra em fronteira natural de frase (. ? ! ; \n) respeitando o tamanho mínimo.
+    // Para chunks maiores (ex.: OpenRouter :free), só quebra em \n após 60% do mínimo
+    // para agrupar múltiplas frases em uma única requisição.
+    const minNewlineCut = this.minChars >= 120 ? Math.floor(this.minChars * 0.6) : 0;
     while (true) {
       const match = /([.?!;\n]+)(\s+|$)/.exec(this.buffer);
       if (!match || match.index === undefined) break;
       const cut = match.index + match[0].length;
-      if (cut < 18 && !match[1].includes('\n')) break;
+      const hasNewline = match[1].includes('\n');
+      if (!hasNewline && cut < this.minChars) break;
+      if (hasNewline && cut < minNewlineCut) break;
       const chunk = cleanForSpeech(this.buffer.slice(0, cut));
       this.buffer = this.buffer.slice(cut);
       if (chunk) out.push(chunk);

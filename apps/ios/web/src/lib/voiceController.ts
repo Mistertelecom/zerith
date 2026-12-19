@@ -19,21 +19,28 @@ export interface VoiceControllerDeps {
 }
 
 const DESTRUCTIVE_RE = /\b(reboot|reload|reset|factory|erase|wipe|format|shutdown|poweroff|delete|remove|rm\s+-rf|drop\s+table|truncate|uninstall)\b/i;
+const RATE_LIMIT_RE = /\b429\b|rate[\s_-]?limit|too many requests|limite de requisi|quota/i;
 
 function canConfirmByVoice(tool: string, summary: string): boolean {
   if (getPref(PREF_KEYS.voiceApproval) === '0') return false;
   return !DESTRUCTIVE_RE.test(`${tool} ${summary}`);
 }
 
+function minCharsForTtsModel(model: string): number {
+  if (model === 'local:ios-speech') return 24;
+  if (model.endsWith(':free')) return 220;
+  return 90;
+}
+
 /**
  * Conecta os eventos nativos do orb de voz (`Swift`) ao motor real do Zerith
  * usando uma ÚNICA conversa dedicada (`profile: 'voice'`, título "Voz").
  *
- * - TTS: usa o modelo selecionado pelo usuário (padrão: `fish-audio/s3-pro:free`)
- *   via PC/OpenRouter com fila ordenada e fallback automático para `AVSpeechSynthesizer`.
- * - STT: padrão grátis on-device (`local:ios-speech`); se o usuário escolher um modelo
- *   OpenRouter STT (ex.: `openai/whisper-large-v3-turbo`), transcreve o clip gravado
- *   com fallback para o texto local em caso de erro.
+ * - TTS: padrão local (`local:ios-speech`, sem limite de requisições); se o usuário
+ *   escolher um modelo OpenRouter (`:free` ou pago), agrupa frases para reduzir chamadas
+ *   e faz fallback automático para `AVSpeechSynthesizer` em caso de 429/erro.
+ * - STT: padrão grátis Apple Speech `pt-BR` (`local:ios-speech`); se o usuário escolher um
+ *   modelo OpenRouter STT, transcreve o clip gravado com fallback para o texto local.
  * - Aprovação por voz: habilitada apenas para ações não destrutivas.
  */
 export class VoiceController {
@@ -42,11 +49,12 @@ export class VoiceController {
   private activeTurnId: string | null = null;
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeNative: (() => void) | null = null;
-  private splitter = new SentenceSplitter();
+  private splitter = new SentenceSplitter(24);
   private ttsChain: Promise<void> = Promise.resolve();
   private ttsEpoch = 0;
   private spokenAny = false;
   private announcedTool = false;
+  private notifiedTtsFallback = false;
   private disposed = false;
 
   constructor(deps: VoiceControllerDeps) {
@@ -54,7 +62,7 @@ export class VoiceController {
   }
 
   private get ttsModel(): string {
-    return getPref(PREF_KEYS.voiceTtsModel) || 'fish-audio/s3-pro:free';
+    return getPref(PREF_KEYS.voiceTtsModel) || 'local:ios-speech';
   }
 
   private get sttModel(): string {
@@ -103,9 +111,26 @@ export class VoiceController {
 
   private async ensureSession(): Promise<string> {
     if (this.voiceSessionId) return this.voiceSessionId;
-    const { session } = await this.deps.client.createSession({ title: 'Voz', profile: 'voice' });
-    this.voiceSessionId = session.id;
-    return session.id;
+    try {
+      const { session } = await this.deps.client.createSession({ title: 'Voz', profile: 'voice' });
+      this.voiceSessionId = session.id;
+      return session.id;
+    } catch {
+      // Compatibilidade com PCs em versão anterior sem suporte a `profile: 'voice'`.
+      try {
+        const listed = await this.deps.client.listSessions({ query: 'Voz', limit: 10 });
+        const existing = listed.sessions.find((s) => s.title.trim().toLowerCase() === 'voz' && !s.archived);
+        if (existing) {
+          this.voiceSessionId = existing.id;
+          return existing.id;
+        }
+      } catch {
+        // Ignora e tenta criar uma sessão simples.
+      }
+      const { session } = await this.deps.client.createSession({ title: 'Voz' });
+      this.voiceSessionId = session.id;
+      return session.id;
+    }
   }
 
   private async openVoiceSession(): Promise<void> {
@@ -155,9 +180,19 @@ export class VoiceController {
         } else {
           nativeVoiceSpeak(cleaned);
         }
-      } catch {
-        // Fallback silencioso para a voz nativa do iPhone se OpenRouter estiver offline/sem chave.
+      } catch (err) {
+        // Fallback automático para a voz nativa do iPhone se OpenRouter estiver em 429/offline.
         if (!this.disposed && this.ttsEpoch === epoch) {
+          if (!this.notifiedTtsFallback) {
+            this.notifiedTtsFallback = true;
+            const msg = err instanceof Error ? err.message : String(err ?? '');
+            this.deps.pushToast(
+              RATE_LIMIT_RE.test(msg)
+                ? 'Limite de requisições no modelo de voz — usando voz do iPhone'
+                : 'Voz na nuvem indisponível — usando voz do iPhone',
+              'warning',
+            );
+          }
           nativeVoiceSpeak(cleaned);
         }
       }
@@ -204,9 +239,10 @@ export class VoiceController {
   private async handleUserSpeech(text: string): Promise<void> {
     await this.cancelActive();
     nativeVoiceSetConfig({ useCloudStt: this.sttModel !== 'local:ios-speech' });
-    this.splitter.reset();
+    this.splitter = new SentenceSplitter(minCharsForTtsModel(this.ttsModel));
     this.spokenAny = false;
     this.announcedTool = false;
+    this.notifiedTtsFallback = false;
     nativeVoiceSetState('thinking', { status: 'Pensando...' });
 
     let sessionId: string;
@@ -256,7 +292,8 @@ export class VoiceController {
             nativeVoiceSetState('acting', { status: `Usando ${toolName}...` });
             if (!this.spokenAny && !this.announcedTool) {
               this.announcedTool = true;
-              this.enqueueSentence('Verificando isso agora.');
+              // Usa voz local para o aviso curto sem gastar cota do TTS na nuvem.
+              nativeVoiceSpeak('Verificando isso agora.');
             }
             break;
           }

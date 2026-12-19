@@ -182,6 +182,27 @@ impl Store {
                 return Ok((s, false));
             }
         }
+        // Adopt the newest untagged legacy "Voz" session instead of creating duplicates.
+        if source_profile == "voice" {
+            let legacy: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM sessions WHERE source = ?1 AND source_id IS NULL AND source_profile IS NULL AND archived = 0 AND lower(trim(title)) = lower(trim(?2)) ORDER BY updated_at DESC LIMIT 1",
+                    params![source.as_str(), title],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = legacy {
+                let ts = now_ms();
+                self.conn.execute(
+                    "UPDATE sessions SET source_id = ?1, source_profile = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![source_id, source_profile, ts, id],
+                )?;
+                if let Some(s) = self.session(&id)? {
+                    return Ok((s, false));
+                }
+            }
+        }
         let id = new_id();
         let ts = now_ms();
         self.conn.execute(
@@ -658,5 +679,27 @@ mod voice_session_tests {
         assert!(!created3);
         assert_eq!(first.id, third.id);
         assert!(!third.archived);
+    }
+
+    #[test]
+    fn ensure_tagged_session_adopts_legacy_voice_session() {
+        let store = Store::open_in_memory().unwrap();
+        let legacy = store.create_session("Voz", SessionSource::Native).unwrap();
+        assert!(legacy.source_id.is_none());
+        assert!(legacy.source_profile.is_none());
+
+        let (adopted, created) = store
+            .ensure_tagged_session("Voz", SessionSource::Native, "ios-voice", "voice")
+            .unwrap();
+        assert!(!created);
+        assert_eq!(adopted.id, legacy.id);
+        assert_eq!(adopted.source_id.as_deref(), Some("ios-voice"));
+        assert_eq!(adopted.source_profile.as_deref(), Some("voice"));
+
+        let (again, created2) = store
+            .ensure_tagged_session("Voz", SessionSource::Native, "ios-voice", "voice")
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(again.id, legacy.id);
     }
 }

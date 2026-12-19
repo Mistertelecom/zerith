@@ -341,6 +341,7 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
         ("GET", ["v1", "voice", "models"]) => Ok(RouteOutcome::ok(voice::models_view(hub))),
         ("POST", ["v1", "voice", "tts"]) => voice_tts(hub, req),
         ("POST", ["v1", "voice", "stt"]) => voice_stt(hub, req),
+        ("POST", ["v1", "voice", "concierge"]) => voice_concierge(hub, req),
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
         ("GET", ["v1", "paired-devices"]) => hub.list_paired_devices().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
@@ -845,6 +846,20 @@ fn voice_stt(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
         model.as_deref(),
         language.as_deref(),
     )?;
+    Ok(RouteOutcome::ok(body))
+}
+
+fn voice_concierge(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
+    let map = body_object(req, false)?;
+    let mode = opt_string(&map, "mode")?.unwrap_or_else(|| "route".into());
+    let text = req_string(&map, "text")?;
+    let agent_reply = opt_string(&map, "agentReply")?;
+    let history = map
+        .get("history")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let body = voice::voice_concierge(hub, &mode, &text, agent_reply.as_deref(), history)?;
     Ok(RouteOutcome::ok(body))
 }
 

@@ -20,6 +20,10 @@ use crate::types::ApiError;
 const OPENROUTER_TTS_URL: &str = "https://openrouter.ai/api/v1/audio/speech";
 const OPENROUTER_STT_URL: &str = "https://openrouter.ai/api/v1/audio/transcriptions";
 const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
+const OPENCODE_GO_CHAT_URL: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
+const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+const CONCIERGE_TIMEOUT: Duration = Duration::from_secs(6);
 const NETWORK_STT_PROMPT: &str = "Zerith, ONT, OLT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, ASN, SNMP, Zabbix, Proxmox, Amauri";
 const MAX_TTS_CHARS: usize = 1500;
 const MAX_AUDIO_BYTES: usize = 4 * 1024 * 1024;
@@ -363,10 +367,259 @@ pub fn resolve_groq_key(hub: &MobileHub) -> Option<String> {
     None
 }
 
+/// Resolves the OpenCode Go API key strictly on the PC side. Never logged or sent out.
+pub fn resolve_opencode_go_key(hub: &MobileHub) -> Option<String> {
+    let settings = Settings::load(&hub.paths, Some(&hub.default_workspace)).settings;
+    let key_ref = settings
+        .providers
+        .iter()
+        .find(|p| {
+            p.name.eq_ignore_ascii_case("opencode-go") || p.name.eq_ignore_ascii_case("opencode")
+        })
+        .and_then(|p| p.api_key_ref.clone())
+        .or_else(|| {
+            settings
+                .accounts
+                .iter()
+                .find(|a| {
+                    (a.provider.eq_ignore_ascii_case("opencode-go")
+                        || a.provider.eq_ignore_ascii_case("opencode"))
+                        && a.enabled
+                })
+                .map(|a| a.api_key_ref.clone().unwrap_or_else(|| a.id.clone()))
+        });
+    for name in ["opencode-go", "opencode"] {
+        if let Ok(Some(k)) = zerith_core::secrets::resolve_api_key(name, key_ref.as_deref()) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(k) = std::env::var("OPENCODE_API_KEY") {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+struct ConciergeProvider {
+    name: &'static str,
+    url: &'static str,
+    model: &'static str,
+    api_key: String,
+}
+
+fn resolve_fast_concierge_provider(hub: &MobileHub) -> Option<ConciergeProvider> {
+    if let Some(key) = resolve_groq_key(hub) {
+        return Some(ConciergeProvider {
+            name: "groq",
+            url: GROQ_CHAT_URL,
+            model: "llama-3.1-8b-instant",
+            api_key: key,
+        });
+    }
+    if let Some(key) = resolve_opencode_go_key(hub) {
+        return Some(ConciergeProvider {
+            name: "opencode-go",
+            url: OPENCODE_GO_CHAT_URL,
+            model: "deepseek-v4.1-flash",
+            api_key: key,
+        });
+    }
+    if let Some(key) = resolve_openrouter_key(hub) {
+        return Some(ConciergeProvider {
+            name: "openrouter",
+            url: OPENROUTER_CHAT_URL,
+            model: "google/gemini-2.5-flash-lite",
+            api_key: key,
+        });
+    }
+    None
+}
+
+fn parse_concierge_route_json(raw: &str, fallback_ack: &str) -> (&'static str, String) {
+    let trimmed = raw.trim();
+    // Aceita JSON puro ou cercado por ```json ... ```
+    let stripped = if let Some(rest) = trimmed.strip_prefix("```") {
+        let body = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        body.trim().trim_end_matches("```").trim()
+    } else {
+        trimmed
+    };
+    let slice = match (stripped.find('{'), stripped.rfind('}')) {
+        (Some(start), Some(end)) if end > start => &stripped[start..=end],
+        _ => stripped,
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(slice) {
+        let action = if v["action"].as_str() == Some("chat") {
+            "chat"
+        } else {
+            "delegate"
+        };
+        let reply = v["reply"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_ack)
+            .to_string();
+        return (action, reply);
+    }
+    let clean = trimmed.chars().take(220).collect::<String>();
+    if clean.is_empty() {
+        ("delegate", fallback_ack.to_string())
+    } else {
+        ("delegate", clean)
+    }
+}
+
+/// Fast voice intermediary (no tools, tiny context):
+/// - `mode == "route"`: answers casual conversation immediately OR sends a short
+///   natural acknowledgment while the full Zerith agent executes in parallel.
+/// - `mode == "summarize"`: rewrites a technical agent reply into 1-3 natural
+///   spoken Brazilian Portuguese sentences (no markdown, tables or raw commands).
+pub fn voice_concierge(
+    hub: &MobileHub,
+    mode: &str,
+    text: &str,
+    agent_reply: Option<&str>,
+    history: &[Value],
+) -> Result<Value, ApiError> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err(ApiError::bad_request("text não pode ser vazio."));
+    }
+    let provider = resolve_fast_concierge_provider(hub).ok_or_else(|| {
+        ApiError::new(
+            503,
+            "concierge_not_configured",
+            "Nenhum provedor rápido configurado (Groq, OpenCode Go ou OpenRouter).",
+        )
+    })?;
+
+    let is_summarize = mode.eq_ignore_ascii_case("summarize");
+    let mut messages: Vec<Value> = Vec::new();
+    if is_summarize {
+        let reply_raw = agent_reply.unwrap_or("").trim();
+        if reply_raw.is_empty() {
+            return Err(ApiError::bad_request("agentReply não pode ser vazio."));
+        }
+        let clipped_reply: String = reply_raw.chars().take(4000).collect();
+        messages.push(json!({
+            "role": "system",
+            "content": "Você é a voz do Zerith conversando por telefone em português brasileiro. Transforme a resposta técnica abaixo em 1 a 3 frases curtas, naturais e diretas para serem lidas em voz alta. NÃO use markdown, listas, tabelas, asteriscos, emojis nem leia comandos/IPs inteiros se não for essencial. Preserve números importantes, nomes de clientes e o resultado final."
+        }));
+        messages.push(json!({
+            "role": "user",
+            "content": format!("Pergunta do usuário: {clean}\n\nResposta técnica do Zerith:\n{clipped_reply}")
+        }));
+    } else {
+        messages.push(json!({
+            "role": "system",
+            "content": "Você é o intermediário de voz ultra-rápido do Zerith (assistente técnico de provedor de internet). Responda SEMPRE apenas em JSON válido com exatamente duas chaves: {\"action\":\"chat\"|\"delegate\",\"reply\":\"...\"}.\n\nRegras:\n- Use \"chat\" APENAS para saudações, conversa casual, agradecimentos, confirmações simples ou dúvidas gerais rápidas que NÃO precisem acessar OLT, ONT, SSH, clientes, inventário, memória, arquivos, código ou status do PC.\n- Use \"delegate\" para QUALQUER pedido que exija consultar, verificar, gravar, configurar, buscar na memória/inventário ou executar algo no Zerith.\n- Em \"reply\", escreva em português brasileiro falado, natural, cordial e MUITO curto (1 frase curta em \"delegate\" confirmando que já está indo fazer, ou 1-2 frases em \"chat\"). Sem markdown e sem emojis."
+        }));
+        for entry in history.iter().rev().take(6).rev() {
+            let role = match entry["role"].as_str() {
+                Some("assistant") => "assistant",
+                _ => "user",
+            };
+            if let Some(t) = entry["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let clipped: String = t.chars().take(300).collect();
+                messages.push(json!({ "role": role, "content": clipped }));
+            }
+        }
+        messages.push(json!({ "role": "user", "content": clean }));
+    }
+
+    let body = json!({
+        "model": provider.model,
+        "messages": messages,
+        "temperature": if is_summarize { 0.35 } else { 0.3 },
+        "max_tokens": if is_summarize { 220 } else { 140 },
+    });
+
+    let agent = ureq::AgentBuilder::new().timeout(CONCIERGE_TIMEOUT).build();
+    let mut req = agent
+        .post(provider.url)
+        .set("Authorization", &format!("Bearer {}", provider.api_key))
+        .set("Content-Type", "application/json");
+    if provider.name == "opencode-go" {
+        req = req
+            .set("x-opencode-session", "zerith-voice-concierge")
+            .set("user-agent", concat!("zerith/", env!("CARGO_PKG_VERSION")));
+    } else if provider.name == "openrouter" {
+        req = req
+            .set("HTTP-Referer", "https://github.com/Mistertelecom/zerith")
+            .set("X-Title", "Zerith Voice Concierge");
+    }
+
+    let resp = req.send_json(body);
+    match resp {
+        Ok(r) => {
+            let v: Value = r.into_json().map_err(|e| {
+                ApiError::new(
+                    502,
+                    "concierge_parse_failed",
+                    format!("Resposta inválida do concierge: {e}"),
+                )
+            })?;
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+            if is_summarize {
+                let spoken = content.replace(['*', '`', '#'], "").trim().to_string();
+                Ok(json!({
+                    "ok": true,
+                    "mode": "summarize",
+                    "reply": spoken,
+                    "provider": provider.name,
+                    "model": provider.model,
+                }))
+            } else {
+                let (action, reply) =
+                    parse_concierge_route_json(content, "Beleza, já estou verificando isso agora.");
+                Ok(json!({
+                    "ok": true,
+                    "mode": "route",
+                    "action": action,
+                    "reply": reply,
+                    "provider": provider.name,
+                    "model": provider.model,
+                }))
+            }
+        }
+        Err(ureq::Error::Status(status, r)) => {
+            let msg = r.into_string().unwrap_or_default();
+            let short: String = msg.chars().take(200).collect();
+            Err(ApiError::new(
+                502,
+                "concierge_upstream_error",
+                format!("Concierge ({}) HTTP {status}: {short}", provider.name),
+            ))
+        }
+        Err(ureq::Error::Transport(t)) => Err(ApiError::new(
+            502,
+            "concierge_network_error",
+            format!("Falha de conexão com concierge ({}): {t}", provider.name),
+        )),
+    }
+}
+
 pub fn models_view(hub: &MobileHub) -> Value {
     let configured = resolve_openrouter_key(hub).is_some();
     let edge_tts_available = edge_tts_command().is_some();
     let groq_stt_available = resolve_groq_key(hub).is_some();
+    let concierge_provider = resolve_fast_concierge_provider(hub).map(|p| p.name);
     let default_tts = if edge_tts_available {
         DEFAULT_EDGE_TTS_MODEL
     } else {
@@ -376,6 +629,7 @@ pub fn models_view(hub: &MobileHub) -> Value {
         "configured": configured,
         "edgeTtsAvailable": edge_tts_available,
         "groqSttAvailable": groq_stt_available,
+        "conciergeProvider": concierge_provider,
         "defaults": {
             "tts": default_tts,
             "stt": DEFAULT_STT_MODEL,
@@ -933,5 +1187,26 @@ mod tests {
         assert_eq!(format_edge_rate(0.85), "-15%");
         assert_eq!(format_edge_rate(5.0), "+100%");
         assert_eq!(format_edge_rate(0.1), "-50%");
+    }
+
+    #[test]
+    fn concierge_route_json_parsing_handles_plain_fenced_and_fallback() {
+        let (a1, r1) = parse_concierge_route_json(
+            r#"{"action":"chat","reply":"Tudo ótimo! Em que posso ajudar?"}"#,
+            "ok",
+        );
+        assert_eq!(a1, "chat");
+        assert_eq!(r1, "Tudo ótimo! Em que posso ajudar?");
+
+        let (a2, r2) = parse_concierge_route_json(
+            "```json\n{\"action\":\"delegate\",\"reply\":\"Já estou checando as ONTs.\"}\n```",
+            "ok",
+        );
+        assert_eq!(a2, "delegate");
+        assert_eq!(r2, "Já estou checando as ONTs.");
+
+        let (a3, r3) = parse_concierge_route_json("Verificando agora mesmo", "fallback");
+        assert_eq!(a3, "delegate");
+        assert_eq!(r3, "Verificando agora mesmo");
     }
 }

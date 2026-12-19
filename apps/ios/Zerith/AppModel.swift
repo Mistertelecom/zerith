@@ -553,6 +553,11 @@ final class AppModel: NSObject, ObservableObject {
             if let turnMode = params["turnMode"] as? String {
                 voiceEngine.turnMode = turnMode
             }
+            if let orbStyle = params["orbStyle"] as? String, ["fluid", "constellation", "cubes"].contains(orbStyle) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.voiceEngine.orbStyle = orbStyle
+                }
+            }
             if let terms = params["contextualTerms"] as? [String] {
                 voiceEngine.setDynamicContextualTerms(terms)
             }
@@ -675,6 +680,18 @@ final class AppModel: NSObject, ObservableObject {
                 "callId": callId,
                 "pedido": pedido,
             ])
+        }
+        voiceEngine.onLiveToolCallCancelled = { [weak self] ids in
+            self?.emitVoiceEvent([
+                "type": "liveToolCancelled",
+                "ids": ids,
+            ])
+        }
+        voiceEngine.onLiveGoAway = { [weak self] in
+            self?.emitVoiceEvent(["type": "liveGoAway"])
+        }
+        voiceEngine.onOrbStyleChanged = { [weak self] style in
+            self?.emitVoiceEvent(["type": "orbStyleChanged", "style": style])
         }
         voiceEngine.onLiveDisconnected = { [weak self] reason in
             var payload: [String: Any] = ["type": "liveDisconnected"]

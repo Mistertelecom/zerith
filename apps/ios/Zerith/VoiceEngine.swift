@@ -45,6 +45,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var isHoldToTalk: Bool = false
     @Published var isLiveModeActive: Bool = false
     @Published var turnMode: String = "default"
+    @Published var orbStyle: String = "fluid"
     @Published var approval: VoiceApprovalRequest?
 
     /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
@@ -60,7 +61,10 @@ final class VoiceEngine: NSObject, ObservableObject {
     var onOpenSession: (() -> Void)?
     var onLiveStartRequested: (() -> Void)?
     var onLiveToolCall: ((String, String) -> Void)?
+    var onLiveToolCallCancelled: (([String]) -> Void)?
+    var onLiveGoAway: (() -> Void)?
     var onLiveDisconnected: ((String?) -> Void)?
+    var onOrbStyleChanged: ((String) -> Void)?
 
     /// Quando `true`, grava também o clip `.m4a` para transcrição via OpenRouter STT.
     var useCloudStt: Bool = false
@@ -166,6 +170,14 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.onToolCall = { [weak self] callId, pedido in
             guard let self = self else { return }
             self.onLiveToolCall?(callId, pedido)
+        }
+        liveClient.onToolCallCancelled = { [weak self] ids in
+            guard let self = self else { return }
+            self.onLiveToolCallCancelled?(ids)
+        }
+        liveClient.onGoAway = { [weak self] in
+            guard let self = self else { return }
+            self.onLiveGoAway?()
         }
         liveClient.onError = { [weak self] message in
             guard let self = self, self.isLiveModeActive else { return }
@@ -1061,6 +1073,20 @@ final class VoiceEngine: NSObject, ObservableObject {
         gen.prepare()
         gen.selectionChanged()
         onContinuousModeChanged?(continuousMode)
+    }
+
+    func cycleOrbStyle() {
+        let next: String
+        switch orbStyle {
+        case "fluid": next = "constellation"
+        case "constellation": next = "cubes"
+        default: next = "fluid"
+        }
+        orbStyle = next
+        let gen = UISelectionFeedbackGenerator()
+        gen.prepare()
+        gen.selectionChanged()
+        onOrbStyleChanged?(next)
     }
 
     func resetAll() {

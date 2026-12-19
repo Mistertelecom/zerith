@@ -1,6 +1,7 @@
 import Accelerate
 import AVFoundation
 import Foundation
+import SileroVAD
 
 /// Cliente Full-Duplex para o Gemini Live (`BidiGenerateContentConstrained`) em Swift 5 / iOS 16+.
 ///
@@ -16,6 +17,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onOutputTranscript: ((String) -> Void)?
     var onAudioLevel: ((Double, Double, Double, Double) -> Void)?
     var onToolCall: ((String, String) -> Void)?
+    var onToolCallCancelled: (([String]) -> Void)?
+    var onGoAway: (() -> Void)?
     var onDisconnected: ((String?) -> Void)?
     var onError: ((String) -> Void)?
 
@@ -71,6 +74,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var idleTimer: Timer?
     private var audioObservers: [NSObjectProtocol] = []
 
+    // Detecção neural de voz humana (Silero VAD v6 em CoreML / ANE, ~2MB, <2ms).
+    // Se falhar ao carregar, cai automaticamente no gate adaptativo RMS.
+    private var sileroVad: SileroVAD?
+    private var vadSampleBuffer: [Float] = []
+    private var lastVadProbability: Float = 0
+    private static let sileroChunkSize = 576
+
     private lazy var outputFormat: AVAudioFormat? = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: 24000,
@@ -121,6 +131,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.isStreamingSpeech = false
         self.lastSpeechDetectedAt = 0
         self.preRollChunks.removeAll()
+        if self.sileroVad == nil {
+            self.sileroVad = try? SileroVAD()
+        }
+        self.sileroVad?.reset()
+        self.vadSampleBuffer.removeAll()
+        self.lastVadProbability = 0
         self.stateLock.lock()
         self.lastActivityAt = Date()
         self.activeToolCalls = 0
@@ -462,6 +478,26 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             return
         }
 
+        if json["goAway"] != nil {
+            // Reconexão proativa usando sessionResumptionHandle antes do servidor encerrar.
+            DispatchQueue.main.async { [weak self] in
+                self?.onGoAway?()
+            }
+            return
+        }
+
+        if let cancellation = json["toolCallCancellation"] as? [String: Any],
+           let ids = cancellation["ids"] as? [String],
+           !ids.isEmpty {
+            for _ in ids {
+                decrementToolCalls()
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onToolCallCancelled?(ids)
+            }
+            return
+        }
+
         if let toolCall = json["toolCall"] as? [String: Any],
            let functionCalls = toolCall["functionCalls"] as? [[String: Any]] {
             for call in functionCalls {
@@ -702,6 +738,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         micConverter = nil
         isStreamingSpeech = false
         preRollChunks.removeAll()
+        vadSampleBuffer.removeAll()
+        lastVadProbability = 0
+        sileroVad?.reset()
     }
 
     private func stopPlaybackNow() {
@@ -779,14 +818,34 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         let pcmData = Data(bytes: channelPtr, count: byteCount)
         let b64 = pcmData.base64EncodedString()
 
-        // Gate adaptativo de silêncio com pre-roll (~350ms):
-        // evita enviar ruído ambiente contínuo (economizando créditos de áudio)
-        // sem cortar a primeira sílaba da fala.
+        // Alimenta o Silero VAD neural (16 kHz / 576 samples = 36ms) para diferenciar
+        // voz humana real de ruído de NOC/ventoinha/vento. Fallback automático em RMS.
+        if let vad = sileroVad {
+            let n = Int(converted.frameLength)
+            for i in 0..<n {
+                vadSampleBuffer.append(Float(channelPtr[i]) / 32768.0)
+            }
+            while vadSampleBuffer.count >= GeminiLiveClient.sileroChunkSize {
+                let chunk = Array(vadSampleBuffer.prefix(GeminiLiveClient.sileroChunkSize))
+                vadSampleBuffer.removeFirst(GeminiLiveClient.sileroChunkSize)
+                if let p = try? vad.process(chunk) {
+                    lastVadProbability = p
+                }
+            }
+        }
+
+        // Gate neural Silero (com pre-roll ~350ms e hangover 1,2s) ou fallback RMS adaptativo.
         if bands.energy < 0.14 {
             noiseFloor = noiseFloor * 0.95 + bands.energy * 0.05
         }
-        let speechGate = max(0.055, noiseFloor * 2.4)
-        if bands.energy > speechGate {
+        let isHumanSpeech: Bool
+        if sileroVad != nil {
+            isHumanSpeech = (lastVadProbability > 0.48) || (bands.energy > max(0.22, noiseFloor * 4.0))
+        } else {
+            let speechGate = max(0.055, noiseFloor * 2.4)
+            isHumanSpeech = bands.energy > speechGate
+        }
+        if isHumanSpeech {
             lastSpeechDetectedAt = now
             touchActivity()
             if !isStreamingSpeech {

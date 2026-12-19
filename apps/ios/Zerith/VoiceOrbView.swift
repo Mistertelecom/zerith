@@ -427,19 +427,25 @@ private struct VoiceFullscreenView: View {
 
                     Spacer()
 
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(voice.isLiveModeActive ? Color(red: 0.26, green: 0.94, blue: 0.76) : palette.primary)
-                            .frame(width: 7, height: 7)
-                            .shadow(color: (voice.isLiveModeActive ? Color(red: 0.26, green: 0.94, blue: 0.76) : palette.primary).opacity(0.85), radius: 5, x: 0, y: 0)
-                        Text(voice.isLiveModeActive ? "Live · Duplex" : "Zerith Voz")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(Color.white.opacity(0.92))
+                    Button {
+                        voice.cycleOrbStyle()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Circle()
+                                .fill(voice.isLiveModeActive ? Color(red: 0.26, green: 0.94, blue: 0.76) : palette.primary)
+                                .frame(width: 7, height: 7)
+                                .shadow(color: (voice.isLiveModeActive ? Color(red: 0.26, green: 0.94, blue: 0.76) : palette.primary).opacity(0.85), radius: 5, x: 0, y: 0)
+                            Text(voice.isLiveModeActive ? "Live · Duplex" : "Zerith Voz")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(Color.white.opacity(0.92))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(Color.white.opacity(0.05)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 1))
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(Color.white.opacity(0.05)))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 1))
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Alternar estilo visual do orb")
 
                     Spacer()
 
@@ -465,6 +471,7 @@ private struct VoiceFullscreenView: View {
                     if MetalVoiceOrbView.isSupported {
                         MetalVoiceOrbView(
                             phase: voice.phase,
+                            style: voice.orbStyle,
                             level: voice.audioLevel,
                             bass: voice.bassLevel,
                             mid: voice.midLevel,

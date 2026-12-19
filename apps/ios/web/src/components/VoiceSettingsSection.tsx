@@ -14,6 +14,12 @@ const GEMINI_LIVE_VOICES: Array<{ id: string; label: string; note: string }> = [
   { id: 'Fenrir', label: 'Fenrir', note: 'Masculina direta e energética.' },
 ];
 
+const ORB_STYLES: Array<{ id: string; label: string; note: string }> = [
+  { id: 'fluid', label: 'Fluid', note: 'Aurora líquida volumétrica reativa às 3 bandas (padrão).' },
+  { id: 'constellation', label: 'Constellation', note: 'Constelação 3D com nós estelares e filamentos luminosos.' },
+  { id: 'cubes', label: 'Kinetic Cubes', note: 'Cluster cristalino 3D giratório com pulso de graves e agudos.' },
+];
+
 function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /\b429\b|rate[\s_-]?limit|too many requests|limite de requisi|quota/i.test(msg);
@@ -24,11 +30,14 @@ export function VoiceSettingsSection() {
   const client = app.client;
   const [catalog, setCatalog] = useState<VoiceModelsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | null>(null);
+  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | 'orbStyle' | null>(null);
   const [testing, setTesting] = useState(false);
 
   const [geminiVoice, setGeminiVoice] = useState<string>(
     () => getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede',
+  );
+  const [orbStyle, setOrbStyle] = useState<string>(
+    () => getPref(PREF_KEYS.voiceOrbStyle) || 'fluid',
   );
 
   const [ttsModelId, setTtsModelId] = useState<string>(
@@ -150,6 +159,16 @@ export function VoiceSettingsSection() {
     app.haptic('selection');
     setPicker(null);
     app.toast(`Voz Gemini 4 Live: ${voiceId}`, 'success');
+  };
+
+  const chooseOrbStyle = (styleId: string) => {
+    setOrbStyle(styleId);
+    setPref(PREF_KEYS.voiceOrbStyle, styleId);
+    nativeVoiceSetConfig({ orbStyle: styleId });
+    app.haptic('selection');
+    setPicker(null);
+    const label = ORB_STYLES.find((s) => s.id === styleId)?.label || styleId;
+    app.toast(`Estilo do Orb: ${label}`, 'success');
   };
 
   const testVoice = async () => {
@@ -274,6 +293,26 @@ export function VoiceSettingsSection() {
             <span className="setting-label">Voz do Gemini 4 Live</span>
             <span className="setting-desc" style={{ display: 'block' }}>
               {GEMINI_LIVE_VOICES.find((v) => v.id === geminiVoice)?.label || geminiVoice} · usada na sessão Full-Duplex
+            </span>
+          </span>
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+        </button>
+
+        <div className="setting-divider" role="separator" />
+
+        <button
+          type="button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
+          onClick={() => setPicker('orbStyle')}
+        >
+          <span className="setting-label-icon" aria-hidden="true">
+            <Radio size={16} />
+          </span>
+          <span className="setting-row-text">
+            <span className="setting-label">Estilo do Orb (Metal)</span>
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {ORB_STYLES.find((s) => s.id === orbStyle)?.label || orbStyle} · toque no título do orb para alternar
             </span>
           </span>
           <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
@@ -438,7 +477,55 @@ export function VoiceSettingsSection() {
         </button>
       </div>
 
-      {picker === 'geminiVoice' ? (
+      {picker === 'orbStyle' ? (
+        <BottomSheet
+          dismissible
+          ariaLabel="Estilo do Orb (Metal)"
+          initialFocus=".picker-item.is-selected, .picker-item"
+          className="sheet--picker"
+          layerClassName="sheet-layer--picker"
+          onDismiss={() => setPicker(null)}
+        >
+          <div className="picker-head">
+            <span className="eyebrow">AIOrb · Metal 60–120 fps</span>
+            <h2 className="picker-title">Escolha o estilo visual do orb</h2>
+            <p className="picker-desc">
+              Você também pode tocar no título no topo da tela de voz para alternar na hora.
+            </p>
+          </div>
+          <div className="picker-list" role="listbox" aria-label="Estilos do orb">
+            {ORB_STYLES.map((s) => {
+              const active = orbStyle === s.id;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`picker-item picker-item--model ${active ? 'is-selected' : ''}`}
+                  onClick={() => chooseOrbStyle(s.id)}
+                >
+                  <span className="picker-item-icon picker-item-icon--model" aria-hidden="true">
+                    <Radio size={16} />
+                  </span>
+                  <span className="picker-item-text">
+                    <strong>{s.label}</strong>
+                    <small>{s.note}</small>
+                  </span>
+                  {active ? (
+                    <span className="picker-check" aria-hidden="true">
+                      <Check size={15} strokeWidth={2.6} />
+                    </span>
+                  ) : (
+                    <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div className="sheet-safe-space" />
+        </BottomSheet>
+      ) : picker === 'geminiVoice' ? (
         <BottomSheet
           dismissible
           ariaLabel="Voz do Gemini 4 Live"

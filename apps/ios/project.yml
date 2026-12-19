@@ -18,14 +18,19 @@ options:
   createIntermediateGroups: true
   groupSortPosition: top
 
+packages:
+  SileroVAD:
+    url: https://github.com/paean-ai/silero-vad-swift.git
+    from: "1.0.0"
+
 # Configurações comuns a todos os targets. As mesmas chaves também aparecem
 # no target para ficarem explícitas no .xcodeproj gerado.
 settings:
   base:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    MARKETING_VERSION: "1.7.0"
-    CURRENT_PROJECT_VERSION: "13"
+    MARKETING_VERSION: "1.8.0"
+    CURRENT_PROJECT_VERSION: "14"
     SWIFT_STRICT_CONCURRENCY: minimal
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 
@@ -34,6 +39,9 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
+
+    dependencies:
+      - package: SileroVAD
 
     sources:
       # Fontes Swift, Assets.xcassets e (se existir) nada de Web aqui: a pasta
@@ -64,8 +72,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-        MARKETING_VERSION: "1.7.0"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "1.8.0"
+        CURRENT_PROJECT_VERSION: "14"
         SWIFT_STRICT_CONCURRENCY: minimal
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO

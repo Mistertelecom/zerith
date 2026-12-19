@@ -1,7 +1,7 @@
 {
   "name": "zerith-mobile-web",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Zerith para iPhone — UI móvel (React 18 + TypeScript + Vite), embutida no shell SwiftUI/WKWebView e instalável como PWA.",
   "type": "module",
   "scripts": {

@@ -70,6 +70,7 @@ export class VoiceController {
   private conciergeAvailable: boolean | null = null;
   private geminiLiveAvailable: boolean | null = null;
   private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  private activeLiveCallTurns = new Map<string, string>();
   private disposed = false;
 
   constructor(deps: VoiceControllerDeps) {
@@ -104,6 +105,7 @@ export class VoiceController {
       useCloudStt: this.sttModel !== 'local:ios-speech',
       continuousMode: getPref(PREF_KEYS.voiceContinuous) === '1',
       turnMode: getTurnMode(),
+      orbStyle: getPref(PREF_KEYS.voiceOrbStyle) || 'fluid',
     });
     void this.syncInventoryContextualTerms();
     void this.syncVoiceCapabilities();
@@ -143,6 +145,27 @@ export class VoiceController {
         case 'liveToolCall':
           void this.handleLiveToolCall(ev.callId, ev.pedido);
           break;
+        case 'liveToolCancelled':
+          for (const cid of ev.ids || []) {
+            const tid = this.activeLiveCallTurns.get(cid);
+            this.activeLiveCallTurns.delete(cid);
+            if (tid) {
+              if (this.activeTurnId === tid) {
+                this.activeTurnId = null;
+                this.cleanupStream();
+                nativeVoiceSetApproval(null);
+              }
+              void this.deps.client.cancelTurn(tid).catch(() => undefined);
+            }
+          }
+          break;
+        case 'liveGoAway':
+          // Reconexão proativa preservando sessionResumptionHandle.
+          void this.handleLiveStartRequested();
+          break;
+        case 'orbStyleChanged':
+          setPref(PREF_KEYS.voiceOrbStyle, ev.style);
+          break;
         case 'liveDisconnected':
           if (ev.reason) {
             this.deps.pushToast('Gemini Live encerrado — toque para reconectar ou usar Concierge.', 'warning');
@@ -167,6 +190,7 @@ export class VoiceController {
       nativeVoiceSetConfig({
         preferGeminiLive: this.shouldUseGeminiLive(),
         turnMode: getTurnMode(),
+        orbStyle: getPref(PREF_KEYS.voiceOrbStyle) || 'fluid',
       });
     } catch {
       // Silencioso: mantém voz local e tenta o fluxo normal.
@@ -235,12 +259,14 @@ export class VoiceController {
 
     const turnId = started.turnId;
     this.activeTurnId = turnId;
+    this.activeLiveCallTurns.set(callId, turnId);
     let partialText = '';
     let settled = false;
 
     const finish = (resultText: string) => {
       if (settled) return;
       settled = true;
+      this.activeLiveCallTurns.delete(callId);
       nativeVoiceSetApproval(null);
       if (this.activeTurnId === turnId) {
         this.activeTurnId = null;

@@ -396,6 +396,9 @@ export type NativeVoiceEvent =
   | { type: 'openSession' }
   | { type: 'liveStartRequested' }
   | { type: 'liveToolCall'; callId: string; pedido: string }
+  | { type: 'liveToolCancelled'; ids: string[] }
+  | { type: 'liveGoAway' }
+  | { type: 'orbStyleChanged'; style: string }
   | { type: 'liveDisconnected'; reason?: string };
 
 const voiceListeners = new Set<(ev: NativeVoiceEvent) => void>();
@@ -472,6 +475,7 @@ export function nativeVoiceSetConfig(cfg: {
   continuousMode?: boolean;
   preferGeminiLive?: boolean;
   turnMode?: string;
+  orbStyle?: string;
   contextualTerms?: string[];
 }): void {
   if (!hasNativeBridge()) return;

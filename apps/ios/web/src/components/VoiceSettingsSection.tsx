@@ -40,6 +40,10 @@ export function VoiceSettingsSection() {
       .then((res) => {
         if (!alive) return;
         setCatalog(res);
+        // Se o usuário ainda não escolheu uma voz e o PC tem Edge Neural grátis, seleciona automaticamente.
+        if (!getPref(PREF_KEYS.voiceTtsModel) && res.edgeTtsAvailable) {
+          setTtsModelId('edge:pt-BR-FranciscaNeural');
+        }
       })
       .catch(() => {
         if (!alive) return;
@@ -153,11 +157,13 @@ export function VoiceSettingsSection() {
         >
           {loading
             ? 'Carregando…'
-            : catalog?.edgeTtsAvailable
-              ? 'Neural PC pronto'
-              : catalog?.configured
-                ? 'OpenRouter pronto'
-                : 'Voz local'}
+            : catalog?.conciergeProvider
+              ? `Concierge (${catalog.conciergeProvider})`
+              : catalog?.edgeTtsAvailable
+                ? 'Neural PC pronto'
+                : catalog?.configured
+                  ? 'OpenRouter pronto'
+                  : 'Voz local'}
         </span>
       </div>
 

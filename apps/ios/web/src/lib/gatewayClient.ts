@@ -24,6 +24,8 @@ import type {
   TurnSubscriptionHandlers,
   UpdateSessionInput,
   UsageResponse,
+  VoiceConciergeRequest,
+  VoiceConciergeResponse,
   VoiceModelsResponse,
   VoiceSttResponse,
   VoiceTtsResponse,
@@ -392,6 +394,14 @@ export class GatewayClient implements ZerithClient {
       method: 'POST',
       body: input,
       timeoutMs: 25_000,
+    });
+  }
+
+  voiceConcierge(input: VoiceConciergeRequest): Promise<VoiceConciergeResponse> {
+    return this.request<VoiceConciergeResponse>('/v1/voice/concierge', {
+      method: 'POST',
+      body: input,
+      timeoutMs: 6_500,
     });
   }
 

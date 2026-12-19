@@ -47,6 +47,7 @@ function minCharsForTtsModel(model: string): number {
 export class VoiceController {
   private readonly deps: VoiceControllerDeps;
   private voiceSessionId: string | null = null;
+  private ensureSessionPromise: Promise<string> | null = null;
   private activeTurnId: string | null = null;
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeNative: (() => void) | null = null;
@@ -56,18 +57,31 @@ export class VoiceController {
   private spokenAny = false;
   private announcedTool = false;
   private notifiedTtsFallback = false;
+  private defaultAutoTts: string | null = null;
+  private conciergeAvailable: boolean | null = null;
+  private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
   private disposed = false;
 
   constructor(deps: VoiceControllerDeps) {
     this.deps = deps;
+    this.voiceSessionId = getPref(PREF_KEYS.voiceSessionId) || null;
   }
 
   private get ttsModel(): string {
-    return getPref(PREF_KEYS.voiceTtsModel) || 'local:ios-speech';
+    return getPref(PREF_KEYS.voiceTtsModel) || this.defaultAutoTts || 'local:ios-speech';
   }
 
   private get sttModel(): string {
     return getPref(PREF_KEYS.voiceSttModel) || 'local:ios-speech';
+  }
+
+  private rememberTurn(role: 'user' | 'assistant', text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+    this.recentTurns.push({ role, text: clean.slice(0, 300) });
+    if (this.recentTurns.length > 6) {
+      this.recentTurns = this.recentTurns.slice(-6);
+    }
   }
 
   start(): void {
@@ -77,6 +91,7 @@ export class VoiceController {
       continuousMode: getPref(PREF_KEYS.voiceContinuous) === '1',
     });
     void this.syncInventoryContextualTerms();
+    void this.syncVoiceCapabilities();
     this.unsubscribeNative = onVoiceEvent((ev) => {
       if (this.disposed) return;
       switch (ev.type) {
@@ -107,6 +122,17 @@ export class VoiceController {
           break;
       }
     });
+  }
+
+  private async syncVoiceCapabilities(): Promise<void> {
+    try {
+      const models = await this.deps.client.getVoiceModels();
+      if (this.disposed) return;
+      this.defaultAutoTts = models.edgeTtsAvailable ? 'edge:pt-BR-FranciscaNeural' : null;
+      this.conciergeAvailable = Boolean(models.conciergeProvider);
+    } catch {
+      // Silencioso: mantém voz local e tenta o fluxo normal.
+    }
   }
 
   private async syncInventoryContextualTerms(): Promise<void> {
@@ -151,27 +177,54 @@ export class VoiceController {
     this.cleanupStream();
   }
 
+  private saveVoiceSessionId(id: string): void {
+    this.voiceSessionId = id;
+    setPref(PREF_KEYS.voiceSessionId, id);
+  }
+
+  private clearVoiceSessionId(): void {
+    this.voiceSessionId = null;
+    setPref(PREF_KEYS.voiceSessionId, '');
+  }
+
   private async ensureSession(): Promise<string> {
     if (this.voiceSessionId) return this.voiceSessionId;
-    try {
-      const { session } = await this.deps.client.createSession({ title: 'Voz', profile: 'voice' });
-      this.voiceSessionId = session.id;
-      return session.id;
-    } catch {
-      // Compatibilidade com PCs em versão anterior sem suporte a `profile: 'voice'`.
+    if (this.ensureSessionPromise) return this.ensureSessionPromise;
+
+    const promise = (async () => {
+      // 1. Reutiliza primeiro qualquer sessão "Voz" existente (evita duplicatas em PCs novos ou legados).
       try {
-        const listed = await this.deps.client.listSessions({ query: 'Voz', limit: 10 });
-        const existing = listed.sessions.find((s) => s.title.trim().toLowerCase() === 'voz' && !s.archived);
+        const listed = await this.deps.client.listSessions({ limit: 40 });
+        const existing = listed.sessions.find(
+          (s) => !s.archived && (s.sourceProfile === 'voice' || s.title.trim().toLowerCase() === 'voz'),
+        );
         if (existing) {
-          this.voiceSessionId = existing.id;
+          this.saveVoiceSessionId(existing.id);
           return existing.id;
         }
       } catch {
-        // Ignora e tenta criar uma sessão simples.
+        // Segue para criação caso a listagem falhe momentaneamente.
       }
-      const { session } = await this.deps.client.createSession({ title: 'Voz' });
-      this.voiceSessionId = session.id;
-      return session.id;
+
+      // 2. Só cria uma sessão nova se realmente não existir nenhuma "Voz".
+      try {
+        const { session } = await this.deps.client.createSession({ title: 'Voz', profile: 'voice' });
+        this.saveVoiceSessionId(session.id);
+        return session.id;
+      } catch {
+        const { session } = await this.deps.client.createSession({ title: 'Voz' });
+        this.saveVoiceSessionId(session.id);
+        return session.id;
+      }
+    })();
+
+    this.ensureSessionPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.ensureSessionPromise === promise) {
+        this.ensureSessionPromise = null;
+      }
     }
   }
 
@@ -285,7 +338,42 @@ export class VoiceController {
     this.spokenAny = false;
     this.announcedTool = false;
     this.notifiedTtsFallback = false;
-    nativeVoiceSetState('thinking', { status: 'Pensando...' });
+    const historySnapshot = [...this.recentTurns];
+    this.rememberTurn('user', text);
+    nativeVoiceSetState('thinking', { status: 'Ouvindo e entendendo...' });
+
+    // Intermediário ultra-rápido (Concierge):
+    // - Conversa casual -> responde em ~0,3–0,6s sem acordar o agente pesado.
+    // - Comando técnico/PC -> fala um ack humano imediato ENQUANTO o Zerith executa em paralelo.
+    let conciergeUsed = false;
+    if (this.conciergeAvailable !== false) {
+      try {
+        const routed = await this.deps.client.voiceConcierge({
+          mode: 'route',
+          text,
+          history: historySnapshot,
+        });
+        if (this.disposed) return;
+        this.conciergeAvailable = true;
+        conciergeUsed = true;
+        const fastReply = (routed.reply || '').trim();
+        if (routed.action === 'chat' && fastReply) {
+          this.spokenAny = true;
+          this.rememberTurn('assistant', fastReply);
+          this.enqueueSentence(fastReply);
+          return;
+        }
+        if (fastReply) {
+          this.announcedTool = true;
+          this.enqueueSentence(fastReply);
+        }
+      } catch {
+        // PC antigo sem /v1/voice/concierge ou provedor offline -> segue o fluxo padrão.
+        conciergeUsed = false;
+      }
+    }
+
+    nativeVoiceSetState('thinking', { status: conciergeUsed ? 'Acionando o Zerith...' : 'Pensando...' });
 
     let sessionId: string;
     try {
@@ -299,8 +387,8 @@ export class VoiceController {
     try {
       started = await this.deps.client.startTurn(sessionId, { text });
     } catch {
-      // Se a sessão antiga foi removida no PC, recria e tenta uma vez.
-      this.voiceSessionId = null;
+      // Se a sessão antiga foi removida no PC, limpa o cache e tenta uma vez.
+      this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
         started = await this.deps.client.startTurn(sessionId, { text });
@@ -322,10 +410,12 @@ export class VoiceController {
             const chunk = typeof ev.data?.text === 'string' ? ev.data.text : '';
             if (!chunk) return;
             fallbackText += chunk;
-            const sentences = this.splitter.push(chunk);
-            for (const s of sentences) {
-              this.spokenAny = true;
-              this.enqueueSentence(s);
+            if (!conciergeUsed) {
+              const sentences = this.splitter.push(chunk);
+              for (const s of sentences) {
+                this.spokenAny = true;
+                this.enqueueSentence(s);
+              }
             }
             break;
           }
@@ -355,18 +445,50 @@ export class VoiceController {
             break;
           }
           case 'done': {
-            const tail = this.splitter.flush();
-            if (tail) {
-              this.spokenAny = true;
-              this.enqueueSentence(tail);
-            } else if (!this.spokenAny && typeof ev.data?.text === 'string' && ev.data.text.trim()) {
-              this.spokenAny = true;
-              this.enqueueSentence(ev.data.text);
-            } else if (!this.spokenAny && fallbackText.trim()) {
-              this.spokenAny = true;
-              this.enqueueSentence(fallbackText);
-            } else if (!this.spokenAny) {
-              nativeVoiceSetState('idle', { status: 'Toque para falar' });
+            const finalRaw =
+              (typeof ev.data?.text === 'string' && ev.data.text.trim()) || fallbackText.trim();
+            if (conciergeUsed && finalRaw) {
+              const cleanShort = cleanForSpeech(finalRaw);
+              const needsSummary =
+                cleanShort.length > 220 || finalRaw.includes('```') || finalRaw.includes('| ---');
+              if (!needsSummary && cleanShort) {
+                this.spokenAny = true;
+                this.rememberTurn('assistant', cleanShort);
+                this.enqueueSentence(cleanShort);
+              } else {
+                const epoch = this.ttsEpoch;
+                void this.deps.client
+                  .voiceConcierge({ mode: 'summarize', text, agentReply: finalRaw })
+                  .then((res) => {
+                    if (this.disposed || this.ttsEpoch !== epoch) return;
+                    const spoken = (res.reply || '').trim() || cleanShort;
+                    if (spoken) {
+                      this.spokenAny = true;
+                      this.rememberTurn('assistant', spoken);
+                      this.enqueueSentence(spoken);
+                    }
+                  })
+                  .catch(() => {
+                    if (this.disposed || this.ttsEpoch !== epoch) return;
+                    if (cleanShort) {
+                      this.spokenAny = true;
+                      this.rememberTurn('assistant', cleanShort);
+                      this.enqueueSentence(cleanShort);
+                    }
+                  });
+              }
+            } else {
+              const tail = this.splitter.flush();
+              if (tail) {
+                this.spokenAny = true;
+                this.enqueueSentence(tail);
+              } else if (!this.spokenAny && finalRaw) {
+                this.spokenAny = true;
+                this.enqueueSentence(finalRaw);
+              } else if (!this.spokenAny) {
+                nativeVoiceSetState('idle', { status: 'Toque para falar' });
+              }
+              if (finalRaw) this.rememberTurn('assistant', cleanForSpeech(finalRaw));
             }
             nativeVoiceSetApproval(null);
             this.activeTurnId = null;

@@ -63,6 +63,8 @@ import type {
   UpdateSessionInput,
   UsageResponse,
   UsageInfo,
+  VoiceConciergeRequest,
+  VoiceConciergeResponse,
   VoiceModelsResponse,
   VoiceSttResponse,
   VoiceTtsResponse,
@@ -729,6 +731,27 @@ export class DemoClient implements ZerithClient {
 
   async voiceStt(): Promise<VoiceSttResponse> {
     throw new GatewayError('openrouter_not_configured', 'No modo demonstração, a transcrição usa o reconhecimento do iPhone.', 503);
+  }
+
+  async voiceConcierge(input: VoiceConciergeRequest): Promise<VoiceConciergeResponse> {
+    await sleep(160);
+    if (input.mode === 'summarize') {
+      return {
+        ok: true,
+        mode: 'summarize',
+        reply: (input.agentReply || 'Pronto, concluí a verificação.').slice(0, 180),
+        provider: 'demo',
+        model: 'demo-fast',
+      };
+    }
+    return {
+      ok: true,
+      mode: 'route',
+      action: 'delegate',
+      reply: 'Beleza, já estou verificando isso agora.',
+      provider: 'demo',
+      model: 'demo-fast',
+    };
   }
 
   async listDevices(): Promise<DevicesResponse> {

@@ -1,4 +1,6 @@
 import {
+  currentLifecycle,
+  nativeNotifyLocal,
   nativeVoiceCancelSpeech,
   nativeVoiceLiveToolResult,
   nativeVoicePlayAudio,
@@ -277,6 +279,9 @@ export class VoiceController {
               const detail = data.summary || 'Confirme para continuar esta ação.';
               const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
               nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });
+              if (currentLifecycle() !== 'active') {
+                nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
+              }
             }
             break;
           }
@@ -284,6 +289,9 @@ export class VoiceController {
             const finalRaw =
               (typeof ev.data?.text === 'string' && ev.data.text.trim()) || partialText.trim();
             if (finalRaw) this.rememberTurn('assistant', cleanForSpeech(finalRaw));
+            if (currentLifecycle() !== 'active') {
+              nativeNotifyLocal('Zerith concluiu', cleanForSpeech(finalRaw) || 'Tarefa finalizada no PC.');
+            }
             finish(finalRaw);
             break;
           }
@@ -628,12 +636,18 @@ export class VoiceController {
                   : `Ação crítica em ${data.tool || 'equipamento'}. Confirme tocando no botão.`,
               );
               nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });
+              if (currentLifecycle() !== 'active') {
+                nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
+              }
             }
             break;
           }
           case 'done': {
             const finalRaw =
               (typeof ev.data?.text === 'string' && ev.data.text.trim()) || fallbackText.trim();
+            if (currentLifecycle() !== 'active') {
+              nativeNotifyLocal('Zerith concluiu', cleanForSpeech(finalRaw) || 'Tarefa finalizada no PC.');
+            }
             if (conciergeUsed && finalRaw) {
               const cleanShort = cleanForSpeech(finalRaw);
               const needsSummary =

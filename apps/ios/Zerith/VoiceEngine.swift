@@ -223,7 +223,12 @@ final class VoiceEngine: NSObject, ObservableObject {
                     self.phase = .thinking
                     self.statusText = "Conectando Live..."
                     self.spokenCaption = ""
-                    self.liveClient.connect(wsUrl: wsUrl, model: model, voiceName: voiceName)
+                    self.liveClient.connect(
+                        wsUrl: wsUrl,
+                        model: model,
+                        voiceName: voiceName,
+                        contextualTerms: self.mergedContextualStrings()
+                    )
                     self.triggerHaptic(.light)
                 }
             }
@@ -234,9 +239,13 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.sendToolResponse(callId: callId, result: result)
     }
 
-    func stopGeminiLive() {
+    func interruptLiveSpeechOnly() {
+        liveClient.interruptSpeechOnly()
+    }
+
+    func stopGeminiLive(clearResumption: Bool = true) {
         DispatchQueue.main.async {
-            self.liveClient.disconnect()
+            self.liveClient.disconnect(clearResumption: clearResumption)
             if self.isLiveModeActive {
                 self.isLiveModeActive = false
                 UIApplication.shared.isIdleTimerDisabled = false

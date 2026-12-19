@@ -34,6 +34,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var webSocketTask: URLSessionWebSocketTask?
     private var model: String = "models/gemini-4-live"
     private var voiceName: String = "Aoede"
+    private var activeContextualTerms: [String] = []
+    private var sessionResumptionHandle: String?
+    private var resumptionSavedAt: Date?
+    private static let resumptionMaxAgeSeconds: TimeInterval = 600.0
 
     private let audioEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
@@ -93,8 +97,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     6. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
     """
 
-    func connect(wsUrl: String, model: String, voiceName: String) {
-        disconnect(reason: nil, notify: false)
+    func connect(wsUrl: String, model: String, voiceName: String, contextualTerms: [String] = []) {
+        disconnect(reason: nil, notify: false, clearResumption: false)
 
         guard let url = URL(string: wsUrl) else {
             DispatchQueue.main.async {
@@ -106,6 +110,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
         self.model = model
         self.voiceName = voiceName
+        self.activeContextualTerms = contextualTerms
         self.isDisconnecting = false
         self.didEmitDisconnect = false
         self.isSetupComplete = false
@@ -218,11 +223,37 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         sendJSON(payload)
     }
 
-    func disconnect() {
-        disconnect(reason: nil, notify: false)
+    func disconnect(clearResumption: Bool = true) {
+        disconnect(reason: nil, notify: false, clearResumption: clearResumption)
     }
 
-    private func disconnect(reason: String?, notify: Bool) {
+    func interruptSpeechOnly() {
+        audioQueue.async { [weak self] in
+            self?.stopPlaybackNow()
+        }
+        accumulatedOutputTranscript = ""
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isConnected, !self.isDisconnecting else { return }
+            self.onAudioLevel?(0, 0, 0, 0)
+            self.onPhaseChanged?(.listening, "Live · Ouvindo...")
+        }
+    }
+
+    private func validResumptionHandle() -> String? {
+        guard let handle = sessionResumptionHandle,
+              !handle.isEmpty,
+              let saved = resumptionSavedAt,
+              Date().timeIntervalSince(saved) <= GeminiLiveClient.resumptionMaxAgeSeconds else {
+            return nil
+        }
+        return handle
+    }
+
+    private func disconnect(reason: String?, notify: Bool, clearResumption: Bool = false) {
+        if clearResumption {
+            sessionResumptionHandle = nil
+            resumptionSavedAt = nil
+        }
         if isDisconnecting { return }
         isDisconnecting = true
         isConnected = false
@@ -297,56 +328,62 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     // MARK: - Protocolo BidiGenerateContentConstrained
 
     private func sendSetupMessage() {
-        let setup: [String: Any] = [
-            "setup": [
-                "model": model,
-                "generationConfig": [
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": [
-                        "voiceConfig": [
-                            "prebuiltVoiceConfig": [
-                                "voiceName": voiceName,
-                            ],
+        var promptText = GeminiLiveClient.systemPrompt
+        let terms = activeContextualTerms.prefix(40).filter { !$0.isEmpty }
+        if !terms.isEmpty {
+            promptText += "\nClientes, equipamentos e termos conhecidos desta rede: \(terms.joined(separator: ", "))."
+        }
+        var setupInner: [String: Any] = [
+            "model": model,
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": [
+                    "voiceConfig": [
+                        "prebuiltVoiceConfig": [
+                            "voiceName": voiceName,
                         ],
                     ],
                 ],
-                "systemInstruction": [
-                    "parts": [
-                        ["text": GeminiLiveClient.systemPrompt],
-                    ],
+            ],
+            "systemInstruction": [
+                "parts": [
+                    ["text": promptText],
                 ],
-                "inputAudioTranscription": [String: Any](),
-                "outputAudioTranscription": [String: Any](),
-                "contextWindowCompression": [
-                    "triggerTokens": 12000,
-                    "slidingWindow": [
-                        "targetTokens": 6000,
-                    ],
+            ],
+            "inputAudioTranscription": [String: Any](),
+            "outputAudioTranscription": [String: Any](),
+            "contextWindowCompression": [
+                "triggerTokens": 12000,
+                "slidingWindow": [
+                    "targetTokens": 6000,
                 ],
-                "tools": [
-                    [
-                        "functionDeclarations": [
-                            [
-                                "name": "executar_no_zerith",
-                                "description": "Executa qualquer pedido técnico, de rede (OLT, ONT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, consulta de cliente/inventário, memória, arquivos, código ou ação no PC usando o agente completo Zerith.",
-                                "behavior": "NON_BLOCKING",
-                                "parameters": [
-                                    "type": "OBJECT",
-                                    "properties": [
-                                        "pedido": [
-                                            "type": "STRING",
-                                            "description": "Descrição clara e completa do pedido para o Zerith executar, preservando nomes de clientes, modelos e detalhes.",
-                                        ],
+            ],
+            "tools": [
+                [
+                    "functionDeclarations": [
+                        [
+                            "name": "executar_no_zerith",
+                            "description": "Executa qualquer pedido técnico, de rede (OLT, ONT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, consulta de cliente/inventário, memória, arquivos, código ou ação no PC usando o agente completo Zerith.",
+                            "behavior": "NON_BLOCKING",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "pedido": [
+                                        "type": "STRING",
+                                        "description": "Descrição clara e completa do pedido para o Zerith executar, preservando nomes de clientes, modelos e detalhes.",
                                     ],
-                                    "required": ["pedido"],
                                 ],
+                                "required": ["pedido"],
                             ],
                         ],
                     ],
                 ],
             ],
         ]
-        sendJSON(setup)
+        if let handle = validResumptionHandle() {
+            setupInner["sessionResumption"] = ["handle": handle]
+        }
+        sendJSON(["setup": setupInner])
     }
 
     private func sendJSON(_ object: [String: Any]) {
@@ -400,6 +437,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private func handleServerData(_ data: Data) {
         guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
             return
+        }
+
+        if let resumption = json["sessionResumptionUpdate"] as? [String: Any] {
+            let resumable = (resumption["resumable"] as? Bool) ?? true
+            if resumable, let handle = resumption["newHandle"] as? String, !handle.isEmpty {
+                sessionResumptionHandle = handle
+                resumptionSavedAt = Date()
+            }
         }
 
         if json["setupComplete"] != nil {
@@ -673,16 +718,30 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isConnected, isSetupComplete, !isDisconnecting else { return }
 
-        // Bloqueia eco acústico do alto-falante voltando pro microfone enquanto o
-        // Gemini Live fala (+ cooldown de 450ms após o último buffer de saída).
+        // Bloqueia eco acústico no viva-voz mantendo mic mutado durante fala + cooldown (450ms).
+        // Quando há fone/AirPods conectado (sem eco acústico), permite barge-in real por cima da fala!
         let now = Date().timeIntervalSinceReferenceDate
+        let bands = VoiceEngine.computeFrequencyBands(from: buffer)
         if isPlaybackOrCooldownActive(now: now) {
-            isStreamingSpeech = false
-            preRollChunks.removeAll()
-            return
+            if GeminiLiveClient.hasExternalAudioOutput() {
+                let bargeInGate = max(0.10, noiseFloor * 3.0)
+                if bands.energy > bargeInGate {
+                    stopPlaybackNow()
+                    DispatchQueue.main.async {
+                        self.onPhaseChanged?(.listening, "Live · Ouvindo...")
+                    }
+                } else {
+                    isStreamingSpeech = false
+                    preRollChunks.removeAll()
+                    return
+                }
+            } else {
+                isStreamingSpeech = false
+                preRollChunks.removeAll()
+                return
+            }
         }
 
-        let bands = VoiceEngine.computeFrequencyBands(from: buffer)
         if now - lastMicSendTime >= 0.03 {
             lastMicSendTime = now
             DispatchQueue.main.async {

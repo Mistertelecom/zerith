@@ -87,6 +87,7 @@ final class AppModel: NSObject, ObservableObject {
     private var isScreenCaptured = false
     /// Evita dois prompts de Face ID/senha simultâneos.
     private var isAuthenticating = false
+    private var shortcutObserver: NSObjectProtocol?
     private static let defaultAuthReason = "Desbloqueie o Zerith para continuar."
 
     // MARK: - Ciclo de vida
@@ -130,6 +131,16 @@ final class AppModel: NSObject, ObservableObject {
         userContentController.add(WeakScriptMessageHandler(delegate: self), name: AppModel.bridgeName)
 
         wireVoiceCallbacks()
+        shortcutObserver = NotificationCenter.default.addObserver(
+            forName: .zerithOpenVoiceLive,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.showVoiceOrb = true
+            self.isVoiceExpanded = true
+            self.voiceEngine.startListening()
+        }
 
         createdWebView.navigationDelegate = self
         createdWebView.uiDelegate = self
@@ -469,6 +480,15 @@ final class AppModel: NSObject, ObservableObject {
         case "clearBadge":
             updateBadge(count: 0, requestID: id)
 
+        case "notifyLocal":
+            let title = AppModel.nonEmptyString(params["title"]) ?? "Zerith"
+            let bodyText = AppModel.nonEmptyString(params["body"]) ?? ""
+            guard !bodyText.isEmpty else {
+                resolveError(id, code: "invalid_params", message: "notifyLocal exige body não vazio.")
+                return
+            }
+            sendLocalNotification(title: title, body: bodyText, requestID: id)
+
         case "authenticate":
             // Face ID / Touch ID com fallback para a senha do aparelho
             // (LAContext.evaluatePolicy(.deviceOwnerAuthentication)).
@@ -770,6 +790,50 @@ final class AppModel: NSObject, ObservableObject {
                 self?.resolve(id, value: true)
             } else {
                 self?.resolveError(id, code: "open_failed", message: "Não foi possível abrir o link.")
+            }
+        }
+    }
+
+    deinit {
+        if let obs = shortcutObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func sendLocalNotification(title: String, body: String, requestID: String) {
+        let center = UNUserNotificationCenter.current()
+        let fire = { [weak self] in
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: "zerith-\(UUID().uuidString)", content: content, trigger: nil)
+            center.add(req) { error in
+                DispatchQueue.main.async {
+                    if let error = error {
+                        self?.resolveError(requestID, code: "notify_failed", message: error.localizedDescription)
+                    } else {
+                        self?.resolve(requestID, value: true)
+                    }
+                }
+            }
+        }
+        center.getNotificationSettings { settings in
+            if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { fire() }
+                    else {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.resolve(requestID, value: false)
+                        }
+                    }
+                }
+            } else if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+                fire()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.resolve(requestID, value: false)
+                }
             }
         }
     }

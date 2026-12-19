@@ -23,20 +23,20 @@ import type { Bootstrap, ModelInfo, SessionSummary, StartTurnInput, StartTurnRes
 
 const SUGGESTIONS: Array<{ label: string; prompt: string }> = [
   {
-    label: 'Incidente de rede',
-    prompt: 'A sessão BGP do PoP Norte caiu depois das 14h. Investigue os peers e me diga o que fazer.',
+    label: 'Autorizar ONT disponível',
+    prompt: 'Verifique as ONTs disponíveis na OLT e me diga qual está pronta para autorizar.',
   },
   {
-    label: 'Revisar um PR',
-    prompt: 'Revise o PR #482 (cache de sessões do gateway) e aponte o que é bloqueante antes do merge.',
+    label: 'Ver sinal óptico',
+    prompt: 'Consulte o sinal óptico (Rx/Tx) das ONTs mais críticas ou do último cliente que mexemos.',
   },
   {
-    label: 'Automatizar runbook',
-    prompt: 'Feche o playbook de provisionamento de OLT com rollback e valide o cenário de timeout no laboratório.',
+    label: 'Checar quedas PPPoE',
+    prompt: 'Verifique sessões PPPoE caídas ou com reconexões recentes no concentrador.',
   },
   {
-    label: 'Planejar uma janela',
-    prompt: 'Quero agendar uma janela de manutenção para aplicar a mudança do BGP. O que preciso decidir?',
+    label: 'Status Zabbix / OLT',
+    prompt: 'Me traga um resumo rápido de alertas ativos no Zabbix e saúde das OLTs.',
   },
 ];
 

@@ -23,7 +23,8 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, type ChatHandoff } from '../app-context';
-import { getTurnMode } from '../lib/storage';
+import { getTurnMode, PREF_KEYS, setPref } from '../lib/storage';
+import { currentLifecycle, nativeNotifyLocal, nativeVoiceSetConfig } from '../lib/bridge';
 import { BrandMark, ProviderDot } from './Brand';
 import { Markdown } from './Markdown';
 import { BottomSheet } from './Sheet';
@@ -80,6 +81,7 @@ import type {
   StartTurnResponse,
   StreamStatus,
   TurnEvent,
+  TurnMode,
 } from '../lib/types';
 
 interface DisplayMessage {
@@ -165,6 +167,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   const [steering, setSteering] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [turnMode, setTurnMode] = useState<TurnMode>(() => getTurnMode());
   const [sheet, setSheet] = useState<SheetKind>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renameBusy, setRenameBusy] = useState(false);
@@ -266,7 +269,17 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             if (TERMINAL.has(ev.type)) next = reconcileDecisions(next);
             return next;
           });
-          if (TERMINAL.has(ev.type)) setStreamStatus(null);
+          if (TERMINAL.has(ev.type)) {
+            setStreamStatus(null);
+            if (ev.type === 'done' && currentLifecycle() !== 'active') {
+              const txt = typeof ev.data?.text === 'string' ? ev.data.text.trim() : '';
+              nativeNotifyLocal('Zerith concluiu', txt ? txt.slice(0, 140) : 'Resposta pronta no chat.');
+            }
+          } else if (ev.type === 'approval' && currentLifecycle() !== 'active') {
+            const tool = String(ev.data?.tool || 'ação');
+            const summary = String(ev.data?.summary || 'Confirme no Zerith.');
+            nativeNotifyLocal(`Aprovar ${tool}? · Zerith`, summary);
+          }
         },
         onStatus: (status: StreamStatus) => {
           if (!aliveRef.current || liveRef.current?.turnId !== turnId) return;
@@ -1234,6 +1247,51 @@ export function Chat({ sessionId, handoff }: ChatProps) {
               </button>
             </div>
           ) : null}
+          <div style={{ display: 'flex', justifyContent: 'flex-start', padding: '0 2px 6px' }}>
+            <button
+              type="button"
+              onClick={() => {
+                const order: TurnMode[] = ['autoSafe', 'default', 'plan'];
+                const idx = order.indexOf(turnMode);
+                const next = order[(idx + 1) % order.length];
+                setTurnMode(next);
+                setPref(PREF_KEYS.turnMode, next);
+                nativeVoiceSetConfig({ turnMode: next });
+                app.haptic('selection');
+                const label =
+                  next === 'autoSafe'
+                    ? 'Autônomo (com travas)'
+                    : next === 'plan'
+                      ? 'Plano (somente leitura)'
+                      : 'Padrão (pede confirmação)';
+                app.toast(`Modo: ${label}`, 'info');
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                height: 24,
+                padding: '0 10px',
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 600,
+                background: turnMode === 'autoSafe' ? 'var(--ok-soft)' : 'var(--layer-2)',
+                color: turnMode === 'autoSafe' ? 'var(--ok-text)' : 'var(--label-secondary)',
+                border: '1px solid var(--line)',
+              }}
+              aria-label="Trocar modo de permissão"
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: turnMode === 'autoSafe' ? 'var(--ok-text)' : turnMode === 'plan' ? 'var(--warn-text)' : 'var(--label-tertiary)',
+                }}
+              />
+              {turnMode === 'autoSafe' ? 'Autônomo' : turnMode === 'plan' ? 'Plano' : 'Padrão'}
+            </button>
+          </div>
           <form className={`composer ${streaming ? 'composer--streaming' : ''}`} onSubmit={onComposerSubmit}>
             <textarea
               ref={textareaRef}

@@ -28,6 +28,7 @@ export type NativeAction =
   | 'getDeviceInfo'
   | 'setBadge'
   | 'clearBadge'
+  | 'notifyLocal'
   | 'setVoiceOrbVisible'
   | 'voiceStart'
   | 'voiceStop'
@@ -495,6 +496,11 @@ export function nativeVoiceSetApproval(
 ): void {
   if (!hasNativeBridge()) return;
   callNative('voiceSetApproval', approval ? { ...approval } : { clear: true }, 5000).catch(() => undefined);
+}
+
+export function nativeNotifyLocal(title: string, body: string): void {
+  if (!hasNativeBridge() || !body.trim()) return;
+  callNative('notifyLocal', { title, body: body.trim().slice(0, 220) }, 5000).catch(() => undefined);
 }
 
 export type { DeviceInfo };

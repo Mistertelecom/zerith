@@ -527,19 +527,25 @@ private struct VoiceFullscreenView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 28)
                     } else if voice.phase == .listening || voice.phase == .thinking || voice.phase == .acting {
-                        Text(voice.transcript.isEmpty ? "Ex.: \"grave a ONT disponível para Amauri\"" : voice.transcript)
-                            .font(.system(size: 19, weight: .medium))
-                            .foregroundColor(voice.transcript.isEmpty ? ZerithPalette.labelSecondary.opacity(0.75) : .white)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(4)
-                            .padding(.horizontal, 28)
+                        ScrollView(.vertical, showsIndicators: false) {
+                            Text(voice.transcript.isEmpty ? "Ex.: \"grave a ONT disponível para Amauri\"" : voice.transcript)
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundColor(voice.transcript.isEmpty ? ZerithPalette.labelSecondary.opacity(0.75) : .white)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 28)
+                        }
+                        .frame(maxHeight: 124)
                     } else if !voice.spokenCaption.isEmpty {
-                        Text(voice.spokenCaption)
-                            .font(.system(size: 16.5, weight: .regular))
-                            .foregroundColor(Color.white.opacity(0.92))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(5)
-                            .padding(.horizontal, 28)
+                        ScrollView(.vertical, showsIndicators: false) {
+                            Text(voice.spokenCaption)
+                                .font(.system(size: 16.5, weight: .regular))
+                                .foregroundColor(Color.white.opacity(0.92))
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 28)
+                        }
+                        .frame(maxHeight: 124)
                     } else {
                         Text("Toque para falar ou segure o orb em locais barulhentos.")
                             .font(.system(size: 14))
@@ -716,6 +722,10 @@ private struct VoiceFullscreenView: View {
     }
 
     private func handlePrimaryOrbTap() {
+        if voice.isLiveModeActive && voice.phase == .speaking {
+            voice.interruptLiveSpeechOnly()
+            return
+        }
         if voice.isLiveModeActive && voice.phase != .approval {
             voice.stopGeminiLive()
             return
@@ -740,6 +750,9 @@ private struct VoiceFullscreenView: View {
     }
 
     private var primaryButtonIcon: String {
+        if voice.isLiveModeActive && voice.phase == .speaking {
+            return "hand.raised.fill"
+        }
         switch voice.phase {
         case .listening: return "arrow.up"
         case .thinking, .acting: return "stop.fill"
@@ -748,6 +761,9 @@ private struct VoiceFullscreenView: View {
     }
 
     private var primaryButtonLabel: String {
+        if voice.isLiveModeActive && voice.phase == .speaking {
+            return "Cortar fala"
+        }
         switch voice.phase {
         case .listening: return "Enviar agora"
         case .speaking: return "Interromper e falar"

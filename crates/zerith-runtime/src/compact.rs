@@ -1595,15 +1595,21 @@ pub fn auto_compact_routed_at(
     // first step then has to shrink under pressure.
     let history = history.max(1) * (window_of(limit) / DEFAULT_CONTEXT).clamp(1, 8);
     // The comfort cap applies to every conversation; an imported one keeps
-    // its own (lower) cap, and its first-turn summary.
+    // its own (lower) cap ONLY until Zerith writes its first summary so it
+    // stops thrashing every turn once the old dump is summarized.
     let comfort = settings.context.comfort_tokens;
-    let imported_cap =
-        if settings.context.imported_compact_tokens > 0 && is_imported(store, session_id) {
-            settings.context.imported_compact_tokens
-        } else {
-            0
-        };
-    // A native chat past the comfort cap: the window line drops to it.
+    let imported_needs_first_summary = settings.context.imported_compact_tokens > 0
+        && is_imported(store, session_id)
+        && !replay_items(&store.history_rows(session_id, history.max(1))?)
+            .iter()
+            .any(|i| i.summary_row.is_some());
+    let imported_cap = if imported_needs_first_summary {
+        settings.context.imported_compact_tokens
+    } else {
+        0
+    };
+    // A native chat (or an already-summarized imported chat) past the comfort
+    // cap: the window line drops to it.
     let limit = match (imported_cap, comfort) {
         (0, c) if c > 0 => Some(
             limit
@@ -1769,6 +1775,19 @@ fn compaction_needed(
     } else {
         0
     };
+    // Anti-thrashing guard: after a summary already exists, skip another
+    // synchronous compaction if the plan would only reclaim a tiny fraction
+    // while still comfortably inside the model's real window.
+    let hard_line = (window_line as f64 / scale) as usize;
+    if !first_here && hist.tokens() <= hard_line {
+        let Some(b) = hist.plan_span(keep) else {
+            return Ok(None);
+        };
+        let span_tokens: usize = hist.items[..b].iter().map(|i| cost(&i.msg)).sum();
+        if span_tokens < (line / 4).max(4_000) {
+            return Ok(None);
+        }
+    }
     Ok(Some((keep, hist)))
 }
 
@@ -2797,6 +2816,101 @@ mod tests {
             .id;
         fill(&store, &other);
         assert!(at(&other, 0).is_none());
+    }
+
+    #[test]
+    fn imported_session_does_not_thrash_after_first_summary() {
+        let store = Store::open_in_memory().unwrap();
+        let sid = store
+            .create_session("hermes-thrash", SessionSource::Hermes)
+            .unwrap()
+            .id;
+        let big = "a".repeat(24_000);
+        for _ in 0..8 {
+            store
+                .append(&sid, &NewMessage::new(Role::User, "go"))
+                .unwrap();
+            store
+                .append(&sid, &NewMessage::new(Role::Assistant, &big))
+                .unwrap();
+        }
+        let c = Cancel::default();
+        let mut pcfg =
+            zerith_providers::ProviderConfig::new(zerith_providers::ProviderKind::OpenAi)
+                .with_key("dummy")
+                .with_model("deepseek-v4.1-flash");
+        pcfg.base_url = "http://127.0.0.1:9/v1".into();
+        let client = Client::new(pcfg).unwrap();
+        let settings = zerith_core::Settings::default();
+        // Seed a Zerith summary row so `!first_here` holds.
+        let rows = store.history_rows(&sid, 40).unwrap();
+        let first_id = rows[0].id;
+        let second_id = rows[1].id;
+        store
+            .append(
+                &sid,
+                &NewMessage {
+                    raw: Some(json!({
+                        "summary": {
+                            "start_id": first_id,
+                            "end_id": second_id,
+                            "supersedes": []
+                        }
+                    })),
+                    ..NewMessage::new(Role::User, format!("{SUMMARY_HEADER}\nresumo"))
+                },
+            )
+            .unwrap();
+        // Remaining history is ~42k estimated tokens (over imported_compact_tokens=40k,
+        // way below comfort_tokens=200k). After the first Zerith summary it must NOT
+        // trigger another compaction on every turn.
+        assert!(auto_compact_routed_at(
+            &store,
+            &settings,
+            &client,
+            &sid,
+            "deepseek-v4.1-flash",
+            40,
+            75,
+            &c
+        )
+        .unwrap()
+        .is_none());
+        // Anti-thrashing guard inside compaction_needed: when a summary already
+        // exists and the planned span is smaller than line/4, skip compaction.
+        let small = store
+            .create_session("small-thrash", SessionSource::Native)
+            .unwrap()
+            .id;
+        for _ in 0..4 {
+            store
+                .append(&small, &NewMessage::new(Role::User, "p"))
+                .unwrap();
+            store
+                .append(&small, &NewMessage::new(Role::Assistant, "r".repeat(2_000)))
+                .unwrap();
+        }
+        let srows = store.history_rows(&small, 40).unwrap();
+        store
+            .append(
+                &small,
+                &NewMessage {
+                    raw: Some(json!({
+                        "summary": {
+                            "start_id": srows[0].id,
+                            "end_id": srows[1].id,
+                            "supersedes": []
+                        }
+                    })),
+                    ..NewMessage::new(Role::User, format!("{SUMMARY_HEADER}\nresumo"))
+                },
+            )
+            .unwrap();
+        assert!(
+            compaction_needed(&store, &small, 40, Some(64_000), 75, 10_000)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

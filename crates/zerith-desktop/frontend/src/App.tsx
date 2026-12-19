@@ -97,6 +97,7 @@ const MODEL_KEY = "zerith.model";
 const EXECUTOR_MODEL_KEY = "zerith.executorModel";
 const ORCHESTRATOR_KEY = "zerith.orchestrator";
 const EFFORT_KEY = "zerith.effort";
+const MODE_KEY = "zerith.mode";
 const MAX_CACHED_TURNS = 8;
 // Stored rows read per page; "carregar anteriores" asks for one more page.
 const HISTORY_PAGE = 400;
@@ -297,7 +298,23 @@ export default function App() {
         .filter((c) => c.subagent_model != null && c.models.length)
         .map((c) => c.name),
     );
-  const [mode, setMode] = useState<string>("default");
+  const [mode, setModeState] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(MODE_KEY);
+      return MODES.some(([k]) => k === saved) ? (saved as string) : "default";
+    } catch {
+      return "default";
+    }
+  });
+  const setMode = useCallback((v: string) => {
+    const valid = MODES.some(([k]) => k === v) ? v : "default";
+    setModeState(valid);
+    try {
+      localStorage.setItem(MODE_KEY, valid);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [effort, setEffortState] = useState<string>(
     () => localStorage.getItem(EFFORT_KEY) || "auto",
   );
@@ -966,7 +983,7 @@ export default function App() {
       // An approved plan switches mode in the backend; keep the picker in step
       // so the next turn is not sent back into plan mode.
       if (event.type === "modeChanged") {
-        if (id === selectedRef.current) setMode(event.mode);
+        if (id === selectedRef.current) setModeState(event.mode);
         return;
       }
       if (event.type === "route") {

@@ -13,9 +13,11 @@ import {
 } from "lucide-react";
 import {
   mobileApi,
+  trayApi,
   type MobilePairing,
   type MobileStatus,
   type PairedDeviceView,
+  type TrayPrefs,
 } from "../lib/api";
 import { Card, Field } from "./ui";
 
@@ -61,6 +63,8 @@ export function DevicesTab() {
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
   const [devicesSupported, setDevicesSupported] = useState<boolean>(true);
   const [copied, setCopied] = useState<"code" | "link" | null>(null);
+  const [trayPrefs, setTrayPrefs] = useState<TrayPrefs | null>(null);
+  const [trayBusy, setTrayBusy] = useState<string | null>(null);
 
   const baselineIdsRef = useRef<Set<string>>(new Set());
   const pairingStartedAtRef = useRef<number>(0);
@@ -104,6 +108,7 @@ export function DevicesTab() {
 
   useEffect(() => {
     void refresh(true);
+    void trayApi.get().then(setTrayPrefs).catch(() => undefined);
     const id = window.setInterval(() => {
       void refresh(false);
     }, 5000);
@@ -188,6 +193,34 @@ export function DevicesTab() {
       setError(String(e));
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleReconnect = async () => {
+    setBusy("reconnect");
+    setError(null);
+    setNotice(null);
+    try {
+      const st = await mobileApi.reconnect();
+      applyStatus(st, false);
+      setNotice("Reconectando ao gateway…");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleTrayPref = async (key: keyof TrayPrefs, next: boolean) => {
+    setTrayBusy(key);
+    setError(null);
+    try {
+      const updated = await trayApi.set({ [key]: next });
+      setTrayPrefs(updated);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTrayBusy(null);
     }
   };
 
@@ -311,6 +344,18 @@ export function DevicesTab() {
                   {busy === "pair" ? <Loader2 size={14} className="spin" /> : <QrCode size={14} />}
                   Gerar QR Code
                 </button>
+                {status.connectorState !== "online" ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleReconnect()}
+                    disabled={busy !== null}
+                    title="Reiniciar conexão com o gateway"
+                  >
+                    {busy === "reconnect" ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+                    Reconectar agora
+                  </button>
+                ) : null}
                 {status.managedByDesktop ? (
                   <button
                     type="button"
@@ -600,6 +645,68 @@ export function DevicesTab() {
           </div>
         </div>
       </Card>
+
+      {trayPrefs ? (
+        <Card>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>Segundo plano e Bandeja</div>
+              <div style={{ fontSize: 11.5, opacity: 0.68, marginTop: 2 }}>
+                Mantém o iPhone conectado mesmo quando você fecha a janela principal.
+              </div>
+            </div>
+
+            {([
+              {
+                key: "closeToTray",
+                label: "Minimizar para a bandeja ao fechar",
+                desc: "Clicar no X esconde o app no ícone do relógio em vez de encerrar a conexão.",
+              },
+              {
+                key: "startWithWindows",
+                label: "Iniciar Zerith com o Windows",
+                desc: "Abre automaticamente minimizado na bandeja quando você entra no Windows.",
+              },
+              {
+                key: "autoStartMobile",
+                label: "Conectar iPhone automaticamente ao abrir o Zerith",
+                desc: "Inicia o conector do gateway em segundo plano se mobile.toml já estiver configurado.",
+              },
+            ] as const).map((item) => {
+              const checked = trayPrefs[item.key];
+              const isBusy = trayBusy === item.key;
+              return (
+                <label
+                  key={item.key}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    background: "rgba(255,255,255,0.04)",
+                    border: "1px solid rgba(255,255,255,0.08)",
+                    cursor: isBusy ? "wait" : "pointer",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.label}</div>
+                    <div style={{ fontSize: 11.5, opacity: 0.65 }}>{item.desc}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={trayBusy !== null}
+                    onChange={(e) => void toggleTrayPref(item.key, e.target.checked)}
+                    style={{ width: 16, height: 16, accentColor: "var(--accent, #ffffff)", flexShrink: 0 }}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </Card>
+      ) : null}
     </div>
   );
 }

@@ -31,7 +31,7 @@ zerith-importers = { path = "../zerith-importers" }
 zerith-workflows = { path = "../zerith-workflows" }
 zerith-update = { path = "../zerith-update" }
 zerith-mobile = { path = "../zerith-mobile" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true

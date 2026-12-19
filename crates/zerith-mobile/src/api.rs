@@ -343,6 +343,7 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
         ("POST", ["v1", "voice", "stt"]) => voice_stt(hub, req),
         ("POST", ["v1", "voice", "concierge"]) => voice_concierge(hub, req),
         ("POST", ["v1", "voice", "live-token"]) => voice_live_token(hub, req),
+        ("POST", ["v1", "attachments"]) => upload_attachment(hub, req),
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
         ("GET", ["v1", "paired-devices"]) => hub.list_paired_devices().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
@@ -387,6 +388,7 @@ fn known_path(seg: &[&str]) -> bool {
             | ["v1", "usage"]
             | ["v1", "quotas"]
             | ["v1", "voice", "live-token"]
+            | ["v1", "attachments"]
             | ["v1", "pairing"]
             | ["v1", "sessions"]
             | ["v1", "sessions", _]
@@ -738,9 +740,127 @@ fn delete_session(hub: &MobileHub, id: &str) -> Result<RouteOutcome, ApiError> {
 // Turns
 // ---------------------------------------------------------------------------
 
+const MAX_IMAGE_ATTACHMENT_BYTES: usize = 3 * 1024 * 1024;
+const MAX_IMAGE_ATTACHMENTS_PER_TURN: usize = 4;
+
+fn save_image_attachment(root: &Path, data: &str) -> Result<(String, &'static str, usize), ApiError> {
+    let trimmed = data.trim();
+    let b64 = match trimmed.strip_prefix("data:") {
+        Some(rest) => rest
+            .split_once(',')
+            .map(|(_, body)| body)
+            .ok_or_else(|| ApiError::bad_request("data URL de imagem inválida."))?,
+        None => trimmed,
+    };
+    if b64.is_empty() {
+        return Err(ApiError::bad_request("imagem vazia."));
+    }
+    if b64.len() > MAX_IMAGE_ATTACHMENT_BYTES / 3 * 4 + 16 {
+        return Err(ApiError::bad_request("imagem maior que o limite de 3 MB."));
+    }
+    let bytes = voice::base64_decode(b64)
+        .map_err(|_| ApiError::bad_request("imagem corrompida (base64 inválido)."))?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+        return Err(ApiError::bad_request("imagem maior que o limite de 3 MB."));
+    }
+    let mime = zerith_providers::images::sniff_mime(&bytes)
+        .ok_or_else(|| ApiError::bad_request("só aceito imagens png, jpg, webp ou gif."))?;
+    let ext = match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let dir = root.join("attachments");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        ApiError::new(
+            500,
+            "internal_error",
+            format!("Não foi possível criar pasta de anexos: {e}"),
+        )
+    })?;
+    let path = dir.join(format!("{:016x}.{ext}", hasher.finish()));
+    if !path.is_file() {
+        std::fs::write(&path, &bytes).map_err(|e| {
+            ApiError::new(
+                500,
+                "internal_error",
+                format!("Não foi possível gravar o anexo: {e}"),
+            )
+        })?;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    Ok((normalized, mime, bytes.len()))
+}
+
+fn upload_attachment(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
+    let map = body_object(req, false)?;
+    let data = req_string(&map, "data")?;
+    let (path, mime, size) = save_image_attachment(hub.paths.root(), &data)?;
+    Ok(RouteOutcome::created(json!({
+        "path": path,
+        "mime": mime,
+        "size": size,
+    })))
+}
+
 fn start_turn(hub: &MobileHub, session_id: &str, req: &Request) -> Result<RouteOutcome, ApiError> {
     let map = body_object(req, false)?;
-    let text = req_string(&map, "text")?;
+    let raw_text = opt_string(&map, "text")?.unwrap_or_default();
+    let mut image_refs = Vec::new();
+    if let Some(arr) = map.get("attachments").and_then(Value::as_array) {
+        if arr.len() > MAX_IMAGE_ATTACHMENTS_PER_TURN {
+            return Err(ApiError::bad_request(format!(
+                "máximo de {MAX_IMAGE_ATTACHMENTS_PER_TURN} imagens por mensagem."
+            )));
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| ApiError::bad_request("anexo inválido (esperado objeto)."))?;
+            let data = obj
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("anexo sem campo 'data'."))?;
+            let label_raw = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("imagem");
+            let label: String = label_raw
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '\r' | '\n'))
+                .take(40)
+                .collect();
+            let safe_label = if label.is_empty() {
+                format!("imagem-{}", idx + 1)
+            } else {
+                label
+            };
+            let (path, _, _) = save_image_attachment(hub.paths.root(), data)?;
+            image_refs.push(format!("![{safe_label}]({path})"));
+        }
+    }
+    let text = if image_refs.is_empty() {
+        if raw_text.trim().is_empty() {
+            return Err(ApiError::bad_request("campo 'text' obrigatório."));
+        }
+        raw_text
+    } else {
+        let body = if raw_text.trim().is_empty() {
+            "Analise esta imagem."
+        } else {
+            raw_text.trim()
+        };
+        format!("{}\n\n{body}", image_refs.join("\n"))
+    };
     let input = StartTurnInput {
         text,
         model: opt_string(&map, "model")?,
@@ -892,4 +1012,52 @@ pub fn placeholder_title(title: &str) -> bool {
 /// `Paths::with_root` convenience (tests build hubs with a temporary root).
 pub fn paths_with_root(root: &Path) -> Paths {
     Paths::with_root(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE_PX_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn save_image_attachment_writes_valid_png_and_rejects_bad_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_url = format!("data:image/png;base64,{ONE_PX_PNG_B64}");
+        let (path, mime, size) = save_image_attachment(dir.path(), &data_url).unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(size > 0);
+        assert!(path.ends_with(".png"));
+        assert!(Path::new(&path).is_file());
+
+        let err = save_image_attachment(dir.path(), "aGVsbG8=").unwrap_err();
+        assert_eq!(err.status, 400);
+    }
+
+    #[test]
+    fn post_attachments_route_stores_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_root(dir.path());
+        let hub = MobileHub::new(
+            paths,
+            crate::config::MobileConfig::default(),
+            std::sync::Arc::new(crate::engine::RuntimeExecutor),
+        );
+        let req = Request {
+            method: "POST".into(),
+            path: "/v1/attachments".into(),
+            query: String::new(),
+            headers: vec![],
+            body: serde_json::to_vec(&json!({ "data": ONE_PX_PNG_B64 })).unwrap(),
+        };
+        match handle(&hub, &req) {
+            RouteOutcome::Json { status, body } => {
+                assert_eq!(status, 201);
+                assert_eq!(body["mime"], "image/png");
+                assert!(body["path"].as_str().unwrap().ends_with(".png"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
 }

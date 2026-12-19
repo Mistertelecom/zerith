@@ -1,6 +1,7 @@
 import Accelerate
 import AVFoundation
 import Foundation
+import Network
 import SileroVAD
 
 /// Cliente Full-Duplex para o Gemini Live (`BidiGenerateContentConstrained`) em Swift 5 / iOS 16+.
@@ -19,6 +20,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onToolCall: ((String, String) -> Void)?
     var onToolCallCancelled: (([String]) -> Void)?
     var onGoAway: (() -> Void)?
+    var onReconnectRequested: (() -> Void)?
+    var onUsageTick: ((Int, Double) -> Void)?
     var onDisconnected: ((String?) -> Void)?
     var onError: ((String) -> Void)?
 
@@ -26,6 +29,71 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         didSet {
             if isMuted {
                 stopPlaybackNow()
+            }
+        }
+    }
+
+    private var _isMicMuted: Bool = false
+    var isMicMuted: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isMicMuted
+        }
+        set {
+            stateLock.lock()
+            let was = _isMicMuted
+            _isMicMuted = newValue
+            stateLock.unlock()
+            if !was && newValue {
+                audioQueue.async { [weak self] in
+                    self?.flushAudioStreamEndIfStreaming()
+                }
+            }
+        }
+    }
+
+    private var _isPushToTalk: Bool = false
+    var isPushToTalk: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isPushToTalk
+        }
+        set {
+            stateLock.lock()
+            _isPushToTalk = newValue
+            if !newValue { _isPttPressed = false }
+            stateLock.unlock()
+            if newValue {
+                audioQueue.async { [weak self] in
+                    self?.flushAudioStreamEndIfStreaming()
+                }
+            }
+        }
+    }
+
+    private var _isPttPressed: Bool = false
+    var isPttPressed: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isPttPressed
+        }
+        set {
+            stateLock.lock()
+            let was = _isPttPressed
+            _isPttPressed = newValue
+            stateLock.unlock()
+            if newValue && !was {
+                touchActivity()
+                audioQueue.async { [weak self] in
+                    self?.stopPlaybackNow()
+                }
+            } else if was && !newValue {
+                audioQueue.async { [weak self] in
+                    self?.flushAudioStreamEndIfStreaming()
+                }
             }
         }
     }
@@ -72,7 +140,26 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var lastActivityAt: Date = Date()
     private var activeToolCalls: Int = 0
     private var idleTimer: Timer?
+    private var usageTimer: Timer?
     private var audioObservers: [NSObjectProtocol] = []
+
+    // Auto-reconexão transparente em troca de rede (Wi-Fi <-> 4G) ou queda rápida.
+    private let networkQueue = DispatchQueue(label: "com.zerith.mobile.gemini-live-net")
+    private var pathMonitor: NWPathMonitor?
+    private var lastNetworkSatisfied: Bool = true
+    private var lastInterfaceKind: String = ""
+    private var wantsAutoReconnect: Bool = false
+    private var reconnectAttempts: Int = 0
+    private var pendingReconnectWork: DispatchWorkItem?
+    private static let maxReconnectAttempts = 3
+    private static let reconnectBackoffSeconds: [TimeInterval] = [0.8, 2.0, 4.0]
+
+    // Contador de tempo e estimativa conservadora de custo (BRL) da sessão Live.
+    // Audio input: ~32 tok/s ($3/1M); audio output: ~32 tok/s ($12/1M); USD/BRL ~5.80.
+    private var sessionStartedAt: Date?
+    private var sentAudioBytes: Int64 = 0
+    private var receivedAudioBytes: Int64 = 0
+    private static let usdToBrl: Double = 5.80
 
     // Detecção neural de voz humana (Silero VAD v6 em CoreML / ANE, ~2MB, <2ms).
     // Se falhar ao carregar, cai automaticamente no gate adaptativo RMS.
@@ -105,6 +192,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     4. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código).
     5. Nunca invente resultados técnicos ou finja que executou algo sem o retorno de `executar_no_zerith`.
     6. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
+    7. Se o usuário enviar uma foto (ex.: etiqueta de ONT com Serial/MAC ou tela de erro de equipamento), leia todos os códigos e mensagens visíveis com atenção e, se for pedido de ação ou consulta, chame `executar_no_zerith(pedido)` já com esses dados exatos.
     """
 
     func connect(wsUrl: String, model: String, voiceName: String, contextualTerms: [String] = []) {
@@ -142,7 +230,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.activeToolCalls = 0
         self.pendingPlaybackBuffers = 0
         self.playbackCooldownUntil = 0
+        if self.sessionStartedAt == nil {
+            self.sessionStartedAt = Date()
+        }
         self.stateLock.unlock()
+        self.pendingReconnectWork?.cancel()
+        self.pendingReconnectWork = nil
+        self.wantsAutoReconnect = true
+        self.startNetworkMonitorIfNeeded()
 
         DispatchQueue.main.async {
             self.onPhaseChanged?(.thinking, "Conectando Live...")
@@ -220,6 +315,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         stateLock.unlock()
     }
 
+    func sendImageSnapshot(_ jpegData: Data) {
+        guard isConnected, isSetupComplete, !isDisconnecting, !jpegData.isEmpty else { return }
+        touchActivity()
+        let b64 = jpegData.base64EncodedString()
+        sendJSON([
+            "realtimeInput": [
+                "video": [
+                    "mimeType": "image/jpeg",
+                    "data": b64,
+                ],
+            ],
+        ])
+        DispatchQueue.main.async { [weak self] in
+            self?.onOutputTranscript?("📷 Foto enviada ao Gemini Live — pode falar sobre ela.")
+        }
+    }
+
     func sendToolResponse(callId: String, result: String) {
         decrementToolCalls()
         let payload: [String: Any] = [
@@ -265,8 +377,123 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         return handle
     }
 
+    private func flushAudioStreamEndIfStreaming() {
+        if isStreamingSpeech {
+            isStreamingSpeech = false
+            preRollChunks.removeAll()
+            sendJSON([
+                "realtimeInput": [
+                    "audioStreamEnd": true,
+                ],
+            ])
+        }
+    }
+
+    private func startNetworkMonitorIfNeeded() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let satisfied = path.status == .satisfied
+            let iface: String
+            if path.usesInterfaceType(.wifi) {
+                iface = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                iface = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                iface = "ethernet"
+            } else {
+                iface = "other"
+            }
+            let prevSatisfied = self.lastNetworkSatisfied
+            let prevIface = self.lastInterfaceKind
+            self.lastNetworkSatisfied = satisfied
+            self.lastInterfaceKind = iface
+
+            if !prevIface.isEmpty && satisfied && self.wantsAutoReconnect &&
+                (!prevSatisfied || prevIface != iface) {
+                self.scheduleAutoReconnect(reason: "Rede alterada (\(iface)) — reconectando Live...")
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: networkQueue)
+    }
+
+    private func stopNetworkMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastInterfaceKind = ""
+    }
+
+    private func scheduleAutoReconnect(reason: String) -> Bool {
+        guard wantsAutoReconnect, reconnectAttempts < GeminiLiveClient.maxReconnectAttempts else {
+            return false
+        }
+        let delay = GeminiLiveClient.reconnectBackoffSeconds[
+            min(reconnectAttempts, GeminiLiveClient.reconnectBackoffSeconds.count - 1)
+        ]
+        reconnectAttempts += 1
+        pendingReconnectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.wantsAutoReconnect else { return }
+            self.onReconnectRequested?()
+        }
+        pendingReconnectWork = work
+        DispatchQueue.main.async { [weak self] in
+            self?.onPhaseChanged?(.thinking, reason)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        return true
+    }
+
+    private func resetUsageCounters() {
+        stateLock.lock()
+        sessionStartedAt = nil
+        sentAudioBytes = 0
+        receivedAudioBytes = 0
+        stateLock.unlock()
+    }
+
+    private func addSentAudioBytes(_ n: Int) {
+        stateLock.lock()
+        sentAudioBytes += Int64(n)
+        stateLock.unlock()
+    }
+
+    private func addReceivedAudioBytes(_ n: Int) {
+        stateLock.lock()
+        receivedAudioBytes += Int64(n)
+        stateLock.unlock()
+    }
+
+    private func startUsageTimer() {
+        usageTimer?.invalidate()
+        usageTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isConnected, !self.isDisconnecting else { return }
+            self.stateLock.lock()
+            let started = self.sessionStartedAt
+            let sent = Double(self.sentAudioBytes)
+            let recv = Double(self.receivedAudioBytes)
+            self.stateLock.unlock()
+            guard let started = started else { return }
+            let elapsed = max(0, Int(Date().timeIntervalSince(started)))
+            // PCM16 16kHz mono = 32.000 B/s; PCM16 24kHz mono = 48.000 B/s; ~32 tokens/s.
+            let inTokens = (sent / 32000.0) * 32.0
+            let outTokens = (recv / 48000.0) * 32.0
+            let usd = (inTokens * 3.0 + outTokens * 12.0) / 1_000_000.0
+            let brl = usd * GeminiLiveClient.usdToBrl
+            self.onUsageTick?(elapsed, brl)
+        }
+    }
+
     private func disconnect(reason: String?, notify: Bool, clearResumption: Bool = false) {
         if clearResumption {
+            wantsAutoReconnect = false
+            reconnectAttempts = 0
+            pendingReconnectWork?.cancel()
+            pendingReconnectWork = nil
+            stopNetworkMonitor()
+            resetUsageCounters()
             sessionResumptionHandle = nil
             resumptionSavedAt = nil
         }
@@ -292,9 +519,16 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             self.removeAudioSessionObservers()
             self.idleTimer?.invalidate()
             self.idleTimer = nil
+            self.usageTimer?.invalidate()
+            self.usageTimer = nil
             self.onAudioLevel?(0, 0, 0, 0)
             if notify && !self.didEmitDisconnect {
                 self.didEmitDisconnect = true
+                let auto = !clearResumption && reason != nil && self.wantsAutoReconnect && self.validResumptionHandle() != nil
+                if auto && self.scheduleAutoReconnect(reason: "Reconectando Live...") {
+                    self.isDisconnecting = false
+                    return
+                }
                 self.onDisconnected?(reason)
             }
             self.isDisconnecting = false
@@ -465,6 +699,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
         if json["setupComplete"] != nil {
             isSetupComplete = true
+            reconnectAttempts = 0
             touchActivity()
             audioQueue.async { [weak self] in
                 self?.startAudioEngineInternal()
@@ -473,6 +708,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 guard let self = self else { return }
                 self.installAudioSessionObservers()
                 self.startIdleWatchdog()
+                self.startUsageTimer()
                 self.onPhaseChanged?(.listening, "Live · Ouvindo...")
             }
             return
@@ -593,6 +829,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     // MARK: - Áudio Full-Duplex (16 kHz entrada / 24 kHz saída)
 
     deinit {
+        stopNetworkMonitor()
         removeAudioSessionObservers()
     }
 
@@ -757,11 +994,26 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isConnected, isSetupComplete, !isDisconnecting else { return }
 
+        // Mudo rápido do microfone (mantém áudio do Gemini funcionando).
+        if isMicMuted {
+            isStreamingSpeech = false
+            preRollChunks.removeAll()
+            return
+        }
+
+        // Modo Push-to-Talk (PTT): só captura e envia enquanto o botão estiver pressionado.
+        let pttMode = isPushToTalk
+        let pttActive = isPttPressed
+        if pttMode && !pttActive {
+            preRollChunks.removeAll()
+            return
+        }
+
         // Bloqueia eco acústico no viva-voz mantendo mic mutado durante fala + cooldown (450ms).
         // Quando há fone/AirPods conectado (sem eco acústico), permite barge-in real por cima da fala!
         let now = Date().timeIntervalSinceReferenceDate
         let bands = VoiceEngine.computeFrequencyBands(from: buffer)
-        if isPlaybackOrCooldownActive(now: now) {
+        if !pttMode && isPlaybackOrCooldownActive(now: now) {
             if GeminiLiveClient.hasExternalAudioOutput() {
                 let bargeInGate = max(0.10, noiseFloor * 3.0)
                 if bands.energy > bargeInGate {
@@ -818,6 +1070,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         let pcmData = Data(bytes: channelPtr, count: byteCount)
         let b64 = pcmData.base64EncodedString()
 
+        if pttMode && pttActive {
+            touchActivity()
+            isStreamingSpeech = true
+            addSentAudioBytes(byteCount)
+            sendMicChunk(b64)
+            return
+        }
+
         // Alimenta o Silero VAD neural (16 kHz / 576 samples = 36ms) para diferenciar
         // voz humana real de ruído de NOC/ventoinha/vento. Fallback automático em RMS.
         if let vad = sileroVad {
@@ -851,13 +1111,16 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             if !isStreamingSpeech {
                 isStreamingSpeech = true
                 for cached in preRollChunks {
+                    addSentAudioBytes(byteCount)
                     sendMicChunk(cached)
                 }
                 preRollChunks.removeAll()
             }
+            addSentAudioBytes(byteCount)
             sendMicChunk(b64)
         } else if isStreamingSpeech {
             if now - lastSpeechDetectedAt <= GeminiLiveClient.silenceHangover {
+                addSentAudioBytes(byteCount)
                 sendMicChunk(b64)
             } else {
                 isStreamingSpeech = false
@@ -919,6 +1182,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
 
         let bands = VoiceEngine.computeFrequencyBands(from: buffer)
+        addReceivedAudioBytes(pcmData.count)
         markPlaybackStarted()
         DispatchQueue.main.async {
             self.onPhaseChanged?(.speaking, "Live · Falando...")

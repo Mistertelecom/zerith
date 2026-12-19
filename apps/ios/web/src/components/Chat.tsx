@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Camera,
   Check,
   ChevronLeft,
   Copy,
@@ -15,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Sparkles,
   Square,
   Trash2,
@@ -84,12 +86,52 @@ import type {
   TurnMode,
 } from '../lib/types';
 
+interface PendingImage {
+  id: string;
+  name: string;
+  dataUrl: string;
+}
+
 interface DisplayMessage {
   id: string | number;
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
   reasoning?: string | null;
+  images?: string[];
+}
+
+async function compressImageFile(file: File): Promise<PendingImage> {
+  const maxEdge = 1280;
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Falha ao ler imagem.'));
+    reader.readAsDataURL(file);
+  });
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Imagem inválida.'));
+    el.src = dataUrl;
+  });
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const scale = Math.min(1, maxEdge / Math.max(w, h, 1));
+  const outW = Math.max(1, Math.round(w * scale));
+  const outH = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { id: `${Date.now()}-${Math.random()}`, name: file.name || 'foto.jpg', dataUrl };
+  ctx.drawImage(img, 0, 0, outW, outH);
+  const compressed = canvas.toDataURL('image/jpeg', 0.78);
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name: (file.name || 'foto.jpg').replace(/\.[^.]+$/, '') + '.jpg',
+    dataUrl: compressed,
+  };
 }
 
 interface ChatProps {
@@ -168,6 +210,9 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   const [cancelling, setCancelling] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [turnMode, setTurnMode] = useState<TurnMode>(() => getTurnMode());
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [sheet, setSheet] = useState<SheetKind>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renameBusy, setRenameBusy] = useState(false);
@@ -182,6 +227,8 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   const subRef = useRef<(() => void) | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
   const handledRef = useRef<Set<string>>(new Set());
   const prevPendingRef = useRef<string | null>(null);
@@ -484,10 +531,36 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     [app, client, steering],
   );
 
+  const handlePickImages = useCallback(
+    async (files: FileList | null) => {
+      if (!files || files.length === 0) return;
+      const room = Math.max(0, 4 - pendingImages.length);
+      if (room === 0) {
+        app.toast('Máximo de 4 fotos por mensagem.', 'warning');
+        return;
+      }
+      const picked = Array.from(files).slice(0, room);
+      const next: PendingImage[] = [];
+      for (const f of picked) {
+        try {
+          next.push(await compressImageFile(f));
+        } catch {
+          app.toast(`Não foi possível preparar ${f.name || 'a imagem'}.`, 'warning');
+        }
+      }
+      if (next.length > 0) {
+        setPendingImages((prev) => [...prev, ...next].slice(0, 4));
+        app.haptic('light');
+      }
+    },
+    [app, pendingImages.length],
+  );
+
   const handleSend = useCallback(
     async (raw: string) => {
       const text = raw.trim();
-      if (!text || sending) return;
+      const imagesToSend = pendingImages;
+      if ((!text && imagesToSend.length === 0) || sending) return;
       const liveNow = liveRef.current;
       if (liveNow && liveNow.status === 'streaming') return;
       // Um turno anterior concluído/arquivado vira mensagem do histórico antes
@@ -497,9 +570,20 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       setComposerError(null);
       setSending(true);
       setDraft('');
-      lastSentRef.current = text;
+      setPendingImages([]);
+      const displayText = text || 'Analise esta imagem.';
+      lastSentRef.current = displayText;
       const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setMessages((prev) => [...prev, { id: localId, role: 'user', content: text, createdAt: Date.now() }]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: localId,
+          role: 'user',
+          content: displayText,
+          createdAt: Date.now(),
+          images: imagesToSend.map((im) => im.dataUrl),
+        },
+      ]);
       stickRef.current = true;
       setShowJump(false);
       setNewBelow(false);
@@ -507,7 +591,13 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       try {
         let turn: StartTurnResponse;
         try {
-          const payload: StartTurnInput = { text, mode: getTurnMode() };
+          const payload: StartTurnInput = {
+            text: displayText,
+            mode: getTurnMode(),
+            attachments: imagesToSend.length
+              ? imagesToSend.map((im) => ({ name: im.name, data: im.dataUrl }))
+              : undefined,
+          };
           const model = session?.model;
           if (model) payload.model = model;
           turn = await client.startTurn(sessionId, payload);
@@ -515,6 +605,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
           if (err instanceof GatewayError && err.code === 'turn_in_progress' && err.activeTurnId) {
             setMessages((prev) => prev.filter((m) => m.id !== localId));
             setDraft(text);
+            setPendingImages(imagesToSend);
             app.toast('O Zerith já está respondendo nesta conversa. Acompanhando o turno em andamento — reenvie sua mensagem quando terminar.', 'info');
             attachLive(err.activeTurnId, { startedAt: Date.now() });
             return;
@@ -527,13 +618,14 @@ export function Chat({ sessionId, handoff }: ChatProps) {
         if (!aliveRef.current) return;
         setMessages((prev) => prev.filter((m) => m.id !== localId));
         setDraft(text);
+        setPendingImages(imagesToSend);
         setComposerError(friendlyError(err, 'send'));
         app.haptic('error');
       } finally {
         if (aliveRef.current) setSending(false);
       }
     },
-    [app, archiveCurrentLive, attachLive, clearLive, client, sending, session?.model, sessionId],
+    [app, archiveCurrentLive, attachLive, clearLive, client, pendingImages, sending, session?.model, sessionId],
   );
 
   const handleStop = useCallback(async () => {
@@ -596,13 +688,13 @@ export function Chat({ sessionId, handoff }: ChatProps) {
 
   const submitComposer = useCallback(() => {
     const text = draft.trim();
-    if (!text || sending) return;
+    if ((!text && pendingImages.length === 0) || sending) return;
     if (liveRef.current?.status === 'streaming') {
-      void handleSteer(text);
+      if (text) void handleSteer(text);
     } else {
       void handleSend(text);
     }
-  }, [draft, handleSend, handleSteer, sending]);
+  }, [draft, handleSend, handleSteer, pendingImages.length, sending]);
 
   const onComposerSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -973,6 +1065,67 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             </span>
           </div>
         ) : null}
+
+        {searchOpen ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '6px 14px 8px',
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <Search size={14} style={{ color: 'var(--label-tertiary)', flexShrink: 0 }} aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar serial, IP, MAC, comando…"
+              aria-label="Buscar mensagens nesta conversa"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                background: 'transparent',
+                border: 'none',
+                outline: 'none',
+                color: 'var(--label-primary)',
+                fontSize: 13.5,
+              }}
+            />
+            {searchQuery.trim() ? (
+              <span style={{ fontSize: 11.5, color: 'var(--label-tertiary)', flexShrink: 0 }}>
+                {
+                  messages.filter((m) =>
+                    `${m.content}\n${m.reasoning || ''}`.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+                  ).length
+                }{' '}
+                res.
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setSearchOpen(false);
+              }}
+              aria-label="Fechar busca"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 24,
+                height: 24,
+                borderRadius: 999,
+                background: 'var(--layer-2)',
+                color: 'var(--label-secondary)',
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        ) : null}
       </header>
 
       <div className="chat-body">
@@ -1059,10 +1212,33 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                 </div>
               ) : null}
 
-              {messages.map((m) =>
+              {(searchOpen && searchQuery.trim()
+                ? messages.filter((m) =>
+                    `${m.content}\n${m.reasoning || ''}`.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+                  )
+                : messages
+              ).map((m) =>
                 m.role === 'user' ? (
                   <div key={m.id} className="msg-row msg-row--user">
                     <div className="msg-user-bubble">
+                      {m.images && m.images.length > 0 ? (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                          {m.images.map((src, i) => (
+                            <img
+                              key={i}
+                              src={src}
+                              alt="Foto enviada"
+                              style={{
+                                width: 88,
+                                height: 88,
+                                objectFit: 'cover',
+                                borderRadius: 10,
+                                border: '1px solid rgba(255,255,255,0.16)',
+                              }}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
                       <p className="msg-user-text">{m.content}</p>
                     </div>
                     <span className="msg-user-time" aria-hidden="true">
@@ -1292,7 +1468,82 @@ export function Chat({ sessionId, handoff }: ChatProps) {
               {turnMode === 'autoSafe' ? 'Autônomo' : turnMode === 'plan' ? 'Plano' : 'Padrão'}
             </button>
           </div>
+          {pendingImages.length > 0 ? (
+            <div style={{ display: 'flex', gap: 8, padding: '0 2px 8px', flexWrap: 'wrap' }}>
+              {pendingImages.map((img) => (
+                <div key={img.id} style={{ position: 'relative', width: 58, height: 58 }}>
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    style={{
+                      width: 58,
+                      height: 58,
+                      objectFit: 'cover',
+                      borderRadius: 10,
+                      border: '1px solid var(--line)',
+                      display: 'block',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPendingImages((prev) => prev.filter((p) => p.id !== img.id))}
+                    aria-label="Remover foto"
+                    style={{
+                      position: 'absolute',
+                      top: -5,
+                      right: -5,
+                      width: 20,
+                      height: 20,
+                      borderRadius: 999,
+                      background: 'rgba(15,17,22,0.92)',
+                      color: '#fff',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
           <form className={`composer ${streaming ? 'composer--streaming' : ''}`} onSubmit={onComposerSubmit}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                void handlePickImages(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+            {!streaming ? (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Anexar foto"
+                title="Enviar foto (etiqueta ONT, erro OLT)"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: 34,
+                  height: 34,
+                  borderRadius: 999,
+                  flexShrink: 0,
+                  color: 'var(--label-secondary)',
+                  background: 'transparent',
+                  alignSelf: 'flex-end',
+                  marginBottom: 2,
+                }}
+              >
+                <Camera size={19} strokeWidth={1.8} aria-hidden="true" />
+              </button>
+            ) : null}
             <textarea
               ref={textareaRef}
               className="composer-input"
@@ -1325,7 +1576,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                 <button
                   type="submit"
                   className={`composer-send ${streaming ? 'composer-send--steer' : ''}`}
-                  disabled={!draft.trim() || sending || steering}
+                  disabled={(!draft.trim() && pendingImages.length === 0) || sending || steering}
                   aria-label={streaming ? 'Enviar orientação' : 'Enviar mensagem'}
                   title={streaming ? 'Enviar orientação' : 'Enviar mensagem'}
                 >
@@ -1391,6 +1642,24 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             </div>
           </div>
           <div className="menu-list" role="menu" aria-label="Ações da conversa">
+            <button
+              type="button"
+              className="menu-item"
+              role="menuitem"
+              onClick={() => {
+                setSheet(null);
+                setSearchOpen(true);
+                window.setTimeout(() => searchInputRef.current?.focus(), 60);
+              }}
+            >
+              <span className="menu-item-icon" aria-hidden="true">
+                <Search size={17} />
+              </span>
+              <span className="menu-item-text">
+                <strong>Buscar na conversa</strong>
+                <small>Encontre serial, IP, MAC ou comando no histórico.</small>
+              </span>
+            </button>
             <button type="button" className="menu-item" role="menuitem" onClick={openRename}>
               <span className="menu-item-icon" aria-hidden="true">
                 <Pencil size={17} />

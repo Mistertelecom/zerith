@@ -15,6 +15,7 @@
 //! it cannot be forwarded to another host.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -153,6 +154,102 @@ fn gateway_error_text(status: u16, body: &str) -> String {
     }
 }
 
+/// Extracts an embedded IPv4 address from wildcard DNS domains such as
+/// `zerith.179.108.156.6.sslip.io`, `zerith-179-108-156-6.sslip.io`, or `*.nip.io`.
+fn parse_embedded_ip_host(host: &str) -> Option<Ipv4Addr> {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let prefix = lower
+        .strip_suffix(".sslip.io")
+        .or_else(|| lower.strip_suffix(".nip.io"))?;
+    let parts: Vec<&str> = prefix.split('.').collect();
+    // Dotted form: `<sub...>.A.B.C.D.sslip.io`
+    if parts.len() >= 4 {
+        let tail = &parts[parts.len() - 4..];
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            tail[0].parse::<u8>(),
+            tail[1].parse::<u8>(),
+            tail[2].parse::<u8>(),
+            tail[3].parse::<u8>(),
+        ) {
+            return Some(Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    // Dashed form: `zerith-A-B-C-D.sslip.io` or `A-B-C-D.sslip.io`
+    let last_label = parts.last()?;
+    let dash_parts: Vec<&str> = last_label.split('-').collect();
+    if dash_parts.len() >= 4 {
+        let tail = &dash_parts[dash_parts.len() - 4..];
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            tail[0].parse::<u8>(),
+            tail[1].parse::<u8>(),
+            tail[2].parse::<u8>(),
+            tail[3].parse::<u8>(),
+        ) {
+            return Some(Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    None
+}
+
+/// DNS resolver with last-known-good IP caching and `*.sslip.io` / `*.nip.io`
+/// fallback so transient Windows DNS hiccups (`os error 11001`) do not drop the
+/// mobile connector while TLS SNI and the `Host` header remain untouched.
+#[derive(Default)]
+struct ResilientResolver {
+    cache: Mutex<HashMap<String, Vec<SocketAddr>>>,
+}
+
+impl ResilientResolver {
+    fn fallback(&self, netloc: &str) -> Option<Vec<SocketAddr>> {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(netloc)
+            .cloned()
+        {
+            if !cached.is_empty() {
+                return Some(cached);
+            }
+        }
+        let (host, port_str) = netloc.rsplit_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        let ip = parse_embedded_ip_host(host)?;
+        Some(vec![SocketAddr::new(IpAddr::V4(ip), port)])
+    }
+}
+
+struct SharedResolver(Arc<ResilientResolver>);
+
+impl ureq::Resolver for SharedResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        match netloc.to_socket_addrs() {
+            Ok(iter) => {
+                let addrs: Vec<SocketAddr> = iter.collect();
+                if !addrs.is_empty() {
+                    self.0
+                        .cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(netloc.to_string(), addrs.clone());
+                    return Ok(addrs);
+                }
+                if let Some(fb) = self.0.fallback(netloc) {
+                    return Ok(fb);
+                }
+                Ok(addrs)
+            }
+            Err(err) => {
+                if let Some(fb) = self.0.fallback(netloc) {
+                    Ok(fb)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
 /// The gateway base URL and the agent token. `Debug` never prints the token.
 #[derive(Clone)]
 pub struct GatewayClient {
@@ -187,6 +284,7 @@ impl GatewayClient {
     }
 
     pub fn with(base: String, token: String) -> Self {
+        let resolver = Arc::new(ResilientResolver::default());
         let build = |read_secs: u64, write_secs: u64| {
             ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
@@ -194,6 +292,7 @@ impl GatewayClient {
                 .timeout_write(Duration::from_secs(write_secs))
                 // Never forward the Authorization header to a redirect target.
                 .redirects(0)
+                .resolver(SharedResolver(Arc::clone(&resolver)))
                 .user_agent(&format!("Zerith-Mobile/{}", zerith_core::VERSION))
                 .build()
         };
@@ -1083,5 +1182,44 @@ mod tests {
         let t = Instant::now();
         interruptible_sleep(&stop, 60);
         assert!(t.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn parses_embedded_ip_for_sslip_and_nip_hosts() {
+        assert_eq!(
+            parse_embedded_ip_host("zerith.179.108.156.6.sslip.io"),
+            Some(Ipv4Addr::new(179, 108, 156, 6))
+        );
+        assert_eq!(
+            parse_embedded_ip_host("zerith-179-108-156-6.sslip.io"),
+            Some(Ipv4Addr::new(179, 108, 156, 6))
+        );
+        assert_eq!(
+            parse_embedded_ip_host("api.10.0.0.1.nip.io."),
+            Some(Ipv4Addr::new(10, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_embedded_ip_host("192-168-1-20.nip.io"),
+            Some(Ipv4Addr::new(192, 168, 1, 20))
+        );
+        assert_eq!(parse_embedded_ip_host("999.108.156.6.sslip.io"), None);
+        assert_eq!(parse_embedded_ip_host("gateway.example.com"), None);
+    }
+
+    #[test]
+    fn resilient_resolver_uses_cache_and_sslip_fallback() {
+        let resolver = ResilientResolver::default();
+        let cached_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        resolver
+            .cache
+            .lock()
+            .unwrap()
+            .insert("gw.invalid:443".into(), vec![cached_addr]);
+        assert_eq!(resolver.fallback("gw.invalid:443"), Some(vec![cached_addr]));
+        assert_eq!(
+            resolver.fallback("zerith.179.108.156.6.sslip.io:443"),
+            Some(vec!["179.108.156.6:443".parse().unwrap()])
+        );
+        assert_eq!(resolver.fallback("unknown.invalid:443"), None);
     }
 }

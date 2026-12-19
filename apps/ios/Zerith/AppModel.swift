@@ -49,6 +49,7 @@ final class AppModel: NSObject, ObservableObject {
     @Published var isWebReady = false
     @Published var loadError: String?
     @Published var scanRequest: ScanRequest?
+    @Published var terminalRequest: TerminalViewRequest?
     @Published var showVoiceOrb = false
     @Published var isVoiceExpanded = false
 
@@ -467,6 +468,18 @@ final class AppModel: NSObject, ObservableObject {
         case "openUrl":
             handleOpenUrl(id: id, params: params)
 
+        case "openTerminal":
+            let title = (params["title"] as? String) ?? "Terminal"
+            let content = (params["content"] as? String) ?? ""
+            guard !content.isEmpty else {
+                resolveError(id, code: "invalid_params", message: "openTerminal exige content.")
+                return
+            }
+            DispatchQueue.main.async {
+                self.terminalRequest = TerminalViewRequest(title: title, content: content)
+            }
+            resolve(id, value: true)
+
         case "getDeviceInfo":
             resolve(id, value: AppModel.deviceInfo())
 
@@ -588,6 +601,20 @@ final class AppModel: NSObject, ObservableObject {
             }
             let result = (params["result"] as? String) ?? ""
             voiceEngine.sendGeminiToolResponse(callId: callId, result: result)
+            resolve(id, value: true)
+
+        case "voiceSetToolActivity":
+            let rawTools = (params["tools"] as? [[String: Any]]) ?? []
+            let parsed: [VoiceToolActivity] = rawTools.compactMap { dict in
+                guard let toolId = AppModel.nonEmptyString(dict["id"]),
+                      let name = AppModel.nonEmptyString(dict["name"]) else {
+                    return nil
+                }
+                let summary = (dict["summary"] as? String) ?? ""
+                let status = (dict["status"] as? String) ?? "running"
+                return VoiceToolActivity(id: toolId, name: name, summary: summary, status: status)
+            }
+            voiceEngine.setToolActivity(parsed)
             resolve(id, value: true)
 
         case "voiceCancelSpeech":

@@ -66,7 +66,9 @@
 
 	<!-- Permissões -->
 	<key>NSCameraUsageDescription</key>
-	<string>O Zerith usa a câmera apenas para ler o QR Code de pareamento exibido no seu computador.</string>
+	<string>O Zerith usa a câmera para ler o QR Code de pareamento e fotografar etiquetas de ONT ou telas de erro quando você solicitar.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>O Zerith acessa sua galeria apenas quando você escolhe uma foto para enviar ao assistente.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>O Zerith usa o microfone para ouvir seus comandos no Modo de Voz.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

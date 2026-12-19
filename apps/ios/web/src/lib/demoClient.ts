@@ -598,7 +598,8 @@ export class DemoClient implements ZerithClient {
     if (this.disposed) throw new GatewayError('network_error', 'Demonstração encerrada.', 0);
     const session = this.findSession(sessionId);
     const text = (input.text || '').trim();
-    if (!text) throw new GatewayError('bad_request', 'Escreva uma mensagem antes de enviar.', 400);
+    const hasAttachments = Array.isArray(input.attachments) && input.attachments.length > 0;
+    if (!text && !hasAttachments) throw new GatewayError('bad_request', 'Escreva uma mensagem antes de enviar.', 400);
     if (text.length > 100_000) throw new GatewayError('bad_request', 'A mensagem é longa demais.', 400);
     const activeId = this.activeBySession.get(sessionId);
     const active = activeId ? this.turns.get(activeId) : null;

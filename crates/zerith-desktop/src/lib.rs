@@ -23,6 +23,7 @@ pub mod providers;
 pub mod servers;
 pub mod skills;
 pub mod state;
+pub mod tray;
 pub mod turn;
 pub mod types;
 pub mod update;
@@ -201,8 +202,33 @@ pub fn run() {
             }
             if !opened {
                 eprintln!("zerith-desktop: sem janela. Último erro: {last}");
+            } else if std::env::args().any(|a| a == "--minimized") {
+                use tauri::Manager;
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            if let Err(e) = tray::setup(app) {
+                eprintln!("zerith-desktop: bandeja do sistema falhou: {e}");
+                boot_log(&format!("tray falhou: {e}"));
+            }
+            let mobile_root = data_root();
+            if tray::load_prefs(&mobile_root).auto_start_mobile {
+                std::thread::spawn(move || {
+                    mobile::auto_start_if_configured();
+                });
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if !tray::is_exit_allowed() && tray::load_prefs(&data_root()).close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
         })
         .manage(state::AppState::new(root))
         .manage(chat::Turns::default())
@@ -420,8 +446,11 @@ pub fn run() {
             mobile::mobile_save_config,
             mobile::mobile_start,
             mobile::mobile_stop,
+            mobile::mobile_reconnect,
             mobile::mobile_pair,
             mobile::mobile_paired_devices,
+            tray::tray_prefs,
+            tray::set_tray_prefs,
             update::update_check,
             update::update_install,
         ])

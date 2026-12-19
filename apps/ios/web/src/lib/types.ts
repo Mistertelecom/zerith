@@ -128,11 +128,17 @@ export interface UpdateSessionInput {
 export type TurnMode = 'default' | 'acceptEdits' | 'plan' | 'autoSafe';
 export type ReasoningEffort = 'low' | 'medium' | 'high';
 
+export interface TurnAttachmentInput {
+  name?: string;
+  data: string;
+}
+
 export interface StartTurnInput {
   text: string;
   model?: string;
   mode?: TurnMode;
   reasoningEffort?: ReasoningEffort;
+  attachments?: TurnAttachmentInput[];
 }
 
 export interface StartTurnResponse {

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Circle,
+  Copy,
   Database,
   FileText,
   Globe,
@@ -37,6 +38,8 @@ import {
   type TaskVisualState,
 } from '../lib/chatModel';
 import { formatNumber, truncate } from '../lib/format';
+import { copyText } from '../lib/clipboard';
+import { isNative, nativeOpenTerminal } from '../lib/bridge';
 import type { ApprovalDecision, TaskItem } from '../lib/types';
 
 // ── Raciocínio recolhível ───────────────────────────────────────────────────
@@ -156,10 +159,54 @@ export function ToolCard({ part }: { part: Extract<ChatPart, { kind: 'tool' }> }
           ) : null}
           {output ? (
             <div className="tool-section">
-              <span className="tool-section-label">
-                {running ? 'Saída ao vivo' : part.status === 'error' ? 'Erro' : 'Saída'}
-                {running ? <span className="stream-caret" aria-hidden="true" /> : null}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                <span className="tool-section-label" style={{ marginBottom: 0 }}>
+                  {running ? 'Saída ao vivo' : part.status === 'error' ? 'Erro' : 'Saída'}
+                  {running ? <span className="stream-caret" aria-hidden="true" /> : null}
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(output)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: '2px 7px',
+                      borderRadius: 6,
+                      background: 'rgba(255,255,255,0.06)',
+                      color: 'var(--label-secondary)',
+                      border: '1px solid var(--line)',
+                    }}
+                    aria-label="Copiar saída"
+                  >
+                    <Copy size={10} aria-hidden="true" /> Copiar
+                  </button>
+                  {isNative() ? (
+                    <button
+                      type="button"
+                      onClick={() => nativeOpenTerminal(`${visual.label} · ${summary}`, output)}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        padding: '2px 7px',
+                        borderRadius: 6,
+                        background: 'rgba(255,255,255,0.08)',
+                        color: 'var(--label-primary)',
+                        border: '1px solid var(--line)',
+                      }}
+                      aria-label="Ver saída no Terminal ANSI"
+                    >
+                      <Terminal size={10} aria-hidden="true" /> Terminal
+                    </button>
+                  ) : null}
+                </span>
+              </div>
               <pre className={`tool-pre tool-pre--out ${part.status === 'error' ? 'is-error' : ''}`} tabIndex={0}>
                 {output}
               </pre>

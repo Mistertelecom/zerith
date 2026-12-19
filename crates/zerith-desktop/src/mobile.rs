@@ -43,6 +43,17 @@ pub fn shutdown() {
     }
 }
 
+/// Starts the embedded mobile connector in the background on Desktop launch
+/// when `mobile.toml` already has a gateway and token configured.
+pub fn auto_start_if_configured() {
+    let paths = Paths::with_root(crate::data_root());
+    if let Ok(cfg) = load_config(&paths) {
+        if cfg.connector_configured() {
+            let _ = mobile_start();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileStatusView {
@@ -314,6 +325,12 @@ pub fn mobile_stop() -> Result<MobileStatusView, String> {
     shutdown();
     let paths = Paths::with_root(crate::data_root());
     build_status(&paths)
+}
+
+#[tauri::command]
+pub fn mobile_reconnect() -> Result<MobileStatusView, String> {
+    shutdown();
+    mobile_start()
 }
 
 #[tauri::command]

@@ -7,12 +7,14 @@ import {
   nativeVoiceSetApproval,
   nativeVoiceSetConfig,
   nativeVoiceSetState,
+  nativeVoiceSetToolActivity,
   nativeVoiceSpeak,
   nativeVoiceStart,
   nativeVoiceStartLive,
   nativeVoiceStopLive,
   onNativeLifecycle,
   onVoiceEvent,
+  type NativeVoiceToolActivity,
 } from './bridge';
 import { friendlyError } from './errors';
 import { getPref, getTurnMode, PREF_KEYS, setPref } from './storage';
@@ -71,6 +73,8 @@ export class VoiceController {
   private geminiLiveAvailable: boolean | null = null;
   private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
   private activeLiveCallTurns = new Map<string, string>();
+  private liveToolActivities: NativeVoiceToolActivity[] = [];
+  private liveToolClearTimer: number | null = null;
   private disposed = false;
 
   constructor(deps: VoiceControllerDeps) {
@@ -260,10 +264,16 @@ export class VoiceController {
     const turnId = started.turnId;
     this.activeTurnId = turnId;
     this.activeLiveCallTurns.set(callId, turnId);
+    if (this.liveToolClearTimer !== null) {
+      window.clearTimeout(this.liveToolClearTimer);
+      this.liveToolClearTimer = null;
+    }
+    this.liveToolActivities = [];
+    nativeVoiceSetToolActivity([]);
     let partialText = '';
     let settled = false;
 
-    const finish = (resultText: string) => {
+    const finish = (resultText: string, outcome: 'ok' | 'error' = 'ok') => {
       if (settled) return;
       settled = true;
       this.activeLiveCallTurns.delete(callId);
@@ -272,6 +282,17 @@ export class VoiceController {
         this.activeTurnId = null;
       }
       this.cleanupStream();
+      if (this.liveToolActivities.length > 0) {
+        this.liveToolActivities = this.liveToolActivities.map((t) =>
+          t.status === 'running' ? { ...t, status: outcome } : t,
+        );
+        nativeVoiceSetToolActivity(this.liveToolActivities);
+        this.liveToolClearTimer = window.setTimeout(() => {
+          this.liveToolActivities = [];
+          nativeVoiceSetToolActivity([]);
+          this.liveToolClearTimer = null;
+        }, 5000);
+      }
       const compact = resultText
         .replace(/```[\s\S]*?```/g, ' [bloco de código omitido] ')
         .replace(/^\|[\s|:-]+\|$/gm, '')
@@ -294,8 +315,25 @@ export class VoiceController {
             break;
           }
           case 'tool_call': {
+            const toolId = String(ev.data?.id || `${ev.data?.name || 'tool'}-${Date.now()}`);
             const toolName = String(ev.data?.name || ev.data?.tool || 'ferramenta');
+            const rawArgs = typeof ev.data?.args === 'string' ? ev.data.args : JSON.stringify(ev.data?.args || '');
+            const summary = rawArgs.replace(/\s+/g, ' ').replace(/^{|}$/g, '').trim().slice(0, 60);
+            const existing = this.liveToolActivities.findIndex((t) => t.id === toolId);
+            const item: NativeVoiceToolActivity = { id: toolId, name: toolName, summary, status: 'running' };
+            if (existing >= 0) this.liveToolActivities[existing] = item;
+            else this.liveToolActivities = [...this.liveToolActivities, item].slice(-4);
+            nativeVoiceSetToolActivity(this.liveToolActivities);
             nativeVoiceSetState('acting', { status: `Usando ${toolName}...` });
+            break;
+          }
+          case 'tool_result': {
+            const toolId = String(ev.data?.id || '');
+            const ok = ev.data?.ok !== false;
+            this.liveToolActivities = this.liveToolActivities.map((t) =>
+              t.id === toolId || (!toolId && t.status === 'running') ? { ...t, status: ok ? 'ok' : 'error' } : t,
+            );
+            nativeVoiceSetToolActivity(this.liveToolActivities);
             break;
           }
           case 'approval': {
@@ -318,16 +356,16 @@ export class VoiceController {
             if (currentLifecycle() !== 'active') {
               nativeNotifyLocal('Zerith concluiu', cleanForSpeech(finalRaw) || 'Tarefa finalizada no PC.');
             }
-            finish(finalRaw);
+            finish(finalRaw, 'ok');
             break;
           }
           case 'failed': {
             const msg = String(ev.data?.message || ev.data?.error || 'Falha ao executar no Zerith.');
-            finish(`Falha no Zerith: ${msg}`);
+            finish(`Falha no Zerith: ${msg}`, 'error');
             break;
           }
           case 'cancelled': {
-            finish('A tarefa foi cancelada pelo usuário.');
+            finish('A tarefa foi cancelada pelo usuário.', 'error');
             break;
           }
         }

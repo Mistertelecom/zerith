@@ -85,11 +85,15 @@ function enhanceCodeBlocks(html: string): string {
     const cleanLang = (lang || '').replace(/[^a-zA-Z0-9_+#.-]/g, '').slice(0, 24);
     const highlighted = highlightCode(raw, cleanLang || 'text');
     const label = cleanLang || 'texto';
+    const isMultiLine = raw.split('\n').length >= 4;
+    const termBtn = isMultiLine
+      ? '<button type="button" class="code-copy" data-open-terminal aria-label="Abrir no Terminal"><span class="code-copy-label">Terminal</span></button>'
+      : '';
     return [
       '<div class="code-card">',
       '<div class="code-head">',
       `<span class="code-lang"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>${escapeHtml(label)}</span>`,
-      '<button type="button" class="code-copy" data-copy-code aria-label="Copiar bloco de código"><span class="code-copy-icon" aria-hidden="true"></span><span class="code-copy-label">Copiar</span></button>',
+      `<span style="display:inline-flex;align-items:center;gap:6px">${termBtn}<button type="button" class="code-copy" data-copy-code aria-label="Copiar bloco de código"><span class="code-copy-icon" aria-hidden="true"></span><span class="code-copy-label">Copiar</span></button></span>`,
       '</div>',
       `<pre class="code-pre" tabindex="0" aria-label="Bloco de código ${escapeHtml(label)}"><code class="language-${escapeHtml(cleanLang || 'text')}">${highlighted}</code></pre>`,
       '</div>',

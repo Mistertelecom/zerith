@@ -301,7 +301,10 @@ export class GatewayClient implements ZerithClient {
   // ── Turnos ────────────────────────────────────────────────────────────────
   startTurn(sessionId: string, input: StartTurnInput): Promise<StartTurnResponse> {
     const text = (input.text || '').trim();
-    if (!text) return Promise.reject(new GatewayError('bad_request', 'Escreva uma mensagem antes de enviar.', 400));
+    const hasAttachments = Array.isArray(input.attachments) && input.attachments.length > 0;
+    if (!text && !hasAttachments) {
+      return Promise.reject(new GatewayError('bad_request', 'Escreva uma mensagem ou anexe uma foto antes de enviar.', 400));
+    }
     if (text.length > 100_000) {
       return Promise.reject(new GatewayError('bad_request', 'A mensagem é longa demais (limite de 100.000 caracteres).', 400));
     }
@@ -309,10 +312,11 @@ export class GatewayClient implements ZerithClient {
     if (input.model) body.model = input.model;
     if (input.mode) body.mode = input.mode;
     if (input.reasoningEffort) body.reasoningEffort = input.reasoningEffort;
+    if (hasAttachments) body.attachments = input.attachments;
     return this.request<StartTurnResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: 'POST',
       body,
-      timeoutMs: 30_000,
+      timeoutMs: hasAttachments ? 60_000 : 30_000,
     });
   }
 

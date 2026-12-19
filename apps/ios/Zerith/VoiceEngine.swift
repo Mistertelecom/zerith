@@ -25,6 +25,14 @@ struct VoiceApprovalRequest: Equatable {
     let allowVoiceConfirm: Bool
 }
 
+/// Ação de ferramenta em andamento/concluída exibida no card ao vivo do orb.
+struct VoiceToolActivity: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let summary: String
+    let status: String
+}
+
 /// Motor nativo de voz do Zerith iOS:
 /// - STT em tempo real (`AVAudioEngine` + `SFSpeechRecognizer`, `pt-BR`, reconhecedor Siri na nuvem);
 /// - Nível de áudio suavizado (RMS 0...1) para animar o orb em 60/120 fps;
@@ -41,9 +49,16 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var midLevel: Double = 0
     @Published var trebleLevel: Double = 0
     @Published var isMuted: Bool = false
+    @Published var isMicMuted: Bool = false
+    @Published var isPushToTalk: Bool = false
+    @Published var isPttPressed: Bool = false
     @Published var continuousMode: Bool = false
     @Published var isHoldToTalk: Bool = false
     @Published var isLiveModeActive: Bool = false
+    @Published var isReconnectingLive: Bool = false
+    @Published var liveElapsedSeconds: Int = 0
+    @Published var liveEstimatedCostBrl: Double = 0
+    @Published var activeTools: [VoiceToolActivity] = []
     @Published var turnMode: String = "default"
     @Published var orbStyle: String = "fluid"
     @Published var approval: VoiceApprovalRequest?
@@ -177,7 +192,21 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
         liveClient.onGoAway = { [weak self] in
             guard let self = self else { return }
+            self.isReconnectingLive = true
             self.onLiveGoAway?()
+        }
+        liveClient.onReconnectRequested = { [weak self] in
+            guard let self = self else { return }
+            self.isReconnectingLive = true
+            self.onLiveGoAway?()
+        }
+        liveClient.onUsageTick = { [weak self] elapsed, brl in
+            guard let self = self else { return }
+            self.liveElapsedSeconds = elapsed
+            self.liveEstimatedCostBrl = brl
+            if self.isReconnectingLive {
+                self.isReconnectingLive = false
+            }
         }
         liveClient.onError = { [weak self] message in
             guard let self = self, self.isLiveModeActive else { return }
@@ -187,6 +216,8 @@ final class VoiceEngine: NSObject, ObservableObject {
             guard let self = self else { return }
             let wasLive = self.isLiveModeActive
             self.isLiveModeActive = false
+            self.isReconnectingLive = false
+            self.isPttPressed = false
             UIApplication.shared.isIdleTimerDisabled = false
             self.audioLevel = 0
             self.bassLevel = 0
@@ -230,7 +261,12 @@ final class VoiceEngine: NSObject, ObservableObject {
                         return
                     }
                     self.liveClient.isMuted = self.isMuted
+                    self.liveClient.isMicMuted = self.isMicMuted
+                    self.liveClient.isPushToTalk = self.isPushToTalk
+                    self.liveClient.isPttPressed = false
+                    self.isPttPressed = false
                     self.isLiveModeActive = true
+                    self.isReconnectingLive = false
                     UIApplication.shared.isIdleTimerDisabled = true
                     self.phase = .thinking
                     self.statusText = "Conectando Live..."
@@ -255,9 +291,57 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.interruptSpeechOnly()
     }
 
+    func sendLiveImageSnapshot(_ jpegData: Data) {
+        liveClient.sendImageSnapshot(jpegData)
+        triggerHaptic(.light)
+    }
+
+    func toggleMicMute() {
+        isMicMuted.toggle()
+        liveClient.isMicMuted = isMicMuted
+        triggerHaptic(.light)
+    }
+
+    func togglePushToTalk() {
+        isPushToTalk.toggle()
+        isPttPressed = false
+        liveClient.isPushToTalk = isPushToTalk
+        liveClient.isPttPressed = false
+        triggerHaptic(.light)
+    }
+
+    func setPttPressed(_ pressed: Bool) {
+        guard isPushToTalk, isLiveModeActive else { return }
+        if isPttPressed != pressed {
+            isPttPressed = pressed
+            liveClient.isPttPressed = pressed
+            triggerHaptic(pressed ? .medium : .light)
+            if pressed {
+                phase = .listening
+                statusText = "PTT · Ouvindo..."
+            } else {
+                phase = .thinking
+                statusText = "Live · Processando..."
+            }
+        }
+    }
+
+    func setToolActivity(_ tools: [VoiceToolActivity]) {
+        DispatchQueue.main.async {
+            self.activeTools = tools
+        }
+    }
+
     func stopGeminiLive(clearResumption: Bool = true) {
         DispatchQueue.main.async {
             self.liveClient.disconnect(clearResumption: clearResumption)
+            if clearResumption {
+                self.liveElapsedSeconds = 0
+                self.liveEstimatedCostBrl = 0
+                self.activeTools = []
+            }
+            self.isReconnectingLive = false
+            self.isPttPressed = false
             if self.isLiveModeActive {
                 self.isLiveModeActive = false
                 UIApplication.shared.isIdleTimerDisabled = false

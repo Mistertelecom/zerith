@@ -25,6 +25,7 @@ export type NativeAction =
   | 'scanQR'
   | 'share'
   | 'openUrl'
+  | 'openTerminal'
   | 'getDeviceInfo'
   | 'setBadge'
   | 'clearBadge'
@@ -41,6 +42,7 @@ export type NativeAction =
   | 'voiceStartLive'
   | 'voiceStopLive'
   | 'voiceLiveToolResult'
+  | 'voiceSetToolActivity'
   | 'appReady';
 
 export interface NativeDeviceInfo {
@@ -505,6 +507,23 @@ export function nativeVoiceSetApproval(
 export function nativeNotifyLocal(title: string, body: string): void {
   if (!hasNativeBridge() || !body.trim()) return;
   callNative('notifyLocal', { title, body: body.trim().slice(0, 220) }, 5000).catch(() => undefined);
+}
+
+export interface NativeVoiceToolActivity {
+  id: string;
+  name: string;
+  summary: string;
+  status: 'running' | 'ok' | 'error';
+}
+
+export function nativeVoiceSetToolActivity(tools: NativeVoiceToolActivity[]): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceSetToolActivity', { tools }, 5000).catch(() => undefined);
+}
+
+export function nativeOpenTerminal(title: string, content: string): void {
+  if (!hasNativeBridge() || !content) return;
+  callNative('openTerminal', { title: title || 'Terminal', content }, 5000).catch(() => undefined);
 }
 
 export type { DeviceInfo };

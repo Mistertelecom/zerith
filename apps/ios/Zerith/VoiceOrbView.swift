@@ -400,6 +400,16 @@ private struct VoiceFullscreenView: View {
 
     @State private var isPressingOrb = false
     @State private var holdWorkItem: DispatchWorkItem?
+    @State private var showCameraPicker = false
+
+    private var formattedLiveStats: String {
+        let secs = max(0, voice.liveElapsedSeconds)
+        let mm = secs / 60
+        let ss = secs % 60
+        let timeStr = String(format: "%02d:%02d", mm, ss)
+        let brl = String(format: "%.2f", voice.liveEstimatedCostBrl).replacingOccurrences(of: ".", with: ",")
+        return "\(timeStr) · ~R$ \(brl)"
+    }
 
     var body: some View {
         let palette = VoicePhasePalette.forPhase(voice.phase)
@@ -527,6 +537,28 @@ private struct VoiceFullscreenView: View {
                         .foregroundColor(statusColor)
                         .tracking(0.15)
 
+                    if voice.isLiveModeActive && (voice.liveElapsedSeconds > 0 || voice.isReconnectingLive) {
+                        HStack(spacing: 6) {
+                            if voice.isReconnectingLive {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(palette.primary)
+                                    .scaleEffect(0.65)
+                                Text("Reconectando…")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(palette.primary)
+                            } else {
+                                Text(formattedLiveStats)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(ZerithPalette.labelSecondary.opacity(0.9))
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.white.opacity(0.05)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.09), lineWidth: 1))
+                    }
+
                     if let err = voice.errorMessage, !err.isEmpty {
                         Text(err)
                             .font(.system(size: 14))
@@ -563,6 +595,59 @@ private struct VoiceFullscreenView: View {
                 }
                 .frame(minHeight: 112)
                 .padding(.top, 18)
+
+                // Mini-card ao vivo de ferramentas executadas pelo Zerith em segundo plano
+                if !voice.activeTools.isEmpty {
+                    Button(action: onOpenChat) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(voice.activeTools.suffix(2)) { tool in
+                                HStack(spacing: 8) {
+                                    if tool.status == "running" {
+                                        ProgressView()
+                                            .progressViewStyle(.circular)
+                                            .tint(palette.primary)
+                                            .scaleEffect(0.68)
+                                            .frame(width: 14, height: 14)
+                                    } else if tool.status == "ok" {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12.5))
+                                            .foregroundColor(Color(red: 0.26, green: 0.94, blue: 0.76))
+                                    } else {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 12.5))
+                                            .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.45))
+                                    }
+                                    Text(tool.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    if !tool.summary.isEmpty {
+                                        Text(tool.summary)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(ZerithPalette.labelSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                )
+                        )
+                        .padding(.horizontal, 24)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                    .accessibilityLabel("Ver execução de ferramentas na conversa")
+                }
 
                 // Card de aprovação dentro do modo de voz
                 if let approval = voice.approval {
@@ -615,25 +700,63 @@ private struct VoiceFullscreenView: View {
 
                 Spacer()
 
-                // Toggle rápido de Modo Contínuo (mãos-livres) — oculto em Live (já é full-duplex).
+                // Controles de campo em Live (Mão livre / PTT, Mic Mudo, Foto sob demanda)
                 if voice.isLiveModeActive {
-                    HStack(spacing: 6) {
-                        Image(systemName: voice.turnMode == "autoSafe" ? "checkmark.shield.fill" : "waveform.path")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(voice.turnMode == "autoSafe" ? "Autônomo · Travas ativas" : "Full-Duplex · Eco protegido")
-                            .font(.system(size: 12, weight: .semibold))
+                    HStack(spacing: 8) {
+                        Button {
+                            voice.togglePushToTalk()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: voice.isPushToTalk ? "hand.tap.fill" : "waveform.path")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(voice.isPushToTalk ? "PTT ativo" : "Mão livre")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(voice.isPushToTalk ? palette.primary : (voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76) : ZerithPalette.labelSecondary))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule(style: .continuous).fill(Color.white.opacity(voice.isPushToTalk ? 0.12 : 0.05)))
+                            .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(voice.isPushToTalk ? 0.28 : 0.10), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Alternar entre mão livre e segurar para falar")
+
+                        Button {
+                            voice.toggleMicMute()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: voice.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(voice.isMicMuted ? "Mic mudo" : "Mic")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(voice.isMicMuted ? Color(red: 1.0, green: 0.56, blue: 0.56) : ZerithPalette.labelSecondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule(style: .continuous).fill(voice.isMicMuted ? Color.red.opacity(0.16) : Color.white.opacity(0.05)))
+                            .overlay(Capsule(style: .continuous).stroke(voice.isMicMuted ? Color.red.opacity(0.38) : Color.white.opacity(0.10), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(voice.isMicMuted ? "Reativar microfone" : "Silenciar microfone")
+
+                        Button {
+                            showCameraPicker = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "camera.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("Foto")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
+                            .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Enviar foto ao Gemini Live")
                     }
-                    .foregroundColor(voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76) : ZerithPalette.labelSecondary)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 7)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76).opacity(0.12) : Color.white.opacity(0.05))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(voice.turnMode == "autoSafe" ? Color(red: 0.26, green: 0.94, blue: 0.76).opacity(0.35) : Color.white.opacity(0.10), lineWidth: 1)
-                    )
                     .padding(.bottom, 12)
                 } else {
                     Button {
@@ -677,27 +800,59 @@ private struct VoiceFullscreenView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(voice.isMuted ? "Ativar voz" : "Silenciar voz")
 
-                    Button {
-                        handlePrimaryOrbTap()
-                    } label: {
-                        Image(systemName: primaryButtonIcon)
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundColor(.black)
-                            .frame(width: 68, height: 68)
-                            .background(
-                                Circle()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color.white, Color(red: 0.88, green: 0.94, blue: 1.0)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
+                    Group {
+                        if voice.isLiveModeActive && voice.isPushToTalk {
+                            Image(systemName: voice.isPttPressed ? "mic.fill" : "hand.tap.fill")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundColor(voice.isPttPressed ? .white : .black)
+                                .frame(width: 68, height: 68)
+                                .background(
+                                    Circle()
+                                        .fill(
+                                            voice.isPttPressed
+                                                ? LinearGradient(colors: [palette.primary, palette.secondary], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                                : LinearGradient(colors: [Color.white, Color(red: 0.88, green: 0.94, blue: 1.0)], startPoint: .topLeading, endPoint: .bottomTrailing)
                                         )
+                                )
+                                .scaleEffect(voice.isPttPressed ? 1.08 : 1.0)
+                                .animation(.easeOut(duration: 0.12), value: voice.isPttPressed)
+                                .shadow(color: palette.glow.opacity(voice.isPttPressed ? 0.85 : 0.45), radius: voice.isPttPressed ? 24 : 16, x: 0, y: 0)
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { _ in
+                                            if !voice.isPttPressed {
+                                                voice.setPttPressed(true)
+                                            }
+                                        }
+                                        .onEnded { _ in
+                                            voice.setPttPressed(false)
+                                        }
+                                )
+                                .accessibilityLabel("Segure para falar")
+                        } else {
+                            Button {
+                                handlePrimaryOrbTap()
+                            } label: {
+                                Image(systemName: primaryButtonIcon)
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundColor(.black)
+                                    .frame(width: 68, height: 68)
+                                    .background(
+                                        Circle()
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [Color.white, Color(red: 0.88, green: 0.94, blue: 1.0)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                            )
                                     )
-                            )
-                            .shadow(color: palette.glow.opacity(0.50), radius: 18, x: 0, y: 0)
+                                    .shadow(color: palette.glow.opacity(0.50), radius: 18, x: 0, y: 0)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(primaryButtonLabel)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(primaryButtonLabel)
 
                     Button {
                         voice.interrupt()
@@ -725,6 +880,19 @@ private struct VoiceFullscreenView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .sheet(isPresented: $showCameraPicker) {
+            CameraSnapshotPicker(
+                sourceType: CameraSnapshotPicker.preferredSourceType,
+                onPicked: { jpegData in
+                    showCameraPicker = false
+                    voice.sendLiveImageSnapshot(jpegData)
+                },
+                onCancel: {
+                    showCameraPicker = false
+                }
+            )
+            .ignoresSafeArea()
         }
     }
 

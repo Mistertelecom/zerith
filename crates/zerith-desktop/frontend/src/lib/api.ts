@@ -2055,6 +2055,24 @@ export const mobileApi = {
   saveConfig: (input: MobileConfigInput) => invoke<MobileStatus>("mobile_save_config", { input }),
   start: () => invoke<MobileStatus>("mobile_start"),
   stop: () => invoke<MobileStatus>("mobile_stop"),
+  reconnect: () => invoke<MobileStatus>("mobile_reconnect"),
   pair: () => invoke<MobilePairing>("mobile_pair"),
   pairedDevices: () => invoke<PairedDevicesResponse>("mobile_paired_devices"),
+};
+
+export interface TrayPrefs {
+  closeToTray: boolean;
+  startWithWindows: boolean;
+  autoStartMobile: boolean;
+}
+
+export interface TrayPrefsPatch {
+  closeToTray?: boolean;
+  startWithWindows?: boolean;
+  autoStartMobile?: boolean;
+}
+
+export const trayApi = {
+  get: () => invoke<TrayPrefs>("tray_prefs"),
+  set: (patch: TrayPrefsPatch) => invoke<TrayPrefs>("set_tray_prefs", { patch }),
 };

@@ -83,6 +83,11 @@ struct AppShellView: View {
                 model.completeScan(requestID: request.id, outcome: outcome)
             })
         }
+        .fullScreenCover(item: $model.terminalRequest) { request in
+            NativeTerminalView(request: request, onClose: {
+                model.terminalRequest = nil
+            })
+        }
         .animation(.easeOut(duration: 0.3), value: model.isWebReady)
         .animation(.easeOut(duration: 0.2), value: model.loadError)
     }

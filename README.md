@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.2" src="https://img.shields.io/badge/release-v0.5.2-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.3" src="https://img.shields.io/badge/release-v0.5.3-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.2 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.3 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,11 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.2`
+## What's New in `v0.5.3`
+
+- **iOS Floating Voice Mode & OpenRouter Neural TTS/STT (`apps/ios`, `zerith-mobile`, `zerith-sessions`):** Added a native SwiftUI floating draggable voice orb and fullscreen voice overlay (`VoiceOrbView`, `VoiceEngine`, `Canvas`/`TimelineView`) with live `AVAudioEngine` + `SFSpeechRecognizer` (`pt-BR`, on-device when available), RMS reactivity, simple silence VAD, barge-in interruption, and background mic stop; added singleton `"Voz"` session persistence (`source_profile = "voice"`, `ensure_tagged_session`) with voice-concise `AgentDef` instructions while keeping full memory, skills, tools, and approvals intact; added PC-side OpenRouter routes (`GET /v1/voice/models`, `POST /v1/voice/tts`, `POST /v1/voice/stt` — API key never leaves the PC) with `AVAudioPlayer` playback and automatic fallback to native iOS `AVSpeechSynthesizer`; added a **Modo de Voz** Settings section showing explicit **`GRÁTIS`** / **`PAGO`** / **`OFFLINE`** badges and OpenRouter pricing (defaulting to free `fish-audio/s3-pro:free` TTS and free local `SFSpeechRecognizer` STT); and added explicit voice approvals for non-destructive actions while requiring touch confirmation for destructive operations.
+
+### Previous (`v0.5.2`)
 
 - **Memory Pages, Skill Telemetry & Entity Guidance (`zerith-memory`, `zerith-skills`, `zerith-tools`, `zerith-runtime`, `zerith-desktop`):** Auto-refreshes dirty memory pages on recall (`refresh_dirty_pages`), builds `client-<slug>` entity pages (`ensure_entity_page`) for network inventory clients with ≥ 3 active facts, injects matching client pages first with line-boundary clipping (`pages_cap` up to `3,000` chars), records skill `use_count`/`last_used_at`, adds optional `category` on `create_skill`, and improves extraction prompt guidance (entity facts in `user:local` + bilingual skill descriptions).
 - **Backend Engineering for Rust, Go & Python (`zerith-dev`, `zerith-tools`, `zerith-runtime`):** Added `rust-backend-service` (Axum 0.8, Tokio, Tower, SQLx) and `python-backend-service` (FastAPI, Pydantic v2, lifespan, `Annotated`/`Depends`, async rules) skills; expanded `postcheck.rs` with stable Python Ruff rules (`B006,E722,ASYNC210,ASYNC220,ASYNC230,S110,S113`), Go timeout checks (`http.Get`/`DefaultClient`, multiline `&http.Server{}` without `ReadHeaderTimeout`), and Rust resilience checks (`reqwest::Client::new()`, blocking `std::thread::sleep`/`std::fs::` inside `async fn`, `.unwrap()` outside tests); extended `verify.rs` with `cargo audit`, `cargo deny check`, `govulncheck`, `staticcheck`, `gosec`, `basedpyright`, `bandit`, and `pip-audit`.

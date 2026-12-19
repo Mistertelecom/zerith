@@ -742,6 +742,7 @@ pub fn mode_name(m: Mode) -> &'static str {
         Mode::Default => "default",
         Mode::AcceptEdits => "acceptEdits",
         Mode::Plan => "plan",
+        Mode::AutoSafe => "autoSafe",
         Mode::DontAsk | Mode::Bypass => "bypass",
     }
 }
@@ -751,6 +752,7 @@ pub fn parse_mode(s: &str) -> Mode {
     match s {
         "acceptEdits" | "accept_edits" => Mode::AcceptEdits,
         "plan" => Mode::Plan,
+        "autoSafe" | "auto_safe" | "auto-safe" => Mode::AutoSafe,
         // The window no longer offers `dontAsk`; an old saved value keeps its
         // meaning: never ask, deny what would ask. Mapping it to Bypass made
         // the strictest automatic mode run everything.

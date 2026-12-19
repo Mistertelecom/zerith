@@ -2597,10 +2597,11 @@ impl Runtime {
 
 fn mode_strictness(m: Mode) -> u8 {
     match m {
-        Mode::Plan => 4,
-        Mode::DontAsk => 3,
-        Mode::Default => 2,
-        Mode::AcceptEdits => 1,
+        Mode::Plan => 5,
+        Mode::DontAsk => 4,
+        Mode::Default => 3,
+        Mode::AcceptEdits => 2,
+        Mode::AutoSafe => 1,
         Mode::Bypass => 0,
     }
 }

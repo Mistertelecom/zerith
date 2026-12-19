@@ -12,7 +12,7 @@ import {
   onVoiceEvent,
 } from './bridge';
 import { friendlyError } from './errors';
-import { getPref, PREF_KEYS, setPref } from './storage';
+import { getPref, getTurnMode, PREF_KEYS, setPref } from './storage';
 import { cleanForSpeech, SentenceSplitter } from './voiceSentences';
 import type { ApprovalEventData, ZerithClient } from './types';
 
@@ -201,14 +201,15 @@ export class VoiceController {
       return;
     }
 
+    const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido });
+      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
     } catch {
       this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido });
+        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
       } catch (err2) {
         const msg = friendlyError(err2);
         nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${msg}`);
@@ -540,15 +541,16 @@ export class VoiceController {
       return;
     }
 
+    const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text });
+      started = await this.deps.client.startTurn(sessionId, { text, mode });
     } catch {
       // Se a sessão antiga foi removida no PC, limpa o cache e tenta uma vez.
       this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text });
+        started = await this.deps.client.startTurn(sessionId, { text, mode });
       } catch (err2) {
         nativeVoiceSetState('error', { status: 'Erro ao enviar', error: friendlyError(err2) });
         return;

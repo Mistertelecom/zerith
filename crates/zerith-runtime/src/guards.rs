@@ -318,7 +318,7 @@ impl Guards {
             Some(Verdict::Ask(why)) => Ok(Some(why)),
             Some(Verdict::Allow) => Ok(None),
             None if call.name.starts_with("mcp__") => match self.policy.mode() {
-                Mode::Bypass => Ok(None),
+                Mode::Bypass | Mode::AutoSafe => Ok(None),
                 Mode::DontAsk => Err(Flow::Deny(format!(
                     "modo dontAsk: ferramenta externa {} sem regra allow",
                     call.name

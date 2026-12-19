@@ -86,29 +86,30 @@ impl TurnExecutor for RuntimeExecutor {
     }
 }
 
-/// Mobile permission modes accepted from the app. `bypass` (and anything
-/// else, including `accept-edits`/`dontAsk` spellings) is refused: the phone
-/// may ask for `default`, `acceptEdits` or `plan` only.
-pub const APP_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+/// Mobile permission modes accepted from the app. `bypass` (and `dontAsk`)
+/// remain refused: the phone may ask for `default`, `acceptEdits`, `plan` or
+/// guarded `autoSafe`.
+pub const APP_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "autoSafe"];
 
 /// Resolves the effective mode of a turn.
 ///
-/// - `requested` present: must be one of [`APP_MODES`]; everything else is an
-///   error (the HTTP layer answers 400 `bad_request`).
+/// - `requested` present: must be one of [`APP_MODES`] (plus `auto-safe` alias);
+///   everything else is an error (the HTTP layer answers 400 `bad_request`).
 /// - `requested` absent: the mode configured in the local permissions
 ///   (`Policy::from_settings`), clamped so the mobile backend never runs in
-///   `Bypass`. `DontAsk` is kept: it is stricter than `default`, not wider.
+///   unrestricted `Bypass`. `DontAsk` and `AutoSafe` are preserved.
 pub fn resolve_mode(requested: Option<&str>, configured: Mode) -> Result<Mode, String> {
     match requested {
         Some(raw) => match raw {
             "default" => Ok(Mode::Default),
             "acceptEdits" => Ok(Mode::AcceptEdits),
             "plan" => Ok(Mode::Plan),
+            "autoSafe" | "auto-safe" => Ok(Mode::AutoSafe),
             "bypass" | "bypassPermissions" | "dontAsk" | "dont-ask" => Err(format!(
-                "modo {raw:?} não é permitido no app móvel; use default, acceptEdits ou plan"
+                "modo {raw:?} não é permitido no app móvel; use default, acceptEdits, plan ou autoSafe"
             )),
             other => Err(format!(
-                "modo inválido {other:?}; use default, acceptEdits ou plan"
+                "modo inválido {other:?}; use default, acceptEdits, plan ou autoSafe"
             )),
         },
         None => Ok(match configured {
@@ -679,7 +680,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_modes_allow_only_default_accept_edits_and_plan() {
+    fn app_modes_allow_default_accept_edits_plan_and_auto_safe() {
         assert_eq!(
             resolve_mode(Some("default"), Mode::Bypass),
             Ok(Mode::Default)
@@ -689,6 +690,14 @@ mod tests {
             Ok(Mode::AcceptEdits)
         );
         assert_eq!(resolve_mode(Some("plan"), Mode::Default), Ok(Mode::Plan));
+        assert_eq!(
+            resolve_mode(Some("autoSafe"), Mode::Default),
+            Ok(Mode::AutoSafe)
+        );
+        assert_eq!(
+            resolve_mode(Some("auto-safe"), Mode::Default),
+            Ok(Mode::AutoSafe)
+        );
         for bad in [
             "bypass",
             "bypassPermissions",
@@ -707,6 +716,7 @@ mod tests {
         assert_eq!(resolve_mode(None, Mode::AcceptEdits), Ok(Mode::AcceptEdits));
         assert_eq!(resolve_mode(None, Mode::Plan), Ok(Mode::Plan));
         assert_eq!(resolve_mode(None, Mode::DontAsk), Ok(Mode::DontAsk));
+        assert_eq!(resolve_mode(None, Mode::AutoSafe), Ok(Mode::AutoSafe));
         assert_eq!(resolve_mode(None, Mode::Bypass), Ok(Mode::Default));
     }
 

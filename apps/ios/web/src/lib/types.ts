@@ -125,7 +125,7 @@ export interface UpdateSessionInput {
   model?: string;
 }
 
-export type TurnMode = 'default' | 'acceptEdits' | 'plan';
+export type TurnMode = 'default' | 'acceptEdits' | 'plan' | 'autoSafe';
 export type ReasoningEffort = 'low' | 'medium' | 'high';
 
 export interface StartTurnInput {

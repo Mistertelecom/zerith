@@ -142,6 +142,12 @@ pub enum Mode {
     /// Nothing is asked: whatever would ask is denied. Only calls an `allow`
     /// rule, the preset or the mode already approve run.
     DontAsk,
+    /// Mobile/voice guarded autonomous mode: routine commands, SSH/OLT
+    /// provisioning, network calls, workspace edits, and MCP tools run
+    /// without prompting; destructive commands, credential access, own
+    /// control files, outside-workspace writes, and explicit `ask`/`deny`
+    /// rules still stop and ask/deny.
+    AutoSafe,
     /// Everything runs except what the preset or a `deny`/`ask` rule stops
     /// (`bypassPermissions` in settings).
     Bypass,
@@ -155,11 +161,12 @@ impl Mode {
             Mode::AcceptEdits => "accept-edits",
             Mode::Plan => "plan",
             Mode::DontAsk => "dont-ask",
+            Mode::AutoSafe => "auto-safe",
             Mode::Bypass => "bypass",
         }
     }
 
-    /// The name settings files use (`acceptEdits`, `dontAsk`,
+    /// The name settings files use (`acceptEdits`, `dontAsk`, `autoSafe`,
     /// `bypassPermissions`).
     pub fn settings_name(self) -> &'static str {
         match self {
@@ -167,12 +174,14 @@ impl Mode {
             Mode::AcceptEdits => "acceptEdits",
             Mode::Plan => "plan",
             Mode::DontAsk => "dontAsk",
+            Mode::AutoSafe => "autoSafe",
             Mode::Bypass => "bypassPermissions",
         }
     }
 
     /// Accepts both spellings, any case: `acceptEdits` / `accept-edits`,
-    /// `bypassPermissions` / `bypass`, `dontAsk` / `dont-ask`.
+    /// `autoSafe` / `auto-safe`, `bypassPermissions` / `bypass`,
+    /// `dontAsk` / `dont-ask`.
     pub fn parse(s: &str) -> Option<Self> {
         let k: String = s
             .chars()
@@ -184,6 +193,7 @@ impl Mode {
             "acceptedits" => Mode::AcceptEdits,
             "plan" => Mode::Plan,
             "dontask" => Mode::DontAsk,
+            "autosafe" => Mode::AutoSafe,
             "bypass" | "bypasspermissions" => Mode::Bypass,
             _ => return None,
         })
@@ -684,7 +694,14 @@ impl Policy {
                 }) {
                     return Verdict::Deny(format!("bloqueado pela regra {}", r.describe()));
                 }
-                let free = bypass || (plan && !holds_credentials(&path));
+                if self.mode() == Mode::AutoSafe && holds_credentials(&path) {
+                    return Verdict::Ask(format!(
+                        "acesso a credenciais (modo autônomo): {}",
+                        path.display()
+                    ));
+                }
+                let free = bypass
+                    || ((plan || self.mode() == Mode::AutoSafe) && !holds_credentials(&path));
                 if !free && !self.inside_workspace(&path) {
                     return Verdict::Ask(format!("leitura fora do workspace: {}", path.display()));
                 }
@@ -692,19 +709,100 @@ impl Policy {
         }
         Verdict::Allow
     }
+}
+
+/// Detects destructive / service-impacting shell commands that must always
+/// prompt for confirmation even in [`Mode::AutoSafe`].
+pub fn is_auto_safe_destructive(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "rm -rf",
+        "rm -fr",
+        "rm -r ",
+        "rmdir /s",
+        "del /s",
+        "del /f",
+        "drop table",
+        "drop database",
+        "truncate ",
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "git clean -f",
+        "no onu",
+        "no ont",
+        "undo ont",
+        "erase-config",
+        "write erase",
+        "reset-configuration",
+        "factory-reset",
+    ];
+    if PHRASES.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    if low.contains("remove-item") && (low.contains("-recurse") || low.contains("-force")) {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "reboot",
+        "reload",
+        "shutdown",
+        "poweroff",
+        "halt",
+        "factory",
+        "erase",
+        "wipe",
+        "format",
+        "mkfs",
+        "fdisk",
+        "diskpart",
+        "bcdedit",
+        "uninstall",
+        "delete",
+        "remove",
+        "reset",
+    ];
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && WORDS.contains(&tok))
+}
+
+impl Policy {
+    fn shell_touches_credentials(&self, cmd: &str) -> bool {
+        let d = shellparse::Dialect::NATIVE();
+        let mut base: Option<PathBuf> = None;
+        for part in shellparse::analyze(cmd).inner {
+            let under = |p: PathBuf, base: &Option<PathBuf>| match base {
+                Some(b) if p.is_relative() => b.join(p),
+                _ => p,
+            };
+            let paths: Vec<PathBuf> = match shellparse::cd_target(&part, d) {
+                Some(to) => {
+                    let to = under(to, &base);
+                    base = Some(to.clone());
+                    vec![to]
+                }
+                None => shellparse::file_args(&part, d)
+                    .into_iter()
+                    .map(|p| under(p, &base))
+                    .collect(),
+            };
+            if paths.iter().any(|p| holds_credentials(p)) {
+                return true;
+            }
+        }
+        false
+    }
 
     fn check_base(&self, action: &Action) -> Verdict {
         let mode = self.mode();
         let bypass = mode == Mode::Bypass;
         match action {
-            // Plan mode writes nothing and runs nothing that changes a thing:
-            // its reads go free, outside the workspace too (a chat opened in
-            // the home folder planned work in D:\ and asked on every file),
+            // Plan and AutoSafe read freely outside the workspace too,
             // except files that hold credentials.
             Action::Read(path) => {
                 if bypass
                     || self.inside_workspace(path)
-                    || (mode == Mode::Plan && !holds_credentials(path))
+                    || (matches!(mode, Mode::Plan | Mode::AutoSafe) && !holds_credentials(path))
                 {
                     Verdict::Allow
                 } else {
@@ -731,7 +829,10 @@ impl Policy {
                 // `dontAsk` never asks, so a write that would ask is one it
                 // must simply do: inside the workspace it edits like
                 // `acceptEdits` (the control files above still ask → deny).
-                if bypass || (inside && matches!(mode, Mode::AcceptEdits | Mode::DontAsk)) {
+                if bypass
+                    || (inside
+                        && matches!(mode, Mode::AcceptEdits | Mode::DontAsk | Mode::AutoSafe))
+                {
                     Verdict::Allow
                 } else if inside {
                     Verdict::Ask(format!("escrever {}", path.display()))
@@ -766,12 +867,21 @@ impl Policy {
                     Mode::Plan => Verdict::Ask(format!(
                         "shell no modo plano (não é só leitura; aprove só se for para ler): {cmd}"
                     )),
+                    Mode::AutoSafe => {
+                        if is_auto_safe_destructive(cmd) {
+                            Verdict::Ask(format!("ação destrutiva (modo autônomo): {cmd}"))
+                        } else if self.shell_touches_credentials(cmd) {
+                            Verdict::Ask(format!("acesso a credenciais (modo autônomo): {cmd}"))
+                        } else {
+                            Verdict::Allow
+                        }
+                    }
                     Mode::Bypass => Verdict::Allow,
                     _ => Verdict::Ask(format!("shell: {cmd}")),
                 }
             }
             Action::Network(url) => match mode {
-                Mode::Bypass => Verdict::Allow,
+                Mode::Bypass | Mode::AutoSafe => Verdict::Allow,
                 _ => Verdict::Ask(format!("network: {url}")),
             },
         }
@@ -3145,5 +3255,97 @@ mod tests {
         ] {
             assert_eq!(redact(safe), safe);
         }
+    }
+
+    #[test]
+    fn auto_safe_allows_routine_work_and_guards_destructive_or_sensitive_actions() {
+        let dir = scratch_dir();
+        let ws = dir.path();
+        let mut p = Policy::new(preset("workspace-write").unwrap(), Mode::AutoSafe, ws);
+        p.rules = vec![
+            Rule::parse(RuleKind::Deny, "shell(echo forbidden*)").unwrap(),
+            Rule::parse(RuleKind::Ask, "shell(ssh critical*)").unwrap(),
+        ];
+
+        assert_eq!(Mode::parse("autoSafe"), Some(Mode::AutoSafe));
+        assert_eq!(Mode::parse("auto-safe"), Some(Mode::AutoSafe));
+        assert_eq!(Mode::AutoSafe.as_str(), "auto-safe");
+        assert_eq!(Mode::AutoSafe.settings_name(), "autoSafe");
+
+        // Routine commands, network, and workspace edits run without asking.
+        for ok_cmd in [
+            "ssh olt-amauri 'ont add 0/1/1 sn PRKS00112233'",
+            "cargo test -p zerith-mobile",
+            "git commit -m 'save'",
+            "python scripts/provision.py",
+        ] {
+            assert_eq!(
+                p.check_tool("shell", &Action::Shell(ok_cmd.into())),
+                Verdict::Allow,
+                "expected Allow for: {ok_cmd}"
+            );
+        }
+        assert_eq!(
+            p.check_tool("write_file", &Action::Write(ws.join("src/main.rs"))),
+            Verdict::Allow
+        );
+        assert_eq!(
+            p.check_tool("web_fetch", &Action::Network("https://example.com".into())),
+            Verdict::Allow
+        );
+
+        // Destructive commands always prompt.
+        for bad_cmd in [
+            "ssh olt-amauri 'reboot'",
+            "ssh router 'reload'",
+            "rm -rf /opt/data",
+            "Remove-Item -Recurse -Force C:\\temp\\x",
+            "ssh olt 'undo ont 0/1/1'",
+            "ssh olt 'no onu 1/1/1'",
+            "psql -c 'DROP TABLE users'",
+            "git push --force origin main",
+            "git reset --hard HEAD~1",
+            "ssh olt 'delete ont 5'",
+            "ssh router 'factory reset'",
+            "cat .env",
+        ] {
+            assert!(
+                matches!(
+                    p.check_tool("shell", &Action::Shell(bad_cmd.into())),
+                    Verdict::Ask(_)
+                ),
+                "expected Ask for: {bad_cmd}"
+            );
+        }
+
+        // Control files, outside-workspace writes, and credential reads still ask.
+        assert!(matches!(
+            p.check_tool(
+                "write_file",
+                &Action::Write(ws.join(".zerith/settings.toml"))
+            ),
+            Verdict::Ask(_)
+        ));
+        assert!(matches!(
+            p.check_tool(
+                "write_file",
+                &Action::Write(PathBuf::from("/tmp/outside-file.txt"))
+            ),
+            Verdict::Ask(_)
+        ));
+        assert!(matches!(
+            p.check_tool("read_file", &Action::Read(PathBuf::from("/etc/app/.env"))),
+            Verdict::Ask(_)
+        ));
+
+        // Explicit deny/ask rules still apply.
+        assert!(matches!(
+            p.check_tool("shell", &Action::Shell("echo forbidden now".into())),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            p.check_tool("shell", &Action::Shell("ssh critical 'show ver'".into())),
+            Verdict::Ask(_)
+        ));
     }
 }

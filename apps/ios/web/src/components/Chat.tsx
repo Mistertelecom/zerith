@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, type ChatHandoff } from '../app-context';
+import { getTurnMode } from '../lib/storage';
 import { BrandMark, ProviderDot } from './Brand';
 import { Markdown } from './Markdown';
 import { BottomSheet } from './Sheet';
@@ -493,7 +494,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       try {
         let turn: StartTurnResponse;
         try {
-          const payload: StartTurnInput = { text };
+          const payload: StartTurnInput = { text, mode: getTurnMode() };
           const model = session?.model;
           if (model) payload.model = model;
           turn = await client.startTurn(sessionId, payload);
@@ -559,7 +560,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     try {
       let turn: StartTurnResponse;
       try {
-        const payload: StartTurnInput = { text };
+        const payload: StartTurnInput = { text, mode: getTurnMode() };
         if (session?.model) payload.model = session.model;
         turn = await client.startTurn(sessionId, payload);
       } catch (err) {

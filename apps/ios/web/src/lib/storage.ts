@@ -13,7 +13,7 @@ import {
   nativeSetSecret,
 } from './bridge';
 import { normalizeBaseUrl } from './gatewayClient';
-import type { DeviceInfo, SessionSummary } from './types';
+import type { DeviceInfo, SessionSummary, TurnMode } from './types';
 
 export const SECRET_KEYS = {
   deviceToken: 'zerith.deviceToken',
@@ -36,6 +36,7 @@ export const PREF_KEYS = {
   voiceContinuous: 'zerith.voice.continuous',
   voiceGeminiLive: 'zerith.voice.geminiLive',
   voiceSessionId: 'zerith.voice.sessionId',
+  turnMode: 'zerith.turnMode',
 } as const;
 
 export interface StoredCredentials {
@@ -175,6 +176,14 @@ export function setPref(key: string, value: string): void {
 
 export function removePref(key: string): void {
   safeRemove(key);
+}
+
+export function getTurnMode(): TurnMode {
+  const raw = safeGet(PREF_KEYS.turnMode);
+  if (raw === 'acceptEdits' || raw === 'plan' || raw === 'autoSafe') {
+    return raw;
+  }
+  return 'default';
 }
 
 // ── Cache offline de sessões/bootstrap (para Home e Ajustes) ────────────────

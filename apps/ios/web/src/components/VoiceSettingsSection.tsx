@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, Volume2 } from 'lucide-react';
+import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, ShieldCheck, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BottomSheet } from './Sheet';
 import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak } from '../lib/bridge';
@@ -33,6 +33,9 @@ export function VoiceSettingsSection() {
   );
   const [geminiLiveEnabled, setGeminiLiveEnabled] = useState<boolean>(
     () => getPref(PREF_KEYS.voiceGeminiLive) !== '0',
+  );
+  const [autoSafeEnabled, setAutoSafeEnabled] = useState<boolean>(
+    () => getPref(PREF_KEYS.turnMode) === 'autoSafe',
   );
 
   useEffect(() => {
@@ -105,6 +108,19 @@ export function VoiceSettingsSection() {
       preferGeminiLive: next && Boolean(catalog?.geminiLiveAvailable),
     });
     app.haptic('selection');
+  };
+
+  const toggleAutoSafe = () => {
+    const next = !autoSafeEnabled;
+    setAutoSafeEnabled(next);
+    setPref(PREF_KEYS.turnMode, next ? 'autoSafe' : 'default');
+    app.haptic('selection');
+    app.toast(
+      next
+        ? 'Modo Autônomo (com travas) ativado para voz e chat.'
+        : 'Modo Padrão restaurado — ações pedem confirmação.',
+      'info',
+    );
   };
 
   const testVoice = async () => {
@@ -285,6 +301,37 @@ export function VoiceSettingsSection() {
             aria-labelledby="voice-continuous-label"
             className={`switch ${continuousMode ? 'is-on' : ''}`}
             onClick={toggleContinuousMode}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-divider" role="separator" />
+
+        <div className="setting-row">
+          <span className="setting-label-icon" aria-hidden="true">
+            <ShieldCheck size={16} />
+          </span>
+          <div className="setting-row-text">
+            <strong className="setting-label" id="voice-autosafe-label" style={labelWithBadgesStyle}>
+              <span>Modo Autônomo (com travas)</span>
+              <span style={autoSafeEnabled ? freeBadgeStyle : localBadgeStyle}>
+                {autoSafeEnabled ? 'ATIVO' : 'PADRÃO'}
+              </span>
+            </strong>
+            <p className="setting-desc">
+              {autoSafeEnabled
+                ? 'SSH/OLT rotineiros, edições e MCP rodam direto; reboot, reset, delete, rm -rf, credenciais e configs críticas ainda pedem toque.'
+                : 'Ative para evitar aprovações repetitivas em voz e chat mantendo travas de segurança contra comandos destrutivos.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoSafeEnabled}
+            aria-labelledby="voice-autosafe-label"
+            className={`switch ${autoSafeEnabled ? 'is-on' : ''}`}
+            onClick={toggleAutoSafe}
           >
             <span className="switch-thumb" />
           </button>

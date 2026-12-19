@@ -18,6 +18,7 @@ import { ModelPickerSheet, WorkspacePickerSheet } from './Pickers';
 import { friendlyError, GatewayError } from '../lib/errors';
 import { MODEL_HINTS } from '../lib/demoData';
 import { basename, formatNumber, modelLabelFor, providerLabel } from '../lib/format';
+import { getTurnMode } from '../lib/storage';
 import type { Bootstrap, ModelInfo, SessionSummary, StartTurnInput, StartTurnResponse, WorkspaceInfo } from '../lib/types';
 
 const SUGGESTIONS: Array<{ label: string; prompt: string }> = [
@@ -144,7 +145,7 @@ export function NewConversation() {
         }
       }
       if (!aliveRef.current) return;
-      const payload: StartTurnInput = { text: cleanText };
+      const payload: StartTurnInput = { text: cleanText, mode: getTurnMode() };
       if (model) payload.model = model;
       let turn: StartTurnResponse;
       try {

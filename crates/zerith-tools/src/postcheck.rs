@@ -612,6 +612,8 @@ fn is_security_scannable(path: &Path) -> bool {
             | "sql"
             | "html"
             | "htm"
+            | "vue"
+            | "svelte"
             | "php"
             | "rb"
             | "java"
@@ -669,7 +671,7 @@ fn is_comment_line(trimmed: &str, ext: &str) -> bool {
         "py" | "sh" | "bash" | "ps1" | "psm1" | "rb" | "yaml" | "yml" | "toml" | "conf" | "ini"
         | "env" => trimmed.starts_with('#'),
         "sql" => trimmed.starts_with("--"),
-        "html" | "htm" | "xml" => trimmed.starts_with("<!--"),
+        "html" | "htm" | "xml" | "vue" | "svelte" => trimmed.starts_with("<!--"),
         _ => trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*'),
     }
 }
@@ -713,6 +715,12 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
         node_exec: Regex,
         tls_js: Regex,
         node_tls_env: Regex,
+        web_storage_secret: Regex,
+        web_target_blank: Regex,
+        web_img_tag: Regex,
+        web_clickable_nonbtn: Regex,
+        tauri_csp_null: Regex,
+        tauri_global: Regex,
         py_shell: Regex,
         py_os_system: Regex,
         py_pickle: Regex,
@@ -746,6 +754,15 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
         tls_js: Regex::new(r"\brejectUnauthorized\s*:\s*false\b").expect("regex fixa"),
         node_tls_env: Regex::new(r#"NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0\b"#)
             .expect("regex fixa"),
+        web_storage_secret: Regex::new(
+            r#"(?i)\b(?:localStorage|sessionStorage)\.setItem\s*\(\s*["'`][^"'`]*(?:token|jwt|secret|password|apikey|api_key)[^"'`]*["'`]"#,
+        )
+        .expect("regex fixa"),
+        web_target_blank: Regex::new(r#"target\s*=\s*["']_blank["']"#).expect("regex fixa"),
+        web_img_tag: Regex::new(r"<img\b").expect("regex fixa"),
+        web_clickable_nonbtn: Regex::new(r"<(?:div|span)\b").expect("regex fixa"),
+        tauri_csp_null: Regex::new(r#""csp"\s*:\s*null\b"#).expect("regex fixa"),
+        tauri_global: Regex::new(r#""withGlobalTauri"\s*:\s*true\b"#).expect("regex fixa"),
         py_shell: Regex::new(r"\bshell\s*=\s*True\b").expect("regex fixa"),
         py_os_system: Regex::new(r"\bos\.system\s*\(").expect("regex fixa"),
         py_pickle: Regex::new(r"\bpickle\.loads?\s*\(").expect("regex fixa"),
@@ -789,8 +806,9 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
     let ext = file_ext(path);
     let is_web_js = matches!(
         ext.as_str(),
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "html" | "htm" | "php"
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "html" | "htm" | "vue" | "svelte" | "php"
     );
+    let is_tauri_conf = norm_path_is_tauri_conf(path);
     let is_code = matches!(
         ext.as_str(),
         "py" | "js"
@@ -799,6 +817,8 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
             | "tsx"
             | "mjs"
             | "cjs"
+            | "vue"
+            | "svelte"
             | "go"
             | "rs"
             | "php"
@@ -862,11 +882,25 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
             continue;
         }
         // 2. Language-specific high-signal sinks.
-        if is_web_js {
-            if line.contains("dangerouslySetInnerHTML") {
+        if is_tauri_conf {
+            if re.tauri_csp_null.is_match(line) {
                 out.push(Diag {
                     line: ln,
-                    msg: "segurança (XSS): `dangerouslySetInnerHTML` requer sanitização explícita (ex.: DOMPurify)".into(),
+                    msg: "segurança (Tauri v2): `csp: null` desabilita a CSP e expõe a ponte IPC a XSS; defina uma CSP com `connect-src ipc: http://ipc.localhost`".into(),
+                });
+            }
+            if re.tauri_global.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (Tauri v2): `withGlobalTauri: true` expõe `window.__TAURI__` globalmente; prefira `false` e importe `@tauri-apps/api/core`".into(),
+                });
+            }
+        }
+        if is_web_js {
+            if line.contains("dangerouslySetInnerHTML") || line.contains("v-html=") {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (XSS): `dangerouslySetInnerHTML`/`v-html` requer sanitização explícita (ex.: DOMPurify)".into(),
                 });
             }
             if re.inner_html.is_match(line) && !line.contains("= \"\"") && !line.contains("= ''") {
@@ -899,6 +933,44 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
                     line: ln,
                     msg: "segurança (TLS): verificação de certificado desabilitada".into(),
                 });
+            }
+            if re.web_storage_secret.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "segurança (XSS): não salve token/segredo em `localStorage`/`sessionStorage`; use cookie `HttpOnly` (web) ou store/keychain no Rust (Tauri)".into(),
+                });
+            }
+            if re.web_target_blank.is_match(line) {
+                let tag = tag_window(&lines, idx, true);
+                if !tag.contains("noopener") {
+                    out.push(Diag {
+                        line: ln,
+                        msg: "segurança: `target=\"_blank\"` sem `rel=\"noopener noreferrer\"`"
+                            .into(),
+                    });
+                }
+            }
+            if re.web_img_tag.is_match(line) {
+                let tag = tag_window(&lines, idx, false);
+                if !tag.contains("alt=") && !tag.contains(":alt=") {
+                    out.push(Diag {
+                        line: ln,
+                        msg: "acessibilidade: `<img>` sem atributo `alt`".into(),
+                    });
+                }
+            }
+            if re.web_clickable_nonbtn.is_match(line) {
+                let tag = tag_window(&lines, idx, false);
+                if (tag.contains("onClick") || tag.contains("@click"))
+                    && !tag.contains("role=")
+                    && !tag.contains("tabIndex")
+                    && !tag.contains("tabindex")
+                {
+                    out.push(Diag {
+                        line: ln,
+                        msg: "acessibilidade: `<div>`/`<span>` clicável sem `role`/`tabIndex`; prefira `<button type=\"button\">`".into(),
+                    });
+                }
             }
         } else if ext == "py" && !skip_py_sinks {
             if re.py_shell.is_match(line) && line.contains("subprocess") {
@@ -1087,6 +1159,59 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
         }
     }
     out
+}
+
+fn norm_path_is_tauri_conf(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("tauri.conf.json"))
+}
+
+/// Collects a compact slice around an opening markup tag (looking backward a
+/// couple lines when requested so multiline `<a\n  href=...\n  target="_blank"\n  rel="...">`
+/// matches cleanly without false positives).
+fn tag_window(lines: &[&str], idx: usize, look_back: bool) -> String {
+    let start = if look_back {
+        let mut s = idx;
+        for j in (idx.saturating_sub(5)..=idx).rev() {
+            s = j;
+            if lines[j].contains('<') {
+                break;
+            }
+        }
+        s
+    } else {
+        idx
+    };
+    let end = (idx + 6).min(lines.len());
+    let mut buf = String::new();
+    for (offset, l) in lines[start..end].iter().enumerate() {
+        let cur = start + offset;
+        buf.push(' ');
+        if cur == idx && !look_back {
+            if let Some(pos) = l
+                .find("<img")
+                .or_else(|| l.find("<div"))
+                .or_else(|| l.find("<span"))
+            {
+                let rest = &l[pos..];
+                if let Some(gt) = rest.find('>') {
+                    buf.push_str(&rest[..=gt]);
+                    break;
+                }
+                buf.push_str(rest);
+                continue;
+            }
+        }
+        if cur >= idx {
+            if let Some(gt) = l.find('>') {
+                buf.push_str(&l[..=gt]);
+                break;
+            }
+        }
+        buf.push_str(l);
+    }
+    buf
 }
 
 /// Verificador de linha de comando; sem nenhum rodando, a gramática.
@@ -1693,5 +1818,76 @@ LATE_CONST = 7
             rs_hits.iter().all(|d| d.line < 9),
             "cfg(test) mod must skip resilience warnings: {rs_hits:?}"
         );
+    }
+
+    #[test]
+    fn frontend_web_vue_and_tauri_diags() {
+        let vue = "<template>\n\
+                   <div v-html=\"raw\"></div>\n\
+                   <a href=\"https://x.com\" target=\"_blank\">x</a>\n\
+                   <a\n  href=\"https://x.com\"\n  target=\"_blank\"\n  rel=\"noopener noreferrer\"\n>ok</a>\n\
+                   <img src=\"a.png\">\n\
+                   <img src=\"b.png\" alt=\"logo\">\n\
+                   <div @click=\"go\">go</div>\n\
+                   <div role=\"button\" tabindex=\"0\" @click=\"go\">ok</div>\n\
+                   </template>\n\
+                   <script setup lang=\"ts\">\n\
+                   localStorage.setItem(\"access_token\", tok);\n\
+                   </script>\n";
+        let hits = security_diags(Path::new("App.vue"), vue.as_bytes(), false);
+        assert!(
+            hits.iter().any(|d| d.line == 2 && d.msg.contains("v-html")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|d| d.line == 3 && d.msg.contains("noopener")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().all(|d| d.line != 6),
+            "multiline rel=noopener ok: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|d| d.line == 9 && d.msg.contains("alt")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().all(|d| d.line != 10),
+            "img with alt ok: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|d| d.line == 11 && d.msg.contains("role")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().all(|d| d.line != 12),
+            "div with role+tabindex ok: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|d| d.line == 15 && d.msg.contains("localStorage")),
+            "{hits:?}"
+        );
+
+        let tauri = "{\n  \"app\": {\n    \"withGlobalTauri\": true,\n    \"security\": { \"csp\": null }\n  }\n}\n";
+        let tauri_hits = security_diags(
+            Path::new("src-tauri/tauri.conf.json"),
+            tauri.as_bytes(),
+            false,
+        );
+        assert!(
+            tauri_hits
+                .iter()
+                .any(|d| d.line == 3 && d.msg.contains("withGlobalTauri")),
+            "{tauri_hits:?}"
+        );
+        assert!(
+            tauri_hits
+                .iter()
+                .any(|d| d.line == 4 && d.msg.contains("csp: null")),
+            "{tauri_hits:?}"
+        );
+        assert!(security_diags(Path::new("other.json"), tauri.as_bytes(), false).is_empty());
     }
 }

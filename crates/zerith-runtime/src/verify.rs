@@ -70,14 +70,23 @@ fn collect_commands_at(dir: &Path, out: &mut Vec<String>) {
         .iter()
         .find(|(lock, _)| has(lock))
         .map_or("npm", |(_, pm)| pm);
-        let scripts: Vec<String> = serde_json::from_str::<serde_json::Value>(&read("package.json"))
-            .ok()
+        let pkg_raw = read("package.json");
+        let pkg_json = serde_json::from_str::<serde_json::Value>(&pkg_raw).ok();
+        let scripts: Vec<String> = pkg_json
+            .as_ref()
             .and_then(|v| {
                 v["scripts"]
                     .as_object()
                     .map(|o| o.keys().cloned().collect())
             })
             .unwrap_or_default();
+        let has_dep = |name: &str| {
+            pkg_json.as_ref().is_some_and(|v| {
+                ["dependencies", "devDependencies"]
+                    .iter()
+                    .any(|sec| v[sec].as_object().is_some_and(|o| o.contains_key(name)))
+            })
+        };
         for t in TARGETS {
             if scripts.iter().any(|s| s == t) {
                 out.push(format!("{pm} run {t}"));
@@ -95,12 +104,40 @@ fn collect_commands_at(dir: &Path, out: &mut Vec<String>) {
                 "node --test",
                 "npx vite build",
                 "vite build",
+                "npx biome check",
+                "biome check",
+                "npx eslint",
+                "eslint",
+                "npx playwright test",
+                "playwright test",
             ]
             .map(String::from),
         );
+        out.push(format!("{pm} audit"));
         if has("tsconfig.json") {
             out.push("npx tsc".into());
             out.push("tsc".into());
+        }
+        if has_dep("next")
+            || has("next.config.js")
+            || has("next.config.mjs")
+            || has("next.config.ts")
+        {
+            out.push("npx next build".into());
+            out.push("next build".into());
+        }
+        if has_dep("vue") || has_dep("vue-tsc") {
+            out.push("npx vue-tsc".into());
+            out.push("vue-tsc".into());
+        }
+        if has_dep("svelte") || has_dep("svelte-check") {
+            out.push("npx svelte-check".into());
+            out.push("svelte-check".into());
+        }
+        if has("src-tauri/tauri.conf.json") || has("tauri.conf.json") || has_dep("@tauri-apps/cli")
+        {
+            out.push("npx tauri build".into());
+            out.push(format!("{pm} run tauri build"));
         }
     }
     let pyproject = read("pyproject.toml");
@@ -958,6 +995,9 @@ const CHECKERS: &[&str] = &[
     "shfmt",
     "nft",
     "tsc",
+    "vue-tsc",
+    "svelte-check",
+    "biome",
     "eslint",
     "ruff",
     "mypy",
@@ -1331,6 +1371,35 @@ mod tests {
         assert!(is_verification("govulncheck ./...", 0, "", &p, &[]));
         assert!(is_verification("cargo audit", 0, "", &p, &[]));
         assert!(is_verification("bandit -r src/", 0, "", &p, &[]));
+    }
+
+    #[test]
+    fn frontend_modern_commands_are_detected() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("package.json"),
+            r#"{"dependencies":{"next":"15","vue":"3"},"devDependencies":{"@tauri-apps/cli":"2"}}"#,
+        )
+        .unwrap();
+        std::fs::write(d.path().join("pnpm-lock.yaml"), "").unwrap();
+        let mut out = Vec::new();
+        collect_commands_at(d.path(), &mut out);
+        for cmd in [
+            "npx biome check",
+            "npx eslint",
+            "npx playwright test",
+            "pnpm audit",
+            "npx next build",
+            "npx vue-tsc",
+            "npx tauri build",
+            "pnpm run tauri build",
+        ] {
+            assert!(out.iter().any(|c| c == cmd), "missing {cmd} in {out:?}");
+        }
+        let p = project_commands(d.path());
+        assert!(is_verification("npx vue-tsc --noEmit", 0, "", &p, &[]));
+        assert!(is_verification("npx next build", 0, "", &p, &[]));
+        assert!(is_verification("pnpm audit", 0, "", &p, &[]));
     }
 
     /// The wrappers every subagent of the 2026-12-08 benchmark used; each

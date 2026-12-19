@@ -396,6 +396,9 @@ private struct VoiceFullscreenView: View {
     let onClose: () -> Void
     let onOpenChat: () -> Void
 
+    @State private var isPressingOrb = false
+    @State private var holdWorkItem: DispatchWorkItem?
+
     var body: some View {
         let palette = VoicePhasePalette.forPhase(voice.phase)
 
@@ -455,26 +458,48 @@ private struct VoiceFullscreenView: View {
                 Spacer()
 
                 // Orb central volumétrico (Metal em runtime; fallback automático para Canvas)
-                Button {
-                    handlePrimaryOrbTap()
-                } label: {
-                    Group {
-                        if MetalVoiceOrbView.isSupported {
-                            MetalVoiceOrbView(
-                                phase: voice.phase,
-                                level: voice.audioLevel,
-                                bass: voice.bassLevel,
-                                mid: voice.midLevel,
-                                treble: voice.trebleLevel
-                            )
-                        } else {
-                            FluidVoiceOrb(phase: voice.phase, level: voice.audioLevel, size: 230)
-                        }
+                // Toque rápido: iniciar/enviar · Segurar (0,28s+): Push-to-Talk para locais barulhentos.
+                Group {
+                    if MetalVoiceOrbView.isSupported {
+                        MetalVoiceOrbView(
+                            phase: voice.phase,
+                            level: voice.audioLevel,
+                            bass: voice.bassLevel,
+                            mid: voice.midLevel,
+                            treble: voice.trebleLevel
+                        )
+                    } else {
+                        FluidVoiceOrb(phase: voice.phase, level: voice.audioLevel, size: 230)
                     }
-                    .frame(width: 270, height: 270)
                 }
-                .buttonStyle(.plain)
+                .frame(width: 270, height: 270)
+                .scaleEffect(isPressingOrb ? 0.96 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: isPressingOrb)
+                .contentShape(Circle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            guard !isPressingOrb else { return }
+                            isPressingOrb = true
+                            let item = DispatchWorkItem {
+                                voice.beginHoldToTalk()
+                            }
+                            holdWorkItem = item
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: item)
+                        }
+                        .onEnded { _ in
+                            holdWorkItem?.cancel()
+                            holdWorkItem = nil
+                            isPressingOrb = false
+                            if voice.isHoldToTalk {
+                                voice.endHoldToTalk()
+                            } else {
+                                handlePrimaryOrbTap()
+                            }
+                        }
+                )
                 .accessibilityLabel(voice.statusText)
+                .accessibilityHint("Toque para falar ou segure para gravar e solte para enviar.")
 
                 // Visualizador de ondas ao vivo logo abaixo do orb
                 VoiceBarsVisualizer(
@@ -514,7 +539,7 @@ private struct VoiceFullscreenView: View {
                             .lineLimit(5)
                             .padding(.horizontal, 28)
                     } else {
-                        Text("Fale naturalmente — suas ações usam a memória e as ferramentas do Zerith.")
+                        Text("Toque para falar ou segure o orb em locais barulhentos.")
                             .font(.system(size: 14))
                             .foregroundColor(ZerithPalette.labelSecondary)
                             .multilineTextAlignment(.center)

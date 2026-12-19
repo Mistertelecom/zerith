@@ -42,6 +42,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var trebleLevel: Double = 0
     @Published var isMuted: Bool = false
     @Published var continuousMode: Bool = false
+    @Published var isHoldToTalk: Bool = false
     @Published var approval: VoiceApprovalRequest?
 
     /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
@@ -68,8 +69,9 @@ final class VoiceEngine: NSObject, ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var audioQueue: [Data] = []
     private var isPlayingAudio = false
-    private var audioRecorder: AVAudioRecorder?
+    private var recordingFile: AVAudioFile?
     private var recordedAudioURL: URL?
+    private let recordFileLock = NSLock()
     private var isListeningForApproval = false
     private var pendingVoiceApprovalListen = false
 
@@ -79,9 +81,14 @@ final class VoiceEngine: NSObject, ObservableObject {
     private var isSynthesizing = false
     private var isTapInstalled = false
 
-    // Controle de VAD (detecção de fim de fala)
+    // Controle de VAD adaptativo (evita ruído ambiente travar o envio automático)
     private var hasHeardSpeech = false
     private var lastVoiceAt: Date = Date()
+    private var lastTranscriptChangeAt: Date = Date()
+    private var captureStartedAt: Date = Date()
+    private var noiseFloor: Double = 0.03
+    private var committedTranscript: String = ""
+    private var lastTranscriptText: String = ""
     private var silenceTimer: Timer?
     private var finalizing = false
 
@@ -90,13 +97,15 @@ final class VoiceEngine: NSObject, ObservableObject {
     private var speakWavePhase: Double = 0
 
     // Configurações de VAD
-    private static let speechThreshold: Double = 0.06
-    private static let silenceTimeout: TimeInterval = 1.65
+    private static let silenceTimeout: TimeInterval = 1.45
+    private static let startupSilenceTimeout: TimeInterval = 6.0
+    private static let maxRecordDuration: TimeInterval = 40.0
 
     private static let contextualTerms: [String] = [
         "Zerith", "ONT", "OLT", "GPON", "PPPoE", "VLAN",
         "Parks", "Huawei", "ZTE", "Fiberhome", "MikroTik",
-        "BGP", "OSPF", "Amauri", "aprovar", "cancelar",
+        "BGP", "OSPF", "CGNAT", "SNMP", "Zabbix", "Proxmox",
+        "Amauri", "aprovar", "cancelar",
     ]
 
     /// Mantém a sessão consistentemente em `.playAndRecord` (evita o bug do iOS
@@ -201,7 +210,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     private func beginCapture() {
-        stopListeningInternal(clearTranscript: true)
+        stopListeningInternal(clearTranscript: true, clearHold: false)
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
             phase = .error
             statusText = "Indisponível"
@@ -243,9 +252,14 @@ final class VoiceEngine: NSObject, ObservableObject {
             return
         }
 
+        if useCloudStt && !isListeningForApproval {
+            startCloudClipRecording(format: format)
+        }
+
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
             request.append(buffer)
+            self.writeCloudBuffer(buffer)
             let bands = VoiceEngine.computeFrequencyBands(from: buffer)
             let level = bands.energy
             DispatchQueue.main.async {
@@ -255,7 +269,11 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.bassLevel = self.bassLevel * (1.0 - alpha) + bands.bass * alpha
                 self.midLevel = self.midLevel * (1.0 - alpha) + bands.mid * alpha
                 self.trebleLevel = self.trebleLevel * (1.0 - alpha) + bands.treble * alpha
-                if level > VoiceEngine.speechThreshold {
+                if level < 0.18 {
+                    self.noiseFloor = self.noiseFloor * 0.94 + level * 0.06
+                }
+                let speechGate = max(0.20, self.noiseFloor * 2.5)
+                if level > speechGate {
                     self.hasHeardSpeech = true
                     self.lastVoiceAt = Date()
                 }
@@ -275,19 +293,21 @@ final class VoiceEngine: NSObject, ObservableObject {
             return
         }
 
-        if useCloudStt && !isListeningForApproval {
-            startCloudClipRecording()
-        }
-
         hasHeardSpeech = false
         finalizing = false
-        lastVoiceAt = Date()
+        noiseFloor = 0.03
+        committedTranscript = ""
+        lastTranscriptText = ""
+        let now = Date()
+        captureStartedAt = now
+        lastVoiceAt = now
+        lastTranscriptChangeAt = now
         if isListeningForApproval {
             phase = .approval
             statusText = "Diga \"aprovar\" ou \"cancelar\""
         } else {
             phase = .listening
-            statusText = "Ouvindo..."
+            statusText = isHoldToTalk ? "Segurando — solte para enviar" : "Ouvindo..."
         }
         spokenCaption = ""
         triggerHaptic(.light)
@@ -301,14 +321,36 @@ final class VoiceEngine: NSObject, ObservableObject {
             guard let self = self else { return }
             DispatchQueue.main.async {
                 if let result = result {
-                    let text = result.bestTranscription.formattedString
-                    if !text.isEmpty {
-                        self.transcript = text
-                        self.hasHeardSpeech = true
-                        self.lastVoiceAt = Date()
+                    let raw = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !raw.isEmpty {
+                        // Se o reconhecedor reiniciou o segmento após pausa curta, preserva o texto já capturado.
+                        if !self.lastTranscriptText.isEmpty {
+                            let prevWords = self.lastTranscriptText.split(separator: " ")
+                            let prevPrefix = String(self.lastTranscriptText.prefix(6)).lowercased()
+                            let rawPrefix = String(raw.prefix(6)).lowercased()
+                            if prevWords.count >= 2 && raw.count + 4 < self.lastTranscriptText.count && prevPrefix != rawPrefix {
+                                self.committedTranscript = self.committedTranscript.isEmpty
+                                    ? self.lastTranscriptText
+                                    : "\(self.committedTranscript) \(self.lastTranscriptText)"
+                            }
+                        }
+                        self.lastTranscriptText = raw
+                        let combined = self.committedTranscript.isEmpty
+                            ? raw
+                            : "\(self.committedTranscript) \(raw)"
+                        if combined != self.transcript {
+                            self.transcript = combined
+                            self.hasHeardSpeech = true
+                            let changeNow = Date()
+                            self.lastTranscriptChangeAt = changeNow
+                            self.lastVoiceAt = changeNow
+                        }
                     }
                     if result.isFinal {
-                        self.finalizeListeningAndSend()
+                        let lastActivity = max(self.lastVoiceAt, self.lastTranscriptChangeAt)
+                        if Date().timeIntervalSince(lastActivity) >= 0.6 {
+                            self.finalizeListeningAndSend()
+                        }
                         return
                     }
                 }
@@ -337,11 +379,59 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     private func checkSilenceEndpoint() {
-        guard (phase == .listening || isListeningForApproval), !finalizing, hasHeardSpeech else { return }
-        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if Date().timeIntervalSince(lastVoiceAt) >= VoiceEngine.silenceTimeout {
+        guard (phase == .listening || isListeningForApproval), !finalizing else { return }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(captureStartedAt)
+        // Teto de segurança (evita estourar 4 MB no STT na nuvem).
+        if elapsed >= VoiceEngine.maxRecordDuration {
             finalizeListeningAndSend()
+            return
+        }
+        // Em hold-to-talk (Push-to-Talk), quem decide enviar é soltar o dedo.
+        if isHoldToTalk { return }
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hasHeardSpeech && trimmed.isEmpty {
+            if elapsed >= VoiceEngine.startupSilenceTimeout {
+                stopListeningInternal(clearTranscript: true)
+                phase = .idle
+                statusText = "Toque para falar"
+            }
+            return
+        }
+        guard !trimmed.isEmpty else { return }
+        let lastActivity = max(lastVoiceAt, lastTranscriptChangeAt)
+        if now.timeIntervalSince(lastActivity) >= VoiceEngine.silenceTimeout {
+            finalizeListeningAndSend()
+        }
+    }
+
+    /// Inicia captura em modo segurar-para-falar (ideal para ambientes barulhentos / NOC).
+    func beginHoldToTalk() {
+        DispatchQueue.main.async {
+            if self.phase == .listening {
+                self.isHoldToTalk = true
+                self.statusText = "Segurando — solte para enviar"
+                self.triggerHaptic(.medium)
+            } else {
+                self.isHoldToTalk = true
+                self.startListening()
+            }
+        }
+    }
+
+    /// Solta o botão no modo segurar-para-falar: envia imediatamente o que foi capturado.
+    func endHoldToTalk() {
+        DispatchQueue.main.async {
+            guard self.isHoldToTalk else { return }
+            self.isHoldToTalk = false
+            let hasText = !self.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if self.phase == .listening && (hasText || self.useCloudStt) {
+                self.finalizeListeningAndSend()
+            } else if self.phase == .listening {
+                self.stopListeningInternal(clearTranscript: true)
+                self.phase = .idle
+                self.statusText = "Toque para falar"
+            }
         }
     }
 
@@ -369,7 +459,8 @@ final class VoiceEngine: NSObject, ObservableObject {
         finalizing = true
         let wasApprovalListen = isListeningForApproval
         isListeningForApproval = false
-        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = VoiceEngine.normalizeNetworkTerms(rawText)
         let recordedData = stopCloudClipRecording()
         stopListeningInternal(clearTranscript: false)
         finalizing = false
@@ -378,6 +469,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             statusText = "Toque para falar"
             return
         }
+        transcript = text
         if wasApprovalListen {
             if let decision = VoiceEngine.parseVoiceApproval(text) {
                 respondApproval(decision)
@@ -394,37 +486,96 @@ final class VoiceEngine: NSObject, ObservableObject {
         errorMessage = nil
         triggerHaptic(.medium)
         if useCloudStt, let data = recordedData {
-            onFinalAudio?(data.base64EncodedString(), "m4a", text)
+            onFinalAudio?(data.base64EncodedString(), "wav", text)
         } else {
             onFinalTranscript?(text)
         }
     }
 
-    private func startCloudClipRecording() {
+    /// Grava o mesmo stream PCM do `AVAudioEngine` em um WAV 16-bit mono
+    /// (zero conflito com um segundo `AVAudioRecorder`).
+    private func startCloudClipRecording(format: AVAudioFormat) {
         stopCloudClipRecording()
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("zerith-voice-\(UUID().uuidString).m4a")
-        let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 16000,
+            .appendingPathComponent("zerith-voice-\(UUID().uuidString).wav")
+        let wavSettings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: format.sampleRate,
             AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
         ]
-        if let recorder = try? AVAudioRecorder(url: url, settings: settings) {
-            recorder.record()
-            audioRecorder = recorder
+        if let file = try? AVAudioFile(
+            forWriting: url,
+            settings: wavSettings,
+            commonFormat: format.commonFormat,
+            interleaved: format.isInterleaved
+        ) {
+            recordFileLock.lock()
+            recordingFile = file
             recordedAudioURL = url
+            recordFileLock.unlock()
+        }
+    }
+
+    private func writeCloudBuffer(_ buffer: AVAudioPCMBuffer) {
+        recordFileLock.lock()
+        let file = recordingFile
+        recordFileLock.unlock()
+        if let file = file {
+            try? file.write(from: buffer)
         }
     }
 
     @discardableResult
     private func stopCloudClipRecording() -> Data? {
-        audioRecorder?.stop()
-        audioRecorder = nil
-        guard let url = recordedAudioURL else { return nil }
+        recordFileLock.lock()
+        recordingFile = nil
+        let url = recordedAudioURL
         recordedAudioURL = nil
+        recordFileLock.unlock()
+        guard let url = url else { return nil }
         defer { try? FileManager.default.removeItem(at: url) }
         return try? Data(contentsOf: url)
+    }
+
+    /// Corrige erros fonéticos comuns do reconhecedor `pt-BR` para termos de ISP/redes.
+    static func normalizeNetworkTerms(_ raw: String) -> String {
+        var out = raw
+        let replacements: [(String, String)] = [
+            (#"\b(olte|olti|ó éle tê|o l t)\b"#, "OLT"),
+            (#"\b(onte|ó éne tê|o n t)\b"#, "ONT"),
+            (#"\bontem(?=\s+(dispon[ií]vel|livre|nova|autoriz|gravar|cliente|parks|huawei|zte|fiberhome))\b"#, "ONT"),
+            (#"\b(gep[ãa]o|g\s*pom|g[êe]\s*pom|gpon)\b"#, "GPON"),
+            (#"\b(vil[ãa]|velan|v[êe]\s*lan|vlan)\b"#, "VLAN"),
+            (#"\b(p[êe]\s*p[êe]\s*p[êe]\s*o\s*[êe]|ppp\s*oe|pppoe)\b"#, "PPPoE"),
+            (#"\b(micro\s*tique|mikrotik)\b"#, "MikroTik"),
+            (#"\b(faiber\s*home|fiber\s*home|fiberhome)\b"#, "Fiberhome"),
+            (#"\b(uau\s*ei|huawei)\b"#, "Huawei"),
+            (#"\b(z[êe]\s*t[êe]\s*[ée]|zte)\b"#, "ZTE"),
+            (#"\b(b[êe]\s*g[êe]\s*p[êe]|bgp)\b"#, "BGP"),
+            (#"\bospf\b"#, "OSPF"),
+            (#"\bcgnat\b"#, "CGNAT"),
+            (#"\bsnmp\b"#, "SNMP"),
+            (#"\bzabbix\b"#, "Zabbix"),
+            (#"\bproxmox\b"#, "Proxmox"),
+        ]
+        for (pattern, target) in replacements {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex..<out.endIndex, in: out)
+                out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: target)
+            }
+        }
+        let hasNetworkContext = out.range(
+            of: #"\b(olt|ont|gpon|gravar|provision|autoriz|cliente)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        if hasNetworkContext, let parksRegex = try? NSRegularExpression(pattern: #"\bparques\b"#, options: [.caseInsensitive]) {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = parksRegex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "Parks")
+        }
+        return out
     }
 
     private static func parseVoiceApproval(_ raw: String) -> String? {
@@ -446,9 +597,12 @@ final class VoiceEngine: NSObject, ObservableObject {
         return nil
     }
 
-    private func stopListeningInternal(clearTranscript: Bool) {
+    private func stopListeningInternal(clearTranscript: Bool, clearHold: Bool = true) {
         silenceTimer?.invalidate()
         silenceTimer = nil
+        if clearHold {
+            isHoldToTalk = false
+        }
         _ = stopCloudClipRecording()
         if audioEngine.isRunning {
             audioEngine.stop()

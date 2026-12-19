@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.6.0",
+      "version": "1.6.1",
       "versionDate": "2026-12-19",
-      "versionDescription": "Gemini 4 Live Full-Duplex (~300 ms, barge-in nativo, token efêmero no PC), gate adaptativo com pre-roll e audioStreamEnd, compressão de contexto, auto-pausa de 45s e delegação completa ao Zerith.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-0-unsigned.ipa",
-      "size": 1027592,
+      "versionDescription": "Novo modo Autônomo (com travas) autoSafe para voz e chat (SSH/OLT/MCP rotineiros rodam direto; reboot, reset, delete, rm -rf, credenciais e configs críticas pedem toque), Gemini 4 Live Full-Duplex com economia de créditos.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.11/Zerith-v1-6-1-unsigned.ipa",
+      "size": 1028023,
       "versions": [
+        {
+          "version": "1.6.1",
+          "buildVersion": "9",
+          "date": "2026-12-19",
+          "localizedDescription": "Novo modo Autônomo (com travas) autoSafe para voz e chat (SSH/OLT/MCP rotineiros rodam direto; reboot, reset, delete, rm -rf, credenciais e configs críticas pedem toque), Gemini 4 Live Full-Duplex com economia de créditos.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.11/Zerith-v1-6-1-unsigned.ipa",
+          "size": 1028023,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.6.0",
           "buildVersion": "8",

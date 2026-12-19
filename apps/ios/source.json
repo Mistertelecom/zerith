@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "Modo de Voz redesenhado: orb volumétrico animado sem ícone de microfone, Ajustes de Voz corrigidos, reconhecimento pt-BR aprimorado, áudio no alto-falante corrigido e proteção contra limite 429.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.6/Zerith-v0.2.0-unsigned.ipa",
-      "size": 952820,
+      "versionDescription": "Orb em Metal com 3 bandas (vDSP), Modo Contínuo mãos-livres, termos do inventário no reconhecimento pt-BR, vozes neurais grátis Edge TTS via PC, indicador sutil de versão em todas as telas e fonte automática para ESign.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.7/Zerith-v0.3.0-unsigned.ipa",
+      "size": 977624,
       "versions": [
+        {
+          "version": "0.3.0",
+          "buildVersion": "4",
+          "date": "2026-12-19",
+          "localizedDescription": "Orb em Metal com 3 bandas (vDSP), Modo Contínuo mãos-livres, termos do inventário no reconhecimento pt-BR, vozes neurais grátis Edge TTS via PC, indicador sutil de versão em todas as telas e fonte automática para ESign.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.7/Zerith-v0.3.0-unsigned.ipa",
+          "size": 977624,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "0.2.0",
           "buildVersion": "3",

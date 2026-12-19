@@ -44,6 +44,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var isDisconnecting = false
     private var didEmitDisconnect = false
     private var pendingPlaybackBuffers = 0
+    private var playbackCooldownUntil: TimeInterval = 0
 
     private var accumulatedInputTranscript = ""
     private var accumulatedOutputTranscript = ""
@@ -117,6 +118,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.stateLock.lock()
         self.lastActivityAt = Date()
         self.activeToolCalls = 0
+        self.pendingPlaybackBuffers = 0
+        self.playbackCooldownUntil = 0
         self.stateLock.unlock()
 
         DispatchQueue.main.async {
@@ -151,12 +154,48 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         stateLock.unlock()
     }
 
-    private func readIdleSnapshot() -> (activeTools: Int, idleFor: TimeInterval) {
+    private func readIdleSnapshot() -> (activeTools: Int, pendingBuffers: Int, idleFor: TimeInterval) {
         stateLock.lock()
         let tools = activeToolCalls
+        let pending = pendingPlaybackBuffers
         let idle = Date().timeIntervalSince(lastActivityAt)
         stateLock.unlock()
-        return (tools, idle)
+        return (tools, pending, idle)
+    }
+
+    private func isPlaybackOrCooldownActive(now: TimeInterval) -> Bool {
+        stateLock.lock()
+        let active = pendingPlaybackBuffers > 0 || now < playbackCooldownUntil
+        stateLock.unlock()
+        return active
+    }
+
+    private func markPlaybackStarted() {
+        stateLock.lock()
+        pendingPlaybackBuffers += 1
+        playbackCooldownUntil = Date().timeIntervalSinceReferenceDate + 0.55
+        lastActivityAt = Date()
+        stateLock.unlock()
+    }
+
+    private func markPlaybackBufferFinished() -> Int {
+        stateLock.lock()
+        if pendingPlaybackBuffers > 0 {
+            pendingPlaybackBuffers -= 1
+        }
+        let remaining = pendingPlaybackBuffers
+        if remaining == 0 {
+            playbackCooldownUntil = Date().timeIntervalSinceReferenceDate + 0.45
+        }
+        stateLock.unlock()
+        return remaining
+    }
+
+    private func clearPlaybackState() {
+        stateLock.lock()
+        pendingPlaybackBuffers = 0
+        playbackCooldownUntil = 0
+        stateLock.unlock()
     }
 
     func sendToolResponse(callId: String, result: String) {
@@ -453,7 +492,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 accumulatedOutputTranscript = ""
                 audioQueue.async { [weak self] in
                     guard let self = self else { return }
-                    if self.pendingPlaybackBuffers <= 0 {
+                    let idle = !self.isPlaybackOrCooldownActive(now: Date().timeIntervalSinceReferenceDate)
+                    if idle {
                         DispatchQueue.main.async {
                             if self.isConnected && !self.isDisconnecting {
                                 self.onAudioLevel?(0, 0, 0, 0)
@@ -502,6 +542,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
 
         let inputNode = audioEngine.inputNode
+        try? inputNode.setVoiceProcessingEnabled(true)
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let targetFmt = captureTargetFormat else {
@@ -535,7 +576,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func stopAudioEngineInternal() {
-        pendingPlaybackBuffers = 0
+        clearPlaybackState()
         if isPlayerAttached {
             playerNode.stop()
             playerNode.reset()
@@ -555,7 +596,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func stopPlaybackNow() {
-        pendingPlaybackBuffers = 0
+        clearPlaybackState()
         if isPlayerAttached {
             playerNode.stop()
             playerNode.reset()
@@ -568,14 +609,20 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isConnected, isSetupComplete, !isDisconnecting else { return }
 
+        // Bloqueia eco acústico do alto-falante voltando pro microfone enquanto o
+        // Gemini Live fala (+ cooldown de 450ms após o último buffer de saída).
+        let now = Date().timeIntervalSinceReferenceDate
+        if isPlaybackOrCooldownActive(now: now) {
+            isStreamingSpeech = false
+            preRollChunks.removeAll()
+            return
+        }
+
         let bands = VoiceEngine.computeFrequencyBands(from: buffer)
-        if pendingPlaybackBuffers <= 0 {
-            let now = Date().timeIntervalSinceReferenceDate
-            if now - lastMicSendTime >= 0.03 {
-                lastMicSendTime = now
-                DispatchQueue.main.async {
-                    self.onAudioLevel?(bands.energy, bands.bass, bands.mid, bands.treble)
-                }
+        if now - lastMicSendTime >= 0.03 {
+            lastMicSendTime = now
+            DispatchQueue.main.async {
+                self.onAudioLevel?(bands.energy, bands.bass, bands.mid, bands.treble)
             }
         }
 
@@ -612,7 +659,6 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         // Gate adaptativo de silêncio com pre-roll (~350ms):
         // evita enviar ruído ambiente contínuo (economizando créditos de áudio)
         // sem cortar a primeira sílaba da fala.
-        let now = Date().timeIntervalSinceReferenceDate
         if bands.energy < 0.14 {
             noiseFloor = noiseFloor * 0.95 + bands.energy * 0.05
         }
@@ -663,7 +709,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         idleTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self = self, self.isConnected, !self.isDisconnecting else { return }
             let snapshot = self.readIdleSnapshot()
-            if snapshot.activeTools == 0 && self.pendingPlaybackBuffers == 0 && snapshot.idleFor >= GeminiLiveClient.idleTimeoutSeconds {
+            if snapshot.activeTools == 0 && snapshot.pendingBuffers == 0 && snapshot.idleFor >= GeminiLiveClient.idleTimeoutSeconds {
                 self.disconnect(
                     reason: "Live pausado por inatividade (economia de créditos) — toque para retomar",
                     notify: true
@@ -691,8 +737,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
 
         let bands = VoiceEngine.computeFrequencyBands(from: buffer)
-        pendingPlaybackBuffers += 1
-        touchActivity()
+        markPlaybackStarted()
         DispatchQueue.main.async {
             self.onPhaseChanged?(.speaking, "Live · Falando...")
             self.onAudioLevel?(bands.energy, bands.bass, bands.mid, bands.treble)
@@ -704,10 +749,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         playerNode.scheduleBuffer(buffer) { [weak self] in
             guard let self = self else { return }
             self.audioQueue.async {
-                if self.pendingPlaybackBuffers > 0 {
-                    self.pendingPlaybackBuffers -= 1
-                }
-                if self.pendingPlaybackBuffers == 0 {
+                let remaining = self.markPlaybackBufferFinished()
+                if remaining == 0 {
                     DispatchQueue.main.async {
                         if self.isConnected && !self.isDisconnecting {
                             self.onAudioLevel?(0, 0, 0, 0)

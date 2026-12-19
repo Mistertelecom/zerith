@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.7.0",
+      "version": "1.8.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "Session Resumption no Gemini 4 Live, barge-in real com AirPods/fone, atalho nativo Botão de Ação/Siri (AppIntents), legenda rolável, botão Cortar fala, termos de rede no systemInstruction, troca rápida de modo no Chat, notificações locais e ações rápidas NOC.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.11/Zerith-v1-7-0-unsigned.ipa",
-      "size": 1057727,
+      "versionDescription": "Silero VAD v6 neural no Apple Neural Engine (paean-ai/silero-vad-swift), tratamento proativo de goAway + toolCallCancellation no Gemini 4 Live e 3 estilos AIOrb em Metal (Fluid, Constellation, Kinetic Cubes).",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.11/Zerith-v1-8-0-unsigned.ipa",
+      "size": 1904475,
       "versions": [
+        {
+          "version": "1.8.0",
+          "buildVersion": "14",
+          "date": "2026-12-19",
+          "localizedDescription": "Silero VAD v6 neural no Apple Neural Engine (paean-ai/silero-vad-swift), tratamento proativo de goAway + toolCallCancellation no Gemini 4 Live e 3 estilos AIOrb em Metal (Fluid, Constellation, Kinetic Cubes).",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.11/Zerith-v1-8-0-unsigned.ipa",
+          "size": 1904475,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.7.0",
           "buildVersion": "13",

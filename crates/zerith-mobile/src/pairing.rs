@@ -15,6 +15,34 @@ pub fn qr_ascii(text: &str) -> Result<String, String> {
     Ok(rendered)
 }
 
+/// Renders `text` as a crisp, self-contained SVG QR code (pure Rust, no extra
+/// `qrcode` features needed) with a 4-module white quiet zone.
+pub fn qr_svg(text: &str) -> Result<String, String> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| format!("não foi possível gerar o QR: {e}"))?;
+    let width = code.width();
+    let quiet = 4usize;
+    let total = width + quiet * 2;
+    let colors = code.to_colors();
+    let mut svg = String::with_capacity(colors.len() * 18 + 256);
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\">"
+    ));
+    svg.push_str(&format!(
+        "<rect width=\"{total}\" height=\"{total}\" fill=\"#ffffff\"/>"
+    ));
+    svg.push_str("<path fill=\"#08090c\" d=\"");
+    for y in 0..width {
+        for x in 0..width {
+            if colors[y * width + x] == qrcode::Color::Dark {
+                svg.push_str(&format!("M{},{}h1v1h-1z", x + quiet, y + quiet));
+            }
+        }
+    }
+    svg.push_str("\"/></svg>");
+    Ok(svg)
+}
+
 /// The pairing payload as shown to a person: code, gateway URL and deep link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairingDisplay {

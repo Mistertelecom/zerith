@@ -2008,3 +2008,38 @@ export function onServerStatus(handler: (st: ServerStatus) => void): Promise<Unl
 export type Pushed =
   | { kind: "saved"; workflow: Workflow }
   | { kind: "conflict"; workflow: Workflow };
+
+export interface MobileStatus {
+  gateway: string;
+  name: string;
+  bind: string;
+  hasToken: boolean;
+  running: boolean;
+  managedByDesktop: boolean;
+  serverUrl: string;
+  connectorState: "online" | "connecting" | "stopped" | "unconfigured" | "error" | string;
+  lastError: string | null;
+  configPath: string;
+}
+
+export interface MobileConfigInput {
+  gateway?: string;
+  token?: string;
+  name?: string;
+  bind?: string;
+}
+
+export interface MobilePairing {
+  code: string;
+  gatewayUrl: string;
+  deepLink: string;
+  qrSvg: string;
+}
+
+export const mobileApi = {
+  status: () => invoke<MobileStatus>("mobile_status"),
+  saveConfig: (input: MobileConfigInput) => invoke<MobileStatus>("mobile_save_config", { input }),
+  start: () => invoke<MobileStatus>("mobile_start"),
+  stop: () => invoke<MobileStatus>("mobile_stop"),
+  pair: () => invoke<MobilePairing>("mobile_pair"),
+};

@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod media;
 pub mod memory;
 pub mod migration;
+pub mod mobile;
 pub mod notify;
 pub mod prefs;
 pub mod providers;
@@ -415,6 +416,11 @@ pub fn run() {
             servers::server_workflow_enabled,
             servers::server_secret_names,
             servers::server_secret_set,
+            mobile::mobile_status,
+            mobile::mobile_save_config,
+            mobile::mobile_start,
+            mobile::mobile_stop,
+            mobile::mobile_pair,
             update::update_check,
             update::update_install,
         ])
@@ -428,6 +434,7 @@ pub fn run() {
                 zerith_tools::close_all_terminals();
                 zerith_tools::lsp::shutdown_all();
                 zerith_tools::stop_obscura();
+                mobile::shutdown();
                 use tauri::Manager;
                 let state = app.state::<state::AppState>();
                 state.invalidate_mcp_cache();

@@ -36,6 +36,7 @@ import {
   Save,
   Server,
   SlidersHorizontal,
+  Smartphone,
   X,
   Zap,
   type LucideIcon,
@@ -58,9 +59,11 @@ const AccountsTab = lazy(() => import("./SettingsAccounts").then((m) => ({ defau
 const QuotaTab = lazy(() => import("./SettingsAccounts").then((m) => ({ default: m.QuotaTab })));
 const UsageTab = lazy(() => import("./SettingsAccounts").then((m) => ({ default: m.UsageTab })));
 const ServersTab = lazy(() => import("./Servers").then((m) => ({ default: m.ServersTab })));
+const DevicesTab = lazy(() => import("./Devices").then((m) => ({ default: m.DevicesTab })));
 
 const TABS = [
   "Geral",
+  "Dispositivos",
   "Contas",
   "Cotas",
   "Delegação",
@@ -88,6 +91,11 @@ const NAV: {
         tab: "Geral",
         icon: SlidersHorizontal,
         hint: "Tema, privacidade, dados e economia de tokens.",
+      },
+      {
+        tab: "Dispositivos",
+        icon: Smartphone,
+        hint: "Conecte o app iOS ao PC via QR Code e gerencie o conector mobile.",
       },
     ],
   },
@@ -651,6 +659,7 @@ export function Settings({
               {tab === "Agentes" ? <AgentsTab /> : null}
               {tab === "Histórico" ? <HistoryTab /> : null}
               {tab === "Servidores" ? <ServersTab /> : null}
+              {tab === "Dispositivos" ? <DevicesTab /> : null}
               {tab === "Uso" ? (
                 <UsageTab usage={usage} presets={presets} />
               ) : null}

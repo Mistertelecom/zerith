@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "Concierge de Voz ultra-rápido em paralelo, voz neural Edge TTS pt-BR automática (sem limite), resumo falado natural em 1–3 frases e sessão única de Voz sem duplicatas.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.9/Zerith-v1-5-0-unsigned.ipa",
-      "size": 987966,
+      "versionDescription": "Gemini 4 Live Full-Duplex (~300 ms, barge-in nativo, token efêmero no PC), gate adaptativo com pre-roll e audioStreamEnd, compressão de contexto, auto-pausa de 45s e delegação completa ao Zerith.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-0-unsigned.ipa",
+      "size": 1027592,
       "versions": [
+        {
+          "version": "1.6.0",
+          "buildVersion": "8",
+          "date": "2026-12-19",
+          "localizedDescription": "Gemini 4 Live Full-Duplex (~300 ms, barge-in nativo, token efêmero no PC), gate adaptativo com pre-roll e audioStreamEnd, compressão de contexto, auto-pausa de 45s e delegação completa ao Zerith.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-0-unsigned.ipa",
+          "size": 1027592,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.5.0",
           "buildVersion": "7",

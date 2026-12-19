@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.6.2",
+      "version": "1.6.3",
       "versionDate": "2026-12-19",
-      "versionDescription": "Correção crítica do socket Gemini 4 Live (triggerTokens no nível de contextWindowCompression + realtimeInput.audio, validado ao vivo com setupComplete) e modo Autônomo com travas (autoSafe).",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-2-unsigned.ipa",
-      "size": 1027536,
+      "versionDescription": "Correção do loop de microfonia no Gemini 4 Live (VPIO echo cancellation + mic mutado durante fala + 450ms cooldown), schema corrigido e modo Autônomo com travas (autoSafe).",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-3-unsigned.ipa",
+      "size": 1028329,
       "versions": [
+        {
+          "version": "1.6.3",
+          "buildVersion": "11",
+          "date": "2026-12-19",
+          "localizedDescription": "Correção do loop de microfonia no Gemini 4 Live (VPIO echo cancellation + mic mutado durante fala + 450ms cooldown), schema corrigido e modo Autônomo com travas (autoSafe).",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-3-unsigned.ipa",
+          "size": 1028329,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.6.2",
           "buildVersion": "10",

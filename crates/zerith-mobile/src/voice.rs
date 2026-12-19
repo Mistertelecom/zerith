@@ -6,7 +6,9 @@
 //! calls OpenRouter with the key already configured in Zerith's providers.
 
 use std::io::Read;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,7 +23,8 @@ const MAX_TTS_CHARS: usize = 1500;
 const MAX_AUDIO_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub const DEFAULT_TTS_MODEL: &str = "fish-audio/s3-pro:free";
+pub const DEFAULT_TTS_MODEL: &str = "local:ios-speech";
+pub const DEFAULT_EDGE_TTS_MODEL: &str = "edge:pt-BR-FranciscaNeural";
 pub const DEFAULT_STT_MODEL: &str = "local:ios-speech";
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +47,47 @@ pub struct VoiceModelInfo {
 
 pub fn tts_catalog() -> Vec<VoiceModelInfo> {
     vec![
+        VoiceModelInfo {
+            id: "edge:pt-BR-FranciscaNeural".into(),
+            label: "Francisca Neural (pt-BR)".into(),
+            provider: "Edge Neural (PC)".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: true,
+            pt_br: true,
+            price_label: "Grátis · Sem limite (PC)".into(),
+            note:
+                "Voz neural brasileira natural via PC (requer edge-tts), sem limite de requisições."
+                    .into(),
+            default_voice: Some("pt-BR-FranciscaNeural".into()),
+            voices: vec!["pt-BR-FranciscaNeural".into()],
+        },
+        VoiceModelInfo {
+            id: "edge:pt-BR-AntonioNeural".into(),
+            label: "Antonio Neural (pt-BR)".into(),
+            provider: "Edge Neural (PC)".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: true,
+            pt_br: true,
+            price_label: "Grátis · Sem limite (PC)".into(),
+            note: "Voz neural masculina pt-BR natural via PC (requer edge-tts), sem limite.".into(),
+            default_voice: Some("pt-BR-AntonioNeural".into()),
+            voices: vec!["pt-BR-AntonioNeural".into()],
+        },
+        VoiceModelInfo {
+            id: "local:ios-speech".into(),
+            label: "Voz nativa do iPhone".into(),
+            provider: "iOS".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: true,
+            pt_br: true,
+            price_label: "Grátis (offline)".into(),
+            note: "AVSpeechSynthesizer no aparelho — latência zero e sem limite.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
         VoiceModelInfo {
             id: "fish-audio/s3-pro:free".into(),
             label: "Fish Audio S3 Pro".into(),
@@ -80,19 +124,6 @@ pub fn tts_catalog() -> Vec<VoiceModelInfo> {
             pt_br: true,
             price_label: "Grátis ($0 · fair-use)".into(),
             note: "Variante gratuita estável da família Fish Audio.".into(),
-            default_voice: None,
-            voices: Vec::new(),
-        },
-        VoiceModelInfo {
-            id: "local:ios-speech".into(),
-            label: "Voz nativa do iPhone".into(),
-            provider: "iOS".into(),
-            kind: "tts",
-            is_free: true,
-            is_local: true,
-            pt_br: true,
-            price_label: "Grátis (offline)".into(),
-            note: "AVSpeechSynthesizer no aparelho — latência zero.".into(),
             default_voice: None,
             voices: Vec::new(),
         },
@@ -289,16 +320,190 @@ pub fn resolve_openrouter_key(hub: &MobileHub) -> Option<String> {
 
 pub fn models_view(hub: &MobileHub) -> Value {
     let configured = resolve_openrouter_key(hub).is_some();
+    let edge_tts_available = edge_tts_command().is_some();
+    let default_tts = if edge_tts_available {
+        DEFAULT_EDGE_TTS_MODEL
+    } else {
+        DEFAULT_TTS_MODEL
+    };
     json!({
         "configured": configured,
+        "edgeTtsAvailable": edge_tts_available,
         "defaults": {
-            "tts": if configured { DEFAULT_TTS_MODEL } else { "local:ios-speech" },
+            "tts": default_tts,
             "stt": DEFAULT_STT_MODEL,
         },
         "ttsModels": tts_catalog(),
         "sttModels": stt_catalog(),
         "sttNote": "A OpenRouter não possui modelo STT gratuito (:free) hoje; o reconhecimento nativo do iPhone (SFSpeechRecognizer) é o único 100% grátis.",
     })
+}
+
+fn validate_edge_voice_name(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(ApiError::bad_request("Voz Edge TTS inválida."));
+    }
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let valid_start = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic());
+    if !valid_chars || !valid_start {
+        return Err(ApiError::bad_request(
+            "Voz Edge TTS contém caracteres inválidos.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_edge_rate(speed: f64) -> String {
+    let pct = ((speed.clamp(0.5, 2.0) - 1.0) * 100.0).round() as i32;
+    if pct >= 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn command_works(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Detects an installed `edge-tts` CLI or Python module without invoking a shell.
+pub fn edge_tts_command() -> Option<(&'static str, &'static [&'static str])> {
+    if command_works("edge-tts", &["--version"]) {
+        return Some(("edge-tts", &[]));
+    }
+    if command_works("python", &["-c", "import edge_tts"]) {
+        return Some(("python", &["-m", "edge_tts"]));
+    }
+    if command_works("py", &["-c", "import edge_tts"]) {
+        return Some(("py", &["-m", "edge_tts"]));
+    }
+    if command_works("python3", &["-c", "import edge_tts"]) {
+        return Some(("python3", &["-m", "edge_tts"]));
+    }
+    None
+}
+
+fn synthesize_edge_tts(
+    text: &str,
+    model: &str,
+    voice_opt: Option<&str>,
+    speed: f64,
+) -> Result<Value, ApiError> {
+    let raw_voice = voice_opt
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| model.strip_prefix("edge:"))
+        .unwrap_or("pt-BR-FranciscaNeural");
+    let voice = validate_edge_voice_name(raw_voice)?;
+    let (program, base_args) = edge_tts_command().ok_or_else(|| {
+        ApiError::new(
+            503,
+            "edge_tts_not_installed",
+            "Instale 'pip install edge-tts' no PC para usar as vozes neurais gratuitas sem limite.",
+        )
+    })?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!(
+        "zerith-edge-tts-{}-{nanos}.mp3",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(out_path.clone());
+    let rate = format_edge_rate(speed);
+
+    let mut cmd = Command::new(program);
+    cmd.args(base_args)
+        .arg("--voice")
+        .arg(&voice)
+        .arg(format!("--rate={rate}"))
+        .arg("--text")
+        .arg(text)
+        .arg("--write-media")
+        .arg(&out_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let output = cmd.output().map_err(|e| {
+        ApiError::new(
+            502,
+            "edge_tts_spawn_failed",
+            format!("Falha ao executar edge-tts no PC: {e}"),
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let short: String = stderr.trim().chars().take(240).collect();
+        return Err(ApiError::new(
+            502,
+            "edge_tts_failed",
+            if short.is_empty() {
+                "edge-tts falhou ao sintetizar o áudio.".into()
+            } else {
+                format!("edge-tts falhou: {short}")
+            },
+        ));
+    }
+
+    let meta = std::fs::metadata(&out_path).map_err(|e| {
+        ApiError::new(
+            502,
+            "edge_tts_read_failed",
+            format!("Falha ao ler áudio: {e}"),
+        )
+    })?;
+    if meta.len() as usize > MAX_AUDIO_BYTES {
+        return Err(ApiError::new(
+            502,
+            "tts_too_large",
+            "Áudio retornado excedeu o limite de 4 MB.",
+        ));
+    }
+    let bytes = std::fs::read(&out_path).map_err(|e| {
+        ApiError::new(
+            502,
+            "edge_tts_read_failed",
+            format!("Falha ao ler áudio: {e}"),
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(ApiError::new(
+            502,
+            "tts_empty",
+            "edge-tts retornou áudio vazio.",
+        ));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "mime": "audio/mpeg",
+        "audioBase64": base64_encode(&bytes),
+        "model": model,
+        "voice": voice,
+    }))
 }
 
 fn validate_model_id(raw: &str) -> Result<String, ApiError> {
@@ -330,10 +535,14 @@ pub fn synthesize_tts(
     }
     let clipped: String = clean.chars().take(MAX_TTS_CHARS).collect();
     let model = validate_model_id(model_opt.unwrap_or(DEFAULT_TTS_MODEL))?;
+    let speed = speed_opt.unwrap_or(1.0).clamp(0.5, 2.0);
     if model == "local:ios-speech" {
         return Err(ApiError::bad_request(
             "Modelo local:ios-speech deve ser tocado diretamente no iPhone.",
         ));
+    }
+    if model.starts_with("edge:") {
+        return synthesize_edge_tts(&clipped, &model, voice_opt, speed);
     }
     let api_key = resolve_openrouter_key(hub).ok_or_else(|| {
         ApiError::new(
@@ -353,7 +562,6 @@ pub fn synthesize_tts(
                 .find(|m| m.id == model)
                 .and_then(|m| m.default_voice)
         });
-    let speed = speed_opt.unwrap_or(1.0).clamp(0.5, 2.0);
 
     let mut body = json!({
         "model": model,
@@ -616,6 +824,12 @@ mod tests {
         let tts = tts_catalog();
         assert!(tts
             .iter()
+            .any(|m| m.id == "edge:pt-BR-FranciscaNeural" && m.is_free && m.is_local));
+        assert!(tts
+            .iter()
+            .any(|m| m.id == "edge:pt-BR-AntonioNeural" && m.is_free && m.is_local));
+        assert!(tts
+            .iter()
             .any(|m| m.id == "fish-audio/s3-pro:free" && m.is_free));
         assert!(tts
             .iter()
@@ -631,5 +845,22 @@ mod tests {
         assert!(stt
             .iter()
             .any(|m| m.id == "openai/whisper-large-v3-turbo" && !m.is_free));
+    }
+
+    #[test]
+    fn edge_tts_validation_and_rate_formatting() {
+        assert_eq!(
+            validate_edge_voice_name("pt-BR-FranciscaNeural").unwrap(),
+            "pt-BR-FranciscaNeural"
+        );
+        assert!(validate_edge_voice_name("").is_err());
+        assert!(validate_edge_voice_name("--bad").is_err());
+        assert!(validate_edge_voice_name("pt-BR; rm -rf /").is_err());
+        assert!(validate_edge_voice_name("pt_BR_bad").is_err());
+        assert_eq!(format_edge_rate(1.0), "+0%");
+        assert_eq!(format_edge_rate(1.15), "+15%");
+        assert_eq!(format_edge_rate(0.85), "-15%");
+        assert_eq!(format_edge_rate(5.0), "+100%");
+        assert_eq!(format_edge_rate(0.1), "-50%");
     }
 }

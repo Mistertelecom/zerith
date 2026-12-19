@@ -3111,6 +3111,7 @@ mod tests {
     fn gitleaks_tokens_and_pve_headers_are_redacted() {
         let fake_tg = format!("{}:{}", "1234567890", "AAHfakeBotTokenValue_1234567890ab");
         let fake_sg = format!("SG.{}.{}", "abcdef1234567890abcd", "xyz1234567890abcdefg");
+        let fake_aws = ["ASIA", "IOSFODNN7EXAMPLE"].concat();
         for (line, hidden) in [
             ("grafana glsa_abc123def456ghi789", "glsa_abc123def456ghi789"),
             (
@@ -3130,7 +3131,7 @@ mod tests {
                 "stripe whsec_1234567890abcdef1234",
                 "whsec_1234567890abcdef1234",
             ),
-            ("aws ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"),
+            (&format!("aws {fake_aws}"), fake_aws.as_str()),
             (&format!("sendgrid {fake_sg}"), fake_sg.as_str()),
         ] {
             let out = redact(line);

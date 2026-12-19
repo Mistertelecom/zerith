@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.6.3",
+      "version": "1.6.4",
       "versionDate": "2026-12-19",
-      "versionDescription": "Correção do loop de microfonia no Gemini 4 Live (VPIO echo cancellation + mic mutado durante fala + 450ms cooldown), schema corrigido e modo Autônomo com travas (autoSafe).",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-3-unsigned.ipa",
-      "size": 1028329,
+      "versionDescription": "Roteamento inteligente AirPods/Bluetooth, tratamento de interrupção/troca de rota de áudio, tela acesa no Live, fallback não-permanente, deduplicação no Concierge, re-sync ao voltar ao app, seletor de voz Gemini 4 Live e selo Autônomo no orb.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-4-unsigned.ipa",
+      "size": 1039291,
       "versions": [
+        {
+          "version": "1.6.4",
+          "buildVersion": "12",
+          "date": "2026-12-19",
+          "localizedDescription": "Roteamento inteligente AirPods/Bluetooth, tratamento de interrupção/troca de rota de áudio, tela acesa no Live, fallback não-permanente, deduplicação no Concierge, re-sync ao voltar ao app, seletor de voz Gemini 4 Live e selo Autônomo no orb.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.10/Zerith-v1-6-4-unsigned.ipa",
+          "size": 1039291,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.6.3",
           "buildVersion": "11",

@@ -85,6 +85,7 @@ export interface SessionSummary {
   id: string;
   title: string;
   source: string;
+  sourceProfile?: string | null;
   createdAt: number;
   updatedAt: number;
   archived: boolean;
@@ -116,6 +117,7 @@ export interface CreateSessionInput {
   title?: string;
   workspace?: string;
   model?: string;
+  profile?: string;
 }
 
 export interface UpdateSessionInput {
@@ -452,6 +454,42 @@ export interface RevokeOthersResponse {
   revoked: number;
 }
 
+export interface VoiceModelInfo {
+  id: string;
+  label: string;
+  provider: string;
+  kind: 'tts' | 'stt';
+  isFree: boolean;
+  isLocal: boolean;
+  ptBr: boolean;
+  priceLabel: string;
+  note: string;
+  defaultVoice?: string | null;
+  voices?: string[];
+}
+
+export interface VoiceModelsResponse {
+  configured: boolean;
+  defaults: { tts: string; stt: string };
+  ttsModels: VoiceModelInfo[];
+  sttModels: VoiceModelInfo[];
+  sttNote?: string;
+}
+
+export interface VoiceTtsResponse {
+  ok: boolean;
+  mime: string;
+  audioBase64: string;
+  model: string;
+  voice?: string | null;
+}
+
+export interface VoiceSttResponse {
+  ok: boolean;
+  text: string;
+  model: string;
+}
+
 /** Contrato comum entre GatewayClient (real) e DemoClient. */
 export interface ZerithClient {
   readonly mode: ClientMode;
@@ -476,6 +514,9 @@ export interface ZerithClient {
   getMemory(limit?: number): Promise<MemoryResponse>;
   getUsage(hours: number): Promise<UsageResponse>;
   getQuotas(): Promise<QuotasResponse>;
+  getVoiceModels(): Promise<VoiceModelsResponse>;
+  voiceTts(input: { text: string; model?: string; voice?: string; speed?: number }): Promise<VoiceTtsResponse>;
+  voiceStt(input: { audioBase64: string; format?: string; model?: string; language?: string }): Promise<VoiceSttResponse>;
   listDevices(): Promise<DevicesResponse>;
   revokeDevice(id: string): Promise<RevokeDeviceResponse>;
   revokeOtherDevices(): Promise<RevokeOthersResponse>;

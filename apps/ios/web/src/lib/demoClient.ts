@@ -63,6 +63,9 @@ import type {
   UpdateSessionInput,
   UsageResponse,
   UsageInfo,
+  VoiceModelsResponse,
+  VoiceSttResponse,
+  VoiceTtsResponse,
   ZerithClient,
 } from './types';
 
@@ -522,8 +525,15 @@ export class DemoClient implements ZerithClient {
   async createSession(input: CreateSessionInput): Promise<{ session: SessionSummary }> {
     await sleep(160);
     if (this.disposed) throw new GatewayError('network_error', 'Demonstração encerrada.', 0);
+    if (input.profile === 'voice') {
+      const existing = this.sessions.find((s) => s.sourceProfile === 'voice');
+      if (existing) {
+        existing.archived = false;
+        return { session: clone(existing) };
+      }
+    }
     const now = Date.now();
-    const title = (input.title || '').trim().slice(0, 120) || 'Nova conversa';
+    const title = (input.title || '').trim().slice(0, 120) || (input.profile === 'voice' ? 'Voz' : 'Nova conversa');
     const workspace = input.workspace || DEMO_BOOTSTRAP.defaultWorkspace;
     const modelId = input.model || DEMO_BOOTSTRAP.defaultModel;
     const model = this.resolveModel(modelId);
@@ -531,6 +541,7 @@ export class DemoClient implements ZerithClient {
       id: `demo-${uid('s')}`,
       title,
       source: 'native',
+      sourceProfile: input.profile || null,
       createdAt: now,
       updatedAt: now,
       archived: false,
@@ -681,6 +692,43 @@ export class DemoClient implements ZerithClient {
   async getQuotas(): Promise<QuotasResponse> {
     await sleep(140);
     return makeDemoQuotas(Date.now());
+  }
+
+  async getVoiceModels(): Promise<VoiceModelsResponse> {
+    await sleep(120);
+    return {
+      configured: false,
+      defaults: { tts: 'fish-audio/s3-pro:free', stt: 'local:ios-speech' },
+      sttNote:
+        'A OpenRouter não possui modelo STT gratuito (:free) hoje; o reconhecimento nativo do iPhone (SFSpeechRecognizer) é o único 100% grátis.',
+      ttsModels: [
+        { id: 'fish-audio/s3-pro:free', label: 'Fish Audio S3 Pro', provider: 'OpenRouter', kind: 'tts', isFree: true, isLocal: false, ptBr: true, priceLabel: 'Grátis ($0 · fair-use)', note: 'Flagship de baixa latência para agentes de voz.' },
+        { id: 'heygen/heygen-voice-1-turbo:free', label: 'HeyGen Voice 1 Turbo', provider: 'OpenRouter', kind: 'tts', isFree: true, isLocal: false, ptBr: true, priceLabel: 'Grátis ($0 · fair-use)', note: 'Alternativa gratuita rápida (sabrina/bram).', defaultVoice: 'sabrina', voices: ['sabrina', 'bram'] },
+        { id: 'fish-audio/s2.1-pro-free:free', label: 'Fish Audio S2.1 Pro Free', provider: 'OpenRouter', kind: 'tts', isFree: true, isLocal: false, ptBr: true, priceLabel: 'Grátis ($0 · fair-use)', note: 'Variante gratuita estável da família Fish Audio.' },
+        { id: 'local:ios-speech', label: 'Voz nativa do iPhone', provider: 'iOS', kind: 'tts', isFree: true, isLocal: true, ptBr: true, priceLabel: 'Grátis (offline)', note: 'AVSpeechSynthesizer no aparelho — latência zero.' },
+        { id: 'qwen/qwen-audio-3.1-tts-flash', label: 'Qwen Audio 3.1 TTS Flash', provider: 'OpenRouter', kind: 'tts', isFree: false, isLocal: false, ptBr: true, priceLabel: '$0,23 in / $1,87 out (1M tok)', note: 'Melhor custo-benefício moderno com voz pt-BR nativa.', defaultVoice: 'qwen-audio-3.1-tts-flash-aurora_pt_br' },
+        { id: 'hexgrad/kokoro-82m', label: 'Kokoro 82M', provider: 'OpenRouter', kind: 'tts', isFree: false, isLocal: false, ptBr: true, priceLabel: '$0,99 / 1M chars (~5.000 resp./$1)', note: 'Modelo pago mais barato; vozes em português.', defaultVoice: 'pf_dora' },
+        { id: 'google/gemini-3.8-flash-lite-tts', label: 'Gemini 3.8 Flash Lite TTS', provider: 'OpenRouter', kind: 'tts', isFree: false, isLocal: false, ptBr: true, priceLabel: '$0,50 in / $6,00 out (1M tok)', note: 'Rápido e consistente em alto volume.', defaultVoice: 'Umbriel' },
+        { id: 'microsoft/mai-voice-2.1-flash', label: 'Microsoft MAI-Voice 2.1 Flash', provider: 'OpenRouter', kind: 'tts', isFree: false, isLocal: false, ptBr: true, priceLabel: '$15 / 1M chars', note: '6 vozes brasileiras naturais para tempo real.', defaultVoice: 'pt-BR-Luana:MAI-Voice-2.1-Flash' },
+        { id: 'fish-audio/s3-pro', label: 'Fish Audio S3 Pro (pago)', provider: 'OpenRouter', kind: 'tts', isFree: false, isLocal: false, ptBr: true, priceLabel: '$15 / 1M bytes', note: 'Mesmo motor do gratuito, sem limite de fair-use.' },
+        { id: 'elevenlabs/eleven-v3', label: 'ElevenLabs Eleven v3', provider: 'OpenRouter', kind: 'tts', isFree: false, isLocal: false, ptBr: true, priceLabel: '$80 / 1M chars', note: 'Máxima expressividade (custo premium).' },
+      ],
+      sttModels: [
+        { id: 'local:ios-speech', label: 'Fala nativa do iPhone', provider: 'iOS', kind: 'stt', isFree: true, isLocal: true, ptBr: true, priceLabel: 'Grátis (offline)', note: 'SFSpeechRecognizer pt-BR — único STT 100% grátis hoje.' },
+        { id: 'openai/whisper-large-v3-turbo', label: 'Whisper Large V3 Turbo', provider: 'OpenRouter', kind: 'stt', isFree: false, isLocal: false, ptBr: true, priceLabel: '~$0,000003/s (~$0,01/hora)', note: 'Ultra barato e ótimo em português e termos técnicos.' },
+        { id: 'cohere/transcribe-2-nano', label: 'Cohere Transcribe 2 Nano', provider: 'OpenRouter', kind: 'stt', isFree: false, isLocal: false, ptBr: true, priceLabel: '~$0,000008/s (~$0,03/hora)', note: 'Compacto e rápido com timestamps.' },
+        { id: 'mistralai/voxtral-mini-transcribe-3-0', label: 'Mistral Voxtral Mini Transcribe 3', provider: 'OpenRouter', kind: 'stt', isFree: false, isLocal: false, ptBr: true, priceLabel: 'Pago por segundo (OpenRouter)', note: 'Suporta keyterms (ONT, OLT, Parks, GPON, PPPoE).' },
+        { id: 'deepgram/nova-3', label: 'Deepgram Nova-3', provider: 'OpenRouter', kind: 'stt', isFree: false, isLocal: false, ptBr: true, priceLabel: 'Pago por segundo (OpenRouter)', note: 'Baixíssima latência + keyterms.' },
+      ],
+    };
+  }
+
+  async voiceTts(): Promise<VoiceTtsResponse> {
+    throw new GatewayError('openrouter_not_configured', 'No modo demonstração, a voz usa o sintetizador nativo do iPhone.', 503);
+  }
+
+  async voiceStt(): Promise<VoiceSttResponse> {
+    throw new GatewayError('openrouter_not_configured', 'No modo demonstração, a transcrição usa o reconhecimento do iPhone.', 503);
   }
 
   async listDevices(): Promise<DevicesResponse> {

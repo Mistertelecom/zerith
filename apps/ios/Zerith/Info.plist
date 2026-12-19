@@ -67,6 +67,10 @@
 	<!-- Permissões -->
 	<key>NSCameraUsageDescription</key>
 	<string>O Zerith usa a câmera apenas para ler o QR Code de pareamento exibido no seu computador.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>O Zerith usa o microfone para ouvir seus comandos no Modo de Voz.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>O Zerith transcreve sua fala localmente para enviar seus comandos no Modo de Voz.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>O Zerith usa Face ID para desbloquear o app e proteger suas aprovações.</string>
 	<key>NSLocalNetworkUsageDescription</key>

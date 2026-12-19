@@ -15,6 +15,7 @@ use crate::http::Request;
 use crate::hub::{replay_after, MobileHub, StartTurnInput};
 use crate::types::{ApiError, Event, TurnState, PROTOCOL_VERSION, SERVER_NAME};
 use crate::util::{is_placeholder_title, now_ms, session_preview, truncate_chars};
+use crate::voice;
 use crate::wire;
 
 /// What the connection layer must send for a routed request.
@@ -59,6 +60,8 @@ pub struct SessionSummary {
     pub id: String,
     pub title: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_profile: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub archived: bool,
@@ -208,6 +211,7 @@ fn summary_of(
         id: session.id.clone(),
         title: session.title.clone(),
         source: session.source.as_str().to_string(),
+        source_profile: session.source_profile.clone(),
         created_at: session.created_at,
         updated_at: session.updated_at,
         archived: session.archived,
@@ -334,6 +338,9 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
             extensions::usage_from_query(hub, req.query_param("hours")).map(RouteOutcome::ok)
         }
         ("GET", ["v1", "quotas"]) => extensions::quotas(hub).map(RouteOutcome::ok),
+        ("GET", ["v1", "voice", "models"]) => Ok(RouteOutcome::ok(voice::models_view(hub))),
+        ("POST", ["v1", "voice", "tts"]) => voice_tts(hub, req),
+        ("POST", ["v1", "voice", "stt"]) => voice_stt(hub, req),
         ("POST", ["v1", "pairing"]) => hub.create_pairing().map(RouteOutcome::ok),
         ("GET", ["v1", "sessions"]) => list_sessions(hub, req),
         ("POST", ["v1", "sessions"]) => create_session(hub, req),
@@ -556,10 +563,30 @@ fn list_sessions(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErro
 
 fn create_session(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
     let map = body_object(req, true)?;
+    let profile = opt_string(&map, "profile")?
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty());
+    let is_voice = match profile.as_deref() {
+        None => false,
+        Some("voice") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "profile inválido: {other:?} (aceito: \"voice\")"
+            )))
+        }
+    };
     let title_raw = opt_string(&map, "title")?.unwrap_or_default();
     let title = {
         let t = title_raw.trim();
-        let t = if t.is_empty() { "Nova conversa" } else { t };
+        let t = if t.is_empty() {
+            if is_voice {
+                "Voz"
+            } else {
+                "Nova conversa"
+            }
+        } else {
+            t
+        };
         truncate_chars(t, 120).trim_end().to_string()
     };
     let workspace = match opt_string(&map, "workspace")?
@@ -583,28 +610,36 @@ fn create_session(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErr
     let settings = load_settings(hub, &workspace);
 
     let st = store(hub)?;
-    let session = st
-        .create_session(&title, SessionSource::Native)
-        .map_err(|e| {
-            ApiError::new(
-                500,
-                "internal_error",
-                format!("Não foi possível criar a sessão: {e}"),
-            )
-        })?;
-    let workspace_text = workspace.to_string_lossy().into_owned();
-    if let Err(e) = st.set_workspace(&session.id, &workspace_text) {
-        let _ = st.delete_session(&session.id);
-        return Err(ApiError::new(
+    let (session, created) = if is_voice {
+        st.ensure_tagged_session(&title, SessionSource::Native, "ios-voice", "voice")
+    } else {
+        st.create_session(&title, SessionSource::Native)
+            .map(|s| (s, true))
+    }
+    .map_err(|e| {
+        ApiError::new(
             500,
             "internal_error",
-            format!("Não foi possível gravar o workspace da sessão: {e}"),
-        ));
+            format!("Não foi possível criar a sessão: {e}"),
+        )
+    })?;
+    let workspace_text = workspace.to_string_lossy().into_owned();
+    if created {
+        if let Err(e) = st.set_workspace(&session.id, &workspace_text) {
+            let _ = st.delete_session(&session.id);
+            return Err(ApiError::new(
+                500,
+                "internal_error",
+                format!("Não foi possível gravar o workspace da sessão: {e}"),
+            ));
+        }
     }
     if let Some(m) = &model {
         let provider = wire::provider_for_model(&settings, m);
         if let Err(e) = st.set_session_model(&session.id, Some(m), provider.as_deref()) {
-            let _ = st.delete_session(&session.id);
+            if created {
+                let _ = st.delete_session(&session.id);
+            }
             return Err(ApiError::new(
                 500,
                 "internal_error",
@@ -613,8 +648,18 @@ fn create_session(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErr
         }
     }
     let fresh = st.session(&session.id).ok().flatten().unwrap_or(session);
-    let summary = summary_of(hub, &st, &settings, &fresh, None, 0);
-    Ok(RouteOutcome::created(json!({"session": summary})))
+    let (count, last) = if created {
+        (0, None)
+    } else {
+        session_stats(&st, &fresh.id)
+    };
+    let summary = summary_of(hub, &st, &settings, &fresh, last.as_deref(), count);
+    let payload = json!({ "session": summary });
+    Ok(if created {
+        RouteOutcome::created(payload)
+    } else {
+        RouteOutcome::ok(payload)
+    })
 }
 
 fn get_session(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcome, ApiError> {
@@ -774,6 +819,32 @@ fn steer(hub: &MobileHub, turn_id: &str, req: &Request) -> Result<RouteOutcome, 
     let text = req_string(&map, "text")?;
     let body = hub.steer_turn(turn_id, &text)?;
     Ok(RouteOutcome::accepted(body))
+}
+
+fn voice_tts(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
+    let map = body_object(req, false)?;
+    let text = req_string(&map, "text")?;
+    let model = opt_string(&map, "model")?;
+    let voice_name = opt_string(&map, "voice")?;
+    let speed = map.get("speed").and_then(Value::as_f64);
+    let body = voice::synthesize_tts(hub, &text, model.as_deref(), voice_name.as_deref(), speed)?;
+    Ok(RouteOutcome::ok(body))
+}
+
+fn voice_stt(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiError> {
+    let map = body_object(req, false)?;
+    let audio_b64 = req_string(&map, "audioBase64")?;
+    let format = opt_string(&map, "format")?;
+    let model = opt_string(&map, "model")?;
+    let language = opt_string(&map, "language")?;
+    let body = voice::transcribe_stt(
+        hub,
+        &audio_b64,
+        format.as_deref(),
+        model.as_deref(),
+        language.as_deref(),
+    )?;
+    Ok(RouteOutcome::ok(body))
 }
 
 /// Formats the SSE frame of one buffered event (small helper used by the

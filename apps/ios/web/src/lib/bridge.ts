@@ -28,6 +28,15 @@ export type NativeAction =
   | 'getDeviceInfo'
   | 'setBadge'
   | 'clearBadge'
+  | 'setVoiceOrbVisible'
+  | 'voiceStart'
+  | 'voiceStop'
+  | 'voiceSpeak'
+  | 'voicePlayAudio'
+  | 'voiceSetConfig'
+  | 'voiceCancelSpeech'
+  | 'voiceSetState'
+  | 'voiceSetApproval'
   | 'appReady';
 
 export interface NativeDeviceInfo {
@@ -368,6 +377,87 @@ export function onNativeLifecycle(cb: (state: NativeLifecycleState) => void): ()
 
 export function currentLifecycle(): NativeLifecycleState {
   return lastLifecycle;
+}
+
+// ── v1.2 — Modo de Voz nativo (SwiftUI Orb + STT + TTS) ─────────────────────
+export type VoicePhase = 'idle' | 'listening' | 'thinking' | 'acting' | 'speaking' | 'approval' | 'error';
+
+export type NativeVoiceEvent =
+  | { type: 'transcript'; text: string; isFinal: boolean }
+  | { type: 'transcriptAudio'; audioBase64: string; format: string; fallbackText: string }
+  | { type: 'interrupt' }
+  | { type: 'speechDone' }
+  | { type: 'approval'; turnId: string; approvalId: number; decision: 'approve' | 'deny' }
+  | { type: 'openSession' };
+
+const voiceListeners = new Set<(ev: NativeVoiceEvent) => void>();
+
+export function installVoiceEventListener(): void {
+  const w = nativeWindow() as NativeWindow & { __zerithVoiceEvent?: (raw: string | NativeVoiceEvent) => void };
+  w.__zerithVoiceEvent = (raw) => {
+    let ev: NativeVoiceEvent | null = null;
+    try {
+      ev = typeof raw === 'string' ? (JSON.parse(raw) as NativeVoiceEvent) : raw;
+    } catch {
+      return;
+    }
+    if (!ev || typeof ev !== 'object' || !ev.type) return;
+    voiceListeners.forEach((cb) => {
+      try {
+        cb(ev!);
+      } catch {
+        /* noop */
+      }
+    });
+  };
+}
+
+export function onVoiceEvent(cb: (ev: NativeVoiceEvent) => void): () => void {
+  installVoiceEventListener();
+  voiceListeners.add(cb);
+  return () => {
+    voiceListeners.delete(cb);
+  };
+}
+
+export function nativeSetVoiceOrbVisible(visible: boolean): void {
+  if (!hasNativeBridge()) return;
+  callNative('setVoiceOrbVisible', { visible }, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceSpeak(text: string): void {
+  if (!hasNativeBridge() || !text.trim()) return;
+  callNative('voiceSpeak', { text }, 5000).catch(() => undefined);
+}
+
+export function nativeVoicePlayAudio(audioBase64: string, caption?: string): void {
+  if (!hasNativeBridge() || !audioBase64) return;
+  callNative('voicePlayAudio', { audioBase64, ...(caption ? { caption } : {}) }, 8000).catch(() => undefined);
+}
+
+export function nativeVoiceSetConfig(cfg: { useCloudStt: boolean }): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceSetConfig', cfg, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceCancelSpeech(): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceCancelSpeech', {}, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceSetState(
+  phase: VoicePhase,
+  opts?: { status?: string; caption?: string; error?: string },
+): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceSetState', { phase, ...(opts || {}) }, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceSetApproval(
+  approval: { turnId: string; approvalId: number; title: string; detail: string; allowVoiceConfirm?: boolean } | null,
+): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceSetApproval', approval ? { ...approval } : { clear: true }, 5000).catch(() => undefined);
 }
 
 export type { DeviceInfo };

@@ -1,0 +1,635 @@
+//! Voice Mode OpenRouter bridge (TTS/STT) and model catalog.
+//!
+//! Security boundary: the OpenRouter API key never leaves the PC. The iOS app
+//! calls `/v1/voice/models`, `/v1/voice/tts` and `/v1/voice/stt` over its
+//! normal authenticated `/v1/*` channel (loopback or VPS relay), and the PC
+//! calls OpenRouter with the key already configured in Zerith's providers.
+
+use std::io::Read;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use zerith_core::{Paths, Settings};
+
+use crate::hub::MobileHub;
+use crate::types::ApiError;
+
+const OPENROUTER_TTS_URL: &str = "https://openrouter.ai/api/v1/audio/speech";
+const OPENROUTER_STT_URL: &str = "https://openrouter.ai/api/v1/audio/transcriptions";
+const MAX_TTS_CHARS: usize = 1500;
+const MAX_AUDIO_BYTES: usize = 4 * 1024 * 1024;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub const DEFAULT_TTS_MODEL: &str = "fish-audio/s3-pro:free";
+pub const DEFAULT_STT_MODEL: &str = "local:ios-speech";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceModelInfo {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    pub kind: &'static str,
+    pub is_free: bool,
+    pub is_local: bool,
+    pub pt_br: bool,
+    pub price_label: String,
+    pub note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_voice: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub voices: Vec<String>,
+}
+
+pub fn tts_catalog() -> Vec<VoiceModelInfo> {
+    vec![
+        VoiceModelInfo {
+            id: "fish-audio/s3-pro:free".into(),
+            label: "Fish Audio S3 Pro".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: false,
+            pt_br: true,
+            price_label: "Grátis ($0 · fair-use)".into(),
+            note: "Flagship de baixa latência para agentes de voz.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "heygen/heygen-voice-1-turbo:free".into(),
+            label: "HeyGen Voice 1 Turbo".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: false,
+            pt_br: true,
+            price_label: "Grátis ($0 · fair-use)".into(),
+            note: "Alternativa gratuita rápida (vozes bram/sabrina).".into(),
+            default_voice: Some("sabrina".into()),
+            voices: vec!["sabrina".into(), "bram".into()],
+        },
+        VoiceModelInfo {
+            id: "fish-audio/s2.1-pro-free:free".into(),
+            label: "Fish Audio S2.1 Pro Free".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: false,
+            pt_br: true,
+            price_label: "Grátis ($0 · fair-use)".into(),
+            note: "Variante gratuita estável da família Fish Audio.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "local:ios-speech".into(),
+            label: "Voz nativa do iPhone".into(),
+            provider: "iOS".into(),
+            kind: "tts",
+            is_free: true,
+            is_local: true,
+            pt_br: true,
+            price_label: "Grátis (offline)".into(),
+            note: "AVSpeechSynthesizer no aparelho — latência zero.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "qwen/qwen-audio-3.1-tts-flash".into(),
+            label: "Qwen Audio 3.1 TTS Flash".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "$0,23 in / $1,87 out (1M tok)".into(),
+            note: "Melhor custo-benefício moderno com voz pt-BR nativa.".into(),
+            default_voice: Some("qwen-audio-3.1-tts-flash-aurora_pt_br".into()),
+            voices: vec![
+                "qwen-audio-3.1-tts-flash-aurora_pt_br".into(),
+                "qwen-audio-3.1-tts-flash-farol_pt".into(),
+            ],
+        },
+        VoiceModelInfo {
+            id: "hexgrad/kokoro-82m".into(),
+            label: "Kokoro 82M".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "$0,99 / 1M chars (~5.000 resp./$1)".into(),
+            note: "Modelo pago mais barato; vozes em português.".into(),
+            default_voice: Some("pf_dora".into()),
+            voices: vec!["pf_dora".into(), "pm_alex".into(), "pm_santa".into()],
+        },
+        VoiceModelInfo {
+            id: "google/gemini-3.8-flash-lite-tts".into(),
+            label: "Gemini 3.8 Flash Lite TTS".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "$0,50 in / $6,00 out (1M tok)".into(),
+            note: "Rápido e consistente em alto volume.".into(),
+            default_voice: Some("Umbriel".into()),
+            voices: vec!["Umbriel".into()],
+        },
+        VoiceModelInfo {
+            id: "microsoft/mai-voice-2.1-flash".into(),
+            label: "Microsoft MAI-Voice 2.1 Flash".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "$15 / 1M chars".into(),
+            note: "6 vozes brasileiras naturais para tempo real.".into(),
+            default_voice: Some("pt-BR-Luana:MAI-Voice-2.1-Flash".into()),
+            voices: vec![
+                "pt-BR-Luana:MAI-Voice-2.1-Flash".into(),
+                "pt-BR-Caio:MAI-Voice-2.1-Flash".into(),
+                "pt-BR-Pedro:MAI-Voice-2.1-Flash".into(),
+                "pt-BR-Rafael:MAI-Voice-2.1-Flash".into(),
+            ],
+        },
+        VoiceModelInfo {
+            id: "fish-audio/s3-pro".into(),
+            label: "Fish Audio S3 Pro (pago)".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "$15 / 1M bytes".into(),
+            note: "Mesmo motor do gratuito, sem limite de fair-use.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "elevenlabs/eleven-v3".into(),
+            label: "ElevenLabs Eleven v3".into(),
+            provider: "OpenRouter".into(),
+            kind: "tts",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "$80 / 1M chars".into(),
+            note: "Máxima expressividade (custo premium).".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+    ]
+}
+
+pub fn stt_catalog() -> Vec<VoiceModelInfo> {
+    vec![
+        VoiceModelInfo {
+            id: "local:ios-speech".into(),
+            label: "Fala nativa do iPhone".into(),
+            provider: "iOS".into(),
+            kind: "stt",
+            is_free: true,
+            is_local: true,
+            pt_br: true,
+            price_label: "Grátis (offline)".into(),
+            note: "SFSpeechRecognizer pt-BR — único STT 100% grátis hoje.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "openai/whisper-large-v3-turbo".into(),
+            label: "Whisper Large V3 Turbo".into(),
+            provider: "OpenRouter".into(),
+            kind: "stt",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "~$0,000003/s (~$0,01/hora)".into(),
+            note: "Ultra barato e ótimo em português e termos técnicos.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "cohere/transcribe-2-nano".into(),
+            label: "Cohere Transcribe 2 Nano".into(),
+            provider: "OpenRouter".into(),
+            kind: "stt",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "~$0,000008/s (~$0,03/hora)".into(),
+            note: "Compacto e rápido com timestamps.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "mistralai/voxtral-mini-transcribe-3-0".into(),
+            label: "Mistral Voxtral Mini Transcribe 3".into(),
+            provider: "OpenRouter".into(),
+            kind: "stt",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "Pago por segundo (OpenRouter)".into(),
+            note: "Suporta keyterms (ONT, OLT, Parks, GPON, PPPoE).".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "deepgram/nova-3".into(),
+            label: "Deepgram Nova-3".into(),
+            provider: "OpenRouter".into(),
+            kind: "stt",
+            is_free: false,
+            is_local: false,
+            pt_br: true,
+            price_label: "Pago por segundo (OpenRouter)".into(),
+            note: "Baixíssima latência + keyterms.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+    ]
+}
+
+/// Resolves the OpenRouter API key strictly on the PC side. Never logged or sent out.
+pub fn resolve_openrouter_key(hub: &MobileHub) -> Option<String> {
+    let settings = Settings::load(&hub.paths, Some(&hub.default_workspace)).settings;
+    // Check explicit provider config first (may carry a custom api_key_ref).
+    let key_ref = settings
+        .providers
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("openrouter"))
+        .and_then(|p| p.api_key_ref.clone())
+        .or_else(|| {
+            settings
+                .accounts
+                .iter()
+                .find(|a| a.provider.eq_ignore_ascii_case("openrouter") && a.enabled)
+                .map(|a| a.api_key_ref.clone().unwrap_or_else(|| a.id.clone()))
+        });
+    if let Ok(Some(k)) = zerith_core::secrets::resolve_api_key("openrouter", key_ref.as_deref()) {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(k) = std::env::var("OPENROUTER_API_KEY") {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let _ = Paths::resolve; // keep explicit dependency clear
+    None
+}
+
+pub fn models_view(hub: &MobileHub) -> Value {
+    let configured = resolve_openrouter_key(hub).is_some();
+    json!({
+        "configured": configured,
+        "defaults": {
+            "tts": if configured { DEFAULT_TTS_MODEL } else { "local:ios-speech" },
+            "stt": DEFAULT_STT_MODEL,
+        },
+        "ttsModels": tts_catalog(),
+        "sttModels": stt_catalog(),
+        "sttNote": "A OpenRouter não possui modelo STT gratuito (:free) hoje; o reconhecimento nativo do iPhone (SFSpeechRecognizer) é o único 100% grátis.",
+    })
+}
+
+fn validate_model_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err(ApiError::bad_request("ID de modelo inválido."));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\r' || c == '\n')
+    {
+        return Err(ApiError::bad_request(
+            "ID de modelo contém caracteres inválidos.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn synthesize_tts(
+    hub: &MobileHub,
+    text: &str,
+    model_opt: Option<&str>,
+    voice_opt: Option<&str>,
+    speed_opt: Option<f64>,
+) -> Result<Value, ApiError> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err(ApiError::bad_request("text não pode ser vazio."));
+    }
+    let clipped: String = clean.chars().take(MAX_TTS_CHARS).collect();
+    let model = validate_model_id(model_opt.unwrap_or(DEFAULT_TTS_MODEL))?;
+    if model == "local:ios-speech" {
+        return Err(ApiError::bad_request(
+            "Modelo local:ios-speech deve ser tocado diretamente no iPhone.",
+        ));
+    }
+    let api_key = resolve_openrouter_key(hub).ok_or_else(|| {
+        ApiError::new(
+            503,
+            "openrouter_not_configured",
+            "Chave da OpenRouter não configurada nos Provedores do Zerith no PC.",
+        )
+    })?;
+
+    let voice = voice_opt
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            tts_catalog()
+                .into_iter()
+                .find(|m| m.id == model)
+                .and_then(|m| m.default_voice)
+        });
+    let speed = speed_opt.unwrap_or(1.0).clamp(0.5, 2.0);
+
+    let mut body = json!({
+        "model": model,
+        "input": clipped,
+        "response_format": "mp3",
+        "speed": speed,
+    });
+    if let Some(v) = &voice {
+        body["voice"] = json!(v);
+    }
+
+    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let resp = agent
+        .post(OPENROUTER_TTS_URL)
+        .set("Authorization", &format!("Bearer {api_key}"))
+        .set("Content-Type", "application/json")
+        .set("HTTP-Referer", "https://github.com/Mistertelecom/zerith")
+        .set("X-Title", "Zerith Voice")
+        .send_json(body);
+
+    match resp {
+        Ok(r) => {
+            let mut bytes = Vec::new();
+            r.into_reader()
+                .take((MAX_AUDIO_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    ApiError::new(
+                        502,
+                        "tts_read_failed",
+                        format!("Falha ao ler áudio da OpenRouter: {e}"),
+                    )
+                })?;
+            if bytes.len() > MAX_AUDIO_BYTES {
+                return Err(ApiError::new(
+                    502,
+                    "tts_too_large",
+                    "Áudio retornado excedeu o limite de 4 MB.",
+                ));
+            }
+            if bytes.is_empty() {
+                return Err(ApiError::new(
+                    502,
+                    "tts_empty",
+                    "OpenRouter retornou áudio vazio.",
+                ));
+            }
+            Ok(json!({
+                "ok": true,
+                "mime": "audio/mpeg",
+                "audioBase64": base64_encode(&bytes),
+                "model": model,
+                "voice": voice,
+            }))
+        }
+        Err(ureq::Error::Status(status, r)) => {
+            let msg = r.into_string().unwrap_or_default();
+            let short: String = msg.chars().take(240).collect();
+            Err(ApiError::new(
+                502,
+                "tts_upstream_error",
+                format!("OpenRouter TTS HTTP {status}: {short}"),
+            ))
+        }
+        Err(ureq::Error::Transport(t)) => Err(ApiError::new(
+            502,
+            "tts_network_error",
+            format!("Falha de conexão com OpenRouter TTS: {t}"),
+        )),
+    }
+}
+
+pub fn transcribe_stt(
+    hub: &MobileHub,
+    audio_b64: &str,
+    format_opt: Option<&str>,
+    model_opt: Option<&str>,
+    language_opt: Option<&str>,
+) -> Result<Value, ApiError> {
+    let audio = base64_decode(audio_b64)
+        .map_err(|e| ApiError::bad_request(format!("audioBase64 inválido: {e}")))?;
+    if audio.is_empty() {
+        return Err(ApiError::bad_request("Áudio vazio."));
+    }
+    if audio.len() > MAX_AUDIO_BYTES {
+        return Err(ApiError::bad_request("Áudio excede o limite de 4 MB."));
+    }
+    let model = validate_model_id(model_opt.unwrap_or("openai/whisper-large-v3-turbo"))?;
+    let ext = match format_opt
+        .unwrap_or("m4a")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp3" => "mp3",
+        "wav" => "wav",
+        "ogg" => "ogg",
+        "flac" => "flac",
+        "webm" => "webm",
+        _ => "m4a",
+    };
+    let lang = language_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 16)
+        .unwrap_or("pt");
+    let api_key = resolve_openrouter_key(hub).ok_or_else(|| {
+        ApiError::new(
+            503,
+            "openrouter_not_configured",
+            "Chave da OpenRouter não configurada nos Provedores do Zerith no PC.",
+        )
+    })?;
+
+    let boundary = format!("----ZerithBoundary{}", crate::util::random_hex(12));
+    let mut mp = Vec::with_capacity(audio.len() + 512);
+    push_field(&mut mp, &boundary, "model", &model);
+    push_field(&mut mp, &boundary, "language", lang);
+    let mime = match ext {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "webm" => "audio/webm",
+        _ => "audio/mp4",
+    };
+    mp.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.{ext}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp.extend_from_slice(&audio);
+    mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let resp = agent
+        .post(OPENROUTER_STT_URL)
+        .set("Authorization", &format!("Bearer {api_key}"))
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .set("HTTP-Referer", "https://github.com/Mistertelecom/zerith")
+        .set("X-Title", "Zerith Voice")
+        .send_bytes(&mp);
+
+    match resp {
+        Ok(r) => {
+            let v: Value = r.into_json().map_err(|e| {
+                ApiError::new(
+                    502,
+                    "stt_parse_failed",
+                    format!("Resposta inválida do STT: {e}"),
+                )
+            })?;
+            let text = v["text"].as_str().unwrap_or("").trim().to_string();
+            Ok(json!({
+                "ok": true,
+                "text": text,
+                "model": model,
+            }))
+        }
+        Err(ureq::Error::Status(status, r)) => {
+            let msg = r.into_string().unwrap_or_default();
+            let short: String = msg.chars().take(240).collect();
+            Err(ApiError::new(
+                502,
+                "stt_upstream_error",
+                format!("OpenRouter STT HTTP {status}: {short}"),
+            ))
+        }
+        Err(ureq::Error::Transport(t)) => Err(ApiError::new(
+            502,
+            "stt_network_error",
+            format!("Falha de conexão com OpenRouter STT: {t}"),
+        )),
+    }
+}
+
+fn push_field(out: &mut Vec<u8>, boundary: &str, name: &str, val: &str) {
+    out.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n")
+            .as_bytes(),
+    );
+}
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        return Err("tamanho não múltiplo de 4");
+    }
+    let val = |b: u8| -> Result<u8, &'static str> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("caractere inválido"),
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for c in clean.chunks(4) {
+        let a = val(c[0])?;
+        let b = val(c[1])?;
+        out.push((a << 2) | (b >> 4));
+        if c[2] != b'=' {
+            let d = val(c[2])?;
+            out.push((b << 4) | (d >> 2));
+            if c[3] != b'=' {
+                let e = val(c[3])?;
+                out.push((d << 6) | e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip_and_catalog_free_flags() {
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"zerith-voice-test-12345"] {
+            let enc = base64_encode(sample);
+            let dec = base64_decode(&enc).unwrap();
+            assert_eq!(dec.as_slice(), sample);
+        }
+        assert!(base64_decode("!!!").is_err());
+
+        let tts = tts_catalog();
+        assert!(tts
+            .iter()
+            .any(|m| m.id == "fish-audio/s3-pro:free" && m.is_free));
+        assert!(tts
+            .iter()
+            .any(|m| m.id == "heygen/heygen-voice-1-turbo:free" && m.is_free));
+        assert!(tts
+            .iter()
+            .any(|m| m.id == "qwen/qwen-audio-3.1-tts-flash" && !m.is_free));
+
+        let stt = stt_catalog();
+        assert!(stt
+            .iter()
+            .any(|m| m.id == "local:ios-speech" && m.is_free && m.is_local));
+        assert!(stt
+            .iter()
+            .any(|m| m.id == "openai/whisper-large-v3-turbo" && !m.is_free));
+    }
+}

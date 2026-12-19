@@ -154,6 +154,57 @@ impl Store {
         })
     }
 
+    /// Returns the single session keyed by `(source, source_id, source_profile)`
+    /// — unarchiving it if it was archived — or creates a fresh one. Used for
+    /// dedicated singleton conversations such as the iOS Voice Mode session.
+    pub fn ensure_tagged_session(
+        &self,
+        title: &str,
+        source: SessionSource,
+        source_id: &str,
+        source_profile: &str,
+    ) -> Result<(Session, bool)> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE source = ?1 AND source_id = ?2 AND source_profile IS ?3",
+                params![source.as_str(), source_id, source_profile],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let ts = now_ms();
+            self.conn.execute(
+                "UPDATE sessions SET archived = 0, updated_at = ?1 WHERE id = ?2 AND archived != 0",
+                params![ts, id],
+            )?;
+            if let Some(s) = self.session(&id)? {
+                return Ok((s, false));
+            }
+        }
+        let id = new_id();
+        let ts = now_ms();
+        self.conn.execute(
+            "INSERT INTO sessions(id, title, source, source_id, source_profile, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![id, title, source.as_str(), source_id, source_profile, ts],
+        )?;
+        Ok((
+            Session {
+                id,
+                title: title.to_string(),
+                source,
+                source_id: Some(source_id.to_string()),
+                source_profile: Some(source_profile.to_string()),
+                model: None,
+                provider: None,
+                created_at: ts,
+                updated_at: ts,
+                archived: false,
+            },
+            true,
+        ))
+    }
+
     /// Inserts a session that came from another system, or returns the id of
     /// the one already imported under the same (source, source_id, profile).
     /// This is what makes an interrupted import resumable and repeatable.
@@ -577,4 +628,35 @@ fn is_locked(e: &rusqlite::Error) -> bool {
             if f.code == rusqlite::ErrorCode::DatabaseBusy
                 || f.code == rusqlite::ErrorCode::DatabaseLocked
     )
+}
+
+#[cfg(test)]
+mod voice_session_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_tagged_session_is_singleton_and_unarchives() {
+        let store = Store::open_in_memory().unwrap();
+        let (first, created1) = store
+            .ensure_tagged_session("Voz", SessionSource::Native, "ios-voice", "voice")
+            .unwrap();
+        assert!(created1);
+        assert_eq!(first.source_profile.as_deref(), Some("voice"));
+
+        let (second, created2) = store
+            .ensure_tagged_session("Voz", SessionSource::Native, "ios-voice", "voice")
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(first.id, second.id);
+
+        store.set_archived(&first.id, true).unwrap();
+        assert!(store.session(&first.id).unwrap().unwrap().archived);
+
+        let (third, created3) = store
+            .ensure_tagged_session("Voz", SessionSource::Native, "ios-voice", "voice")
+            .unwrap();
+        assert!(!created3);
+        assert_eq!(first.id, third.id);
+        assert!(!third.archived);
+    }
 }

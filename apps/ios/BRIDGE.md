@@ -7,8 +7,12 @@ Este documento é o contrato congelado entre o app web (`apps/ios/web/src/lib/br
 eventos. O app web continua funcionando fora do app nativo (navegador/PWA) com
 fallbacks próprios.
 
-**Versão atual: 1.1.0** (v1.2 do produto). Adições desta versão, todas
-compatíveis com o contrato 1.0: ação `authenticate` (LocalAuthentication /
+**Versão atual: 1.2.0** (Modo de Voz nativo — aditivo e compatível com 1.0/1.1):
+adiciona ações `setVoiceOrbVisible`, `voiceStart`, `voiceStop`, `voiceSpeak`,
+`voiceCancelSpeech`, `voiceSetState`, `voiceSetApproval` e evento
+`window.__zerithVoiceEvent(jsonString)` (ver seção 4).
+
+Versão anterior 1.1.0 (v1.2 do produto): ação `authenticate` (LocalAuthentication /
 Face ID / Touch ID / senha do aparelho), campos `biometryAvailable`,
 `biometryType` e `passcodeAvailable` em `getDeviceInfo`, escudo de privacidade
 nativo (app switcher / captura de tela) e Keychain com
@@ -130,6 +134,15 @@ Tabela completa. `→` indica o `value` devolvido no envelope de sucesso.
 | `clearBadge` | — | `true` | Zera o badge (best-effort, mesma via). |
 | `authenticate` | `reason?: string` | `{ ok: true, biometryType: "faceId"\|"touchId"\|"passcode" }` (ver abaixo) | Autentica com Face ID/Touch ID e fallback para a senha do aparelho (`LAContext.evaluatePolicy(.deviceOwnerAuthentication)`). Exceção restrita: com biometria inscrita e sem senha configurada (típico do simulador), usa `.deviceOwnerAuthenticationWithBiometrics`. Roda na main thread; só um prompt por vez. Erros: `cancelled`, `unavailable`, `denied`, `failed`. |
 | `appReady` | — | `{ demo: boolean, native: true, launchUrl: string\|null }` | Handshake opcional/recomendado. O JS avisa que `window.__zerithDeepLink` já está registrado; o shell entrega deep link pendente imediatamente antes de resolver. `launchUrl` é a URL pendente/última entregue (ou `null`). |
+| `setVoiceOrbVisible` | `visible: boolean` | `true` | Mostra/oculta o orb flutuante nativo do Modo de Voz (ao ocultar, encerra captura e fala). |
+| `voiceStart` | — | `true` | Expande o overlay e inicia captura `AVAudioEngine` + `SFSpeechRecognizer` (`pt-BR`, on-device quando disponível). |
+| `voiceStop` | — | `true` | Para a captura de áudio atual. |
+| `voiceSpeak` | `text: string` | `true` | Enfileira frase no `AVSpeechSynthesizer` (fala imediata e sequencial, respeitando mudo). |
+| `voicePlayAudio` | `audioBase64: string`, `caption?: string` | `true` | Reproduz áudio natural MP3 retornado pela OpenRouter via `AVAudioPlayer` em fila contínua (com fallback automático para `voiceSpeak`). |
+| `voiceSetConfig` | `useCloudStt: boolean` | `true` | Ativa/desativa gravação `.m4a` para transcrição via OpenRouter STT (`transcriptAudio`). |
+| `voiceCancelSpeech` | — | `true` | Interrompe imediatamente a fala atual e limpa a fila (barge-in). |
+| `voiceSetState` | `phase`, `status?`, `caption?`, `error?` | `true` | Atualiza o estado visual (`idle`\|`listening`\|`thinking`\|`acting`\|`speaking`\|`approval`\|`error`) e legenda do orb. |
+| `voiceSetApproval` | `clear?`, `turnId?`, `approvalId?`, `title?`, `detail?`, `allowVoiceConfirm?: boolean` | `true` | Exibe ou limpa o card **Aprovar / Negar** dentro do overlay de voz; quando `allowVoiceConfirm: true`, reabre microfone para frase explícita após TTS. Eventos retornam via `window.__zerithVoiceEvent(jsonString)`. |
 
 ### `getDeviceInfo` — forma do objeto
 

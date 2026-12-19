@@ -524,6 +524,42 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
     // backend does not spawn background pre-compaction between turns.
     let _ = routed_ctx_limit;
 
+    let is_voice_session = store
+        .session(&job.session_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.source_profile)
+        .as_deref()
+        == Some("voice");
+    let voice_agent = is_voice_session.then(|| zerith_core::agents::AgentDef {
+        name: "Voz".into(),
+        description: "Assistente de voz do app iOS".into(),
+        model: None,
+        effort: None,
+        instructions: concat!(
+            "O usuário está falando com você pelo Modo de Voz do app iOS. ",
+            "Responda em português natural, curto e direto (normalmente 1 a 3 frases objetivas), ",
+            "pronto para ser lido em voz alta: evite tabelas, listas longas, blocos de código e URLs cruas. ",
+            "Use normalmente a memória persistente (incluindo fichas `client-*`), skills e ferramentas para entender comandos curtos ",
+            "(ex.: \"grave a ONT disponível para Amauri\"). ",
+            "Quando for alterar equipamento ou executar ação que peça aprovação, resuma em uma frase curta o alvo exato (cliente, equipamento, serial/porta) antes de aguardar confirmação."
+        )
+        .into(),
+        path: PathBuf::new(),
+        layer: "user",
+        tools: None,
+        disallowed_tools: Vec::new(),
+        permission_mode: None,
+        max_turns: None,
+        skills: Vec::new(),
+        isolation: zerith_core::agents::Isolation::default(),
+        background: false,
+        created_by_ai: false,
+        disabled: false,
+        icon: None,
+        quick_prompts: Vec::new(),
+    });
+
     let result = run_agent_turn(
         &store,
         &client,
@@ -531,7 +567,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
             memory: memory.as_ref().map(|m| m as &dyn MemoryBackend),
             scope: Some(&scope),
             skills: skills.as_ref(),
-            agent: None,
+            agent: voice_agent.as_ref(),
             settings: Some(&settings),
             project_dir: Some(&workspace),
             no_project_instructions: false,

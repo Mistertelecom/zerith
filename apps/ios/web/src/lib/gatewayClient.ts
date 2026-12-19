@@ -24,6 +24,9 @@ import type {
   TurnSubscriptionHandlers,
   UpdateSessionInput,
   UsageResponse,
+  VoiceModelsResponse,
+  VoiceSttResponse,
+  VoiceTtsResponse,
   ZerithClient,
 } from './types';
 
@@ -370,6 +373,26 @@ export class GatewayClient implements ZerithClient {
 
   getQuotas(): Promise<QuotasResponse> {
     return this.request<QuotasResponse>('/v1/quotas', { timeoutMs: 25_000 });
+  }
+
+  getVoiceModels(): Promise<VoiceModelsResponse> {
+    return this.request<VoiceModelsResponse>('/v1/voice/models', { timeoutMs: 15_000 });
+  }
+
+  voiceTts(input: { text: string; model?: string; voice?: string; speed?: number }): Promise<VoiceTtsResponse> {
+    return this.request<VoiceTtsResponse>('/v1/voice/tts', {
+      method: 'POST',
+      body: input,
+      timeoutMs: 25_000,
+    });
+  }
+
+  voiceStt(input: { audioBase64: string; format?: string; model?: string; language?: string }): Promise<VoiceSttResponse> {
+    return this.request<VoiceSttResponse>('/v1/voice/stt', {
+      method: 'POST',
+      body: input,
+      timeoutMs: 25_000,
+    });
   }
 
   listDevices(): Promise<DevicesResponse> {

@@ -7,6 +7,7 @@ import {
   Loader2,
   Laptop,
   MessageSquare,
+  Mic,
   RefreshCw,
   Search,
   SearchX,
@@ -532,6 +533,9 @@ export function Home() {
                         <div className="session-top">
                           <h3 className="session-title">
                             {s.running ? <span className="session-running-dot" aria-hidden="true" /> : null}
+                            {s.sourceProfile === 'voice' ? (
+                              <Mic size={13} strokeWidth={2} style={{ marginRight: 5, opacity: 0.85, flexShrink: 0 }} aria-hidden="true" />
+                            ) : null}
                             {s.title}
                           </h3>
                           {s.running ? (

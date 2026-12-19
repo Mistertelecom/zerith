@@ -29,6 +29,7 @@ import {
   nativeGetDeviceInfo,
   nativeHaptic,
   nativeOpenUrl,
+  nativeSetVoiceOrbVisible,
   nativeShare,
   onNativeLifecycle,
   type BiometryType,
@@ -39,6 +40,7 @@ import { copyText } from './lib/clipboard';
 import { isCompleteCode, parsePairingInput, setDeepLinkHandler } from './lib/deepLink';
 import { DemoClient } from './lib/demoClient';
 import { GatewayClient, normalizeBaseUrl } from './lib/gatewayClient';
+import { VoiceController } from './lib/voiceController';
 import { navigate, parseHash, readLaunchParams, type Route } from './lib/router';
 import {
   clearCredentials,
@@ -439,6 +441,24 @@ export function App() {
     setHandoffForChat(handoff ?? null);
     navigate(`/chat/${encodeURIComponent(sessionId)}`);
   }, []);
+
+  // ── v1.2: Modo de Voz nativo (orb flutuante em todas as telas autenticadas) ─
+  const voiceVisible = phase === 'app' && !locked && route.name !== 'onboarding' && !!client;
+  useEffect(() => {
+    nativeSetVoiceOrbVisible(voiceVisible);
+  }, [voiceVisible]);
+  useEffect(() => {
+    if (phase !== 'app' || locked || !client) return;
+    const vc = new VoiceController({
+      client,
+      openChat: (sessionId) => openChat(sessionId),
+      pushToast: (msg, tone) => pushToast(msg, tone),
+    });
+    vc.start();
+    return () => {
+      vc.dispose();
+    };
+  }, [phase, locked, client, openChat, pushToast]);
 
   const consumeHandoff = useCallback(() => {
     handoffRef.current = null;

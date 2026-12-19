@@ -25,6 +25,7 @@ pub mod pairing;
 pub mod server;
 pub mod types;
 pub mod util;
+pub mod voice;
 pub mod wire;
 
 pub use config::{MobileConfig, DEFAULT_BIND};

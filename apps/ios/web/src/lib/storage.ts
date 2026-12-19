@@ -30,6 +30,9 @@ export const PREF_KEYS = {
   lastGateway: 'zerith.lastGateway',
   cacheSessions: 'zerith.cache.sessions',
   cacheBootstrap: 'zerith.cache.bootstrap',
+  voiceTtsModel: 'zerith.voice.ttsModel',
+  voiceSttModel: 'zerith.voice.sttModel',
+  voiceApproval: 'zerith.voice.approval',
 } as const;
 
 export interface StoredCredentials {

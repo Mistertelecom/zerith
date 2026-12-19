@@ -33,6 +33,7 @@ import {
 import { useApp } from '../app-context';
 import { BrandMark, Wordmark } from './Brand';
 import { BottomSheet } from './Sheet';
+import { VoiceSettingsSection } from './VoiceSettingsSection';
 import {
   nativeAppVersion,
   nativeBuild,
@@ -510,6 +511,8 @@ export function Settings() {
         </section>
 
         {/* ── Aparência ───────────────────────────────────────────────────── */}
+        <VoiceSettingsSection />
+
         <section className="settings-section" aria-labelledby="sec-appearance">
           <div className="settings-section-head">
             <h2 id="sec-appearance" className="settings-section-title">

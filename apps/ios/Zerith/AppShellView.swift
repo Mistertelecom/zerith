@@ -36,6 +36,11 @@ struct AppShellView: View {
             WebView(model: model)
                 .ignoresSafeArea()
 
+            if model.isWebReady && model.loadError == nil && model.showVoiceOrb {
+                VoiceOrbOverlay(model: model, voice: model.voiceEngine)
+                    .zIndex(1)
+            }
+
             if model.loadError == nil && !model.isWebReady {
                 SplashView()
                     .transition(.opacity)

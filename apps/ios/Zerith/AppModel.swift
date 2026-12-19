@@ -40,15 +40,19 @@ enum ScanOutcome: Equatable {
 /// ciclo de retenção; o modelo vive enquanto o app existir (`@StateObject`).
 final class AppModel: NSObject, ObservableObject {
     static let bridgeName = "zerith"
-    /// Versão do contrato do bridge/shell. 1.1.0: adiciona `authenticate`,
-    /// `biometryAvailable`/`biometryType`/`passcodeAvailable` no
-    /// `getDeviceInfo`, escudo de privacidade nativo e Keychain
-    /// `WhenUnlockedThisDeviceOnly` (mudanças aditivas/compatíveis).
-    static let nativeVersion = "1.1.0"
+    /// Versão do contrato do bridge/shell. 1.2.0: adiciona Modo de Voz nativo
+    /// (`setVoiceOrbVisible`, `voiceStart`, `voiceStop`, `voiceSpeak`,
+    /// `voiceCancelSpeech`, `voiceSetState`, `voiceSetApproval` e evento
+    /// `window.__zerithVoiceEvent`) — mudanças aditivas/compatíveis.
+    static let nativeVersion = "1.2.0"
 
     @Published var isWebReady = false
     @Published var loadError: String?
     @Published var scanRequest: ScanRequest?
+    @Published var showVoiceOrb = false
+    @Published var isVoiceExpanded = false
+
+    let voiceEngine = VoiceEngine()
 
     let webView: WKWebView
     /// Handler do esquema `zerithapp://` que serve `Zerith.app/Web/` (ver
@@ -124,6 +128,8 @@ final class AppModel: NSObject, ObservableObject {
 
         // Proxy fraco: o userContentController não segura o AppModel.
         userContentController.add(WeakScriptMessageHandler(delegate: self), name: AppModel.bridgeName)
+
+        wireVoiceCallbacks()
 
         createdWebView.navigationDelegate = self
         createdWebView.uiDelegate = self
@@ -298,6 +304,8 @@ final class AppModel: NSObject, ObservableObject {
     /// `didEnterBackground`: mantém o escudo e avisa o JS (`"background"`).
     func handleAppDidEnterBackground() {
         isAppActive = false
+        voiceEngine.stopListening(clearTranscript: false)
+        voiceEngine.cancelSpeech()
         updatePrivacyShield()
         notifyLifecycle("background")
     }
@@ -465,6 +473,80 @@ final class AppModel: NSObject, ObservableObject {
             // (LAContext.evaluatePolicy(.deviceOwnerAuthentication)).
             handleAuthenticate(id: id, params: params)
 
+        case "setVoiceOrbVisible":
+            let visible = (params["visible"] as? Bool) ?? ((params["visible"] as? NSNumber)?.boolValue ?? false)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.showVoiceOrb = visible
+                if !visible {
+                    self.isVoiceExpanded = false
+                    self.voiceEngine.resetAll()
+                }
+            }
+            resolve(id, value: true)
+
+        case "voiceStart":
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isVoiceExpanded = true
+                self.voiceEngine.startListening()
+            }
+            resolve(id, value: true)
+
+        case "voiceStop":
+            voiceEngine.stopListening(clearTranscript: false)
+            resolve(id, value: true)
+
+        case "voiceSpeak":
+            guard let text = AppModel.nonEmptyString(params["text"]) else {
+                resolveError(id, code: "invalid_params", message: "voiceSpeak exige text não vazio.")
+                return
+            }
+            voiceEngine.enqueueSpeech(text)
+            resolve(id, value: true)
+
+        case "voicePlayAudio":
+            guard let audioBase64 = AppModel.nonEmptyString(params["audioBase64"]) else {
+                resolveError(id, code: "invalid_params", message: "voicePlayAudio exige audioBase64 não vazio.")
+                return
+            }
+            let caption = params["caption"] as? String
+            voiceEngine.enqueueAudioBase64(audioBase64, caption: caption)
+            resolve(id, value: true)
+
+        case "voiceSetConfig":
+            let useCloudStt = (params["useCloudStt"] as? Bool) ?? false
+            voiceEngine.useCloudStt = useCloudStt
+            resolve(id, value: true)
+
+        case "voiceCancelSpeech":
+            voiceEngine.cancelSpeech()
+            resolve(id, value: true)
+
+        case "voiceSetState":
+            let rawPhase = AppModel.nonEmptyString(params["phase"]) ?? "idle"
+            let phase = VoicePhase(rawValue: rawPhase) ?? .idle
+            let status = AppModel.nonEmptyString(params["status"])
+            let caption = params["caption"] as? String
+            let err = AppModel.nonEmptyString(params["error"])
+            voiceEngine.applyRemoteState(phase: phase, status: status, caption: caption, error: err)
+            resolve(id, value: true)
+
+        case "voiceSetApproval":
+            let clear = (params["clear"] as? Bool) ?? false
+            if clear {
+                voiceEngine.applyApproval(nil)
+            } else if let turnId = AppModel.nonEmptyString(params["turnId"]),
+                      let approvalId = AppModel.intValue(params["approvalId"]) {
+                let title = AppModel.nonEmptyString(params["title"]) ?? "Aprovação necessária"
+                let detail = (params["detail"] as? String) ?? ""
+                let allowVoiceConfirm = (params["allowVoiceConfirm"] as? Bool) ?? false
+                voiceEngine.applyApproval(VoiceApprovalRequest(turnId: turnId, approvalId: approvalId, title: title, detail: detail, allowVoiceConfirm: allowVoiceConfirm))
+            } else {
+                voiceEngine.applyApproval(nil)
+            }
+            resolve(id, value: true)
+
         case "appReady":
             // O JS registrou `__zerithDeepLink` e está pronto: entrega o que
             // estiver pendente e informa o modo de execução atual.
@@ -481,6 +563,49 @@ final class AppModel: NSObject, ObservableObject {
         default:
             // Ação desconhecida nunca derruba o app: devolve erro estruturado.
             resolveError(id, code: "unknown_action", message: "Ação nativa desconhecida: \(action.isEmpty ? "(vazia)" : action).")
+        }
+    }
+
+    // MARK: - Voz (Swift → JS)
+
+    private func wireVoiceCallbacks() {
+        voiceEngine.onFinalTranscript = { [weak self] text in
+            self?.emitVoiceEvent(["type": "transcript", "text": text, "isFinal": true])
+        }
+        voiceEngine.onFinalAudio = { [weak self] audioBase64, format, fallbackText in
+            self?.emitVoiceEvent([
+                "type": "transcriptAudio",
+                "audioBase64": audioBase64,
+                "format": format,
+                "fallbackText": fallbackText,
+            ])
+        }
+        voiceEngine.onInterrupt = { [weak self] in
+            self?.emitVoiceEvent(["type": "interrupt"])
+        }
+        voiceEngine.onSpeechDone = { [weak self] in
+            self?.emitVoiceEvent(["type": "speechDone"])
+        }
+        voiceEngine.onApprovalDecision = { [weak self] turnId, approvalId, decision in
+            self?.emitVoiceEvent([
+                "type": "approval",
+                "turnId": turnId,
+                "approvalId": approvalId,
+                "decision": decision,
+            ])
+        }
+        voiceEngine.onOpenSession = { [weak self] in
+            self?.emitVoiceEvent(["type": "openSession"])
+        }
+    }
+
+    private func emitVoiceEvent(_ payload: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let script = "if (typeof window.__zerithVoiceEvent === \"function\") { window.__zerithVoiceEvent(\(AppModel.jsStringLiteral(json))); }"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(script, completionHandler: nil)
         }
     }
 

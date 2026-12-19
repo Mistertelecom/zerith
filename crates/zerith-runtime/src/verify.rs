@@ -227,6 +227,9 @@ fn collect_commands_at(dir: &Path, out: &mut Vec<String>) {
     if has("scripts/run_tests.sh") {
         out.push("scripts/run_tests.sh".into());
     }
+    if has("Cargo.toml") || has("go.mod") || has("package.json") || has_py_manifest {
+        out.extend(["osv-scanner", "trivy fs"].map(String::from));
+    }
 }
 
 fn scan_subprojects(dir: &Path, depth: usize, out: &mut Vec<String>) {
@@ -1363,6 +1366,8 @@ mod tests {
             "basedpyright",
             "bandit",
             "pip-audit",
+            "osv-scanner",
+            "trivy fs",
         ] {
             assert!(out.iter().any(|c| c == cmd), "missing {cmd} in {out:?}");
         }
@@ -1371,6 +1376,8 @@ mod tests {
         assert!(is_verification("govulncheck ./...", 0, "", &p, &[]));
         assert!(is_verification("cargo audit", 0, "", &p, &[]));
         assert!(is_verification("bandit -r src/", 0, "", &p, &[]));
+        assert!(is_verification("osv-scanner scan -r .", 0, "", &p, &[]));
+        assert!(is_verification("trivy fs .", 0, "", &p, &[]));
     }
 
     #[test]

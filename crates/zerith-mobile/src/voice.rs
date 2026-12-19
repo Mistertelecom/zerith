@@ -19,6 +19,8 @@ use crate::types::ApiError;
 
 const OPENROUTER_TTS_URL: &str = "https://openrouter.ai/api/v1/audio/speech";
 const OPENROUTER_STT_URL: &str = "https://openrouter.ai/api/v1/audio/transcriptions";
+const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+const NETWORK_STT_PROMPT: &str = "Zerith, ONT, OLT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, ASN, SNMP, Zabbix, Proxmox, Amauri";
 const MAX_TTS_CHARS: usize = 1500;
 const MAX_AUDIO_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -227,7 +229,20 @@ pub fn stt_catalog() -> Vec<VoiceModelInfo> {
             is_local: true,
             pt_br: true,
             price_label: "Grátis (offline)".into(),
-            note: "SFSpeechRecognizer pt-BR — único STT 100% grátis hoje.".into(),
+            note: "SFSpeechRecognizer pt-BR com dicionário de rede e inventário.".into(),
+            default_voice: None,
+            voices: Vec::new(),
+        },
+        VoiceModelInfo {
+            id: "groq:whisper-large-v3-turbo".into(),
+            label: "Groq Whisper V3 Turbo".into(),
+            provider: "Groq".into(),
+            kind: "stt",
+            is_free: true,
+            is_local: false,
+            pt_br: true,
+            price_label: "Grátis (até 4h/dia · ~200ms)".into(),
+            note: "Precisão máxima em pt-BR e termos de rede (ONT/OLT/GPON/PPPoE). Requer GROQ_API_KEY no PC.".into(),
             default_voice: None,
             voices: Vec::new(),
         },
@@ -318,9 +333,40 @@ pub fn resolve_openrouter_key(hub: &MobileHub) -> Option<String> {
     None
 }
 
+/// Resolves the Groq API key strictly on the PC side. Never logged or sent out.
+pub fn resolve_groq_key(hub: &MobileHub) -> Option<String> {
+    let settings = Settings::load(&hub.paths, Some(&hub.default_workspace)).settings;
+    let key_ref = settings
+        .providers
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("groq"))
+        .and_then(|p| p.api_key_ref.clone())
+        .or_else(|| {
+            settings
+                .accounts
+                .iter()
+                .find(|a| a.provider.eq_ignore_ascii_case("groq") && a.enabled)
+                .map(|a| a.api_key_ref.clone().unwrap_or_else(|| a.id.clone()))
+        });
+    if let Ok(Some(k)) = zerith_core::secrets::resolve_api_key("groq", key_ref.as_deref()) {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(k) = std::env::var("GROQ_API_KEY") {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 pub fn models_view(hub: &MobileHub) -> Value {
     let configured = resolve_openrouter_key(hub).is_some();
     let edge_tts_available = edge_tts_command().is_some();
+    let groq_stt_available = resolve_groq_key(hub).is_some();
     let default_tts = if edge_tts_available {
         DEFAULT_EDGE_TTS_MODEL
     } else {
@@ -329,13 +375,14 @@ pub fn models_view(hub: &MobileHub) -> Value {
     json!({
         "configured": configured,
         "edgeTtsAvailable": edge_tts_available,
+        "groqSttAvailable": groq_stt_available,
         "defaults": {
             "tts": default_tts,
             "stt": DEFAULT_STT_MODEL,
         },
         "ttsModels": tts_catalog(),
         "sttModels": stt_catalog(),
-        "sttNote": "A OpenRouter não possui modelo STT gratuito (:free) hoje; o reconhecimento nativo do iPhone (SFSpeechRecognizer) é o único 100% grátis.",
+        "sttNote": "Use 'Fala nativa do iPhone' (grátis) ou 'Groq Whisper V3 Turbo' (grátis até 4h/dia com GROQ_API_KEY no PC) para máxima precisão em termos de rede (ONT/OLT/GPON/PPPoE).",
     })
 }
 
@@ -667,18 +714,33 @@ pub fn transcribe_stt(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 16)
         .unwrap_or("pt");
-    let api_key = resolve_openrouter_key(hub).ok_or_else(|| {
-        ApiError::new(
-            503,
-            "openrouter_not_configured",
-            "Chave da OpenRouter não configurada nos Provedores do Zerith no PC.",
-        )
-    })?;
+    let is_groq = model.starts_with("groq:");
+    let upstream_model = model.strip_prefix("groq:").unwrap_or(&model);
+    let (stt_url, provider_label, api_key) = if is_groq {
+        let key = resolve_groq_key(hub).ok_or_else(|| {
+            ApiError::new(
+                503,
+                "groq_not_configured",
+                "Chave da Groq não configurada no PC (defina GROQ_API_KEY ou adicione o provedor Groq).",
+            )
+        })?;
+        (GROQ_STT_URL, "Groq STT", key)
+    } else {
+        let key = resolve_openrouter_key(hub).ok_or_else(|| {
+            ApiError::new(
+                503,
+                "openrouter_not_configured",
+                "Chave da OpenRouter não configurada nos Provedores do Zerith no PC.",
+            )
+        })?;
+        (OPENROUTER_STT_URL, "OpenRouter STT", key)
+    };
 
     let boundary = format!("----ZerithBoundary{}", crate::util::random_hex(12));
-    let mut mp = Vec::with_capacity(audio.len() + 512);
-    push_field(&mut mp, &boundary, "model", &model);
+    let mut mp = Vec::with_capacity(audio.len() + 768);
+    push_field(&mut mp, &boundary, "model", upstream_model);
     push_field(&mut mp, &boundary, "language", lang);
+    push_field(&mut mp, &boundary, "prompt", NETWORK_STT_PROMPT);
     let mime = match ext {
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
@@ -697,16 +759,19 @@ pub fn transcribe_stt(
     mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
-    let resp = agent
-        .post(OPENROUTER_STT_URL)
+    let mut req = agent
+        .post(stt_url)
         .set("Authorization", &format!("Bearer {api_key}"))
         .set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
-        )
-        .set("HTTP-Referer", "https://github.com/Mistertelecom/zerith")
-        .set("X-Title", "Zerith Voice")
-        .send_bytes(&mp);
+        );
+    if !is_groq {
+        req = req
+            .set("HTTP-Referer", "https://github.com/Mistertelecom/zerith")
+            .set("X-Title", "Zerith Voice");
+    }
+    let resp = req.send_bytes(&mp);
 
     match resp {
         Ok(r) => {
@@ -730,13 +795,13 @@ pub fn transcribe_stt(
             Err(ApiError::new(
                 502,
                 "stt_upstream_error",
-                format!("OpenRouter STT HTTP {status}: {short}"),
+                format!("{provider_label} HTTP {status}: {short}"),
             ))
         }
         Err(ureq::Error::Transport(t)) => Err(ApiError::new(
             502,
             "stt_network_error",
-            format!("Falha de conexão com OpenRouter STT: {t}"),
+            format!("Falha de conexão com {provider_label}: {t}"),
         )),
     }
 }
@@ -844,7 +909,13 @@ mod tests {
             .any(|m| m.id == "local:ios-speech" && m.is_free && m.is_local));
         assert!(stt
             .iter()
+            .any(|m| m.id == "groq:whisper-large-v3-turbo" && m.is_free && !m.is_local));
+        assert!(stt
+            .iter()
             .any(|m| m.id == "openai/whisper-large-v3-turbo" && !m.is_free));
+        for term in ["ONT", "OLT", "GPON", "PPPoE", "VLAN", "Parks", "MikroTik"] {
+            assert!(NETWORK_STT_PROMPT.contains(term), "missing {term}");
+        }
     }
 
     #[test]

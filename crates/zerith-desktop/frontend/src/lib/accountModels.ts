@@ -70,6 +70,7 @@ export function resolveAccountModelIds(
  */
 export function mergeModelChoices(params: {
   liveIds?: readonly string[];
+  liveNames?: Readonly<Record<string, string>>;
   catalogModels?: readonly { id: string; name: string }[];
   selectedIds?: readonly string[];
   defaultModel?: string | null;
@@ -85,7 +86,10 @@ export function mergeModelChoices(params: {
     const id = rawId?.trim();
     if (!id || seen.has(id)) return;
     seen.add(id);
-    out.push({ id, name: catNames.get(id) ?? id, fromApi });
+    // Prefer the live display name reported by the provider API (e.g. OpenCode Go's
+    // "DeepSeek V4.1 Flash 1214" for id "deepseek-v4.1-flash") over static catalog guesses.
+    const liveName = params.liveNames?.[id]?.trim();
+    out.push({ id, name: liveName || catNames.get(id) || id, fromApi });
   };
 
   for (const id of params.liveIds ?? []) push(id, true);

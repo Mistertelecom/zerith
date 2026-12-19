@@ -169,6 +169,8 @@ pub struct ProbeView {
     pub status: u16,
     pub latency_ms: u64,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_names: std::collections::BTreeMap<String, String>,
     pub detail: String,
 }
 
@@ -179,6 +181,7 @@ impl ProbeView {
             status: p.status,
             latency_ms: p.latency_ms,
             models: p.models.clone(),
+            model_names: p.model_names.clone(),
             detail: p.detail.chars().take(240).collect(),
         }
     }

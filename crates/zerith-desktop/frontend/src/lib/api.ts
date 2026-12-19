@@ -187,6 +187,7 @@ export interface ProbeView {
   status: number;
   latency_ms: number;
   models: string[];
+  model_names?: Record<string, string>;
   detail: string;
 }
 

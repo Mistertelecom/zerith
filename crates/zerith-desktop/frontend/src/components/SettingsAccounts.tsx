@@ -753,6 +753,7 @@ function ConnectSheet(p: {
         },
   );
   const [liveIds, setLiveIds] = useState<string[]>([]);
+  const [liveNames, setLiveNames] = useState<Record<string, string>>({});
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelsStatus, setModelsStatus] = useState<{
     ok: boolean;
@@ -790,11 +791,12 @@ function ConnectSheet(p: {
     () =>
       mergeModelChoices({
         liveIds,
+        liveNames,
         catalogModels: models,
         selectedIds: selectedModels,
         defaultModel: form.default_model,
       }),
-    [liveIds, models, selectedModels, form.default_model],
+    [liveIds, liveNames, models, selectedModels, form.default_model],
   );
 
   // Options for the default-model <select>: selected models first, then catalogue/live
@@ -882,7 +884,12 @@ function ConnectSheet(p: {
           const list = await api.accountModels(p.edit.id);
           const ids = normalizeModelList(list.map((m) => m.id));
           if (ids.length) {
+            const names: Record<string, string> = {};
+            for (const m of list) {
+              if (m.id && m.name && m.name.trim() !== m.id) names[m.id] = m.name.trim();
+            }
             setLiveIds(ids);
+            setLiveNames(names);
             setModelsStatus({
               ok: true,
               text: `${ids.length} modelos carregados da conta.`,
@@ -898,6 +905,7 @@ function ConnectSheet(p: {
           const ids = normalizeModelList(res.models ?? []);
           if (res.ok && ids.length) {
             setLiveIds(ids);
+            setLiveNames(res.model_names ?? {});
             setModelsStatus({
               ok: true,
               text: `${ids.length} modelos carregados da API (${res.latency_ms} ms).`,
@@ -933,6 +941,7 @@ function ConnectSheet(p: {
       if (res.ok && res.models.length) {
         const ids = normalizeModelList(res.models);
         setLiveIds(ids);
+        setLiveNames(res.model_names ?? {});
         setModelsStatus({
           ok: true,
           text: `${ids.length} modelos carregados da API (${res.latency_ms} ms).`,

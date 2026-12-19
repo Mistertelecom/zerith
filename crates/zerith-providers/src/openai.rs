@@ -42,6 +42,9 @@ pub struct Probe {
     pub status: u16,
     pub latency_ms: u64,
     pub models: Vec<String>,
+    /// Optional human-readable names returned alongside `id` by `/models`
+    /// (for example OpenCode Go: `deepseek-v4.1-flash` -> `DeepSeek V4.1 Flash 1214`).
+    pub model_names: std::collections::BTreeMap<String, String>,
     pub detail: String,
 }
 
@@ -60,6 +63,32 @@ struct ModelsResponse {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+fn parse_models_with_names(
+    body: &str,
+) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+    let Ok(parsed) = serde_json::from_str::<ModelsResponse>(body) else {
+        return (Vec::new(), std::collections::BTreeMap::new());
+    };
+    let mut ids = Vec::with_capacity(parsed.data.len());
+    let mut names = std::collections::BTreeMap::new();
+    for entry in parsed.data {
+        let label = entry
+            .name
+            .or(entry.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &entry.id);
+        if let Some(l) = label {
+            names.insert(entry.id.clone(), l);
+        }
+        ids.push(entry.id);
+    }
+    (ids, names)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -341,6 +370,7 @@ impl Client {
                 status: if ok { 200 } else { 401 },
                 latency_ms: 0,
                 models: vec![crate::muse::MODEL_ID.to_string()],
+                model_names: std::collections::BTreeMap::new(),
                 detail: if ok {
                     "conta Muse no cofre (protocolo não oficial do muse.ai; sem ferramentas nativas: chamadas pelo prompt; uso estimado)".into()
                 } else {
@@ -356,6 +386,7 @@ impl Client {
                     status: 401,
                     latency_ms: 0,
                     models: Vec::new(),
+                    model_names: std::collections::BTreeMap::new(),
                     detail: "Chave de API do OpenRouter ausente.".into(),
                 };
             }
@@ -367,6 +398,7 @@ impl Client {
                         status: r.status(),
                         latency_ms: started.elapsed().as_millis() as u64,
                         models: Vec::new(),
+                        model_names: std::collections::BTreeMap::new(),
                         detail: r.into_string().unwrap_or_default(),
                     };
                 }
@@ -377,6 +409,7 @@ impl Client {
                         status,
                         latency_ms: started.elapsed().as_millis() as u64,
                         models: Vec::new(),
+                        model_names: std::collections::BTreeMap::new(),
                         detail: r.into_string().unwrap_or_else(|_| "no body".into()),
                     };
                 }
@@ -386,6 +419,7 @@ impl Client {
                         status: 0,
                         latency_ms: started.elapsed().as_millis() as u64,
                         models: Vec::new(),
+                        model_names: std::collections::BTreeMap::new(),
                         detail: e.to_string(),
                     };
                 }
@@ -398,9 +432,7 @@ impl Client {
             Ok(r) => {
                 let status = r.status();
                 let body = r.into_string().unwrap_or_default();
-                let models: Vec<String> = serde_json::from_str::<ModelsResponse>(&body)
-                    .map(|m| m.data.into_iter().map(|e| e.id).collect())
-                    .unwrap_or_default();
+                let (models, model_names) = parse_models_with_names(&body);
                 let detail = if models.is_empty() {
                     "endpoint answered but listed no models".to_string()
                 } else {
@@ -411,6 +443,7 @@ impl Client {
                     status,
                     latency_ms,
                     models,
+                    model_names,
                     detail,
                 }
             }
@@ -419,6 +452,7 @@ impl Client {
                 status,
                 latency_ms,
                 models: Vec::new(),
+                model_names: std::collections::BTreeMap::new(),
                 detail: r.into_string().unwrap_or_else(|_| "no body".into()),
             },
             Err(e) => Probe {
@@ -426,6 +460,7 @@ impl Client {
                 status: 0,
                 latency_ms,
                 models: Vec::new(),
+                model_names: std::collections::BTreeMap::new(),
                 detail: e.to_string(),
             },
         }
@@ -444,6 +479,25 @@ impl Client {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
         let parsed: ModelsResponse = serde_json::from_str(&body)?;
         Ok(parsed.data.into_iter().map(|e| e.id).collect())
+    }
+
+    pub fn models_with_names(
+        &self,
+    ) -> Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        if self.cfg.protocol == Protocol::Muse {
+            return Ok((
+                vec![crate::muse::MODEL_ID.to_string()],
+                std::collections::BTreeMap::new(),
+            ));
+        }
+        let url = self.endpoint("models");
+        let body = self
+            .request(&url)
+            .call()
+            .map_err(map_err)?
+            .into_string()
+            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        Ok(parse_models_with_names(&body))
     }
 
     pub fn complete(&self, req: &ChatRequest, cancel: &Cancel) -> Result<Completion> {
@@ -1116,5 +1170,35 @@ mod tests {
             ok_probe.models,
             vec!["anthropic/claude-sonnet-4".to_string()]
         );
+    }
+
+    #[test]
+    fn parse_models_with_names_preserves_opencode_display_names() {
+        let body = r#"{"data":[
+            {"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214"},
+            {"id":"deepseek-v4.1-flash-fast","display_name":"DeepSeek V4.1 Flash 1214 Fast"},
+            {"id":"same-id","name":"same-id"},
+            {"id":"bare-id"}
+        ]}"#;
+        let (ids, names) = parse_models_with_names(body);
+        assert_eq!(
+            ids,
+            vec![
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-fast",
+                "same-id",
+                "bare-id"
+            ]
+        );
+        assert_eq!(
+            names.get("deepseek-v4.1-flash").map(String::as_str),
+            Some("DeepSeek V4.1 Flash 1214")
+        );
+        assert_eq!(
+            names.get("deepseek-v4.1-flash-fast").map(String::as_str),
+            Some("DeepSeek V4.1 Flash 1214 Fast")
+        );
+        assert!(!names.contains_key("same-id"));
+        assert!(!names.contains_key("bare-id"));
     }
 }

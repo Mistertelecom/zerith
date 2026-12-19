@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.7" src="https://img.shields.io/badge/release-v0.5.7-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.8" src="https://img.shields.io/badge/release-v0.5.8-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.7 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.8 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,11 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.7`
+## What's New in `v0.5.8`
+
+- **Auto-Compaction Anti-Thrashing Fix (`zerith-runtime`):** Imported sessions (Hermes/Claude Code/Codex) now use `imported_compact_tokens` only until Zerith writes its first summary, then transition to the standard `comfort_tokens` cap (`200k`). Added an anti-thrashing guard in `compaction_needed` so an already-summarized session inside the model's real window skips synchronous re-compaction when the planned span would reclaim less than `max(line/4, 4,000)` tokens.
+
+### Previous (`v0.5.7`)
 
 - **iOS `v0.3.0` — Metal Orb, 3-Band Audio, Hands-Free Continuous Mode & Version Watermark (`apps/ios`):** Added runtime-compiled Metal shader orb (`MetalVoiceOrb.swift`, zero dependencies, automatic `Canvas` fallback), `vDSP` 3-band audio reactivity (bass/mid/treble), dynamic inventory terms injected into `SFSpeechRecognizer.contextualStrings`, hands-free **Modo contínuo** toggle in both Settings and fullscreen Voice Mode, subtle permanent bottom-right version watermark (`v0.3.0`), and automatic ESign/AltStore source JSON (`apps/ios/source.json` + `update_source.py`).
 - **Unlimited Free Edge Neural `pt-BR` TTS on PC (`zerith-mobile`):** Added `edge:pt-BR-FranciscaNeural` and `edge:pt-BR-AntonioNeural` voices executed locally via `edge-tts` (no OpenRouter API key, no rate limits, safe argv invocation, temp file cleanup) and exposed `edgeTtsAvailable` in `/v1/voice/models`.

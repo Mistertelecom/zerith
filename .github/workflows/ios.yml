@@ -180,17 +180,21 @@ jobs:
           APP_PATH="$(find "$DERIVED_DIR/device/Build/Products" -maxdepth 2 -type d -name 'Zerith.app' | head -n 1)"
           [ -n "$APP_PATH" ] || { echo "ERRO: Zerith.app não encontrado em $DERIVED_DIR/device/Build/Products"; exit 1; }
           echo "Zerith.app: $APP_PATH ($(du -sh "$APP_PATH" | awk '{print $1}'))"
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist" 2>/dev/null || echo '0.2.0')"
+          VERSIONED_IPA="dist/Zerith-v${APP_VERSION}-unsigned.ipa"
           echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
-          EXPECTED_BUNDLE_ID="$BUNDLE_ID" bash apps/ios/scripts/package_ipa.sh "$APP_PATH" "$IPA_PATH"
-          SHA="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "IPA_PATH=$VERSIONED_IPA" >> "$GITHUB_ENV"
+          EXPECTED_BUNDLE_ID="$BUNDLE_ID" bash apps/ios/scripts/package_ipa.sh "$APP_PATH" "$VERSIONED_IPA"
+          SHA="$(shasum -a 256 "$VERSIONED_IPA" | awk '{print $1}')"
           echo "IPA_SHA256=$SHA" >> "$GITHUB_ENV"
-          echo "SHA-256 do IPA: $SHA"
+          echo "SHA-256 do IPA ($VERSIONED_IPA): $SHA"
 
       - name: Upload do IPA (artifact `zerith-ios-ipa`, 30 dias)
         uses: actions/upload-artifact@v4
         with:
           name: zerith-ios-ipa
-          path: dist/Zerith-unsigned.ipa
+          path: ${{ env.IPA_PATH }}
           retention-days: 30
           if-no-files-found: error
 

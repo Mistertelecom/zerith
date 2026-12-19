@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.8" src="https://img.shields.io/badge/release-v0.5.8-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.9" src="https://img.shields.io/badge/release-v0.5.9-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.8 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.9 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,14 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.8`
+## What's New in `v0.5.9`
+
+- **Fast Voice Concierge & Natural Spoken Replies (`zerith-mobile`, `apps/ios` v1.5.0):** Added `POST /v1/voice/concierge` (auto-picks Groq `llama-3.1-8b-instant`, OpenCode Go `deepseek-v4.1-flash`, or OpenRouter `gemini-2.5-flash-lite`) so casual speech gets an instant reply and technical commands get an immediate human acknowledgment while the full Zerith agent runs in parallel, then summarizing technical replies into 1–3 natural spoken Portuguese sentences.
+- **Unlimited Free Edge Neural `pt-BR` & Groq Whisper STT (`zerith-mobile`):** Automatically defaults iOS voice to `edge:pt-BR-FranciscaNeural` when `edge-tts` is installed on the PC, and adds free `groq:whisper-large-v3-turbo` STT with ISP/network prompt boosting (`ONT`, `OLT`, `GPON`, `PPPoE`, `VLAN`, `Parks`, `MikroTik`, etc.).
+- **Singleton Voice Session & No Duplicate `"Voz"` Chats (`zerith-sessions`, `apps/ios`):** `ensure_tagged_session` now adopts the newest untagged legacy `"Voz"` session instead of inserting duplicates, and iOS `VoiceController` persists `voiceSessionId` in `localStorage`, locks concurrent calls, and searches existing `"Voz"` sessions before ever creating one.
+- **Fluid Voice Capture & Hold-to-Talk (`apps/ios` v1.5.0):** Adaptive noise-floor VAD with `1.45s` silence auto-send, segment accumulation, phonetic `pt-BR` network-term normalization, single-engine WAV recording, `6s` startup silence timeout, `40s` cap, and Push-to-Talk hold gesture on the Metal orb.
+
+### Previous (`v0.5.8`)
 
 - **Auto-Compaction Anti-Thrashing Fix (`zerith-runtime`):** Imported sessions (Hermes/Claude Code/Codex) now use `imported_compact_tokens` only until Zerith writes its first summary, then transition to the standard `comfort_tokens` cap (`200k`). Added an anti-thrashing guard in `compaction_needed` so an already-summarized session inside the model's real window skips synchronous re-compaction when the planned span would reclaim less than `max(line/4, 4,000)` tokens.
 

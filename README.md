@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.1" src="https://img.shields.io/badge/release-v0.5.1-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.2" src="https://img.shields.io/badge/release-v0.5.2-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.1 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.2 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,14 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.1`
+## What's New in `v0.5.2`
+
+- **Memory Pages, Skill Telemetry & Entity Guidance (`zerith-memory`, `zerith-skills`, `zerith-tools`, `zerith-runtime`, `zerith-desktop`):** Auto-refreshes dirty memory pages on recall (`refresh_dirty_pages`), builds `client-<slug>` entity pages (`ensure_entity_page`) for network inventory clients with ≥ 3 active facts, injects matching client pages first with line-boundary clipping (`pages_cap` up to `3,000` chars), records skill `use_count`/`last_used_at`, adds optional `category` on `create_skill`, and improves extraction prompt guidance (entity facts in `user:local` + bilingual skill descriptions).
+- **Backend Engineering for Rust, Go & Python (`zerith-dev`, `zerith-tools`, `zerith-runtime`):** Added `rust-backend-service` (Axum 0.8, Tokio, Tower, SQLx) and `python-backend-service` (FastAPI, Pydantic v2, lifespan, `Annotated`/`Depends`, async rules) skills; expanded `postcheck.rs` with stable Python Ruff rules (`B006,E722,ASYNC210,ASYNC220,ASYNC230,S110,S113`), Go timeout checks (`http.Get`/`DefaultClient`, multiline `&http.Server{}` without `ReadHeaderTimeout`), and Rust resilience checks (`reqwest::Client::new()`, blocking `std::thread::sleep`/`std::fs::` inside `async fn`, `.unwrap()` outside tests); extended `verify.rs` with `cargo audit`, `cargo deny check`, `govulncheck`, `staticcheck`, `gosec`, `basedpyright`, `bandit`, and `pip-audit`.
+- **Frontend Engineering for Next.js, Vue 3 & Tauri v2 (`zerith-dev`, `zerith-tools`, `zerith-runtime`):** Added `frontend-engineering` skill covering Next.js App Router, Vue 3 Composition API, and Tauri v2 capabilities/CSP/`withGlobalTauri: false`/IPC security; extended `postcheck.rs` to scan `.vue`, `.svelte`, and `tauri.conf.json` (`v-html`, `localStorage`/`sessionStorage` secrets, `target="_blank"` without `noopener`, `<img>` without `alt`, clickable `<div>`/`<span>` without `role`/`tabIndex`, `csp: null`, `withGlobalTauri: true`); extended `verify.rs` with `biome check`, `eslint`, `playwright test`, `next build`, `vue-tsc`, `svelte-check`, `{pm} audit`, and `tauri build`.
+- **CVE Research Skill & Multi-Ecosystem Scanners (`zerith-dev`, `zerith-runtime`):** Added `cve-lookup` skill covering exact lockfile resolution, deterministic scanners (`osv-scanner`, `trivy fs`, `cargo audit`, `govulncheck`, `pip-audit`, `npm`/`pnpm audit`), API lookup order (`OSV.dev` → `GHSA` → `NVD 2.0` → `CISA KEV` / `EPSS`), alias deduplication, reachability checks, and risk prioritization; added `osv-scanner` and `trivy fs` project verification commands to `verify.rs`.
+
+### Previous (`v0.5.1`)
 
 - **AppSec Defaults, Reviewer Checklist & Post-Write Security Scan (`zerith-core`, `zerith-security`, `zerith-tools`, `zerith-runtime`):** Added concise secure-coding defaults (parameterized queries, fail-closed authn/authz & IDOR checks, strong hashing/CSPRNG, no hardcoded secrets/fallbacks or TLS/CORS bypasses, and negative security tests) to the base system prompt and subagent prompts; added a dedicated **Segurança (AppSec)** section to `/review`, `review` subagent, and `zerith-dev` review skills; enabled `ruff` security rules (`S102,S301,S307,S501,S506,S602,S608,S701`) and a native zero-dependency delta security scanner in `postcheck.rs` covering hardcoded keys/PEMs, XSS, command injection, unsafe deserialization, SQLi interpolation, TLS bypass, secret fallbacks, and wildcard CORS with credentials.
 - **Memory Recall & Learned Skills Utilization (`zerith-core`, `zerith-memory`, `zerith-runtime`, `zerith-desktop`):** Prioritized confirmed rules → query-matched hits → inferred rules → profile preferences so inferred instructions can no longer starve client/device access facts; raised default memory budget to `10,000` chars (`REMINDER_MAX_CHARS = 16,000`, `MEMORY_HITS = 24`); included non-imported inferred preferences after confirmed ones in the user profile; raised `SKILLS_FULL_CHARS` (`12,000` → `20,000`) and description widths (`[120, 100, 80, 60, 40]`); auto-preloaded up to 1 strongly matching `ai-created:` skill (`<= 1400` chars) without inlining generic bundled skills; wired `memory`/`scope` into Desktop `/btw`; and added automatic migration of orphaned `scope = 'user'` rows to `user:local`.

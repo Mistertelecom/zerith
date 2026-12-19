@@ -383,7 +383,7 @@ impl Checker {
                 "check",
                 "--output-format=concise",
                 "--select",
-                "E9,F63,F7,F82,S102,S301,S307,S501,S506,S602,S608,S701",
+                "E9,F63,F7,F82,B006,E722,ASYNC210,ASYNC220,ASYNC230,S102,S110,S113,S301,S307,S501,S506,S602,S608,S701",
                 "--no-cache",
                 "--isolated",
                 &f,
@@ -721,8 +721,15 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
         py_autoescape_false: Regex,
         go_tls: Regex,
         go_exec_sh: Regex,
+        go_default_http: Regex,
+        go_http_server: Regex,
         rs_tls: Regex,
         rs_exec_sh: Regex,
+        rs_reqwest_new: Regex,
+        rs_async_fn: Regex,
+        rs_std_thread_sleep: Regex,
+        rs_std_fs: Regex,
+        rs_unwrap: Regex,
         sh_curl_pipe: Regex,
         sh_eval_var: Regex,
         sql_stmt: Regex,
@@ -747,9 +754,17 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
         py_autoescape_false: Regex::new(r"\bautoescape\s*=\s*False\b").expect("regex fixa"),
         go_tls: Regex::new(r"\bInsecureSkipVerify\s*:\s*true\b").expect("regex fixa"),
         go_exec_sh: Regex::new(r#"exec\.Command\(\s*"(?:sh|bash)"\s*,\s*"-c""#).expect("regex fixa"),
+        go_default_http: Regex::new(r"\bhttp\.(?:Get|Post|PostForm|Head)\s*\(|\bhttp\.DefaultClient\b")
+            .expect("regex fixa"),
+        go_http_server: Regex::new(r"&http\.Server\s*\{").expect("regex fixa"),
         rs_tls: Regex::new(r"danger_accept_invalid_certs\(\s*true\s*\)").expect("regex fixa"),
         rs_exec_sh: Regex::new(r#"Command::new\(\s*"(?:sh|bash|cmd)"\s*\).*format!\("#)
             .expect("regex fixa"),
+        rs_reqwest_new: Regex::new(r"\breqwest::Client::new\s*\(\s*\)").expect("regex fixa"),
+        rs_async_fn: Regex::new(r"\basync\s+fn\b").expect("regex fixa"),
+        rs_std_thread_sleep: Regex::new(r"\bstd::thread::sleep\s*\(").expect("regex fixa"),
+        rs_std_fs: Regex::new(r"\bstd::fs::").expect("regex fixa"),
+        rs_unwrap: Regex::new(r"\.unwrap\s*\(\s*\)").expect("regex fixa"),
         sh_curl_pipe: Regex::new(r"\b(?:curl|wget)\b[^#\n]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
             .expect("regex fixa"),
         sh_eval_var: Regex::new(r#"\beval\s+"\$"#).expect("regex fixa"),
@@ -792,10 +807,42 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
             | "kt"
             | "cs"
     );
+    let lines: Vec<&str> = text.lines().collect();
+    let norm_path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let is_go_test = ext == "go" && norm_path.ends_with("_test.go");
+    let is_rs_test_file = ext == "rs"
+        && (norm_path.contains("/tests/")
+            || norm_path.starts_with("tests/")
+            || norm_path.contains("/benches/")
+            || norm_path.contains("/examples/")
+            || norm_path.ends_with("/build.rs")
+            || norm_path == "build.rs"
+            || norm_path.ends_with("_test.rs"));
+    let mut rs_brace_depth: i32 = 0;
+    let mut rs_pending_test_mod = false;
+    let mut rs_test_mod_depth: Option<i32> = None;
+    let mut rs_pending_async_fn = false;
+    let mut rs_async_fn_depth: Option<i32> = None;
     let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
+    for (idx, line) in lines.iter().copied().enumerate() {
         let ln = idx as u32 + 1;
         let trimmed = line.trim();
+        if ext == "rs" && !is_comment_line(trimmed, &ext) {
+            if trimmed.starts_with("#[cfg(test)]") {
+                rs_pending_test_mod = true;
+            }
+            if re.rs_async_fn.is_match(line) {
+                rs_pending_async_fn = true;
+            }
+        }
+        let rs_in_test = is_rs_test_file
+            || rs_test_mod_depth.is_some()
+            || (rs_pending_test_mod && line.contains('{'));
+        let rs_in_async =
+            rs_async_fn_depth.is_some() || (rs_pending_async_fn && line.contains('{'));
         // 1. Secret checks run even in comments and config files.
         if line.contains("-----BEGIN ")
             && line.contains("PRIVATE KEY-----")
@@ -911,6 +958,33 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
                     msg: "segurança (command injection): prefira `exec.Command` com binário e argumentos separados".into(),
                 });
             }
+            if !is_go_test && re.go_default_http.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "resiliência (timeout): `http.Get`/`http.DefaultClient` não tem timeout; use `http.Client{Timeout: ...}` e `context.WithTimeout`".into(),
+                });
+            }
+            if !is_go_test && re.go_http_server.is_match(line) {
+                let mut depth = 0i32;
+                let mut has_rht = false;
+                for ahead in lines.iter().skip(idx).take(20) {
+                    if ahead.contains("ReadHeaderTimeout") {
+                        has_rht = true;
+                        break;
+                    }
+                    depth += ahead.matches('{').count() as i32;
+                    depth -= ahead.matches('}').count() as i32;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                if !has_rht {
+                    out.push(Diag {
+                        line: ln,
+                        msg: "resiliência (timeout): `&http.Server{}` sem `ReadHeaderTimeout` fica vulnerável a slowloris/conexão presa".into(),
+                    });
+                }
+            }
         } else if ext == "rs" {
             if re.rs_tls.is_match(line) {
                 out.push(Diag {
@@ -923,6 +997,55 @@ fn security_diags(path: &Path, bytes: &[u8], skip_py_sinks: bool) -> Vec<Diag> {
                     line: ln,
                     msg: "segurança (command injection): evite `format!` em shell `-c`; passe argumentos diretamente".into(),
                 });
+            }
+            if !rs_in_test && re.rs_reqwest_new.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "resiliência (timeout): `reqwest::Client::new()` não tem timeout; use `Client::builder().timeout(...).build()`".into(),
+                });
+            }
+            if rs_in_async && !rs_in_test && re.rs_std_thread_sleep.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "resiliência (async): `std::thread::sleep` bloqueia o runtime Tokio; use `tokio::time::sleep`".into(),
+                });
+            }
+            if rs_in_async && !rs_in_test && re.rs_std_fs.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "resiliência (async): `std::fs::` dentro de `async fn` bloqueia o runtime Tokio; use `tokio::fs` ou `spawn_blocking`".into(),
+                });
+            }
+            if !rs_in_test && re.rs_unwrap.is_match(line) {
+                out.push(Diag {
+                    line: ln,
+                    msg: "resiliência: evite `.unwrap()` em código de produção; propague erro com `?` ou use `.expect(...)` para invariantes".into(),
+                });
+            }
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
+            let prev_depth = rs_brace_depth;
+            if rs_pending_test_mod && opens > 0 {
+                rs_test_mod_depth = Some(prev_depth);
+                rs_pending_test_mod = false;
+            }
+            if rs_pending_async_fn && opens > 0 {
+                rs_async_fn_depth = Some(prev_depth);
+                rs_pending_async_fn = false;
+            }
+            if rs_pending_async_fn && trimmed.ends_with(';') {
+                rs_pending_async_fn = false;
+            }
+            rs_brace_depth += opens - closes;
+            if let Some(d) = rs_test_mod_depth {
+                if rs_brace_depth <= d {
+                    rs_test_mod_depth = None;
+                }
+            }
+            if let Some(d) = rs_async_fn_depth {
+                if rs_brace_depth <= d {
+                    rs_async_fn_depth = None;
+                }
             }
         } else if matches!(ext.as_str(), "sh" | "bash") {
             if re.sh_curl_pipe.is_match(line) {
@@ -1483,5 +1606,92 @@ LATE_CONST = 7
         std::fs::write(&f, &added).unwrap();
         let out = after(&f, Some(Before(Some(same.as_bytes().to_vec()))));
         assert!(out.contains("command injection"), "{out}");
+    }
+
+    #[test]
+    fn backend_resilience_diags_for_go_and_rust() {
+        let go_bad = "package main\n\
+                      func fetch() { http.Get(\"https://example.com\") }\n\
+                      func srv() { s := &http.Server{Addr: \":8080\"}; _ = s }\n\
+                      func srvOk() {\n\
+                          s := &http.Server{\n\
+                              Addr: \":8080\",\n\
+                              ReadHeaderTimeout: 10,\n\
+                          }\n\
+                          _ = s\n\
+                      }\n";
+        let go_hits = security_diags(Path::new("server.go"), go_bad.as_bytes(), false);
+        assert!(
+            go_hits
+                .iter()
+                .any(|d| d.line == 2 && d.msg.contains("http.DefaultClient")),
+            "{go_hits:?}"
+        );
+        assert!(
+            go_hits
+                .iter()
+                .any(|d| d.line == 3 && d.msg.contains("ReadHeaderTimeout")),
+            "{go_hits:?}"
+        );
+        assert!(
+            go_hits.iter().all(|d| d.line != 5),
+            "multiline Server with ReadHeaderTimeout must stay quiet: {go_hits:?}"
+        );
+        assert!(
+            security_diags(Path::new("server_test.go"), go_bad.as_bytes(), false).is_empty(),
+            "Go test files should skip resilience warnings"
+        );
+
+        let rs_code = "fn sync_ok() { let _ = std::fs::read(\"a\"); }\n\
+                       async fn handler() {\n\
+                           let c = reqwest::Client::new();\n\
+                           std::thread::sleep(d);\n\
+                           let _ = std::fs::read_to_string(\"a\");\n\
+                           let _ = c.get(u).send().await.unwrap();\n\
+                       }\n\
+                       async fn oneliner() { std::thread::sleep(d); }\n\
+                       #[cfg(test)]\n\
+                       mod tests {\n\
+                           fn t() { let _ = x.unwrap(); }\n\
+                       }\n";
+        let rs_hits = security_diags(Path::new("src/api.rs"), rs_code.as_bytes(), false);
+        assert!(
+            rs_hits.iter().all(|d| d.line != 1),
+            "sync std::fs is ok: {rs_hits:?}"
+        );
+        assert!(
+            rs_hits
+                .iter()
+                .any(|d| d.line == 3 && d.msg.contains("reqwest")),
+            "{rs_hits:?}"
+        );
+        assert!(
+            rs_hits
+                .iter()
+                .any(|d| d.line == 4 && d.msg.contains("std::thread::sleep")),
+            "{rs_hits:?}"
+        );
+        assert!(
+            rs_hits
+                .iter()
+                .any(|d| d.line == 5 && d.msg.contains("std::fs::")),
+            "{rs_hits:?}"
+        );
+        assert!(
+            rs_hits
+                .iter()
+                .any(|d| d.line == 6 && d.msg.contains(".unwrap()")),
+            "{rs_hits:?}"
+        );
+        assert!(
+            rs_hits
+                .iter()
+                .any(|d| d.line == 8 && d.msg.contains("std::thread::sleep")),
+            "{rs_hits:?}"
+        );
+        assert!(
+            rs_hits.iter().all(|d| d.line < 9),
+            "cfg(test) mod must skip resilience warnings: {rs_hits:?}"
+        );
     }
 }

@@ -54,6 +54,8 @@ fn collect_commands_at(dir: &Path, out: &mut Vec<String>) {
                 "cargo build",
                 "cargo clippy",
                 "cargo nextest run",
+                "cargo audit",
+                "cargo deny check",
             ]
             .map(String::from),
         );
@@ -133,12 +135,25 @@ fn collect_commands_at(dir: &Path, out: &mut Vec<String>) {
                 "python3 -m py_compile",
                 "ruff check",
                 "mypy",
+                "basedpyright",
+                "bandit",
+                "pip-audit",
             ]
             .map(String::from),
         );
     }
     if has("go.mod") {
-        out.extend(["go test", "go build", "go vet"].map(String::from));
+        out.extend(
+            [
+                "go test",
+                "go build",
+                "go vet",
+                "govulncheck",
+                "staticcheck",
+                "gosec",
+            ]
+            .map(String::from),
+        );
     }
     let has_dotnet = std::fs::read_dir(dir).is_ok_and(|rd| {
         rd.flatten().any(|e| {
@@ -946,6 +961,9 @@ const CHECKERS: &[&str] = &[
     "eslint",
     "ruff",
     "mypy",
+    "basedpyright",
+    "bandit",
+    "staticcheck",
     "pyflakes",
     "flake8",
     "black",
@@ -1286,6 +1304,33 @@ mod tests {
     fn a_bare_script_name_matches_the_bare_edited_path() {
         let edited = vec!["calc.py".to_string()];
         assert!(is_verification("python calc.py", 0, "", &[], &edited));
+    }
+
+    #[test]
+    fn backend_security_and_quality_commands_are_detected() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::write(d.path().join("go.mod"), "module x\n").unwrap();
+        std::fs::write(d.path().join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
+        let mut out = Vec::new();
+        collect_commands_at(d.path(), &mut out);
+        for cmd in [
+            "cargo audit",
+            "cargo deny check",
+            "govulncheck",
+            "staticcheck",
+            "gosec",
+            "basedpyright",
+            "bandit",
+            "pip-audit",
+        ] {
+            assert!(out.iter().any(|c| c == cmd), "missing {cmd} in {out:?}");
+        }
+        let p = project_commands(d.path());
+        assert!(is_verification("go test -race ./...", 0, "", &p, &[]));
+        assert!(is_verification("govulncheck ./...", 0, "", &p, &[]));
+        assert!(is_verification("cargo audit", 0, "", &p, &[]));
+        assert!(is_verification("bandit -r src/", 0, "", &p, &[]));
     }
 
     /// The wrappers every subagent of the 2026-12-08 benchmark used; each

@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.4" src="https://img.shields.io/badge/release-v0.5.4-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.5" src="https://img.shields.io/badge/release-v0.5.5-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />
@@ -40,7 +40,7 @@
 <br />
 
 <div align="center">
-  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.4 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
+  <img src="docs/img/chat.png" alt="Zerith Desktop v0.5.5 — Chronological Chat, Unified Sidebar, Workspace Breadcrumb and Floating Composer" width="100%" />
   <br />
   <sub><strong>Zerith Desktop (1440×900)</strong> — Chronological action segments interleaved with Markdown responses, unified left navigation, workspace breadcrumb, and floating composer.</sub>
 </div>
@@ -158,7 +158,12 @@ porta em casa.
 
 ---
 
-## What's New in `v0.5.4`
+## What's New in `v0.5.5`
+
+- **Live API Model Display Names (`zerith-providers`, `zerith-desktop`):** Preserves `name`/`display_name` returned alongside `id` by OpenAI-compatible `/models` endpoints (such as OpenCode Go returning `DeepSeek V4.1 Flash 1214` for `deepseek-v4.1-flash`) and prefers those live names over static catalog guesses in Accounts and model pickers.
+- **Persistent Permission Mode (`zerith-desktop`):** Remembers the user's selected permission mode (`Padrão`, `Aceitar edições`, `Plano`, `Bypass`) across app restarts via `zerith.mode` in `localStorage`, while keeping backend `event.mode` updates temporary so agent-entered `plan` mode never overwrites the saved preference.
+
+### Previous (`v0.5.4`)
 
 - **Desktop `Dispositivos` Tab & In-App QR Pairing (`zerith-desktop`, `zerith-mobile`):** Added **Ajustes → Dispositivos** to configure `<root>/mobile.toml` (keeping the agent token masked and preserved when blank), start/stop the embedded `zerith-mobile` server and gateway connector directly from the Desktop (or detect an external `zerith mobile serve` process), view live connector status, and generate crisp self-contained SVG QR codes (`qr_svg` via `qrcode`) with copyable `XXXX-XXXX` pairing codes and `zerith://pair?d=...` deep links.
 - **Secret Scanning Fix (`zerith-security`):** Split the fake AWS documentation example string in `gitleaks_tokens_and_pve_headers_are_redacted` dynamically so GitHub secret scanning no longer flags the unit test.

@@ -743,7 +743,10 @@ fn delete_session(hub: &MobileHub, id: &str) -> Result<RouteOutcome, ApiError> {
 const MAX_IMAGE_ATTACHMENT_BYTES: usize = 3 * 1024 * 1024;
 const MAX_IMAGE_ATTACHMENTS_PER_TURN: usize = 4;
 
-fn save_image_attachment(root: &Path, data: &str) -> Result<(String, &'static str, usize), ApiError> {
+fn save_image_attachment(
+    root: &Path,
+    data: &str,
+) -> Result<(String, &'static str, usize), ApiError> {
     let trimmed = data.trim();
     let b64 = match trimmed.strip_prefix("data:") {
         Some(rest) => rest

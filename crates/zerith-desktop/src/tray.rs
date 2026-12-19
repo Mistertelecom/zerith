@@ -114,15 +114,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         let cmd = format!("\"{}\" --minimized", exe.display());
         let out = std::process::Command::new("reg.exe")
             .args([
-                "add",
-                RUN_KEY,
-                "/v",
-                RUN_VALUE,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &cmd,
-                "/f",
+                "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmd, "/f",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -189,21 +181,19 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         .tooltip("Zerith — Em segundo plano")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => {
-                    show_main_window(tray.app_handle());
-                }
-                _ => {}
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
             }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                show_main_window(tray.app_handle());
+            }
+            _ => {}
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_open" => {

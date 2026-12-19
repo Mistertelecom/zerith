@@ -277,8 +277,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 "inputAudioTranscription": [String: Any](),
                 "outputAudioTranscription": [String: Any](),
                 "contextWindowCompression": [
+                    "triggerTokens": 12000,
                     "slidingWindow": [
-                        "triggerTokens": 12000,
                         "targetTokens": 6000,
                     ],
                 ],
@@ -650,11 +650,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private func sendMicChunk(_ b64: String) {
         sendJSON([
             "realtimeInput": [
-                "mediaChunks": [
-                    [
-                        "mimeType": "audio/pcm;rate=16000",
-                        "data": b64,
-                    ],
+                "audio": [
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": b64,
                 ],
             ],
         ])

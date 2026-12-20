@@ -743,6 +743,13 @@ final class AppModel: NSObject, ObservableObject {
         voiceEngine.onLiveTaskStatus = { [weak self] callId in
             self?.emitVoiceEvent(["type": "liveTaskStatus", "callId": callId])
         }
+        voiceEngine.onLiveSteerTask = { [weak self] callId, instrucao in
+            self?.emitVoiceEvent([
+                "type": "liveSteerTask",
+                "callId": callId,
+                "instrucao": instrucao,
+            ])
+        }
         voiceEngine.onLiveGoAway = { [weak self] in
             self?.emitVoiceEvent(["type": "liveGoAway"])
         }

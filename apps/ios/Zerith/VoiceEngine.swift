@@ -87,6 +87,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     var onLiveToolCallCancelled: (([String]) -> Void)?
     var onLiveCancelTasks: (() -> Void)?
     var onLiveTaskStatus: ((String) -> Void)?
+    var onLiveSteerTask: ((String, String) -> Void)?
     var onLiveGoAway: (() -> Void)?
     var onLiveDisconnected: ((String?) -> Void)?
     var onOrbStyleChanged: ((String) -> Void)?
@@ -211,6 +212,10 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.onTaskStatus = { [weak self] callId in
             guard let self = self else { return }
             self.onLiveTaskStatus?(callId)
+        }
+        liveClient.onSteerTask = { [weak self] callId, instrucao in
+            guard let self = self else { return }
+            self.onLiveSteerTask?(callId, instrucao)
         }
         liveClient.onApprovalToolCall = { [weak self] callId, decisao in
             guard let self = self else { return }

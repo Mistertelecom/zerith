@@ -402,6 +402,7 @@ export type NativeVoiceEvent =
   | { type: 'liveToolCancelled'; ids: string[] }
   | { type: 'liveCancelTasks' }
   | { type: 'liveTaskStatus'; callId: string }
+  | { type: 'liveSteerTask'; callId: string; instrucao: string }
   | { type: 'liveGoAway' }
   | { type: 'orbStyleChanged'; style: string }
   | { type: 'liveDisconnected'; reason?: string };

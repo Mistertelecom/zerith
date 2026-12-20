@@ -22,6 +22,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onToolCallCancelled: (([String]) -> Void)?
     var onCancelTasks: (() -> Void)?
     var onTaskStatus: ((String) -> Void)?
+    var onSteerTask: ((String, String) -> Void)?
     var onGoAway: (() -> Void)?
     var onReconnectRequested: (() -> Void)?
     var onUsageTick: ((Int, Double) -> Void)?
@@ -206,6 +207,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     9. Use sempre o histórico recente fornecido abaixo como contexto contínuo desta conversa — saiba exatamente o que já foi pedido e feito antes mesmo se o microfone foi pausado ou reconectado.
     10. Se o usuário pedir para parar/cancelar/abortar a tarefa em andamento, chame `cancelar_tarefa` imediatamente e confirme em 1 frase curta. Se perguntar como está ou o que está fazendo, chame `consultar_status_tarefa` e responda em 1 frase curta com o status retornado.
     11. Na aprovação por voz: "aprovar"/"pode"/"sim" = decisao "approve"; "aprovar sempre"/"pode sempre"/"liberar sempre nesta sessão" = decisao "approve_session"; "negar"/"cancelar"/"não" = decisao "deny". Use exatamente uma dessas três.
+    12. Se o usuário quiser corrigir, complementar ou redirecionar uma tarefa que já está em andamento sem cancelá-la (ex.: "na verdade é a ONT da porta 2", "usa o perfil router_veip_vlan_401", "adiciona também o cliente X"), chame `redirecionar_tarefa(instrucao)` com a instrução completa, em vez de chamar `executar_no_zerith` de novo.
     """
 
     func connect(
@@ -768,6 +770,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                                 "properties": [String: Any](),
                             ],
                         ],
+                        [
+                            "name": "redirecionar_tarefa",
+                            "description": "Envia uma instrução adicional ou correção para a tarefa que já está em execução no Zerith, sem cancelá-la (ex.: corrigir qual ONT/porta, perfil, VLAN ou cliente).",
+                            "behavior": "NON_BLOCKING",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "instrucao": [
+                                        "type": "STRING",
+                                        "description": "Instrução adicional/correção completa do usuário para incorporar na tarefa em andamento.",
+                                    ],
+                                ],
+                                "required": ["instrucao"],
+                            ],
+                        ],
                     ],
                 ],
             ],
@@ -920,6 +937,16 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 } else if name == "consultar_status_tarefa" {
                     DispatchQueue.main.async {
                         self.onTaskStatus?(callId)
+                    }
+                } else if name == "redirecionar_tarefa" {
+                    let args = (call["args"] as? [String: Any]) ?? [:]
+                    let instrucao = ((args["instrucao"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if instrucao.isEmpty {
+                        sendFunctionResponse(callId: callId, name: "redirecionar_tarefa", result: "Erro: instrução vazia.")
+                    } else {
+                        DispatchQueue.main.async {
+                            self.onSteerTask?(callId, instrucao)
+                        }
                     }
                 }
             }

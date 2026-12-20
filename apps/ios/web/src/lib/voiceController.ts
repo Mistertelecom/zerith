@@ -190,6 +190,9 @@ export class VoiceController {
         case 'liveTaskStatus':
           this.handleLiveTaskStatus(ev.callId);
           break;
+        case 'liveSteerTask':
+          void this.handleLiveSteerTask(ev.callId, ev.instrucao);
+          break;
         case 'liveGoAway':
           // Reconexão proativa preservando sessionResumptionHandle.
           void this.handleLiveStartRequested();
@@ -770,6 +773,38 @@ export class VoiceController {
       status = parts.join(' ');
     }
     nativeVoiceLiveToolResult(callId, status, 'consultar_status_tarefa');
+  }
+
+  /** "Na verdade é a porta 2" / "usa o perfil X": corrige a tarefa sem cancelar. */
+  private async handleLiveSteerTask(callId: string, instrucao: string): Promise<void> {
+    const clean = instrucao.trim();
+    if (!clean) {
+      nativeVoiceLiveToolResult(callId, 'Erro: instrução vazia.', 'redirecionar_tarefa');
+      return;
+    }
+    const active = Array.from(this.activeLiveStreams.values());
+    if (active.length === 0) {
+      const msg =
+        this.queuedLiveCalls.size > 0
+          ? 'A tarefa ainda está na fila; aguarde ela começar para redirecionar.'
+          : 'Nenhuma tarefa em execução para redirecionar. Use executar_no_zerith para iniciar uma nova.';
+      nativeVoiceLiveToolResult(callId, msg, 'redirecionar_tarefa');
+      return;
+    }
+    try {
+      await this.deps.client.steer(active[0].turnId, clean);
+      nativeVoiceLiveToolResult(
+        callId,
+        'Instrução enviada ao Zerith no PC; ele vai incorporar na tarefa em andamento.',
+        'redirecionar_tarefa',
+      );
+    } catch (err) {
+      nativeVoiceLiveToolResult(
+        callId,
+        `Não foi possível redirecionar: ${friendlyError(err)}`,
+        'redirecionar_tarefa',
+      );
+    }
   }
 
   private enqueueSentence(sentence: string): void {

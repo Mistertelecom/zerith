@@ -85,6 +85,8 @@ final class VoiceEngine: NSObject, ObservableObject {
     var onLiveStartRequested: (() -> Void)?
     var onLiveToolCall: ((String, String) -> Void)?
     var onLiveToolCallCancelled: (([String]) -> Void)?
+    var onLiveCancelTasks: (() -> Void)?
+    var onLiveTaskStatus: ((String) -> Void)?
     var onLiveGoAway: (() -> Void)?
     var onLiveDisconnected: ((String?) -> Void)?
     var onOrbStyleChanged: ((String) -> Void)?
@@ -105,6 +107,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     private var audioQueue: [Data] = []
     private var isPlayingAudio = false
     private var liveSpeechWatchdog: DispatchWorkItem?
+    private var liveToolEpochs: [String: Int] = [:]
     private var recordingFile: AVAudioFile?
     private var recordedAudioURL: URL?
     private let recordFileLock = NSLock()
@@ -198,7 +201,16 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
         liveClient.onToolCall = { [weak self] callId, pedido in
             guard let self = self else { return }
+            self.liveToolEpochs[callId] = self.liveClient.currentSessionEpoch()
             self.onLiveToolCall?(callId, pedido)
+        }
+        liveClient.onCancelTasks = { [weak self] in
+            guard let self = self else { return }
+            self.onLiveCancelTasks?()
+        }
+        liveClient.onTaskStatus = { [weak self] callId in
+            guard let self = self else { return }
+            self.onLiveTaskStatus?(callId)
         }
         liveClient.onApprovalToolCall = { [weak self] callId, decisao in
             guard let self = self else { return }
@@ -218,12 +230,21 @@ final class VoiceEngine: NSObject, ObservableObject {
                     result: "Ação negada e cancelada."
                 )
             } else if current.allowVoiceConfirm {
-                self.respondApproval("approve")
-                self.liveClient.sendFunctionResponse(
-                    callId: callId,
-                    name: "responder_aprovacao",
-                    result: "Ação aprovada por voz; o Zerith está executando."
-                )
+                if decisao == "approve_session" {
+                    self.respondApproval("approve_session")
+                    self.liveClient.sendFunctionResponse(
+                        callId: callId,
+                        name: "responder_aprovacao",
+                        result: "Ação aprovada por voz para toda a sessão; o Zerith está executando."
+                    )
+                } else {
+                    self.respondApproval("approve")
+                    self.liveClient.sendFunctionResponse(
+                        callId: callId,
+                        name: "responder_aprovacao",
+                        result: "Ação aprovada por voz; o Zerith está executando."
+                    )
+                }
             } else {
                 self.liveClient.sendFunctionResponse(
                     callId: callId,
@@ -354,14 +375,35 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    func sendGeminiToolResponse(callId: String, result: String) {
+    func sendGeminiToolResponse(
+        callId: String,
+        result: String,
+        toolName: String = "executar_no_zerith",
+        silentFallback: Bool = false
+    ) {
         liveSpeechWatchdog?.cancel()
         liveSpeechWatchdog = nil
+        let callEpoch = liveToolEpochs.removeValue(forKey: callId)
+        if let callEpoch = callEpoch, callEpoch != liveClient.currentSessionEpoch() {
+            // The Live socket reconnected while the agent was working. The
+            // callId belongs to the old session, so don't send it to the new
+            // one; speak the result locally instead.
+            liveClient.abandonToolCall()
+            if silentFallback { return }
+            liveClient.suppressPlayback(for: 8.0)
+            speakLiveResultLocally(result)
+            return
+        }
         let baseline = liveClient.playbackChunkCount()
-        if !liveClient.sendToolResponse(callId: callId, result: result) {
+        if !liveClient.sendToolResponse(callId: callId, result: result, name: toolName) {
             // Se o WebSocket Live caiu ou reconectou durante a execução do Zerith,
             // nunca descarte a resposta: mostre na legenda e fale localmente.
-            speakLiveResultLocally(result)
+            if !silentFallback {
+                speakLiveResultLocally(result)
+            }
+            return
+        }
+        if toolName == "cancelar_tarefa" || silentFallback {
             return
         }
         // O Gemini Live deveria anunciar o resultado, mas se ficar em silêncio
@@ -397,7 +439,23 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func sendLiveCue(_ text: String) {
         guard isLiveModeActive else { return }
+        // Progress/status cues use clientContent(turnComplete=true), which
+        // unconditionally interrupts a generation: skip while the model is
+        // still speaking so we don't cut it mid-sentence.
+        guard !liveClient.isPlaybackActive() else { return }
         liveClient.sendClientCue(text)
+    }
+
+    private func sendLiveCueWhenIdle(_ text: String, attempt: Int = 0, completion: (() -> Void)? = nil) {
+        guard isLiveModeActive else { return }
+        if liveClient.isPlaybackActive() && attempt < 5 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                self?.sendLiveCueWhenIdle(text, attempt: attempt + 1, completion: completion)
+            }
+            return
+        }
+        liveClient.sendClientCue(text)
+        completion?()
     }
 
     func sendLiveImageSnapshot(_ jpegData: Data) {
@@ -1213,7 +1271,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             if let req = req {
                 let voiceConfirmAllowed = req.allowVoiceConfirm && !self.isLiveModeActive
                 self.phase = .approval
-                self.statusText = voiceConfirmAllowed
+                self.statusText = req.allowVoiceConfirm
                     ? "Confirme (toque ou diga \"aprovar\")"
                     : "Ação crítica — confirme no botão"
                 self.pendingVoiceApprovalListen = voiceConfirmAllowed
@@ -1221,30 +1279,34 @@ final class VoiceEngine: NSObject, ObservableObject {
                 if self.isLiveModeActive {
                     let snippet = String(req.detail.prefix(120)).replacingOccurrences(of: "\n", with: " ")
                     let instruction = req.allowVoiceConfirm
-                        ? "O usuário pode tocar na tela ou dizer 'aprovar' ou 'negar' por voz (se ele confirmar, chame responder_aprovacao)."
+                        ? "O usuário pode tocar na tela ou dizer 'aprovar', 'aprovar sempre' ou 'negar' por voz (se ele confirmar, chame responder_aprovacao)."
                         : "Esta ação é crítica/destrutiva: peça para tocar no botão na tela do iPhone."
-                    self.liveClient.sendClientCue(
-                        "[SISTEMA] O Zerith pausou aguardando aprovação para: \(req.title) (\(snippet)). Avise em 1 frase curta e natural. \(instruction)"
-                    )
-                    // Se o Gemini Live não anunciar a aprovação em ~2,5s, fala
-                    // localmente — o usuário não pode ficar sem saber que o
-                    // turno está parado esperando a decisão dele.
-                    let baseline = self.liveClient.playbackChunkCount()
+                    let cue = "[SISTEMA] O Zerith pausou aguardando aprovação para: \(req.title) (\(snippet)). Avise em 1 frase curta e natural. \(instruction)"
                     let fallback = req.allowVoiceConfirm
-                        ? "Preciso da sua confirmação na tela do iPhone. Diga aprovar ou cancelar."
+                        ? "Preciso da sua confirmação na tela do iPhone. Diga aprovar, aprovar sempre ou cancelar."
                         : "Essa ação é crítica. Confirme tocando no botão da tela do iPhone."
                     let targetId = req.approvalId
-                    let work = DispatchWorkItem { [weak self] in
+                    // Wait until the model finishes its current sentence before
+                    // injecting the cue (clientContent interrupts generation).
+                    self.sendLiveCueWhenIdle(cue) { [weak self] in
                         guard let self = self, self.isLiveModeActive, !self.isMuted,
-                              self.approval?.approvalId == targetId,
-                              self.liveClient.playbackChunkCount() == baseline,
-                              !self.isPlayingAudio, !self.isSynthesizing else { return }
-                        self.liveClient.suppressPlayback(for: 6.0)
-                        self.enqueueSpeech(fallback)
+                              self.approval?.approvalId == targetId else { return }
+                        // Se o Gemini Live não anunciar a aprovação em ~2,5s, fala
+                        // localmente — o usuário não pode ficar sem saber que o
+                        // turno está parado esperando a decisão dele.
+                        let baseline = self.liveClient.playbackChunkCount()
+                        let work = DispatchWorkItem { [weak self] in
+                            guard let self = self, self.isLiveModeActive, !self.isMuted,
+                                  self.approval?.approvalId == targetId,
+                                  self.liveClient.playbackChunkCount() == baseline,
+                                  !self.isPlayingAudio, !self.isSynthesizing else { return }
+                            self.liveClient.suppressPlayback(for: 6.0)
+                            self.enqueueSpeech(fallback)
+                        }
+                        self.liveSpeechWatchdog?.cancel()
+                        self.liveSpeechWatchdog = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
                     }
-                    self.liveSpeechWatchdog?.cancel()
-                    self.liveSpeechWatchdog = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
                 }
                 if voiceConfirmAllowed {
                     let targetId = req.approvalId

@@ -615,7 +615,9 @@ final class AppModel: NSObject, ObservableObject {
                 return
             }
             let result = (params["result"] as? String) ?? ""
-            voiceEngine.sendGeminiToolResponse(callId: callId, result: result)
+            let toolName = AppModel.nonEmptyString(params["toolName"]) ?? "executar_no_zerith"
+            let silentFallback = (params["silent"] as? Bool) ?? ((params["silent"] as? NSNumber)?.boolValue ?? false)
+            voiceEngine.sendGeminiToolResponse(callId: callId, result: result, toolName: toolName, silentFallback: silentFallback)
             resolve(id, value: true)
 
         case "voiceLiveCue":
@@ -734,6 +736,12 @@ final class AppModel: NSObject, ObservableObject {
                 "type": "liveToolCancelled",
                 "ids": ids,
             ])
+        }
+        voiceEngine.onLiveCancelTasks = { [weak self] in
+            self?.emitVoiceEvent(["type": "liveCancelTasks"])
+        }
+        voiceEngine.onLiveTaskStatus = { [weak self] callId in
+            self?.emitVoiceEvent(["type": "liveTaskStatus", "callId": callId])
         }
         voiceEngine.onLiveGoAway = { [weak self] in
             self?.emitVoiceEvent(["type": "liveGoAway"])

@@ -90,6 +90,9 @@ export class VoiceController {
   // accepts only one active turn per session (409 turn_in_progress otherwise).
   private liveTurnGate: Promise<void> = Promise.resolve();
   private queuedLiveCalls = new Set<string>();
+  private pendingApprovalTurnId: string | null = null;
+  private recentLiveRequests = new Map<string, { at: number; callId: string }>();
+  private seenLiveCallIds = new Map<string, number>();
   private liveToolActivities: NativeVoiceToolActivity[] = [];
   private liveToolClearTimer: number | null = null;
   private disposed = false;
@@ -174,11 +177,18 @@ export class VoiceController {
             if (entry) {
               this.cleanupLiveStream(cid);
               if (this.activeLiveStreams.size === 0) {
+                this.pendingApprovalTurnId = null;
                 nativeVoiceSetApproval(null);
               }
               void this.deps.client.cancelTurn(entry.turnId).catch(() => undefined);
             }
           }
+          break;
+        case 'liveCancelTasks':
+          void this.cancelLiveTasksFromVoice();
+          break;
+        case 'liveTaskStatus':
+          this.handleLiveTaskStatus(ev.callId);
           break;
         case 'liveGoAway':
           // Reconexão proativa preservando sessionResumptionHandle.
@@ -311,6 +321,31 @@ export class VoiceController {
       return;
     }
 
+    // Client-side duplicate filtering (recommended by Gemini docs): a
+    // repeated callId or an identical request fired again within 8s must not
+    // execute a state-changing action (e.g. releasing the same ONT) twice.
+    const nowTs = Date.now();
+    for (const [id, at] of this.seenLiveCallIds) {
+      if (nowTs - at > 600_000) this.seenLiveCallIds.delete(id);
+    }
+    if (this.seenLiveCallIds.has(callId)) return;
+    this.seenLiveCallIds.set(callId, nowTs);
+    const normalized = cleanPedido
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    for (const [key, entry] of this.recentLiveRequests) {
+      if (nowTs - entry.at > 60_000) this.recentLiveRequests.delete(key);
+    }
+    const duplicate = this.recentLiveRequests.get(normalized);
+    if (duplicate && nowTs - duplicate.at < 8000) {
+      nativeVoiceLiveToolResult(callId, 'Este mesmo pedido já está em andamento no Zerith; não vou repetir a ação.');
+      return;
+    }
+    this.recentLiveRequests.set(normalized, { at: nowTs, callId });
+
     // Wait for the previous Live turn on the Voz session (if any) before
     // starting this one, so parallel `executar_no_zerith` calls never collide
     // with `409 turn_in_progress` on the backend.
@@ -382,6 +417,9 @@ export class VoiceController {
     const finish = (resultText: string, outcome: 'ok' | 'error' = 'ok') => {
       if (settled) return;
       settled = true;
+      if (this.pendingApprovalTurnId === turnId) {
+        this.pendingApprovalTurnId = null;
+      }
       this.cleanupLiveStream(callId);
       if (this.activeLiveStreams.size === 0) {
         nativeVoiceSetApproval(null);
@@ -449,6 +487,7 @@ export class VoiceController {
               const title = data.tool ? `Aprovar ${data.tool}?` : 'Aprovação necessária';
               const detail = data.summary || 'Confirme para continuar esta ação.';
               const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
+              this.pendingApprovalTurnId = turnId;
               nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });
               if (currentLifecycle() !== 'active') {
                 nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
@@ -486,7 +525,11 @@ export class VoiceController {
     const progressTimer = window.setInterval(() => {
       const entry = this.activeLiveStreams.get(callId);
       if (!entry || this.disposed) return;
-      if (entry.cuesSent >= 2) {
+      // While waiting for the user's approval, don't narrate progress.
+      if (this.pendingApprovalTurnId === turnId) return;
+      // Keep giving short spoken updates during long ONT/OLT tasks, capped by
+      // time (~5 min) instead of stopping silently after two cues.
+      if (entry.cuesSent >= 20) {
         if (entry.progressTimer !== null) {
           window.clearInterval(entry.progressTimer);
           entry.progressTimer = null;
@@ -496,9 +539,9 @@ export class VoiceController {
       entry.cuesSent += 1;
       const label = entry.lastToolLabel || 'tarefa no PC';
       nativeVoiceLiveCue(
-        `[SISTEMA] O Zerith ainda está executando (${label}) no PC. Se fizer sentido, dê um status bem curto em 1 frase.`,
+        `[SISTEMA] O Zerith ainda está executando (${label}) no PC. Dê um status bem curto em 1 frase.`,
       );
-    }, 10_000);
+    }, 15_000);
     this.activeLiveStreams.set(callId, {
       turnId,
       unsubscribe,
@@ -601,6 +644,12 @@ export class VoiceController {
         this.voiceSessionTagged = true;
         return session.id;
       } catch {
+        // Falha momentânea de rede/servidor: se já existe um id salvo, segue
+        // com ele (a sessão legada "Voz" também é reconhecida pelo backend) e
+        // tenta marcar de novo no próximo comando.
+        if (this.voiceSessionId) {
+          return this.voiceSessionId;
+        }
         // PC antigo que ainda não aceita `profile`: mantém o fallback.
         const { session } = await this.deps.client.createSession({ title: 'Voz' });
         this.saveVoiceSessionId(session.id);
@@ -635,17 +684,33 @@ export class VoiceController {
 
   private async cancelActive(): Promise<void> {
     const turnId = this.activeTurnId;
-    const liveTurnIds = Array.from(this.activeLiveStreams.values()).map((entry) => entry.turnId);
+    const liveEntries = Array.from(this.activeLiveStreams.entries()).map(([callId, entry]) => ({
+      callId,
+      turnId: entry.turnId,
+    }));
+    const liveTurnIds = liveEntries.map((e) => e.turnId);
+    const queued = Array.from(this.queuedLiveCalls);
     this.activeTurnId = null;
     this.ttsEpoch += 1;
     this.ttsChain = Promise.resolve();
     this.queuedLiveCalls.clear();
+    this.pendingApprovalTurnId = null;
+    this.recentLiveRequests.clear();
     this.cleanupAllLiveStreams();
     this.cleanupStream();
     this.splitter.reset();
     this.lastSpokenNorm = '';
     nativeVoiceCancelSpeech();
     nativeVoiceSetApproval(null);
+    // Answer the Live function calls we just aborted (silent fallback: if the
+    // user interrupted the orb the Live socket may already be closed and we
+    // must not start talking after an interrupt).
+    for (const id of queued) {
+      nativeVoiceLiveToolResult(id, 'Tarefa cancelada pelo usuário.', undefined, true);
+    }
+    for (const e of liveEntries) {
+      nativeVoiceLiveToolResult(e.callId, 'Tarefa cancelada pelo usuário.', undefined, true);
+    }
     if (turnId) {
       await this.deps.client.cancelTurn(turnId).catch(() => undefined);
     }
@@ -655,6 +720,56 @@ export class VoiceController {
     await Promise.all(
       liveTurnIds.map((id) => this.deps.client.cancelTurn(id).catch(() => undefined)),
     );
+  }
+
+  /** "Para"/"cancela isso" falado no Gemini Live: cancela fila e tarefas. */
+  private async cancelLiveTasksFromVoice(): Promise<void> {
+    const entries = Array.from(this.activeLiveStreams.entries()).map(([callId, entry]) => ({
+      callId,
+      turnId: entry.turnId,
+    }));
+    const queued = Array.from(this.queuedLiveCalls);
+    this.queuedLiveCalls.clear();
+    this.pendingApprovalTurnId = null;
+    this.recentLiveRequests.clear();
+    this.cleanupAllLiveStreams();
+    this.ttsEpoch += 1;
+    this.ttsChain = Promise.resolve();
+    this.splitter.reset();
+    this.lastSpokenNorm = '';
+    nativeVoiceCancelSpeech();
+    nativeVoiceSetApproval(null);
+    for (const id of queued) {
+      nativeVoiceLiveToolResult(id, 'Tarefa cancelada pelo usuário.', undefined, true);
+    }
+    for (const e of entries) {
+      nativeVoiceLiveToolResult(e.callId, 'Tarefa cancelada pelo usuário.', undefined, true);
+    }
+    await Promise.all(entries.map((e) => this.deps.client.cancelTurn(e.turnId).catch(() => undefined)));
+  }
+
+  /** "Como está?"/"o que está fazendo?" falado no Gemini Live. */
+  private handleLiveTaskStatus(callId: string): void {
+    const active = Array.from(this.activeLiveStreams.values());
+    const queued = this.queuedLiveCalls.size;
+    let status = 'Nenhuma tarefa em execução no Zerith neste momento.';
+    if (active.length > 0 || queued > 0) {
+      const parts: string[] = [];
+      if (active.length > 0) {
+        const labels = active
+          .map((e) => e.lastToolLabel)
+          .filter((v, i, arr) => v && arr.indexOf(v) === i)
+          .join(', ');
+        parts.push(
+          labels
+            ? `O Zerith está executando no PC (${labels}).`
+            : 'O Zerith está executando uma tarefa no PC.',
+        );
+      }
+      if (queued > 0) parts.push(`${queued} pedido(s) na fila.`);
+      status = parts.join(' ');
+    }
+    nativeVoiceLiveToolResult(callId, status, 'consultar_status_tarefa');
   }
 
   private enqueueSentence(sentence: string): void {
@@ -730,13 +845,24 @@ export class VoiceController {
     }
   }
 
-  private async handleApproval(turnId: string, approvalId: number, decision: 'approve' | 'deny'): Promise<void> {
+  private async handleApproval(
+    turnId: string,
+    approvalId: number,
+    decision: 'approve' | 'approve_session' | 'deny',
+  ): Promise<void> {
+    this.pendingApprovalTurnId = null;
     nativeVoiceSetApproval(null);
-    const mapped = decision === 'approve' ? 'allow' : 'deny';
+    const mapped =
+      decision === 'approve_session' ? 'allow_session' : decision === 'approve' ? 'allow' : 'deny';
     try {
       await this.deps.client.answerApproval(turnId, approvalId, mapped);
       nativeVoiceSetState('acting', {
-        status: decision === 'approve' ? 'Executando ação aprovada...' : 'Ação cancelada',
+        status:
+          decision === 'deny'
+            ? 'Ação cancelada'
+            : decision === 'approve_session'
+              ? 'Aprovado para a sessão — executando...'
+              : 'Executando ação aprovada...',
       });
     } catch (err) {
       nativeVoiceSetState('error', { status: 'Erro ao responder', error: friendlyError(err) });
@@ -850,7 +976,7 @@ export class VoiceController {
               const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
               this.enqueueSentence(
                 allowVoiceConfirm
-                  ? `Preciso da sua confirmação para ${data.tool || 'continuar'}. Diga aprovar ou cancelar.`
+                  ? `Preciso da sua confirmação para ${data.tool || 'continuar'}. Diga aprovar, aprovar sempre ou cancelar.`
                   : `Ação crítica em ${data.tool || 'equipamento'}. Confirme tocando no botão.`,
               );
               nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });

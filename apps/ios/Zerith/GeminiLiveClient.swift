@@ -20,6 +20,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onToolCall: ((String, String) -> Void)?
     var onApprovalToolCall: ((String, String) -> Void)?
     var onToolCallCancelled: (([String]) -> Void)?
+    var onCancelTasks: (() -> Void)?
+    var onTaskStatus: ((String) -> Void)?
     var onGoAway: (() -> Void)?
     var onReconnectRequested: (() -> Void)?
     var onUsageTick: ((Int, Double) -> Void)?
@@ -125,6 +127,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var playbackCooldownUntil: TimeInterval = 0
     private var playedChunkCount = 0
     private var suppressPlaybackUntil: TimeInterval = 0
+    private var estimatedPlayoutEnd: TimeInterval = 0
+    private var sessionEpoch = 0
 
     private var accumulatedInputTranscript = ""
     private var accumulatedOutputTranscript = ""
@@ -200,6 +204,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     7. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
     8. Se o usuário enviar uma foto (ex.: etiqueta de ONT com Serial/MAC ou tela de erro de equipamento), leia todos os códigos e mensagens visíveis com atenção e, se for pedido de ação ou consulta, chame `executar_no_zerith(pedido)` já com esses dados exatos.
     9. Use sempre o histórico recente fornecido abaixo como contexto contínuo desta conversa — saiba exatamente o que já foi pedido e feito antes mesmo se o microfone foi pausado ou reconectado.
+    10. Se o usuário pedir para parar/cancelar/abortar a tarefa em andamento, chame `cancelar_tarefa` imediatamente e confirme em 1 frase curta. Se perguntar como está ou o que está fazendo, chame `consultar_status_tarefa` e responda em 1 frase curta com o status retornado.
+    11. Na aprovação por voz: "aprovar"/"pode"/"sim" = decisao "approve"; "aprovar sempre"/"pode sempre"/"liberar sempre nesta sessão" = decisao "approve_session"; "negar"/"cancelar"/"não" = decisao "deny". Use exatamente uma dessas três.
     """
 
     func connect(
@@ -244,6 +250,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.activeToolCalls = 0
         self.pendingPlaybackBuffers = 0
         self.playbackCooldownUntil = 0
+        self.estimatedPlayoutEnd = 0
+        self.sessionEpoch += 1
         if self.sessionStartedAt == nil {
             self.sessionStartedAt = Date()
         }
@@ -326,6 +334,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         stateLock.lock()
         pendingPlaybackBuffers = 0
         playbackCooldownUntil = 0
+        estimatedPlayoutEnd = 0
         stateLock.unlock()
     }
 
@@ -335,6 +344,30 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         stateLock.lock()
         defer { stateLock.unlock() }
         return playedChunkCount
+    }
+
+    /// Finaliza a contagem de uma chamada NON_BLOCKING sem enviar resposta
+    /// (ex.: o callId pertencia a uma sessão Live que já reconectou).
+    func abandonToolCall() {
+        decrementToolCalls()
+    }
+
+    /// Incremented for every new Live WebSocket connection. A tool response
+    /// whose callId belongs to an older epoch must not be sent to the new
+    /// session after a reconnect/resumption.
+    func currentSessionEpoch() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return sessionEpoch
+    }
+
+    /// True while Live audio is queued or still playing. Calls that inject
+    /// text with `turnComplete: true` should wait so they don't cut a sentence.
+    func isPlaybackActive() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingPlaybackBuffers > 0
+            || Date().timeIntervalSinceReferenceDate < playbackCooldownUntil
     }
 
     /// Drops incoming Live audio for a short window (e.g. while a local TTS
@@ -417,9 +450,11 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     @discardableResult
-    func sendToolResponse(callId: String, result: String) -> Bool {
-        decrementToolCalls()
-        return sendFunctionResponse(callId: callId, name: "executar_no_zerith", result: result)
+    func sendToolResponse(callId: String, result: String, name: String = "executar_no_zerith") -> Bool {
+        if name == "executar_no_zerith" {
+            decrementToolCalls()
+        }
+        return sendFunctionResponse(callId: callId, name: name, result: result)
     }
 
     func disconnect(clearResumption: Bool = true) {
@@ -702,17 +737,35 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                         ],
                         [
                             "name": "responder_aprovacao",
-                            "description": "Aprova ou nega uma ação pendente do Zerith quando o usuário disser explicitamente 'aprovar'/'pode fazer'/'sim' ou 'negar'/'cancelar'. Só funciona para ações não-destrutivas; comandos críticos ainda exigem toque na tela.",
+                            "description": "Aprova ou nega uma ação pendente do Zerith quando o usuário disser explicitamente 'aprovar'/'pode fazer'/'sim', 'aprovar sempre'/'pode sempre' (vale para a sessão) ou 'negar'/'cancelar'. Só funciona para ações não-destrutivas; comandos críticos ainda exigem toque na tela.",
                             "behavior": "NON_BLOCKING",
                             "parameters": [
                                 "type": "OBJECT",
                                 "properties": [
                                     "decisao": [
                                         "type": "STRING",
-                                        "description": "Use 'approve' para aprovar ou 'deny' para negar/cancelar.",
+                                        "description": "Use 'approve' para aprovar uma vez, 'approve_session' para aprovar sempre nesta sessão, ou 'deny' para negar/cancelar.",
                                     ],
                                 ],
                                 "required": ["decisao"],
+                            ],
+                        ],
+                        [
+                            "name": "cancelar_tarefa",
+                            "description": "Cancela imediatamente a tarefa/turno em execução no Zerith (e qualquer pedido na fila) quando o usuário pedir para parar, cancelar ou abortar.",
+                            "behavior": "NON_BLOCKING",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [String: Any](),
+                            ],
+                        ],
+                        [
+                            "name": "consultar_status_tarefa",
+                            "description": "Consulta o que o Zerith está executando agora no PC e quantos pedidos estão na fila, para responder quando o usuário perguntar 'como está?', 'o que está fazendo?' ou 'e aí?'.",
+                            "behavior": "NON_BLOCKING",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [String: Any](),
                             ],
                         ],
                     ],
@@ -846,16 +899,27 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                         .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let normalized: String
-                    if ["approve", "aprovar", "pode", "sim", "confirmar", "ok"].contains(where: { raw.contains($0) }) {
-                        normalized = "approve"
-                    } else if ["deny", "negar", "cancelar", "recusar", "nao"].contains(where: { raw.contains($0) }) {
+                    if ["deny", "negar", "cancelar", "recusar", "nao"].contains(where: { raw.contains($0) }) {
                         normalized = "deny"
+                    } else if ["approve_session", "sempre", "session", "sessao", "liberar sempre", "pode sempre"].contains(where: { raw.contains($0) }) {
+                        normalized = "approve_session"
+                    } else if ["approve", "aprovar", "pode", "sim", "confirmar", "ok"].contains(where: { raw.contains($0) }) {
+                        normalized = "approve"
                     } else {
-                        sendFunctionResponse(callId: callId, name: "responder_aprovacao", result: "Erro: informe 'approve' ou 'deny'.")
+                        sendFunctionResponse(callId: callId, name: "responder_aprovacao", result: "Erro: informe 'approve', 'approve_session' ou 'deny'.")
                         continue
                     }
                     DispatchQueue.main.async {
                         self.onApprovalToolCall?(callId, normalized)
+                    }
+                } else if name == "cancelar_tarefa" {
+                    sendFunctionResponse(callId: callId, name: "cancelar_tarefa", result: "Cancelamento solicitado.")
+                    DispatchQueue.main.async {
+                        self.onCancelTasks?()
+                    }
+                } else if name == "consultar_status_tarefa" {
+                    DispatchQueue.main.async {
+                        self.onTaskStatus?(callId)
                     }
                 }
             }
@@ -1278,19 +1342,25 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     private func enqueuePlaybackPCM24k(_ pcmData: Data) {
         guard isAudioRunning, !isMuted, !isDisconnecting, let outFmt = outputFormat else { return }
-        stateLock.lock()
-        let suppressed = Date().timeIntervalSinceReferenceDate < suppressPlaybackUntil
-        if !suppressed {
-            playedChunkCount += 1
-        }
-        stateLock.unlock()
-        if suppressed { return }
         let sampleCount = pcmData.count / MemoryLayout<Int16>.size
         guard sampleCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: AVAudioFrameCount(sampleCount)),
               let dst = buffer.floatChannelData?[0] else {
             return
         }
+        let now = Date().timeIntervalSinceReferenceDate
+        stateLock.lock()
+        let suppressed = now < suppressPlaybackUntil
+        var plannedStart = now
+        if !suppressed {
+            playedChunkCount += 1
+            // Estimate when this chunk actually starts playing (queue ahead of it).
+            let duration = Double(sampleCount) / 24000.0
+            plannedStart = max(now, estimatedPlayoutEnd)
+            estimatedPlayoutEnd = plannedStart + duration
+        }
+        stateLock.unlock()
+        if suppressed { return }
         buffer.frameLength = AVAudioFrameCount(sampleCount)
 
         pcmData.withUnsafeBytes { rawBytes in
@@ -1304,9 +1374,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         let bands = VoiceEngine.computeFrequencyBands(from: buffer)
         addReceivedAudioBytes(pcmData.count)
         markPlaybackStarted()
-        DispatchQueue.main.async {
+        // Drive the orb at the estimated audible playback start instead of
+        // when the chunk arrives buffered from the websocket.
+        let delay = max(0, plannedStart - Date().timeIntervalSinceReferenceDate)
+        let emitLevel = { [weak self] in
+            guard let self = self, self.isConnected, !self.isDisconnecting else { return }
             self.onPhaseChanged?(.speaking, "Live · Falando...")
             self.onAudioLevel?(bands.energy, bands.bass, bands.mid, bands.treble)
+        }
+        if delay > 0.02 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: emitLevel)
+        } else {
+            DispatchQueue.main.async(execute: emitLevel)
         }
 
         if !playerNode.isPlaying {

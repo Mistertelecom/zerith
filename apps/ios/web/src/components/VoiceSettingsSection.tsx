@@ -437,7 +437,7 @@ export function VoiceSettingsSection() {
             </strong>
             <p className="setting-desc">
               {voiceApproval
-                ? 'Ativa para ações simples ("aprovar"/"cancelar"). Críticas pedem toque.'
+                ? 'Ativa para ações simples ("aprovar"/"cancelar"); "aprovar sempre" libera a sessão. Críticas pedem toque.'
                 : 'Desativada — toda aprovação exige toque no botão.'}
             </p>
           </div>

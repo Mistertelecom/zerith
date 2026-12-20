@@ -394,12 +394,14 @@ export type NativeVoiceEvent =
   | { type: 'transcriptAudio'; audioBase64: string; format: string; fallbackText: string }
   | { type: 'interrupt' }
   | { type: 'speechDone' }
-  | { type: 'approval'; turnId: string; approvalId: number; decision: 'approve' | 'deny' }
+  | { type: 'approval'; turnId: string; approvalId: number; decision: 'approve' | 'approve_session' | 'deny' }
   | { type: 'continuousChanged'; enabled: boolean }
   | { type: 'openSession' }
   | { type: 'liveStartRequested' }
   | { type: 'liveToolCall'; callId: string; pedido: string }
   | { type: 'liveToolCancelled'; ids: string[] }
+  | { type: 'liveCancelTasks' }
+  | { type: 'liveTaskStatus'; callId: string }
   | { type: 'liveGoAway' }
   | { type: 'orbStyleChanged'; style: string }
   | { type: 'liveDisconnected'; reason?: string };
@@ -470,9 +472,23 @@ export function nativeVoiceStopLive(): void {
   callNative('voiceStopLive', {}, 5000).catch(() => undefined);
 }
 
-export function nativeVoiceLiveToolResult(callId: string, result: string): void {
+export function nativeVoiceLiveToolResult(
+  callId: string,
+  result: string,
+  toolName?: string,
+  silentFallback = false,
+): void {
   if (!hasNativeBridge() || !callId) return;
-  callNative('voiceLiveToolResult', { callId, result }, 5000).catch(() => undefined);
+  callNative(
+    'voiceLiveToolResult',
+    {
+      callId,
+      result,
+      ...(toolName ? { toolName } : {}),
+      ...(silentFallback ? { silent: true } : {}),
+    },
+    5000,
+  ).catch(() => undefined);
 }
 
 export function nativeVoiceLiveCue(text: string): void {

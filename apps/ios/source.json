@@ -21,7 +21,7 @@
       "category": "developer",
       "version": "1.9.5",
       "versionDate": "2026-12-20",
-      "versionDescription": "Cancelar e consultar status por voz ("para"/"como está?"), aprovação "aprovar sempre" para a sessão, proteção contra tool calls duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
+      "versionDescription": "Cancelar e consultar status por voz (\"para\" e \"como está?\"), aprovação \"aprovar sempre\" para a sessão, proteção contra tool calls duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
       "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.17/Zerith-v1-9-5-unsigned.ipa",
       "size": 2905995,
       "versions": [
@@ -29,7 +29,7 @@
           "version": "1.9.5",
           "buildVersion": "20",
           "date": "2026-12-20",
-          "localizedDescription": "Cancelar e consultar status por voz ("para"/"como está?"), aprovação "aprovar sempre" para a sessão, proteção contra tool calls duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
+          "localizedDescription": "Cancelar e consultar status por voz (\"para\" e \"como está?\"), aprovação \"aprovar sempre\" para a sessão, proteção contra tool calls duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
           "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.17/Zerith-v1-9-5-unsigned.ipa",
           "size": 2905995,
           "minOSVersion": "16.0"

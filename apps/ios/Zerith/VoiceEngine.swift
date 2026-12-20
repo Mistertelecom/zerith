@@ -291,7 +291,7 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.spokenCaption = result
                 self.phase = .speaking
                 self.statusText = "Resultado do Zerith"
-                self.speak(result)
+                self.enqueueSpeech(result)
             }
         }
     }

@@ -141,6 +141,12 @@ pub struct ChatMessage {
     /// `redacted_thinking`), kept so multi-step tool loops replay them verbatim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thinking_blocks: Vec<serde_json::Value>,
+    /// Plain-text chain-of-thought for OpenAI-compatible reasoning models
+    /// (DeepSeek, Kimi, GLM, OpenCode Go, OpenRouter), replayed only within the
+    /// active turn so multi-step tool loops keep interleaved thinking without
+    /// re-thinking from scratch on every step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     /// Tool only: the call failed. Anthropic sends it as `is_error`, the
     /// signal Claude is trained on; other providers read the text alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -156,6 +162,7 @@ impl ChatMessage {
             tool_call_id: None,
             synthetic: false,
             thinking_blocks: Vec::new(),
+            reasoning_content: None,
             is_error: false,
         }
     }
@@ -170,6 +177,11 @@ impl ChatMessage {
 
     pub fn with_thinking_blocks(mut self, blocks: Vec<serde_json::Value>) -> Self {
         self.thinking_blocks = blocks;
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning.filter(|r| !r.trim().is_empty());
         self
     }
 

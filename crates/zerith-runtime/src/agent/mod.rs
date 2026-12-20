@@ -1355,7 +1355,8 @@ fn turn_body(
         if !visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted {
             hist.push(
                 ChatMessage::assistant(visible.clone(), out.calls.clone())
-                    .with_thinking_blocks(out.thinking_blocks),
+                    .with_thinking_blocks(out.thinking_blocks)
+                    .with_reasoning(out.reasoning.clone()),
                 id,
             );
         }

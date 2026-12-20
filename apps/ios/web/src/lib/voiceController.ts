@@ -248,12 +248,12 @@ export class VoiceController {
     const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
+      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode, reasoningEffort: 'low' });
     } catch {
       this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
+        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode, reasoningEffort: 'low' });
       } catch (err2) {
         const msg = friendlyError(err2);
         nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${msg}`);
@@ -644,13 +644,13 @@ export class VoiceController {
     const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text, mode });
+      started = await this.deps.client.startTurn(sessionId, { text, mode, reasoningEffort: 'low' });
     } catch {
       // Se a sessão antiga foi removida no PC, limpa o cache e tenta uma vez.
       this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text, mode });
+        started = await this.deps.client.startTurn(sessionId, { text, mode, reasoningEffort: 'low' });
       } catch (err2) {
         nativeVoiceSetState('error', { status: 'Erro ao enviar', error: friendlyError(err2) });
         return;

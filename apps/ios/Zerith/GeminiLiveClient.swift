@@ -332,8 +332,33 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    func sendToolResponse(callId: String, result: String) {
+    @discardableResult
+    func sendClientCue(_ text: String) -> Bool {
+        guard isConnected, isSetupComplete, !isDisconnecting, webSocketTask != nil else {
+            return false
+        }
+        touchActivity()
+        let payload: [String: Any] = [
+            "clientContent": [
+                "turns": [
+                    [
+                        "role": "user",
+                        "parts": [["text": text]],
+                    ],
+                ],
+                "turnComplete": true,
+            ],
+        ]
+        sendJSON(payload)
+        return true
+    }
+
+    @discardableResult
+    func sendToolResponse(callId: String, result: String) -> Bool {
         decrementToolCalls()
+        guard isConnected, isSetupComplete, !isDisconnecting, webSocketTask != nil else {
+            return false
+        }
         let payload: [String: Any] = [
             "toolResponse": [
                 "functionResponses": [
@@ -349,6 +374,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             ],
         ]
         sendJSON(payload)
+        return true
     }
 
     func disconnect(clearResumption: Bool = true) {

@@ -284,7 +284,16 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     func sendGeminiToolResponse(callId: String, result: String) {
-        liveClient.sendToolResponse(callId: callId, result: result)
+        if !liveClient.sendToolResponse(callId: callId, result: result) {
+            // Se o WebSocket Live caiu ou reconectou durante a execução do Zerith,
+            // nunca descarte a resposta: mostre na legenda e fale localmente.
+            DispatchQueue.main.async {
+                self.spokenCaption = result
+                self.phase = .speaking
+                self.statusText = "Resultado do Zerith"
+                self.speak(result)
+            }
+        }
     }
 
     func interruptLiveSpeechOnly() {
@@ -1105,6 +1114,12 @@ final class VoiceEngine: NSObject, ObservableObject {
                     : "Ação crítica — confirme no botão"
                 self.pendingVoiceApprovalListen = voiceConfirmAllowed
                 self.triggerHaptic(.warning)
+                if self.isLiveModeActive {
+                    let snippet = String(req.detail.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+                    self.liveClient.sendClientCue(
+                        "[SISTEMA] O Zerith pausou aguardando aprovação na tela do iPhone para: \(req.title) (\(snippet)). Avise o usuário em 1 frase curta e natural para aprovar ou negar na tela."
+                    )
+                }
                 if voiceConfirmAllowed {
                     let targetId = req.approvalId
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in

@@ -643,6 +643,20 @@ pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
         crate::clamp_effort(req.reasoning_effort.as_deref(), &["low", "medium", "high"])
     {
         b["reasoning_effort"] = json!(e);
+    } else if req.model.to_ascii_lowercase().contains("deepseek") {
+        // DeepSeek reasoning models (e.g. opencode-go:deepseek-v4.1-flash) default
+        // to unbounded 10k+ token thinking loops when `reasoning_effort` is omitted
+        // or set to `auto`. Bound it explicitly so simple turns stay fast.
+        let raw = req
+            .reasoning_effort
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let fallback = if matches!(raw.as_deref(), Some("off")) {
+            "low"
+        } else {
+            "medium"
+        };
+        b["reasoning_effort"] = json!(fallback);
     }
     if stream {
         // OpenAI-compatible servers only report usage on a stream when asked;
@@ -690,6 +704,27 @@ pub(crate) fn body_for(client: &Client, req: &ChatRequest, stream: bool) -> Valu
                 }
             } else {
                 obj.remove("reasoning_effort");
+            }
+        }
+    } else if let Some(start) = req
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::User && !m.synthetic)
+    {
+        // DeepSeek / OpenAI-compatible reasoning models require `reasoning_content`
+        // to be replayed on assistant messages within the active turn so multi-step
+        // tool loops keep interleaved thinking instead of re-thinking from scratch.
+        if let Some(arr) = b.get_mut("messages").and_then(Value::as_array_mut) {
+            for (idx, (msg, val)) in req.messages.iter().zip(arr.iter_mut()).enumerate() {
+                if idx > start && msg.role == Role::Assistant {
+                    if let Some(r) = msg
+                        .reasoning_content
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        val["reasoning_content"] = json!(r);
+                    }
+                }
             }
         }
     }
@@ -1002,6 +1037,75 @@ mod tests {
         let b = body_for(&ds, &req, false);
         assert_eq!(b["max_tokens"], 100);
         assert_eq!(b["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn deepseek_models_cap_unbounded_reasoning_when_auto_or_unset() {
+        let compat = Client::new(ProviderConfig::new(ProviderKind::DeepSeek)).unwrap();
+        let mut req = ChatRequest::new("deepseek-v4.1-flash", vec![ChatMessage::user("hi")]);
+        assert_eq!(body_for(&compat, &req, false)["reasoning_effort"], "medium");
+
+        req.reasoning_effort = Some("auto".into());
+        assert_eq!(body_for(&compat, &req, false)["reasoning_effort"], "medium");
+
+        req.reasoning_effort = Some("off".into());
+        assert_eq!(body_for(&compat, &req, false)["reasoning_effort"], "low");
+
+        req.reasoning_effort = Some("low".into());
+        assert_eq!(body_for(&compat, &req, false)["reasoning_effort"], "low");
+
+        req.reasoning_effort = Some("high".into());
+        assert_eq!(body_for(&compat, &req, false)["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn interleaved_reasoning_content_is_replayed_only_in_current_turn_and_not_for_openai() {
+        let msgs = vec![
+            ChatMessage::user("first turn"),
+            ChatMessage::assistant("old answer", vec![]).with_reasoning(Some("old thought".into())),
+            ChatMessage::user("current turn"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            )
+            .with_reasoning(Some("step 1 thought".into())),
+            ChatMessage::tool("c1", "file body"),
+            ChatMessage::synthetic_user("[clock] now"),
+            ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c2".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                }],
+            )
+            .with_reasoning(Some("step 2 thought".into())),
+            ChatMessage::tool("c2", "match"),
+        ];
+        let req = ChatRequest::new("deepseek-v4.1-flash", msgs);
+
+        for kind in [ProviderKind::DeepSeek, ProviderKind::OpenRouter] {
+            let client = Client::new(ProviderConfig::new(kind)).unwrap();
+            let b = body_for(&client, &req, false);
+            let arr = b["messages"].as_array().unwrap();
+            assert!(
+                arr[1].get("reasoning_content").is_none(),
+                "previous turn reasoning must be omitted for {kind:?}"
+            );
+            assert_eq!(arr[3]["reasoning_content"], "step 1 thought");
+            assert_eq!(arr[6]["reasoning_content"], "step 2 thought");
+        }
+
+        let openai = Client::new(ProviderConfig::new(ProviderKind::OpenAi)).unwrap();
+        let b = body_for(&openai, &req, false);
+        let arr = b["messages"].as_array().unwrap();
+        assert!(arr[1].get("reasoning_content").is_none());
+        assert!(arr[3].get("reasoning_content").is_none());
+        assert!(arr[6].get("reasoning_content").is_none());
     }
 
     #[test]

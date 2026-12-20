@@ -8051,7 +8051,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-cli"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "getrandom 0.2.17",
  "rusqlite",
@@ -8081,7 +8081,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-core"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "keyring",
  "nucleo-matcher",
@@ -8096,7 +8096,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-desktop"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -8126,7 +8126,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-importers"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "md-5",
  "regex",
@@ -8150,7 +8150,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-mcp"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -8168,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-memory"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "fastembed",
  "rusqlite",
@@ -8182,7 +8182,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-mobile"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "getrandom 0.2.17",
  "qrcode",
@@ -8206,7 +8206,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-plugins"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -8218,7 +8218,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-providers"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "ed25519-compact",
@@ -8235,7 +8235,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-runtime"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "chrono",
  "serde_json",
@@ -8256,7 +8256,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-security"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -8267,7 +8267,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-sessions"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "rusqlite",
  "serde",
@@ -8280,7 +8280,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-skills"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -8292,7 +8292,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-tools"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",
@@ -8343,7 +8343,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-update"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -8356,7 +8356,7 @@ dependencies = [
 
 [[package]]
 name = "zerith-workflows"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "chrono",

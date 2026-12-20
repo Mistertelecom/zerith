@@ -162,6 +162,14 @@ fn is_poll(name: &str) -> bool {
 const PLAN_EARLY_CALLS: u32 = 12;
 /// Single-read steps in a row before the turn is told to batch its reads.
 const SERIAL_READS: u8 = 5;
+/// Passos seguidos sem texto visível, sem edição e sem tarefa que disparam o
+/// primeiro lembrete de ritmo (parecer parcial). Um turno comum não chega perto.
+const QUIET_PACE_FIRST: u8 = 30;
+/// Segundo lembrete, quando o parcial já passou da hora.
+const QUIET_PACE_SECOND: u8 = 45;
+/// Passos seguidos nesse silêncio que encerram o turno com um ponto claro em
+/// vez de gastar outra hora explorando.
+const QUIET_GIVE_UP: u8 = 60;
 
 #[derive(Default)]
 pub(crate) struct Stuck {
@@ -198,6 +206,9 @@ pub(crate) struct Stuck {
     /// model round trip (~4 s, the whole prompt) for one file.
     serial_reads: u8,
     serial_warned: bool,
+    /// Passos seguidos sem texto visível, sem edição e sem tarefa: um turno
+    /// que investiga sem nunca entregar achado (170 passos, 81 min, 1 texto).
+    quiet_steps: u8,
     /// Desktop programs already started this turn, by any tool.
     launches: HashSet<String>,
     /// Desktop-hostile calls already warned about this turn.
@@ -537,6 +548,8 @@ impl Stuck {
             Some("chamadas de espera/consulta em sequência sem avançar a tarefa")
         } else if self.text_repeats >= GIVE_UP_TEXT {
             Some("a resposta repetiu o mesmo texto em passos seguidos")
+        } else if self.quiet_steps >= QUIET_GIVE_UP {
+            Some("passou de 60 passos seguidos sem texto nenhum nem edição: investigando em silêncio")
         } else {
             None
         }
@@ -734,8 +747,12 @@ impl Stuck {
     }
 
     /// One read per step, step after step: says once per turn to batch the
-    /// independent reads in one answer (they run in parallel).
-    pub fn observe_step(&mut self, calls: &[ToolCall]) -> Option<String> {
+    /// independent reads in one answer (they run in parallel). Also watches a
+    /// turn that keeps investigating without a word to the person or an edit:
+    /// two notes asking for a partial finding, then [`Self::give_up`] stops it
+    /// at [`QUIET_GIVE_UP`] — an 81-minute silent turn read code for 170 steps.
+    pub fn observe_step(&mut self, calls: &[ToolCall], spoke: bool) -> Vec<String> {
+        let mut out = Vec::new();
         let single_read = matches!(calls, [c] if matches!(
             c.name.as_str(),
             "read_file" | "grep" | "glob" | "list_dir"
@@ -745,12 +762,36 @@ impl Stuck {
         } else {
             0
         };
-        (self.serial_reads >= SERIAL_READS && !self.serial_warned).then(|| {
+        if self.serial_reads >= SERIAL_READS && !self.serial_warned {
             self.serial_warned = true;
-            format!(
+            out.push(format!(
                 "[Ritmo] {SERIAL_READS} passos seguidos com uma única leitura cada. Cada passo custa uma ida ao modelo: peça na mesma resposta todas as leituras/buscas que já sabe que vai precisar; elas rodam em paralelo."
-            )
-        })
+            ));
+        }
+        let delivering = spoke
+            || calls.iter().any(|c| {
+                is_edit(&c.name)
+                    || changes_workspace(&c.name, &c.arguments)
+                    || matches!(
+                        c.name.as_str(),
+                        "task_plan" | "task_create" | "task_update" | "ask_user" | "exit_plan_mode"
+                    )
+            });
+        if delivering {
+            self.quiet_steps = 0;
+            return out;
+        }
+        self.quiet_steps = self.quiet_steps.saturating_add(1);
+        if self.quiet_steps == QUIET_PACE_FIRST {
+            out.push(format!(
+                "[Parecer] {QUIET_PACE_FIRST} passos seguidos só investigando, sem nenhum texto para a pessoa e sem edição. Se já tem um achado útil, escreva agora o que já sabe (o que achou, o que falta confirmar, o próximo passo) antes de continuar; um parecer parcial vale mais que uma hora de silêncio."
+            ));
+        } else if self.quiet_steps == QUIET_PACE_SECOND {
+            out.push(format!(
+                "[Parecer] já são {QUIET_PACE_SECOND} passos sem texto nem edição. Entregue agora o parecer do que tem; se o que falta não cabe numa resposta, pergunte à pessoa como quer seguir."
+            ));
+        }
+        out
     }
 
     /// A device refused the login: say so on every refusal, so the model
@@ -1275,18 +1316,93 @@ Permission denied, please try again.";
         let two = [call("read_file", r#"{"path":"a"}"#), call("grep", "{}")];
         // A batched step breaks the streak.
         for _ in 0..SERIAL_READS - 1 {
-            assert!(s.observe_step(&one).is_none());
+            assert!(s.observe_step(&one, false).is_empty());
         }
-        assert!(s.observe_step(&two).is_none());
+        assert!(s.observe_step(&two, false).is_empty());
         for _ in 0..SERIAL_READS - 1 {
-            assert!(s.observe_step(&one).is_none());
+            assert!(s.observe_step(&one, false).is_empty());
         }
-        let note = s.observe_step(&one).expect("fifth single read");
-        assert!(note.contains("[Ritmo]"), "{note}");
+        let notes = s.observe_step(&one, false);
+        assert!(notes.iter().any(|n| n.contains("[Ritmo]")), "{notes:?}");
         // Once per turn.
         for _ in 0..SERIAL_READS {
-            assert!(s.observe_step(&one).is_none());
+            assert!(s.observe_step(&one, false).is_empty());
         }
+    }
+
+    #[test]
+    fn a_silent_turn_gets_two_partial_answer_notes_and_then_stops() {
+        let mut s = Stuck::default();
+        let read = [call("read_file", r#"{\"path\":\"f\"}"#)];
+        for i in 1..=QUIET_PACE_FIRST {
+            let notes = s.observe_step(&read, false);
+            if i == QUIET_PACE_FIRST {
+                assert!(
+                    notes
+                        .iter()
+                        .any(|n| n.contains("[Parecer]") && n.contains("parcial")),
+                    "{notes:?}"
+                );
+            } else {
+                assert!(
+                    notes.iter().all(|n| !n.contains("[Parecer]")),
+                    "{i}: {notes:?}"
+                );
+            }
+        }
+        assert!(s.give_up().is_none(), "30 steps is a note, not a stop");
+        let mut second = None;
+        for _ in QUIET_PACE_FIRST + 1..=QUIET_PACE_SECOND {
+            if let Some(n) = s
+                .observe_step(&read, false)
+                .into_iter()
+                .find(|n| n.contains("já são"))
+            {
+                second = Some(n);
+            }
+        }
+        assert!(second.is_some(), "second note at {QUIET_PACE_SECOND}");
+        assert!(s.give_up().is_none(), "45 steps is still a note");
+        for _ in QUIET_PACE_SECOND + 1..QUIET_GIVE_UP {
+            let _ = s.observe_step(&read, false);
+            assert!(s.give_up().is_none());
+        }
+        let _ = s.observe_step(&read, false);
+        assert!(s.give_up().is_some(), "60 silent steps stops the turn");
+
+        // A visible line or an edit resets the count: a long task that talks
+        // to the person, or edits code and runs tests, keeps going.
+        let mut t = Stuck::default();
+        for _ in 0..QUIET_GIVE_UP - 1 {
+            let _ = t.observe_step(&read, false);
+        }
+        assert!(
+            t.observe_step(&read, true).is_empty(),
+            "a spoken step resets"
+        );
+        for _ in 0..QUIET_GIVE_UP - 1 {
+            let _ = t.observe_step(&read, false);
+        }
+        let edit = [call(
+            "edit_file",
+            r#"{"path":"f","old_string":"a","new_string":"b"}"#,
+        )];
+        assert!(t.observe_step(&edit, false).is_empty(), "an edit resets");
+        assert!(t.give_up().is_none());
+        // A shell command that changes the workspace resets too.
+        let cmd = [call("shell", r#"{"command":"cargo add serde"}"#)];
+        for _ in 0..QUIET_GIVE_UP - 1 {
+            let _ = t.observe_step(&read, false);
+        }
+        let _ = t.observe_step(&cmd, false);
+        assert!(t.give_up().is_none(), "a shell edit resets the count");
+        // A bare read-only shell command does not reset: it is still a step
+        // with no word to the person.
+        let ls = [call("shell", r#"{"command":"ls"}"#)];
+        for _ in 0..QUIET_GIVE_UP {
+            let _ = t.observe_step(&ls, false);
+        }
+        assert!(t.give_up().is_some());
     }
 
     #[test]

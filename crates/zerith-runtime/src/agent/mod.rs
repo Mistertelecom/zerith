@@ -1349,7 +1349,7 @@ fn turn_body(
         acp_seen |= acp_compacted;
         last = (id, visible.clone(), out.reasoning.clone());
         let text_loop = stuck.observe_text(&visible);
-        let pace_note = stuck.observe_step(&out.calls);
+        let pace_note = stuck.observe_step(&out.calls, !visible.trim().is_empty());
         // A notice-only response has no model content and no call: keep it in
         // the transcript, but do not put an empty assistant turn on the wire.
         if !visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted {

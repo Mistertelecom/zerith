@@ -14,7 +14,7 @@
 //! 3. drop: if the summary failed or was not enough, the oldest turns go
 //!    (in memory only). A compaction failure never fails the turn.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
 use zerith_providers::ToolCall;
@@ -83,6 +83,9 @@ const PRUNE_KEEP_RESULTS: usize = 6;
 const DEDUPE_MIN_CHARS: usize = 200;
 /// An old tool result longer than this becomes one line.
 const DEMOTE_MIN_CHARS: usize = 2_000;
+/// A `read_file` result with fewer numbered lines than this is not worth
+/// replacing with a pointer to earlier reads.
+const DEDUPE_READ_MIN_LINES: usize = 10;
 
 /// Writes the summary of a span. A trait so tests (and hosts that prefer a
 /// cheaper model) can replace the model call.
@@ -255,9 +258,68 @@ impl History {
     // ponytail: no opencode-style "only if it frees 20k" floor; these passes
     // run only past the threshold, where any saving helps.
     pub fn cheap_passes(&mut self, budget: usize) -> (usize, usize) {
-        let deduped = self.dedupe_tools();
+        let deduped = self.dedupe_tools() + self.dedupe_reads();
         let demoted = self.demote_old_tools(PROTECT_TOKENS.min(budget / 2));
         (deduped, demoted)
+    }
+
+    /// An older `read_file` result whose numbered lines are all byte-identical
+    /// to lines read later in this turn (often the same file with a shifted
+    /// `offset`/`limit`) becomes one pointer; the newest copy stays whole.
+    /// The identical-args case is [`Self::dedupe_tools`]'s; this one catches
+    /// the overlapping re-reads after the context is pruned.
+    pub fn dedupe_reads(&mut self) -> usize {
+        let calls: Vec<Option<(String, String)>> = self
+            .call_of()
+            .into_iter()
+            .map(|c| c.map(|(n, a)| (n.to_string(), a.to_string())))
+            .collect();
+        let mut known: HashMap<String, HashMap<usize, String>> = HashMap::new();
+        let mut replaced = 0;
+        for i in (0..self.items.len()).rev() {
+            if self.items[i].msg.role != PRole::Tool {
+                continue;
+            }
+            let Some((name, args)) = &calls[i] else {
+                continue;
+            };
+            if name != "read_file" {
+                continue;
+            }
+            let Some(path) = serde_json::from_str::<serde_json::Value>(args)
+                .ok()
+                .and_then(|v| v["path"].as_str().map(str::to_string))
+            else {
+                continue;
+            };
+            let lines = numbered_lines(&self.items[i].msg.content);
+            if lines.len() < DEDUPE_READ_MIN_LINES {
+                continue;
+            }
+            let seen = known.entry(path.clone()).or_default();
+            let all_known = lines
+                .iter()
+                .all(|(n, text)| seen.get(n).map(String::as_str) == Some(text.as_str()));
+            if all_known {
+                let shown: String = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&path)
+                    .chars()
+                    .take(80)
+                    .collect();
+                self.items[i].msg.content = format!(
+                    "[the same {} lines of {shown} are read again later in this turn; identical content not repeated here]",
+                    lines.len()
+                );
+                replaced += 1;
+            } else {
+                for (n, text) in lines {
+                    seen.entry(n).or_insert(text);
+                }
+            }
+        }
+        replaced
     }
 
     /// Identical tool results (same tool, arguments and output: a repeated
@@ -534,6 +596,18 @@ impl History {
             }],
         );
     }
+}
+
+/// `read_file` result: numbered lines (`<n>\t<text>`), ignoring anything else.
+fn numbered_lines(content: &str) -> Vec<(usize, String)> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let (n, text) = line.split_once('\t')?;
+            let n: usize = n.trim().parse().ok()?;
+            Some((n, text.to_string()))
+        })
+        .collect()
 }
 
 /// One line for a demoted tool result: `[old output of <tool> (<args>)
@@ -2180,6 +2254,131 @@ mod tests {
                 arguments: args.into(),
             }],
         )
+    }
+
+    #[test]
+    fn an_overlapping_reread_keeps_only_the_newest_copy_of_the_read_lines() {
+        let body = |from: usize, n: usize| -> String {
+            (from..from + n)
+                .map(|i| format!("{i}\tline {i} of the file"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut h = items(vec![
+            // the oldest read of lines 1-20
+            call(
+                "r1",
+                "read_file",
+                r#"{"path":"src/a.rs","offset":1,"limit":20}"#,
+            ),
+            ChatMessage::tool("r1", body(1, 20)),
+            // a shift read of lines 5-10 is new information (not covered later)
+            call(
+                "r2",
+                "read_file",
+                r#"{"path":"src/a.rs","offset":5,"limit":6}"#,
+            ),
+            ChatMessage::tool("r2", body(5, 6)),
+            // lines 1-4 and 11-20 are read again together with 21-40
+            call(
+                "r3",
+                "read_file",
+                r#"{"path":"src/a.rs","offset":1,"limit":40}"#,
+            ),
+            ChatMessage::tool("r3", body(1, 40)),
+            // a read with new lines (41-60) is untouched
+            call(
+                "r4",
+                "read_file",
+                r#"{"path":"src/a.rs","offset":41,"limit":20}"#,
+            ),
+            ChatMessage::tool("r4", body(41, 20)),
+            // a short read below the threshold is left alone
+            call(
+                "rb1",
+                "read_file",
+                r#"{"path":"src/b.rs","offset":1,"limit":3}"#,
+            ),
+            ChatMessage::tool("rb1", body(1, 3)),
+            call(
+                "rb2",
+                "read_file",
+                r#"{"path":"src/b.rs","offset":1,"limit":3}"#,
+            ),
+            ChatMessage::tool("rb2", body(1, 3)),
+        ]);
+        let n = h.dedupe_reads();
+        assert_eq!(n, 1, "only r1 is fully contained in later copies");
+        let contents: Vec<&str> = h.items.iter().map(|i| i.msg.content.as_str()).collect();
+        assert!(
+            contents[1].contains("the same 20 lines of a.rs"),
+            "old copy 1-20 becomes one pointer: {}",
+            contents[1]
+        );
+        assert!(!contents[1].contains("line 1 of the file"), "body is gone");
+        assert!(
+            contents[3].contains("line 10 of the file"),
+            "r2 stays whole"
+        );
+        assert!(
+            contents[5].contains("line 39 of the file"),
+            "the wide copy stays whole"
+        );
+        assert!(
+            contents[7].contains("line 60 of the file"),
+            "read with new lines untouched"
+        );
+        assert!(
+            contents[11].contains("line 3 of the file"),
+            "short read untouched"
+        );
+        // Running again is a no-op.
+        assert_eq!(h.dedupe_reads(), 0);
+    }
+
+    #[test]
+    fn an_old_read_split_across_two_later_ones_is_still_a_pointer() {
+        let body = |from: usize, n: usize| -> String {
+            (from..from + n)
+                .map(|i| format!("{i}\tline {i} of the file"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut h = items(vec![
+            call("a", "read_file", r#"{"path":"f.rs","offset":1,"limit":20}"#),
+            ChatMessage::tool("a", body(1, 20)),
+            call("b", "read_file", r#"{"path":"f.rs","offset":1,"limit":10}"#),
+            ChatMessage::tool("b", body(1, 10)),
+            call(
+                "c",
+                "read_file",
+                r#"{"path":"f.rs","offset":11,"limit":10}"#,
+            ),
+            ChatMessage::tool("c", body(11, 10)),
+        ]);
+        assert_eq!(h.dedupe_reads(), 1);
+        assert!(h.items[1].msg.content.contains("the same 20 lines of f.rs"));
+        assert!(h.items[3].msg.content.contains("line 9 of the file"));
+        assert!(h.items[5].msg.content.contains("line 20 of the file"));
+    }
+
+    #[test]
+    fn the_same_read_twice_with_full_offset_is_caught_by_dedupe_tools() {
+        let content = (1..=20)
+            .map(|i| format!("{i}\tconteúdo {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let read = concat!(r#"{"path":"/tmp/a.txt","offset":1,"limit":20}"#);
+        let mut h = items(vec![
+            call("x1", "read_file", read),
+            ChatMessage::tool("x1", content.clone()),
+            call("x2", "read_file", read),
+            ChatMessage::tool("x2", content),
+        ]);
+        // dedupe_tools already points the second copy at the first (identical
+        // args); dedupe_reads must not double-count the already-replaced one.
+        assert_eq!(h.dedupe_tools(), 1);
+        assert_eq!(h.dedupe_reads(), 0);
     }
 
     fn items(msgs: Vec<ChatMessage>) -> History {

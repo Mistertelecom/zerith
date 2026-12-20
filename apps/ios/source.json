@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.0",
+      "version": "1.9.1",
       "versionDate": "2026-12-19",
-      "versionDescription": "Foto sob demanda no Gemini 4 Live e anexo de câmera no Chat, auto-reconexão Wi-Fi/4G (NWPathMonitor), contador de tempo/custo estimado no orb, controles de campo (mudo de mic, PTT e progresso de ferramentas ao vivo), viewer de Terminal ANSI nativo (SwiftTerm) e busca na conversa.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.12/Zerith-v1-9-0-unsigned.ipa",
-      "size": 2874933,
+      "versionDescription": "Aviso falado imediato no Gemini 4 Live quando o Zerith pausa para aprovação, fallback de TTS/legenda para nunca perder resultados se o Live cair/reconectar e reasoningEffort=low nos turnos de voz.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.13/Zerith-v1-9-1-unsigned.ipa",
+      "size": 2874847,
       "versions": [
+        {
+          "version": "1.9.1",
+          "buildVersion": "16",
+          "date": "2026-12-19",
+          "localizedDescription": "Aviso falado imediato no Gemini 4 Live quando o Zerith pausa para aprovação, fallback de TTS/legenda para nunca perder resultados se o Live cair/reconectar e reasoningEffort=low nos turnos de voz.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.13/Zerith-v1-9-1-unsigned.ipa",
+          "size": 2874847,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.0",
           "buildVersion": "15",

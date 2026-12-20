@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.4",
+      "version": "1.9.5",
       "versionDate": "2026-12-20",
-      "versionDescription": "Live com a mesma capacidade de execução do Zerith: entrega garantida de resultados e aprovações (scheduling + will_continue + fallback TTS), login OLT/SSH com segredo do cofre no AutoSafe sem aprovação extra, fila serializada de chamadas Live, sessão Voz marcada e correção do Bloco de notas/nova aba.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.16/Zerith-v1-9-4-unsigned.ipa",
-      "size": 2898816,
+      "versionDescription": "Cancelar e consultar status por voz ("para"/"como está?"), aprovação "aprovar sempre" para a sessão, proteção contra tool calls duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.17/Zerith-v1-9-5-unsigned.ipa",
+      "size": 2905995,
       "versions": [
+        {
+          "version": "1.9.5",
+          "buildVersion": "20",
+          "date": "2026-12-20",
+          "localizedDescription": "Cancelar e consultar status por voz ("para"/"como está?"), aprovação "aprovar sempre" para a sessão, proteção contra tool calls duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.17/Zerith-v1-9-5-unsigned.ipa",
+          "size": 2905995,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.4",
           "buildVersion": "19",

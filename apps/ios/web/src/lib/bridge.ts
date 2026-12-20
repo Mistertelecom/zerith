@@ -42,6 +42,7 @@ export type NativeAction =
   | 'voiceStartLive'
   | 'voiceStopLive'
   | 'voiceLiveToolResult'
+  | 'voiceLiveCue'
   | 'voiceSetToolActivity'
   | 'appReady';
 
@@ -472,6 +473,11 @@ export function nativeVoiceStopLive(): void {
 export function nativeVoiceLiveToolResult(callId: string, result: string): void {
   if (!hasNativeBridge() || !callId) return;
   callNative('voiceLiveToolResult', { callId, result }, 5000).catch(() => undefined);
+}
+
+export function nativeVoiceLiveCue(text: string): void {
+  if (!hasNativeBridge() || !text.trim()) return;
+  callNative('voiceLiveCue', { text }, 5000).catch(() => undefined);
 }
 
 export function nativeVoiceSetConfig(cfg: {

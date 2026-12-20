@@ -618,6 +618,12 @@ final class AppModel: NSObject, ObservableObject {
             voiceEngine.sendGeminiToolResponse(callId: callId, result: result)
             resolve(id, value: true)
 
+        case "voiceLiveCue":
+            if let text = AppModel.nonEmptyString(params["text"]) {
+                voiceEngine.sendLiveCue(text)
+            }
+            resolve(id, value: true)
+
         case "voiceSetToolActivity":
             let rawTools = (params["tools"] as? [[String: Any]]) ?? []
             let parsed: [VoiceToolActivity] = rawTools.compactMap { dict in

@@ -2,6 +2,7 @@ import {
   currentLifecycle,
   nativeNotifyLocal,
   nativeVoiceCancelSpeech,
+  nativeVoiceLiveCue,
   nativeVoiceLiveToolResult,
   nativeVoicePlayAudio,
   nativeVoiceSetApproval,
@@ -72,7 +73,16 @@ export class VoiceController {
   private conciergeAvailable: boolean | null = null;
   private geminiLiveAvailable: boolean | null = null;
   private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
-  private activeLiveCallTurns = new Map<string, string>();
+  private activeLiveStreams = new Map<
+    string,
+    {
+      turnId: string;
+      unsubscribe: () => void;
+      progressTimer: number | null;
+      lastToolLabel: string;
+      cuesSent: number;
+    }
+  >();
   private liveToolActivities: NativeVoiceToolActivity[] = [];
   private liveToolClearTimer: number | null = null;
   private disposed = false;
@@ -151,15 +161,13 @@ export class VoiceController {
           break;
         case 'liveToolCancelled':
           for (const cid of ev.ids || []) {
-            const tid = this.activeLiveCallTurns.get(cid);
-            this.activeLiveCallTurns.delete(cid);
-            if (tid) {
-              if (this.activeTurnId === tid) {
-                this.activeTurnId = null;
-                this.cleanupStream();
+            const entry = this.activeLiveStreams.get(cid);
+            if (entry) {
+              this.cleanupLiveStream(cid);
+              if (this.activeLiveStreams.size === 0) {
                 nativeVoiceSetApproval(null);
               }
-              void this.deps.client.cancelTurn(tid).catch(() => undefined);
+              void this.deps.client.cancelTurn(entry.turnId).catch(() => undefined);
             }
           }
           break;
@@ -322,34 +330,34 @@ export class VoiceController {
     }
 
     const turnId = started.turnId;
-    this.activeTurnId = turnId;
-    this.activeLiveCallTurns.set(callId, turnId);
     if (this.liveToolClearTimer !== null) {
       window.clearTimeout(this.liveToolClearTimer);
       this.liveToolClearTimer = null;
     }
-    this.liveToolActivities = [];
-    nativeVoiceSetToolActivity([]);
+    if (this.activeLiveStreams.size === 0) {
+      this.liveToolActivities = [];
+      nativeVoiceSetToolActivity([]);
+    }
     let partialText = '';
     let settled = false;
 
     const finish = (resultText: string, outcome: 'ok' | 'error' = 'ok') => {
       if (settled) return;
       settled = true;
-      this.activeLiveCallTurns.delete(callId);
-      nativeVoiceSetApproval(null);
-      if (this.activeTurnId === turnId) {
-        this.activeTurnId = null;
+      this.cleanupLiveStream(callId);
+      if (this.activeLiveStreams.size === 0) {
+        nativeVoiceSetApproval(null);
       }
-      this.cleanupStream();
-      if (this.liveToolActivities.length > 0) {
+      if (this.liveToolActivities.length > 0 && this.activeLiveStreams.size === 0) {
         this.liveToolActivities = this.liveToolActivities.map((t) =>
           t.status === 'running' ? { ...t, status: outcome } : t,
         );
         nativeVoiceSetToolActivity(this.liveToolActivities);
         this.liveToolClearTimer = window.setTimeout(() => {
-          this.liveToolActivities = [];
-          nativeVoiceSetToolActivity([]);
+          if (this.activeLiveStreams.size === 0) {
+            this.liveToolActivities = [];
+            nativeVoiceSetToolActivity([]);
+          }
           this.liveToolClearTimer = null;
         }, 5000);
       }
@@ -364,10 +372,10 @@ export class VoiceController {
       nativeVoiceLiveToolResult(callId, clipped);
     };
 
-    this.cleanupStream();
-    this.unsubscribeStream = this.deps.client.subscribeTurn(turnId, {
+    const unsubscribe = this.deps.client.subscribeTurn(turnId, {
       onEvent: (ev) => {
-        if (this.disposed || this.activeTurnId !== turnId) return;
+        if (this.disposed || !this.activeLiveStreams.has(callId)) return;
+        const streamEntry = this.activeLiveStreams.get(callId);
         switch (ev.type) {
           case 'delta': {
             const chunk = typeof ev.data?.text === 'string' ? ev.data.text : '';
@@ -379,6 +387,7 @@ export class VoiceController {
             const toolName = String(ev.data?.name || ev.data?.tool || 'ferramenta');
             const rawArgs = typeof ev.data?.args === 'string' ? ev.data.args : JSON.stringify(ev.data?.args || '');
             const summary = rawArgs.replace(/\s+/g, ' ').replace(/^{|}$/g, '').trim().slice(0, 60);
+            if (streamEntry) streamEntry.lastToolLabel = toolName;
             const existing = this.liveToolActivities.findIndex((t) => t.id === toolId);
             const item: NativeVoiceToolActivity = { id: toolId, name: toolName, summary, status: 'running' };
             if (existing >= 0) this.liveToolActivities[existing] = item;
@@ -431,11 +440,50 @@ export class VoiceController {
         }
       },
       onStatus: (status) => {
-        if (status === 'error' && this.activeTurnId === turnId) {
-          finish('Conexão perdida enquanto o Zerith executava a tarefa.');
+        if (status === 'error' && this.activeLiveStreams.has(callId)) {
+          finish('Conexão perdida enquanto o Zerith executava a tarefa.', 'error');
         }
       },
     });
+    const progressTimer = window.setInterval(() => {
+      const entry = this.activeLiveStreams.get(callId);
+      if (!entry || this.disposed) return;
+      if (entry.cuesSent >= 2) {
+        if (entry.progressTimer !== null) {
+          window.clearInterval(entry.progressTimer);
+          entry.progressTimer = null;
+        }
+        return;
+      }
+      entry.cuesSent += 1;
+      const label = entry.lastToolLabel || 'tarefa no PC';
+      nativeVoiceLiveCue(
+        `[SISTEMA] O Zerith ainda está executando (${label}) no PC. Se fizer sentido, dê um status bem curto em 1 frase.`,
+      );
+    }, 10_000);
+    this.activeLiveStreams.set(callId, {
+      turnId,
+      unsubscribe,
+      progressTimer,
+      lastToolLabel: '',
+      cuesSent: 0,
+    });
+  }
+
+  private cleanupLiveStream(callId: string): void {
+    const entry = this.activeLiveStreams.get(callId);
+    if (!entry) return;
+    if (entry.progressTimer !== null) {
+      window.clearInterval(entry.progressTimer);
+    }
+    entry.unsubscribe();
+    this.activeLiveStreams.delete(callId);
+  }
+
+  private cleanupAllLiveStreams(): void {
+    for (const callId of Array.from(this.activeLiveStreams.keys())) {
+      this.cleanupLiveStream(callId);
+    }
   }
 
   private async syncInventoryContextualTerms(): Promise<void> {
@@ -480,6 +528,7 @@ export class VoiceController {
     this.unsubscribeNative = null;
     this.unsubscribeLifecycle?.();
     this.unsubscribeLifecycle = null;
+    this.cleanupAllLiveStreams();
     this.cleanupStream();
   }
 
@@ -553,6 +602,7 @@ export class VoiceController {
     this.activeTurnId = null;
     this.ttsEpoch += 1;
     this.ttsChain = Promise.resolve();
+    this.cleanupAllLiveStreams();
     this.cleanupStream();
     this.splitter.reset();
     this.lastSpokenNorm = '';

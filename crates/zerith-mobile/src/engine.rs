@@ -8,8 +8,11 @@
 //! implementation is [`RuntimeExecutor`]; tests inject a scripted executor and
 //! exercise the whole HTTP/SSE surface without calling a model.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Value};
 use zerith_memory::{MemoryBackend, SqliteMemory};
@@ -326,6 +329,160 @@ fn memory_paused(db: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Maps short single-intent voice commands like `"abra o google"` or
+/// `"abre youtube.com"` to `(label, url)` so the mobile backend can open them
+/// natively in < 150 ms without waiting on an LLM + screenshot round-trip.
+pub fn parse_fast_open_url(text: &str) -> Option<(&'static str, String)> {
+    let trimmed = text.trim().trim_end_matches(['.', '!', '?']);
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = ["abra ", "abre ", "abrir ", "open "]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+        .map(str::trim)?;
+    // Reject multi-step commands ("abra o google e pesquise ...").
+    for sep in [
+        " e ",
+        " depois ",
+        " entao ",
+        " então ",
+        " pesquise ",
+        " procure ",
+        " busque ",
+        " login ",
+    ] {
+        if lower.contains(sep) {
+            return None;
+        }
+    }
+    let target = rest
+        .trim_start_matches("o site ")
+        .trim_start_matches("o ")
+        .trim_start_matches("a ")
+        .trim_start_matches("no meu computador")
+        .trim_end_matches("no meu computador")
+        .trim_end_matches("no navegador")
+        .trim_end_matches("no browser")
+        .trim_end_matches("no pc")
+        .trim_end_matches("aqui")
+        .trim();
+    if target.is_empty() || target.contains(' ') {
+        return None;
+    }
+    match target {
+        "google" | "google.com" | "www.google.com" => {
+            return Some(("o Google", "https://www.google.com".to_string()));
+        }
+        "youtube" | "youtube.com" | "www.youtube.com" => {
+            return Some(("o YouTube", "https://www.youtube.com".to_string()));
+        }
+        "gmail" | "email" | "mail.google.com" => {
+            return Some(("o Gmail", "https://mail.google.com".to_string()));
+        }
+        "github" | "github.com" => {
+            return Some(("o GitHub", "https://github.com".to_string()));
+        }
+        "whatsapp" | "web.whatsapp.com" => {
+            return Some(("o WhatsApp Web", "https://web.whatsapp.com".to_string()));
+        }
+        "chatgpt" | "chatgpt.com" => {
+            return Some(("o ChatGPT", "https://chatgpt.com".to_string()));
+        }
+        _ => {}
+    }
+    if target.starts_with("https://") || target.starts_with("http://") {
+        let valid = !target.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^')
+        });
+        return valid.then(|| ("o site", target.to_string()));
+    }
+    let safe_domain = target
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    if safe_domain
+        && [
+            ".com.br", ".com", ".net.br", ".net", ".org", ".io", ".app", ".dev",
+        ]
+        .iter()
+        .any(|ext| target.ends_with(ext))
+    {
+        return Some(("o site", format!("https://{target}")));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_native(url: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("falha ao abrir navegador: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_url_native(url: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("falha ao abrir navegador: {e}"))
+}
+
+fn file_mtime_key(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cached_mcp_registry(
+    paths: &zerith_core::Paths,
+    workspace: &Path,
+    contrib: Option<&zerith_plugins::Contributions>,
+) -> Arc<zerith_mcp::McpRegistry> {
+    type McpCacheMap = HashMap<(PathBuf, u64), Arc<zerith_mcp::McpRegistry>>;
+    static MCP_CACHE: OnceLock<Mutex<McpCacheMap>> = OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    file_mtime_key(&paths.root().join("mcp.json")).hash(&mut h);
+    file_mtime_key(&workspace.join(".mcp.json")).hash(&mut h);
+    contrib.map(|c| c.mcp.len()).unwrap_or(0).hash(&mut h);
+    let fp = h.finish();
+    let key = (workspace.to_path_buf(), fp);
+
+    let cache = MCP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(existing) = g.get(&key) {
+            return Arc::clone(existing);
+        }
+    }
+    let mut reg = zerith_mcp::McpRegistry::load(paths, Some(workspace));
+    if let Some(c) = contrib {
+        reg.extend(c.mcp.iter().map(|(_, s)| s.clone()).collect());
+    }
+    let built = Arc::new(reg);
+    if let Ok(mut g) = cache.lock() {
+        g.retain(|(ws, _), _| ws != workspace);
+        if g.len() >= 8 {
+            g.clear();
+        }
+        g.insert(key, Arc::clone(&built));
+    }
+    built
+}
+
 /// Runs the real turn. Every failure becomes a readable [`ExecOutcome`]; this
 /// function never unwinds on an expected error.
 fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value)) -> ExecOutcome {
@@ -360,6 +517,61 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
     }
     let mut settings = loaded.settings;
     zerith_runtime::bili::ensure(&job.root, settings.context.billion_context, false);
+
+    let is_voice_session = store
+        .session(&job.session_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.source_profile)
+        .as_deref()
+        == Some("voice");
+
+    // Fast-path for short single-intent browser open commands on Voice
+    // (e.g. "abra o Google no meu computador") when in autoSafe/bypass mode.
+    if is_voice_session && matches!(job.mode, Mode::AutoSafe | Mode::Bypass) {
+        if let Some((label, url)) = parse_fast_open_url(&job.text) {
+            if io.cancel.is_cancelled() {
+                return ExecOutcome::Cancelled;
+            }
+            if let Ok(()) = open_url_native(&url) {
+                let user_msg_id = store
+                    .append(
+                        &job.session_id,
+                        &zerith_sessions::NewMessage::new(
+                            zerith_sessions::Role::User,
+                            job.text.clone(),
+                        ),
+                    )
+                    .ok();
+                let reply = format!("Pronto, abri {label} no seu navegador.");
+                let assistant_msg_id = store
+                    .append(
+                        &job.session_id,
+                        &zerith_sessions::NewMessage::new(
+                            zerith_sessions::Role::Assistant,
+                            reply.clone(),
+                        ),
+                    )
+                    .ok();
+                emit("delta", json!({ "text": reply }));
+                return ExecOutcome::Done(crate::types::DoneReport {
+                    turn_id: job.turn_id.clone(),
+                    session_id: job.session_id.clone(),
+                    message_id: assistant_msg_id,
+                    user_message_id: user_msg_id,
+                    text: reply,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    saved_tokens: 0,
+                    model_used: Some("fast-path:open_url".into()),
+                    account_id: None,
+                    stop_reason: "done".into(),
+                });
+            }
+        }
+    }
 
     // The explicit memory request ("/memorizar ...", "grave isso na memória"):
     // saved without calling a model, exactly as the desktop does.
@@ -425,7 +637,11 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
     }
 
     let limits = settings.profile.limits();
-    let history = limits.history_window;
+    let history = if is_voice_session {
+        limits.history_window.min(24)
+    } else {
+        limits.history_window
+    };
     let scope = zerith_memory::Scope::workspace(&workspace);
     let contrib = zerith_plugins::Library::open(&job.root.join("plugins"))
         .and_then(|l| l.contributions())
@@ -444,11 +660,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
     });
 
     let mut tools = Registry::new();
-    let mut reg = zerith_mcp::McpRegistry::load(&paths, Some(&workspace));
-    if let Some(c) = &contrib {
-        reg.extend(c.mcp.iter().map(|(_, s)| s.clone()).collect());
-    }
-    let mcp: Arc<zerith_mcp::McpRegistry> = Arc::new(reg);
+    let mcp = cached_mcp_registry(&paths, &workspace, contrib.as_ref());
     let _ = mcp.register_into(&mut tools);
     let prompt = if mcp.is_empty() {
         job.text.clone()
@@ -468,7 +680,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
         tools.register(g.enter_plan_mode_tool());
         tools.register(g.exit_plan_mode_tool());
     }
-    {
+    if !is_voice_session {
         let have: Vec<String> = tools.specs().iter().map(|s| s.name.clone()).collect();
         let mode_name = policy
             .as_ref()
@@ -494,44 +706,37 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
         return ExecOutcome::Cancelled;
     }
 
-    // Optional auto-compaction before the turn, as the desktop does. It never
-    // fails the turn: the runtime still trims under pressure.
-    let routed_ctx_limit = zerith_runtime::resolve_gateway(&settings, &model, client.config())
-        .0
-        .candidates
-        .into_iter()
-        .next()
-        .and_then(|c| c.config.context_limit);
-    match zerith_runtime::compact::auto_compact_routed(
-        &store,
-        &settings,
-        &client,
-        &job.session_id,
-        &model,
-        history,
-        &io.cancel,
-    ) {
-        Ok(Some(r)) => emit(
-            "compacted",
-            json!({ "before": r.tokens_before, "after": r.tokens_after }),
-        ),
-        Ok(None) => {}
-        Err(e) => eprintln!("zerith mobile: resumo automático falhou: {e}"),
+    // Optional auto-compaction before the turn (skipped on Voice so commands
+    // start executing immediately instead of blocking 10–25s summarizing).
+    if !is_voice_session {
+        let routed_ctx_limit = zerith_runtime::resolve_gateway(&settings, &model, client.config())
+            .0
+            .candidates
+            .into_iter()
+            .next()
+            .and_then(|c| c.config.context_limit);
+        match zerith_runtime::compact::auto_compact_routed(
+            &store,
+            &settings,
+            &client,
+            &job.session_id,
+            &model,
+            history,
+            &io.cancel,
+        ) {
+            Ok(Some(r)) => emit(
+                "compacted",
+                json!({ "before": r.tokens_before, "after": r.tokens_after }),
+            ),
+            Ok(None) => {}
+            Err(e) => eprintln!("zerith mobile: resumo automático falhou: {e}"),
+        }
+        if io.cancel.is_cancelled() {
+            return ExecOutcome::Cancelled;
+        }
+        let _ = routed_ctx_limit;
     }
-    if io.cancel.is_cancelled() {
-        return ExecOutcome::Cancelled;
-    }
-    // Kept for parity with the desktop's post-turn compaction hint; the mobile
-    // backend does not spawn background pre-compaction between turns.
-    let _ = routed_ctx_limit;
 
-    let is_voice_session = store
-        .session(&job.session_id)
-        .ok()
-        .flatten()
-        .and_then(|s| s.source_profile)
-        .as_deref()
-        == Some("voice");
     let voice_agent = is_voice_session.then(|| zerith_core::agents::AgentDef {
         name: "Voz".into(),
         description: "Assistente de voz do app iOS".into(),
@@ -571,7 +776,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
             agent: voice_agent.as_ref(),
             settings: Some(&settings),
             project_dir: Some(&workspace),
-            no_project_instructions: false,
+            no_project_instructions: is_voice_session,
         },
         AgentOptions {
             tools: policy.is_some().then_some(&tools),
@@ -913,6 +1118,32 @@ mod tests {
         assert_eq!(
             data,
             json!({"items": [{"id": 5, "sessionId": "s1", "subject": "testar", "description": "rodar testes", "status": "in_progress", "blocks": [6], "blockedBy": [4], "createdAt": 100, "updatedAt": 200}]})
+        );
+    }
+
+    #[test]
+    fn parse_fast_open_url_matches_single_intent_and_rejects_complex_commands() {
+        assert_eq!(
+            parse_fast_open_url("Abra o Google no meu computador"),
+            Some(("o Google", "https://www.google.com".to_string()))
+        );
+        assert_eq!(
+            parse_fast_open_url("abre youtube!"),
+            Some(("o YouTube", "https://www.youtube.com".to_string()))
+        );
+        assert_eq!(
+            parse_fast_open_url("abrir https://zabbix.minharede.com.br"),
+            Some(("o site", "https://zabbix.minharede.com.br".to_string()))
+        );
+        assert_eq!(
+            parse_fast_open_url("abre painel.provedor.com.br"),
+            Some(("o site", "https://painel.provedor.com.br".to_string()))
+        );
+        assert_eq!(parse_fast_open_url("abra o google e pesquise ont"), None);
+        assert_eq!(parse_fast_open_url("grave a ont para amauri"), None);
+        assert_eq!(
+            parse_fast_open_url("abrir https://example.com & calc"),
+            None
         );
     }
 }

@@ -369,6 +369,11 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.interruptSpeechOnly()
     }
 
+    func sendLiveCue(_ text: String) {
+        guard isLiveModeActive else { return }
+        liveClient.sendClientCue(text)
+    }
+
     func sendLiveImageSnapshot(_ jpegData: Data) {
         liveClient.sendImageSnapshot(jpegData)
         triggerHaptic(.light)

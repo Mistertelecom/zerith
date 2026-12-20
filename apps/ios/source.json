@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.1",
-      "versionDate": "2026-12-19",
-      "versionDescription": "Aviso falado imediato no Gemini 4 Live quando o Zerith pausa para aprovação, fallback de TTS/legenda para nunca perder resultados se o Live cair/reconectar e reasoningEffort=low nos turnos de voz.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.13/Zerith-v1-9-1-unsigned.ipa",
-      "size": 2874847,
+      "version": "1.9.3",
+      "versionDate": "2026-12-20",
+      "versionDescription": "Abertura rápida de sites/navegador, correção do orb PTT + feed contínuo com contexto da sessão Voz, áudio em segundo plano (tela bloqueada), aprovação por voz segura (responder_aprovacao), botão Ouvir no Chat, avisos de progresso ao vivo e comandos paralelos no Live.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.15/Zerith-v1-9-3-unsigned.ipa",
+      "size": 2894791,
       "versions": [
+        {
+          "version": "1.9.3",
+          "buildVersion": "18",
+          "date": "2026-12-20",
+          "localizedDescription": "Abertura rápida de sites/navegador, correção do orb PTT + feed contínuo com contexto da sessão Voz, áudio em segundo plano (tela bloqueada), aprovação por voz segura (responder_aprovacao), botão Ouvir no Chat, avisos de progresso ao vivo e comandos paralelos no Live.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.15/Zerith-v1-9-3-unsigned.ipa",
+          "size": 2894791,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.1",
           "buildVersion": "16",

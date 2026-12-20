@@ -316,9 +316,10 @@ final class AppModel: NSObject, ObservableObject {
     /// `didEnterBackground`: mantém o escudo e avisa o JS (`"background"`).
     func handleAppDidEnterBackground() {
         isAppActive = false
-        voiceEngine.stopGeminiLive()
-        voiceEngine.stopListening(clearTranscript: false)
-        voiceEngine.cancelSpeech()
+        if !voiceEngine.isLiveModeActive {
+            voiceEngine.stopListening(clearTranscript: false)
+            voiceEngine.cancelSpeech()
+        }
         updatePrivacyShield()
         notifyLifecycle("background")
     }
@@ -583,10 +584,24 @@ final class AppModel: NSObject, ObservableObject {
                 resolveError(id, code: "invalid_params", message: "voiceStartLive exige wsUrl, model e voiceName.")
                 return
             }
+            let conversationContext = (params["conversationContext"] as? String) ?? ""
+            let rawFeed = (params["initialFeed"] as? [[String: Any]]) ?? []
+            let initialFeed: [VoiceFeedEntry] = rawFeed.compactMap { dict in
+                guard let text = AppModel.nonEmptyString(dict["text"]) else { return nil }
+                let role = (dict["role"] as? String) == "user" ? "user" : "assistant"
+                let entryId = AppModel.nonEmptyString(dict["id"]) ?? UUID().uuidString
+                return VoiceFeedEntry(id: entryId, role: role, text: text)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.isVoiceExpanded = true
-                self.voiceEngine.startGeminiLive(wsUrl: wsUrl, model: model, voiceName: voiceName)
+                self.voiceEngine.startGeminiLive(
+                    wsUrl: wsUrl,
+                    model: model,
+                    voiceName: voiceName,
+                    conversationContext: conversationContext,
+                    initialFeed: initialFeed
+                )
             }
             resolve(id, value: true)
 

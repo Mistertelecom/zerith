@@ -33,6 +33,13 @@ struct VoiceToolActivity: Identifiable, Equatable {
     let status: String
 }
 
+/// Entrada no histórico contínuo exibido dentro da própria tela de Voz.
+struct VoiceFeedEntry: Identifiable, Equatable {
+    let id: String
+    let role: String // "user" ou "assistant"
+    let text: String
+}
+
 /// Motor nativo de voz do Zerith iOS:
 /// - STT em tempo real (`AVAudioEngine` + `SFSpeechRecognizer`, `pt-BR`, reconhecedor Siri na nuvem);
 /// - Nível de áudio suavizado (RMS 0...1) para animar o orb em 60/120 fps;
@@ -59,6 +66,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var liveElapsedSeconds: Int = 0
     @Published var liveEstimatedCostBrl: Double = 0
     @Published var activeTools: [VoiceToolActivity] = []
+    @Published var conversationFeed: [VoiceFeedEntry] = []
     @Published var turnMode: String = "default"
     @Published var orbStyle: String = "fluid"
     @Published var approval: VoiceApprovalRequest?
@@ -174,6 +182,11 @@ final class VoiceEngine: NSObject, ObservableObject {
             guard let self = self, self.isLiveModeActive else { return }
             self.spokenCaption = text
         }
+        liveClient.onTurnCommitted = { [weak self] userText, assistantText in
+            guard let self = self else { return }
+            self.appendFeed(role: "user", text: userText)
+            self.appendFeed(role: "assistant", text: assistantText)
+        }
         liveClient.onAudioLevel = { [weak self] energy, bass, mid, treble in
             guard let self = self, self.isLiveModeActive else { return }
             let alpha = energy > self.audioLevel ? 0.42 : 0.18
@@ -185,6 +198,38 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.onToolCall = { [weak self] callId, pedido in
             guard let self = self else { return }
             self.onLiveToolCall?(callId, pedido)
+        }
+        liveClient.onApprovalToolCall = { [weak self] callId, decisao in
+            guard let self = self else { return }
+            guard let current = self.approval else {
+                self.liveClient.sendFunctionResponse(
+                    callId: callId,
+                    name: "responder_aprovacao",
+                    result: "Não há nenhuma aprovação pendente no momento."
+                )
+                return
+            }
+            if decisao == "deny" {
+                self.respondApproval("deny")
+                self.liveClient.sendFunctionResponse(
+                    callId: callId,
+                    name: "responder_aprovacao",
+                    result: "Ação negada e cancelada."
+                )
+            } else if current.allowVoiceConfirm {
+                self.respondApproval("approve")
+                self.liveClient.sendFunctionResponse(
+                    callId: callId,
+                    name: "responder_aprovacao",
+                    result: "Ação aprovada por voz; o Zerith está executando."
+                )
+            } else {
+                self.liveClient.sendFunctionResponse(
+                    callId: callId,
+                    name: "responder_aprovacao",
+                    result: "Esta ação é crítica/destrutiva e exige confirmação manual no botão da tela do iPhone."
+                )
+            }
         }
         liveClient.onToolCallCancelled = { [weak self] ids in
             guard let self = self else { return }
@@ -242,8 +287,30 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     // MARK: - Gemini Live (Full-Duplex)
 
-    func startGeminiLive(wsUrl: String, model: String, voiceName: String) {
+    func appendFeed(role: String, text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if let last = conversationFeed.last, last.role == role, last.text == clean {
+            return
+        }
+        let clipped = clean.count > 320 ? String(clean.prefix(320)) + "…" : clean
+        conversationFeed.append(VoiceFeedEntry(id: UUID().uuidString, role: role, text: clipped))
+        if conversationFeed.count > 20 {
+            conversationFeed.removeFirst(conversationFeed.count - 20)
+        }
+    }
+
+    func startGeminiLive(
+        wsUrl: String,
+        model: String,
+        voiceName: String,
+        conversationContext: String = "",
+        initialFeed: [VoiceFeedEntry] = []
+    ) {
         DispatchQueue.main.async {
+            if self.conversationFeed.isEmpty && !initialFeed.isEmpty {
+                self.conversationFeed = Array(initialFeed.suffix(20))
+            }
             self.errorMessage = nil
             self.approval = nil
             self.cancelSpeechInternal()
@@ -275,7 +342,8 @@ final class VoiceEngine: NSObject, ObservableObject {
                         wsUrl: wsUrl,
                         model: model,
                         voiceName: voiceName,
-                        contextualTerms: self.mergedContextualStrings()
+                        contextualTerms: self.mergedContextualStrings(),
+                        conversationContext: conversationContext
                     )
                     self.triggerHaptic(.light)
                 }
@@ -288,6 +356,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             // Se o WebSocket Live caiu ou reconectou durante a execução do Zerith,
             // nunca descarte a resposta: mostre na legenda e fale localmente.
             DispatchQueue.main.async {
+                self.appendFeed(role: "assistant", text: result)
                 self.spokenCaption = result
                 self.phase = .speaking
                 self.statusText = "Resultado do Zerith"
@@ -1116,8 +1185,11 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.triggerHaptic(.warning)
                 if self.isLiveModeActive {
                     let snippet = String(req.detail.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+                    let instruction = req.allowVoiceConfirm
+                        ? "O usuário pode tocar na tela ou dizer 'aprovar' ou 'negar' por voz (se ele confirmar, chame responder_aprovacao)."
+                        : "Esta ação é crítica/destrutiva: peça para tocar no botão na tela do iPhone."
                     self.liveClient.sendClientCue(
-                        "[SISTEMA] O Zerith pausou aguardando aprovação na tela do iPhone para: \(req.title) (\(snippet)). Avise o usuário em 1 frase curta e natural para aprovar ou negar na tela."
+                        "[SISTEMA] O Zerith pausou aguardando aprovação para: \(req.title) (\(snippet)). Avise em 1 frase curta e natural. \(instruction)"
                     )
                 }
                 if voiceConfirmAllowed {

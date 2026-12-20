@@ -86,6 +86,10 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 
 	<!-- Launch screen nativa: fundo obsidiana + marca Z (mesma cor/imagem do SplashView). -->
 	<key>UILaunchScreen</key>

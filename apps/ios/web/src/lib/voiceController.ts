@@ -201,6 +201,61 @@ export class VoiceController {
     }
   }
 
+  private async loadVoiceContextSummary(): Promise<{
+    conversationContext: string;
+    initialFeed: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
+  }> {
+    const cleanLine = (raw: string) =>
+      raw
+        .replace(/```[\s\S]*?```/g, ' [código] ')
+        .replace(/[*`#]+/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const fromRecent = () => {
+      const items = this.recentTurns.slice(-10).map((t, i) => ({
+        id: `recent-${i}`,
+        role: t.role,
+        text: cleanLine(t.text).slice(0, 280),
+      })).filter((t) => t.text.length > 0);
+      const context = items
+        .map((t) => `${t.role === 'user' ? 'Usuário' : 'Zerith'}: ${t.text}`)
+        .join('\n')
+        .slice(-2400);
+      return { conversationContext: context, initialFeed: items };
+    };
+
+    try {
+      const loadRemote = async () => {
+        const sid = await this.ensureSession();
+        const res = await this.deps.client.getSession(sid, 24);
+        const filtered = (res.messages || [])
+          .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+          .filter((m) => {
+            const c = m.content.trim();
+            return c.length > 0 && !c.startsWith('<system-reminder>') && !c.startsWith('[clock]');
+          })
+          .slice(-10);
+        if (filtered.length === 0) return fromRecent();
+        const initialFeed = filtered.map((m) => ({
+          id: `msg-${m.id}`,
+          role: (m.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+          text: cleanLine(m.content).slice(0, 280),
+        })).filter((t) => t.text.length > 0);
+        const conversationContext = initialFeed
+          .map((t) => `${t.role === 'user' ? 'Usuário' : 'Zerith'}: ${t.text}`)
+          .join('\n')
+          .slice(-2400);
+        return { conversationContext, initialFeed };
+      };
+      const timeout = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500));
+      const fetched = await Promise.race([loadRemote(), timeout]);
+      return fetched ?? fromRecent();
+    } catch {
+      return fromRecent();
+    }
+  }
+
   private async handleLiveStartRequested(): Promise<void> {
     if (!this.shouldUseGeminiLive()) {
       nativeVoiceStart({ forceFallback: true });
@@ -209,12 +264,17 @@ export class VoiceController {
     nativeVoiceSetState('thinking', { status: 'Obtendo sessão Live...' });
     try {
       const voice = getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede';
-      const live = await this.deps.client.createVoiceLiveToken(voice);
+      const [live, ctx] = await Promise.all([
+        this.deps.client.createVoiceLiveToken(voice),
+        this.loadVoiceContextSummary(),
+      ]);
       if (this.disposed) return;
       nativeVoiceStartLive({
         wsUrl: live.wsUrl,
         model: live.model,
         voiceName: live.voiceName,
+        conversationContext: ctx.conversationContext,
+        initialFeed: ctx.initialFeed,
       });
     } catch {
       if (this.disposed) return;

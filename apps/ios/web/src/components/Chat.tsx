@@ -21,12 +21,22 @@ import {
   Square,
   Trash2,
   TriangleAlert,
+  Volume2,
   WifiOff,
   X,
 } from 'lucide-react';
 import { useApp, type ChatHandoff } from '../app-context';
-import { getTurnMode, PREF_KEYS, setPref } from '../lib/storage';
-import { currentLifecycle, nativeNotifyLocal, nativeVoiceSetConfig } from '../lib/bridge';
+import { getPref, getTurnMode, PREF_KEYS, setPref } from '../lib/storage';
+import {
+  currentLifecycle,
+  isNative,
+  nativeNotifyLocal,
+  nativeVoiceCancelSpeech,
+  nativeVoicePlayAudio,
+  nativeVoiceSetConfig,
+  nativeVoiceSpeak,
+} from '../lib/bridge';
+import { cleanForSpeech } from '../lib/voiceSentences';
 import { BrandMark, ProviderDot } from './Brand';
 import { Markdown } from './Markdown';
 import { BottomSheet } from './Sheet';
@@ -213,6 +223,8 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | number | null>(null);
+  const speakEpochRef = useRef(0);
   const [sheet, setSheet] = useState<SheetKind>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renameBusy, setRenameBusy] = useState(false);
@@ -360,6 +372,15 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       aliveRef.current = false;
       subRef.current?.();
       subRef.current = null;
+      speakEpochRef.current += 1;
+      nativeVoiceCancelSpeech();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          /* noop */
+        }
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -529,6 +550,67 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       }
     },
     [app, client, steering],
+  );
+
+  const toggleSpeakMessage = useCallback(
+    async (id: string | number, rawContent: string) => {
+      if (speakingMsgId === id) {
+        speakEpochRef.current += 1;
+        setSpeakingMsgId(null);
+        nativeVoiceCancelSpeech();
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            /* noop */
+          }
+        }
+        return;
+      }
+      const clean = cleanForSpeech(rawContent).slice(0, 1400);
+      if (!clean) return;
+      const epoch = ++speakEpochRef.current;
+      setSpeakingMsgId(id);
+      app.haptic('light');
+      if (isNative()) {
+        try {
+          const ttsModel = getPref(PREF_KEYS.voiceTtsModel) || undefined;
+          const res = await client.voiceTts({ text: clean, model: ttsModel });
+          if (speakEpochRef.current !== epoch || !aliveRef.current) return;
+          if (res.audioBase64) {
+            nativeVoicePlayAudio(res.audioBase64);
+          } else {
+            nativeVoiceSpeak(clean);
+          }
+        } catch {
+          if (speakEpochRef.current !== epoch || !aliveRef.current) return;
+          nativeVoiceSpeak(clean);
+        }
+        window.setTimeout(() => {
+          if (speakEpochRef.current === epoch && aliveRef.current) {
+            setSpeakingMsgId(null);
+          }
+        }, Math.min(25_000, Math.max(4_000, clean.length * 65)));
+      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(clean);
+          u.lang = 'pt-BR';
+          u.onend = () => {
+            if (speakEpochRef.current === epoch && aliveRef.current) setSpeakingMsgId(null);
+          };
+          u.onerror = () => {
+            if (speakEpochRef.current === epoch && aliveRef.current) setSpeakingMsgId(null);
+          };
+          window.speechSynthesis.speak(u);
+        } catch {
+          if (speakEpochRef.current === epoch && aliveRef.current) setSpeakingMsgId(null);
+        }
+      } else {
+        setSpeakingMsgId(null);
+      }
+    },
+    [app, client, speakingMsgId],
   );
 
   const handlePickImages = useCallback(
@@ -1271,14 +1353,29 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                         <span>{historyMetaBits.join(' · ')}</span>
                       </span>
                       {m.content.trim() ? (
-                        <button
-                          type="button"
-                          className="copy-answer-btn"
-                          onClick={() => void copyAnswer(m.content)}
-                          aria-label="Copiar resposta"
-                        >
-                          <Copy size={13} aria-hidden="true" /> Copiar
-                        </button>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="copy-answer-btn"
+                            onClick={() => void toggleSpeakMessage(m.id, m.content)}
+                            aria-label={speakingMsgId === m.id ? 'Parar leitura' : 'Ouvir resposta'}
+                          >
+                            {speakingMsgId === m.id ? (
+                              <Square size={11} fill="currentColor" aria-hidden="true" />
+                            ) : (
+                              <Volume2 size={13} aria-hidden="true" />
+                            )}
+                            {speakingMsgId === m.id ? 'Parar' : 'Ouvir'}
+                          </button>
+                          <button
+                            type="button"
+                            className="copy-answer-btn"
+                            onClick={() => void copyAnswer(m.content)}
+                            aria-label="Copiar resposta"
+                          >
+                            <Copy size={13} aria-hidden="true" /> Copiar
+                          </button>
+                        </span>
                       ) : null}
                     </footer>
                   </article>

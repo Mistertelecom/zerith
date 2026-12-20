@@ -500,6 +500,10 @@ private struct VoiceFullscreenView: View {
                         .onChanged { _ in
                             guard !isPressingOrb else { return }
                             isPressingOrb = true
+                            if voice.isLiveModeActive && voice.isPushToTalk {
+                                voice.setPttPressed(true)
+                                return
+                            }
                             let item = DispatchWorkItem {
                                 voice.beginHoldToTalk()
                             }
@@ -510,6 +514,10 @@ private struct VoiceFullscreenView: View {
                             holdWorkItem?.cancel()
                             holdWorkItem = nil
                             isPressingOrb = false
+                            if voice.isLiveModeActive && voice.isPushToTalk {
+                                voice.setPttPressed(false)
+                                return
+                            }
                             if voice.isHoldToTalk {
                                 voice.endHoldToTalk()
                             } else {
@@ -565,28 +573,71 @@ private struct VoiceFullscreenView: View {
                             .foregroundColor(Color(red: 1.0, green: 0.62, blue: 0.62))
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 28)
-                    } else if voice.phase == .listening || voice.phase == .thinking || voice.phase == .acting {
-                        ScrollView(.vertical, showsIndicators: false) {
-                            Text(voice.transcript.isEmpty ? "Ex.: \"grave a ONT disponível para Amauri\"" : voice.transcript)
-                                .font(.system(size: 19, weight: .medium))
-                                .foregroundColor(voice.transcript.isEmpty ? ZerithPalette.labelSecondary.opacity(0.75) : .white)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity)
-                                .padding(.horizontal, 28)
+                    } else if !voice.conversationFeed.isEmpty || !voice.transcript.isEmpty || !voice.spokenCaption.isEmpty {
+                        ScrollViewReader { proxy in
+                            ScrollView(.vertical, showsIndicators: false) {
+                                VStack(spacing: 8) {
+                                    ForEach(voice.conversationFeed.suffix(12)) { entry in
+                                        HStack {
+                                            if entry.role == "user" { Spacer(minLength: 36) }
+                                            Text(entry.text)
+                                                .font(.system(size: 13.5, weight: entry.role == "user" ? .medium : .regular))
+                                                .foregroundColor(entry.role == "user" ? .white : Color.white.opacity(0.88))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 8)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                        .fill(entry.role == "user" ? palette.primary.opacity(0.18) : Color.white.opacity(0.06))
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                        .stroke(entry.role == "user" ? palette.primary.opacity(0.32) : Color.white.opacity(0.08), lineWidth: 1)
+                                                )
+                                            if entry.role != "user" { Spacer(minLength: 36) }
+                                        }
+                                        .id(entry.id)
+                                    }
+
+                                    if voice.phase == .listening || voice.phase == .thinking || voice.phase == .acting {
+                                        if !voice.transcript.isEmpty {
+                                            HStack {
+                                                Spacer(minLength: 28)
+                                                Text(voice.transcript)
+                                                    .font(.system(size: 15.5, weight: .medium))
+                                                    .foregroundColor(.white)
+                                                    .multilineTextAlignment(.trailing)
+                                            }
+                                            .id("live-bottom")
+                                        }
+                                    } else if !voice.spokenCaption.isEmpty {
+                                        HStack {
+                                            Text(voice.spokenCaption)
+                                                .font(.system(size: 14.5))
+                                                .foregroundColor(Color.white.opacity(0.94))
+                                                .multilineTextAlignment(.leading)
+                                            Spacer(minLength: 28)
+                                        }
+                                        .id("live-bottom")
+                                    }
+                                }
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 4)
+                            }
+                            .frame(maxHeight: 168)
+                            .onChange(of: voice.conversationFeed.count) { _ in
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(voice.conversationFeed.last?.id, anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: voice.transcript) { _ in
+                                proxy.scrollTo("live-bottom", anchor: .bottom)
+                            }
+                            .onChange(of: voice.spokenCaption) { _ in
+                                proxy.scrollTo("live-bottom", anchor: .bottom)
+                            }
                         }
-                        .frame(maxHeight: 124)
-                    } else if !voice.spokenCaption.isEmpty {
-                        ScrollView(.vertical, showsIndicators: false) {
-                            Text(voice.spokenCaption)
-                                .font(.system(size: 16.5, weight: .regular))
-                                .foregroundColor(Color.white.opacity(0.92))
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity)
-                                .padding(.horizontal, 28)
-                        }
-                        .frame(maxHeight: 124)
                     } else {
-                        Text("Toque para falar ou segure o orb em locais barulhentos.")
+                        Text("Ex.: \"abra o Google no meu computador\" ou \"grave a ONT disponível para Amauri\"")
                             .font(.system(size: 14))
                             .foregroundColor(ZerithPalette.labelSecondary)
                             .multilineTextAlignment(.center)
@@ -902,7 +953,7 @@ private struct VoiceFullscreenView: View {
             return
         }
         if voice.isLiveModeActive && voice.phase != .approval {
-            voice.stopGeminiLive()
+            voice.toggleMicMute()
             return
         }
         switch voice.phase {

@@ -910,7 +910,8 @@ mod imp {
     fn launch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
         let command = str_arg(args, "command")?;
         let wait = secs(args);
-        if !args["new_instance"].as_bool().unwrap_or(false) {
+        let has_url = command.contains("http://") || command.contains("https://");
+        if !args["new_instance"].as_bool().unwrap_or(false) && !has_url {
             if let Some(w) = already_open(command) {
                 return Ok(format!(
                     "Already open, not started again (pass new_instance: true for a second copy):\n{}\n\n{}",
@@ -968,6 +969,11 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
             None => {
                 let still = !pids().is_empty();
                 let out = exec.host.jobs().read(&job).unwrap_or_default();
+                if has_url && !still && out.contains("exit 0") {
+                    return Ok(format!(
+                        "URL handed off to existing browser window ({job}).\n{out}"
+                    ));
+                }
                 let why = if still {
                     format!(
                         "no window appeared within {}s (it is still running)",

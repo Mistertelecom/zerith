@@ -18,10 +18,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onOutputTranscript: ((String) -> Void)?
     var onAudioLevel: ((Double, Double, Double, Double) -> Void)?
     var onToolCall: ((String, String) -> Void)?
+    var onApprovalToolCall: ((String, String) -> Void)?
     var onToolCallCancelled: (([String]) -> Void)?
     var onGoAway: (() -> Void)?
     var onReconnectRequested: (() -> Void)?
     var onUsageTick: ((Int, Double) -> Void)?
+    var onTurnCommitted: ((String, String) -> Void)?
     var onDisconnected: ((String?) -> Void)?
     var onError: ((String) -> Void)?
 
@@ -106,6 +108,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var model: String = "models/gemini-4-live"
     private var voiceName: String = "Aoede"
     private var activeContextualTerms: [String] = []
+    private var activeConversationContext: String = ""
     private var sessionResumptionHandle: String?
     private var resumptionSavedAt: Date?
     private static let resumptionMaxAgeSeconds: TimeInterval = 600.0
@@ -187,15 +190,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     Fale sempre em português brasileiro natural, fluido, direto e cordial, como uma conversa rápida por telefone.
     Regras obrigatórias:
     1. Você é apenas a interface de conversa. Você NÃO tem acesso direto a OLTs, ONTs, SSH, clientes, inventário, memória, arquivos, código ou ao PC.
-    2. Para QUALQUER pedido técnico, consulta de cliente, rede (OLT, ONT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, memória, inventário, arquivos ou tarefa no PC, chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo e claro (preserve nomes de clientes, modelos e detalhes).
-    3. Como `executar_no_zerith` é assíncrona (`NON_BLOCKING`), avise rapidamente de forma natural (em 1 frase curta) que já mandou o Zerith verificar/executar e continue conversando naturalmente enquanto espera o resultado.
-    4. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código).
-    5. Nunca invente resultados técnicos ou finja que executou algo sem o retorno de `executar_no_zerith`.
-    6. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
-    7. Se o usuário enviar uma foto (ex.: etiqueta de ONT com Serial/MAC ou tela de erro de equipamento), leia todos os códigos e mensagens visíveis com atenção e, se for pedido de ação ou consulta, chame `executar_no_zerith(pedido)` já com esses dados exatos.
+    2. O Zerith no PC consegue: abrir navegadores, sites (ex.: Google, YouTube, painéis) e programas via `desktop_inspect`, inspecionar tela, operar OLTs/ONTs/GPON/PPPoE/VLAN/MikroTik (Parks, Huawei, ZTE, Fiberhome, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, consultar inventário, memória, arquivos, código e skills.
+    3. Para QUALQUER pedido técnico, consulta de cliente, rede, memória, inventário, arquivos ou tarefa no PC (inclusive abrir sites/navegador/programas), chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo e claro (preserve nomes de clientes, URLs, modelos e detalhes).
+    4. Como `executar_no_zerith` é assíncrona (`NON_BLOCKING`), avise rapidamente de forma natural (em 1 frase curta) que já mandou o Zerith verificar/executar e continue conversando naturalmente enquanto espera o resultado.
+    5. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código).
+    6. Nunca invente resultados técnicos ou finja que executou algo sem o retorno de `executar_no_zerith`.
+    7. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
+    8. Se o usuário enviar uma foto (ex.: etiqueta de ONT com Serial/MAC ou tela de erro de equipamento), leia todos os códigos e mensagens visíveis com atenção e, se for pedido de ação ou consulta, chame `executar_no_zerith(pedido)` já com esses dados exatos.
+    9. Use sempre o histórico recente fornecido abaixo como contexto contínuo desta conversa — saiba exatamente o que já foi pedido e feito antes mesmo se o microfone foi pausado ou reconectado.
     """
 
-    func connect(wsUrl: String, model: String, voiceName: String, contextualTerms: [String] = []) {
+    func connect(
+        wsUrl: String,
+        model: String,
+        voiceName: String,
+        contextualTerms: [String] = [],
+        conversationContext: String = ""
+    ) {
         disconnect(reason: nil, notify: false, clearResumption: false)
 
         guard let url = URL(string: wsUrl) else {
@@ -209,6 +220,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.model = model
         self.voiceName = voiceName
         self.activeContextualTerms = contextualTerms
+        self.activeConversationContext = conversationContext.trimmingCharacters(in: .whitespacesAndNewlines)
         self.isDisconnecting = false
         self.didEmitDisconnect = false
         self.isSetupComplete = false
@@ -354,8 +366,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     @discardableResult
-    func sendToolResponse(callId: String, result: String) -> Bool {
-        decrementToolCalls()
+    func sendFunctionResponse(callId: String, name: String, result: String) -> Bool {
         guard isConnected, isSetupComplete, !isDisconnecting, webSocketTask != nil else {
             return false
         }
@@ -364,7 +375,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 "functionResponses": [
                     [
                         "id": callId,
-                        "name": "executar_no_zerith",
+                        "name": name,
                         "response": [
                             "result": result,
                             "scheduling": "WHEN_IDLE",
@@ -375,6 +386,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         ]
         sendJSON(payload)
         return true
+    }
+
+    @discardableResult
+    func sendToolResponse(callId: String, result: String) -> Bool {
+        decrementToolCalls()
+        return sendFunctionResponse(callId: callId, name: "executar_no_zerith", result: result)
     }
 
     func disconnect(clearResumption: Bool = true) {
@@ -609,6 +626,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         if !terms.isEmpty {
             promptText += "\nClientes, equipamentos e termos conhecidos desta rede: \(terms.joined(separator: ", "))."
         }
+        if !activeConversationContext.isEmpty {
+            promptText += "\n\nContexto recente desta conversa (use para manter continuidade):\n\(activeConversationContext)"
+        }
         var setupInner: [String: Any] = [
             "model": model,
             "generationConfig": [
@@ -650,6 +670,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                                     ],
                                 ],
                                 "required": ["pedido"],
+                            ],
+                        ],
+                        [
+                            "name": "responder_aprovacao",
+                            "description": "Aprova ou nega uma ação pendente do Zerith quando o usuário disser explicitamente 'aprovar'/'pode fazer'/'sim' ou 'negar'/'cancelar'. Só funciona para ações não-destrutivas; comandos críticos ainda exigem toque na tela.",
+                            "behavior": "NON_BLOCKING",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "decisao": [
+                                        "type": "STRING",
+                                        "description": "Use 'approve' para aprovar ou 'deny' para negar/cancelar.",
+                                    ],
+                                ],
+                                "required": ["decisao"],
                             ],
                         ],
                     ],
@@ -777,6 +812,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                     } else {
                         sendToolResponse(callId: callId, result: "Erro: parâmetro 'pedido' vazio.")
                     }
+                } else if name == "responder_aprovacao" {
+                    let args = (call["args"] as? [String: Any]) ?? [:]
+                    let raw = ((args["decisao"] as? String) ?? "")
+                        .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let normalized: String
+                    if ["approve", "aprovar", "pode", "sim", "confirmar", "ok"].contains(where: { raw.contains($0) }) {
+                        normalized = "approve"
+                    } else if ["deny", "negar", "cancelar", "recusar", "nao"].contains(where: { raw.contains($0) }) {
+                        normalized = "deny"
+                    } else {
+                        sendFunctionResponse(callId: callId, name: "responder_aprovacao", result: "Erro: informe 'approve' ou 'deny'.")
+                        continue
+                    }
+                    DispatchQueue.main.async {
+                        self.onApprovalToolCall?(callId, normalized)
+                    }
                 }
             }
         }
@@ -834,8 +886,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             }
 
             if let turnComplete = serverContent["turnComplete"] as? Bool, turnComplete {
+                let committedUser = accumulatedInputTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                let committedAssistant = accumulatedOutputTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 accumulatedInputTranscript = ""
                 accumulatedOutputTranscript = ""
+                if !committedUser.isEmpty || !committedAssistant.isEmpty {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onTurnCommitted?(committedUser, committedAssistant)
+                    }
+                }
                 audioQueue.async { [weak self] in
                     guard let self = self else { return }
                     let idle = !self.isPlaybackOrCooldownActive(now: Date().timeIntervalSinceReferenceDate)

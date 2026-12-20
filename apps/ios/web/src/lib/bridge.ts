@@ -457,6 +457,8 @@ export function nativeVoiceStartLive(cfg: {
   wsUrl: string;
   model: string;
   voiceName: string;
+  conversationContext?: string;
+  initialFeed?: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
 }): void {
   if (!hasNativeBridge()) return;
   callNative('voiceStartLive', cfg, 8000).catch(() => undefined);

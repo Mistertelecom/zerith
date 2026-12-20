@@ -483,6 +483,18 @@ fn cached_mcp_registry(
     built
 }
 
+/// Whether a session should run with the lean Voice profile. Covers both the
+/// tagged singleton (`source_profile = "voice"`) and the legacy untagged
+/// `"Voz"` session that old iOS builds reused by title without tagging it.
+fn session_is_voice(s: &zerith_sessions::Session) -> bool {
+    s.source_profile.as_deref() == Some("voice")
+        || s.source_id.as_deref() == Some("ios-voice")
+        || (s.source_profile.is_none()
+            && s.source_id.is_none()
+            && s.source == zerith_sessions::SessionSource::Native
+            && s.title.trim().eq_ignore_ascii_case("voz"))
+}
+
 /// Runs the real turn. Every failure becomes a readable [`ExecOutcome`]; this
 /// function never unwinds on an expected error.
 fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value)) -> ExecOutcome {
@@ -518,13 +530,18 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
     let mut settings = loaded.settings;
     zerith_runtime::bili::ensure(&job.root, settings.context.billion_context, false);
 
-    let is_voice_session = store
-        .session(&job.session_id)
-        .ok()
-        .flatten()
-        .and_then(|s| s.source_profile)
-        .as_deref()
-        == Some("voice");
+    // A Voice session is the tagged singleton (`profile = "voice"`), plus the
+    // legacy untagged "Voz" row that older app builds adopted by title before
+    // `ensure_tagged_session` existed. Without the legacy fallback those turns
+    // ran as plain chat and silently lost the voice profile and fast paths.
+    let session = store.session(&job.session_id).ok().flatten();
+    let is_voice_session = session.as_ref().is_some_and(session_is_voice);
+    // Voice + AutoSafe: the spoken command is the consent for routine OLT/SSH
+    // work, including typing device vault passwords into an open terminal.
+    zerith_runtime::pipeline::set_voice_autonomous(
+        &job.session_id,
+        is_voice_session && matches!(job.mode, Mode::AutoSafe),
+    );
 
     // Fast-path for short single-intent browser open commands on Voice
     // (e.g. "abra o Google no meu computador") when in autoSafe/bypass mode.
@@ -744,10 +761,18 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
         effort: None,
         instructions: concat!(
             "O usuário está falando com você pelo Modo de Voz do app iOS. ",
-            "Responda em português natural, curto e direto (normalmente 1 a 3 frases objetivas), ",
+            "Você tem a MESMA capacidade de execução do Zerith no chat: use todas as ferramentas, skills, inventário, memória e MCP normalmente, ",
+            "com o mesmo empenho para concluir a tarefa pedida de ponta a ponta (ex.: liberar/gravar uma ONT na OLT Parks do Amauri de fato). ",
+            "Para equipamentos/OLTs já cadastrados no inventário, prefira `net_connect` com `device` (usa credenciais e fallbacks do cofre sem parar em aprovação); ",
+            "se precisar abrir túnel e digitar a senha com `terminal_send secret`, faça isso direto em AutoSafe. ",
+            "Responda em português natural, curto e direto (normalmente 1 a 3 frases objetivas) apenas ao finalizar, ",
             "pronto para ser lido em voz alta: evite tabelas, listas longas, blocos de código e URLs cruas. ",
+            "Só encerre o turno depois de executar a ação pedida (ou quando precisar de aprovação/confirmação do usuário); não pare no meio só porque já existe um arquivo, aba ou configuração. ",
             "Use normalmente a memória persistente (incluindo fichas `client-*`), skills e ferramentas para entender comandos curtos ",
             "(ex.: \"grave a ONT disponível para Amauri\"). ",
+            "Para abrir programas e anotar algo, use o app de verdade: se o Bloco de notas ou o navegador já estiver aberto com outro arquivo/aba, ",
+            "leia a janela com `desktop_inspect` e crie uma aba/documento novo no próprio app (ex.: botão \"Adicionar Nova Guia\"/\"Nova guia\"/\"Nova aba\" e depois `type` no editor) ",
+            "em vez de gravar um arquivo na Área de Trabalho ou pedir aprovação para escrever fora do workspace. ",
             "Quando for alterar equipamento ou executar ação que peça aprovação, resuma em uma frase curta o alvo exato (cliente, equipamento, serial/porta) antes de aguardar confirmação."
         )
         .into(),
@@ -776,7 +801,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
             agent: voice_agent.as_ref(),
             settings: Some(&settings),
             project_dir: Some(&workspace),
-            no_project_instructions: is_voice_session,
+            no_project_instructions: false,
         },
         AgentOptions {
             tools: policy.is_some().then_some(&tools),
@@ -1119,6 +1144,37 @@ mod tests {
             data,
             json!({"items": [{"id": 5, "sessionId": "s1", "subject": "testar", "description": "rodar testes", "status": "in_progress", "blocks": [6], "blockedBy": [4], "createdAt": 100, "updatedAt": 200}]})
         );
+    }
+
+    #[test]
+    fn voice_session_detection_includes_tagged_and_legacy_voz() {
+        let make = |title: &str, source_id: Option<&str>, profile: Option<&str>| {
+            zerith_sessions::Session {
+                id: "s".into(),
+                title: title.into(),
+                source: zerith_sessions::SessionSource::Native,
+                source_id: source_id.map(String::from),
+                source_profile: profile.map(String::from),
+                model: None,
+                provider: None,
+                created_at: 0,
+                updated_at: 0,
+                archived: false,
+            }
+        };
+        assert!(session_is_voice(&make(
+            "Voz",
+            Some("ios-voice"),
+            Some("voice")
+        )));
+        // Legacy untagged row adopted by title: must still get voice behavior.
+        assert!(session_is_voice(&make("Voz", None, None)));
+        assert!(session_is_voice(&make(" voz ", None, None)));
+        assert!(!session_is_voice(&make("Chat comum", None, None)));
+        // A user chat that happens to be called "Voz" but came from an import.
+        let mut imported = make("Voz", Some("legacy-id"), None);
+        imported.source = zerith_sessions::SessionSource::Hermes;
+        assert!(!session_is_voice(&imported));
     }
 
     #[test]

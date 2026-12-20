@@ -65,7 +65,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
 `launch` starts a GUI app in an interactive job (WebView2/Chromium renderers can open; shell commands keep the sandbox) and waits for its window, reporting the one already open instead of starting a second copy. \
 `wait` waits for a window or text to show up or go away. \
 `screenshot` returns a PNG of one window for a model with vision; an occluded WebView2 window can capture as one color, and the result says so — prefer `read` (or CDP for WebView2) over pixels when that happens. \
-`click` presses a control (found by `name`, or at window-relative `x`/`y` pixels when custom-drawn without UIA), `type` puts text in an edit box (password boxes too), and `scroll` sends wheel notches (`delta`) to the window; all go through UI Automation or window messages (scroll-into-view included), so the window needs no focus, the cursor does not move and nothing reaches the user's window. Pass `read_after: true` on `click`/`type`/`scroll` to return the updated `read` in the same call. \
+`click` presses a control (found by `name`, or at window-relative `x`/`y` pixels when custom-drawn without UIA), `type` puts text in an edit box (password boxes too), and `scroll` sends wheel notches (`delta`) to the window; all go through UI Automation or window messages (scroll-into-view included), so the window needs no focus, the cursor does not move and nothing reaches the user's window. Pass `read_after: true` on `click`/`type`/`scroll` to return the updated `read` in the same call. When the user asks to annotate/type in an app that is already open with another file or tab (Notepad restored an old document, browser), `read` it, `click` its new-tab/new-document button (e.g. \"Adicionar Nova Guia\"/\"Nova guia\"/\"New tab\") and `type` there instead of creating a separate file on the Desktop. \
 `focus` and `close` only when the user asks. \
 Never simulate the keyboard or mouse (SendKeys, SendInput, pyautogui, Win+D, Alt+Tab): the keys land in the user's window. Never kill all instances of an app the user may be using.".into(),
             parameters: json!({
@@ -967,6 +967,38 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
                 ))
             }
             None => {
+                // Some Windows apps (Store/packaged apps like Notepad, or a
+                // single-instance launcher) hand off to a process outside the
+                // job and exit 0, even though a window did open. Look for a new
+                // window of the same executable before calling it a failure.
+                let new_window = || -> Option<Win> {
+                    let exe = program_name(command)?;
+                    win::windows()
+                        .into_iter()
+                        .filter(|w| !before.contains(&w.hwnd))
+                        .filter(|w| {
+                            let by_path = win::exe_path(w.pid).is_some_and(|p| {
+                                p.rsplit(['\\', '/']).next().unwrap_or(&p).to_lowercase() == exe
+                            });
+                            by_path || win::process_name(w.pid).as_deref() == Some(exe.as_str())
+                        })
+                        .max_by_key(|w| (w.dialog, w.rect.right - w.rect.left))
+                };
+                let handed = win::wait_for(wait.min(Duration::from_secs(3)), || {
+                    if exec.cancel.is_cancelled() {
+                        return Some(None);
+                    }
+                    new_window().map(Some)
+                });
+                exec.check()?;
+                if let Some(Some(w)) = handed {
+                    std::thread::sleep(Duration::from_millis(350));
+                    return Ok(format!(
+                        "Started as {job}; window open (the app handed off to its own process):\n{}\n\n{}",
+                        line(&w).trim_start_matches("- "),
+                        read_window(&w, "auto", None).text
+                    ));
+                }
                 let still = !pids().is_empty();
                 let out = exec.host.jobs().read(&job).unwrap_or_default();
                 if has_url && !still && out.contains("exit 0") {
@@ -983,8 +1015,7 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
                     "it ended before opening a window".to_string()
                 };
                 Ok(format!(
-                    "Started as {job}, but {why}.
-{out}"
+                    "Started as {job}, but {why}.\n{out}\nUse desktop_inspect action=windows to check whether the app reused an existing window."
                 ))
             }
         }
@@ -994,22 +1025,25 @@ It keeps running after this turn; stop it with process action=kill id={job}.",
     /// script named in the command line shown in its title).
     fn already_open(command: &str) -> Option<Win> {
         let exe = program_name(command)?;
+        if matches!(
+            exe.as_str(),
+            "python.exe"
+                | "pythonw.exe"
+                | "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "node.exe"
+                | "java.exe"
+                | "javaw.exe"
+        ) {
+            return None;
+        }
         win::windows().into_iter().find(|w| {
-            win::exe_path(w.pid).is_some_and(|p| {
-                let name = p.rsplit(['\\', '/']).next().unwrap_or(&p).to_lowercase();
-                name == exe
-                    && !matches!(
-                        name.as_str(),
-                        "python.exe"
-                            | "pythonw.exe"
-                            | "cmd.exe"
-                            | "powershell.exe"
-                            | "pwsh.exe"
-                            | "node.exe"
-                            | "java.exe"
-                            | "javaw.exe"
-                    )
-            })
+            let by_path = win::exe_path(w.pid)
+                .is_some_and(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_lowercase() == exe);
+            // Packaged/Store apps may refuse the full-path query, but the
+            // Toolhelp executable name still matches ("Notepad.exe").
+            by_path || win::process_name(w.pid).as_deref() == Some(exe.as_str())
         })
     }
 

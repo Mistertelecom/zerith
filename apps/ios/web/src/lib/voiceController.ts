@@ -57,6 +57,7 @@ function minCharsForTtsModel(model: string): number {
 export class VoiceController {
   private readonly deps: VoiceControllerDeps;
   private voiceSessionId: string | null = null;
+  private voiceSessionTagged = false;
   private ensureSessionPromise: Promise<string> | null = null;
   private activeTurnId: string | null = null;
   private unsubscribeStream: (() => void) | null = null;
@@ -81,8 +82,14 @@ export class VoiceController {
       progressTimer: number | null;
       lastToolLabel: string;
       cuesSent: number;
+      release: () => void;
     }
   >();
+  // Serializes `executar_no_zerith` turns for the singleton Voz session:
+  // Gemini Live may issue parallel NON_BLOCKING calls, but the mobile backend
+  // accepts only one active turn per session (409 turn_in_progress otherwise).
+  private liveTurnGate: Promise<void> = Promise.resolve();
+  private queuedLiveCalls = new Set<string>();
   private liveToolActivities: NativeVoiceToolActivity[] = [];
   private liveToolClearTimer: number | null = null;
   private disposed = false;
@@ -161,6 +168,8 @@ export class VoiceController {
           break;
         case 'liveToolCancelled':
           for (const cid of ev.ids || []) {
+            // A call still waiting in the session queue: never start it.
+            this.queuedLiveCalls.delete(cid);
             const entry = this.activeLiveStreams.get(cid);
             if (entry) {
               this.cleanupLiveStream(cid);
@@ -301,6 +310,29 @@ export class VoiceController {
       nativeVoiceLiveToolResult(callId, 'Erro: pedido vazio.');
       return;
     }
+
+    // Wait for the previous Live turn on the Voz session (if any) before
+    // starting this one, so parallel `executar_no_zerith` calls never collide
+    // with `409 turn_in_progress` on the backend.
+    const previous = this.liveTurnGate;
+    let releaseGate!: () => void;
+    this.liveTurnGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let gateReleased = false;
+    const release = () => {
+      if (gateReleased) return;
+      gateReleased = true;
+      releaseGate();
+    };
+    this.queuedLiveCalls.add(callId);
+    await previous;
+    if (this.disposed || !this.queuedLiveCalls.has(callId)) {
+      release();
+      return;
+    }
+    this.queuedLiveCalls.delete(callId);
+
     this.rememberTurn('user', cleanPedido);
     nativeVoiceSetState('acting', { status: 'Acionando o Zerith...' });
 
@@ -308,21 +340,27 @@ export class VoiceController {
     try {
       sessionId = await this.ensureSession();
     } catch (err) {
+      release();
       const msg = friendlyError(err);
       nativeVoiceLiveToolResult(callId, `Não foi possível acessar a sessão do Zerith: ${msg}`);
+      return;
+    }
+    if (this.disposed) {
+      release();
       return;
     }
 
     const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode, reasoningEffort: 'low' });
+      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
     } catch {
       this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode, reasoningEffort: 'low' });
+        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
       } catch (err2) {
+        release();
         const msg = friendlyError(err2);
         nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${msg}`);
         return;
@@ -467,6 +505,7 @@ export class VoiceController {
       progressTimer,
       lastToolLabel: '',
       cuesSent: 0,
+      release,
     });
   }
 
@@ -478,6 +517,7 @@ export class VoiceController {
     }
     entry.unsubscribe();
     this.activeLiveStreams.delete(callId);
+    entry.release();
   }
 
   private cleanupAllLiveStreams(): void {
@@ -528,6 +568,7 @@ export class VoiceController {
     this.unsubscribeNative = null;
     this.unsubscribeLifecycle?.();
     this.unsubscribeLifecycle = null;
+    this.queuedLiveCalls.clear();
     this.cleanupAllLiveStreams();
     this.cleanupStream();
   }
@@ -539,36 +580,31 @@ export class VoiceController {
 
   private clearVoiceSessionId(): void {
     this.voiceSessionId = null;
+    this.voiceSessionTagged = false;
     setPref(PREF_KEYS.voiceSessionId, '');
   }
 
   private async ensureSession(): Promise<string> {
-    if (this.voiceSessionId) return this.voiceSessionId;
+    // Só confia no id guardado depois de confirmar no backend que ele é a
+    // sessão `profile: "voice"`. Sessões antigas ("Voz" legadas, sem tag)
+    // seriam tratadas como chat comum — perdendo fast-path de URL, instruções
+    // curtas de voz e o perfil enxuto — se fossem reaproveitadas pelo título.
+    if (this.voiceSessionId && this.voiceSessionTagged) return this.voiceSessionId;
     if (this.ensureSessionPromise) return this.ensureSessionPromise;
 
     const promise = (async () => {
-      // 1. Reutiliza primeiro qualquer sessão "Voz" existente (evita duplicatas em PCs novos ou legados).
-      try {
-        const listed = await this.deps.client.listSessions({ limit: 40 });
-        const existing = listed.sessions.find(
-          (s) => !s.archived && (s.sourceProfile === 'voice' || s.title.trim().toLowerCase() === 'voz'),
-        );
-        if (existing) {
-          this.saveVoiceSessionId(existing.id);
-          return existing.id;
-        }
-      } catch {
-        // Segue para criação caso a listagem falhe momentaneamente.
-      }
-
-      // 2. Só cria uma sessão nova se realmente não existir nenhuma "Voz".
+      // O backend é idempotente em `ensure_tagged_session`: devolve a sessão
+      // "Voz" já marcada ou adota/marca a legada mais recente sem duplicar.
       try {
         const { session } = await this.deps.client.createSession({ title: 'Voz', profile: 'voice' });
         this.saveVoiceSessionId(session.id);
+        this.voiceSessionTagged = true;
         return session.id;
       } catch {
+        // PC antigo que ainda não aceita `profile`: mantém o fallback.
         const { session } = await this.deps.client.createSession({ title: 'Voz' });
         this.saveVoiceSessionId(session.id);
+        this.voiceSessionTagged = true;
         return session.id;
       }
     })();
@@ -599,9 +635,11 @@ export class VoiceController {
 
   private async cancelActive(): Promise<void> {
     const turnId = this.activeTurnId;
+    const liveTurnIds = Array.from(this.activeLiveStreams.values()).map((entry) => entry.turnId);
     this.activeTurnId = null;
     this.ttsEpoch += 1;
     this.ttsChain = Promise.resolve();
+    this.queuedLiveCalls.clear();
     this.cleanupAllLiveStreams();
     this.cleanupStream();
     this.splitter.reset();
@@ -611,6 +649,12 @@ export class VoiceController {
     if (turnId) {
       await this.deps.client.cancelTurn(turnId).catch(() => undefined);
     }
+    // Interromper o orb durante uma tarefa do Gemini Live também cancela o
+    // turno real no PC; senão ele continuaria rodando e travaria a sessão
+    // "Voz" com `turn_in_progress` nos próximos comandos.
+    await Promise.all(
+      liveTurnIds.map((id) => this.deps.client.cancelTurn(id).catch(() => undefined)),
+    );
   }
 
   private enqueueSentence(sentence: string): void {
@@ -754,13 +798,13 @@ export class VoiceController {
     const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text, mode, reasoningEffort: 'low' });
+      started = await this.deps.client.startTurn(sessionId, { text, mode });
     } catch {
       // Se a sessão antiga foi removida no PC, limpa o cache e tenta uma vez.
       this.clearVoiceSessionId();
       try {
         sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text, mode, reasoningEffort: 'low' });
+        started = await this.deps.client.startTurn(sessionId, { text, mode });
       } catch (err2) {
         nativeVoiceSetState('error', { status: 'Erro ao enviar', error: friendlyError(err2) });
         return;

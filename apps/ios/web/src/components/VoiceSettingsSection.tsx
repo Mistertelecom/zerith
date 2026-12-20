@@ -409,7 +409,7 @@ export function VoiceSettingsSection() {
             </strong>
             <p className="setting-desc">
               {autoSafeEnabled
-                ? 'SSH/OLT rotineiros, edições e MCP rodam direto; reboot, reset, delete, rm -rf, credenciais e configs críticas ainda pedem toque.'
+                ? 'SSH/OLT rotineiros (inclusive login com senha do cofre em terminal de rede), edições e MCP rodam direto; reboot, reset, delete, rm -rf, credenciais locais e configs críticas ainda pedem toque.'
                 : 'Ative para evitar aprovações repetitivas em voz e chat mantendo travas de segurança contra comandos destrutivos.'}
             </p>
           </div>

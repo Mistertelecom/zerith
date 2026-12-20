@@ -276,6 +276,42 @@ pub(crate) fn exe_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Executable file name (lowercase, e.g. `notepad.exe`) of `pid`, read from a
+/// Toolhelp snapshot. Works for packaged/Store apps where opening the process
+/// for its full image path can be denied.
+pub(crate) fn process_name(pid: u32) -> Option<String> {
+    // SAFETY: snapshot handle closed below; entry sized as the API requires.
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return None;
+    };
+    let mut e = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = None;
+    // SAFETY: `e` is initialised with its size, as the API requires.
+    unsafe {
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                if e.th32ProcessID == pid {
+                    let len = e
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(e.szExeFile.len());
+                    found = Some(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase());
+                    break;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
 /// The window is still there (a closed one leaves a stale handle).
 pub(crate) fn alive(hwnd: isize) -> bool {
     // SAFETY: `IsWindow` accepts any value.

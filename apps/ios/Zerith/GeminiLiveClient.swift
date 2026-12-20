@@ -123,6 +123,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var didEmitDisconnect = false
     private var pendingPlaybackBuffers = 0
     private var playbackCooldownUntil: TimeInterval = 0
+    private var playedChunkCount = 0
+    private var suppressPlaybackUntil: TimeInterval = 0
 
     private var accumulatedInputTranscript = ""
     private var accumulatedOutputTranscript = ""
@@ -190,8 +192,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     Fale sempre em português brasileiro natural, fluido, direto e cordial, como uma conversa rápida por telefone.
     Regras obrigatórias:
     1. Você é apenas a interface de conversa. Você NÃO tem acesso direto a OLTs, ONTs, SSH, clientes, inventário, memória, arquivos, código ou ao PC.
-    2. O Zerith no PC consegue: abrir navegadores, sites (ex.: Google, YouTube, painéis) e programas via `desktop_inspect`, inspecionar tela, operar OLTs/ONTs/GPON/PPPoE/VLAN/MikroTik (Parks, Huawei, ZTE, Fiberhome, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, consultar inventário, memória, arquivos, código e skills.
-    3. Para QUALQUER pedido técnico, consulta de cliente, rede, memória, inventário, arquivos ou tarefa no PC (inclusive abrir sites/navegador/programas), chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo e claro (preserve nomes de clientes, URLs, modelos e detalhes).
+    2. O Zerith no PC consegue: abrir navegadores, sites (ex.: Google, YouTube, painéis) e programas via `desktop_inspect`, inspecionar tela, operar OLTs/ONTs/GPON/PPPoE/VLAN/MikroTik (Parks, Huawei, ZTE, Fiberhome, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), liberar/gravar ONTs, SSH, consultar inventário, memória, arquivos, código e skills.
+    3. Para QUALQUER pedido técnico, de rede, consulta de cliente, memória, inventário, arquivos ou ação no PC (inclusive liberar ONT, abrir sites/navegador/programas), chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo do usuário, com nomes de clientes, equipamentos, OLTs, modelos, serial/posição e detalhes — nunca resuma nem decida que não pode: o agente do PC tem a mesma capacidade total do Zerith no chat e executa de verdade.
     4. Como `executar_no_zerith` é assíncrona (`NON_BLOCKING`), avise rapidamente de forma natural (em 1 frase curta) que já mandou o Zerith verificar/executar e continue conversando naturalmente enquanto espera o resultado.
     5. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código).
     6. Nunca invente resultados técnicos ou finja que executou algo sem o retorno de `executar_no_zerith`.
@@ -327,6 +329,25 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         stateLock.unlock()
     }
 
+    /// Monotonic count of Gemini Live audio chunks scheduled for playback.
+    /// Used by the voice layer to detect when a tool response/cue stayed silent.
+    func playbackChunkCount() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return playedChunkCount
+    }
+
+    /// Drops incoming Live audio for a short window (e.g. while a local TTS
+    /// fallback is playing the result) to avoid speaking twice.
+    func suppressPlayback(for seconds: TimeInterval) {
+        stateLock.lock()
+        suppressPlaybackUntil = max(
+            suppressPlaybackUntil,
+            Date().timeIntervalSinceReferenceDate + seconds
+        )
+        stateLock.unlock()
+    }
+
     func sendImageSnapshot(_ jpegData: Data) {
         guard isConnected, isSetupComplete, !isDisconnecting, !jpegData.isEmpty else { return }
         touchActivity()
@@ -378,8 +399,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                         "name": name,
                         "response": [
                             "result": result,
+                            // Pipecat/Gemini quirk: docs put scheduling inside
+                            // `response`, API reference puts it as a field of
+                            // FunctionResponse; send both so every model reads it.
                             "scheduling": "WHEN_IDLE",
                         ],
+                        "scheduling": "WHEN_IDLE",
+                        // Final response for this async call: `will_continue`
+                        // false closes the call; omitting it can leave it open.
+                        "will_continue": false,
                     ],
                 ],
             ],
@@ -659,14 +687,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                     "functionDeclarations": [
                         [
                             "name": "executar_no_zerith",
-                            "description": "Executa qualquer pedido técnico, de rede (OLT, ONT, GPON, PPPoE, VLAN, Parks, Huawei, ZTE, Fiberhome, MikroTik, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), SSH, consulta de cliente/inventário, memória, arquivos, código ou ação no PC usando o agente completo Zerith.",
+                            "description": "Executa qualquer pedido técnico, de rede (OLTs/ONTs/GPON/PPPoE/VLAN/Parks/Huawei/ZTE/Fiberhome/MikroTik/BGP/OSPF/CGNAT/SNMP/Zabbix/Proxmox), liberar ONT, SSH, consulta de cliente/inventário, memória, arquivos, código ou ação no PC usando o agente completo Zerith — a mesma capacidade de execução do chat. Passe o pedido completo do usuário, sem resumir.",
                             "behavior": "NON_BLOCKING",
                             "parameters": [
                                 "type": "OBJECT",
                                 "properties": [
                                     "pedido": [
                                         "type": "STRING",
-                                        "description": "Descrição clara e completa do pedido para o Zerith executar, preservando nomes de clientes, modelos e detalhes.",
+                                        "description": "Pedido completo do usuário para o Zerith executar, preservando cliente, equipamento, OLT, serial/posição, modelos e todos os detalhes.",
                                     ],
                                 ],
                                 "required": ["pedido"],
@@ -1250,6 +1278,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     private func enqueuePlaybackPCM24k(_ pcmData: Data) {
         guard isAudioRunning, !isMuted, !isDisconnecting, let outFmt = outputFormat else { return }
+        stateLock.lock()
+        let suppressed = Date().timeIntervalSinceReferenceDate < suppressPlaybackUntil
+        if !suppressed {
+            playedChunkCount += 1
+        }
+        stateLock.unlock()
+        if suppressed { return }
         let sampleCount = pcmData.count / MemoryLayout<Int16>.size
         guard sampleCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: AVAudioFrameCount(sampleCount)),

@@ -12,6 +12,7 @@
 //! (`Deny`, `Ask`) or replace its result; it cannot allow what the policy
 //! denies, and rewritten arguments go through the policy again.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -137,6 +138,31 @@ fn tainted() -> &'static Mutex<std::collections::HashSet<String>> {
     static T: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     T.get_or_init(Default::default)
+}
+
+/// Voice sessions whose user opted into `Mode::AutoSafe` for this turn: routine
+/// OLT/SSH logins that type a vault secret into an already-open terminal don't
+/// need a second confirmation on top of the spoken autonomous command.
+/// Destructive network commands and tainted sessions still ask. Engine hosts
+/// set this before each voice turn and clear it when the mode isn't AutoSafe.
+static VOICE_AUTONOMOUS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
+pub fn set_voice_autonomous(session_id: &str, on: bool) {
+    let set = VOICE_AUTONOMOUS.get_or_init(Default::default);
+    if let Ok(mut g) = set.lock() {
+        if on {
+            g.insert(session_id.to_string());
+        } else {
+            g.remove(session_id);
+        }
+    }
+}
+
+fn is_voice_autonomous(session_id: &str) -> bool {
+    VOICE_AUTONOMOUS
+        .get()
+        .and_then(|s| s.lock().ok())
+        .is_some_and(|g| g.contains(session_id))
 }
 
 /// Tools whose call can change something outside the conversation: files,
@@ -447,18 +473,29 @@ impl Pipeline<'_> {
         let mut net_grant = net_grant;
         if let Some(name) = vault_secret_named(&inv.args) {
             let dest = secret_destination(&inv.args);
-            let why = match need.take() {
-                Some((why, _)) => format!("usa o segredo `{name}` do cofre ({dest}): {why}"),
-                None if !matches!(policy.mode(), zerith_security::Mode::Bypass) => {
-                    format!("usa o segredo `{name}` do cofre ({dest})")
+            // AutoSafe + Voice: the spoken command already authorized routine
+            // OLT/SSH work. Typing the device's vault password into an open
+            // terminal is part of that login, so don't stop again just for the
+            // secret — unless the session is tainted or the command is
+            // destructive (policy/classifier below still ask those).
+            let routine_voice_login = inv.name == "terminal_send"
+                && policy.mode() == zerith_security::Mode::AutoSafe
+                && is_voice_autonomous(self.session_id)
+                && !is_tainted(self.session_id);
+            if !routine_voice_login {
+                let why = match need.take() {
+                    Some((why, _)) => format!("usa o segredo `{name}` do cofre ({dest}): {why}"),
+                    None if !matches!(policy.mode(), zerith_security::Mode::Bypass) => {
+                        format!("usa o segredo `{name}` do cofre ({dest})")
+                    }
+                    None => String::new(),
+                };
+                if !why.is_empty() {
+                    // No known destination (browser fill_secret types into the
+                    // page that is open): no grant can be scoped, so it asks.
+                    need = Some((why, dest == "?"));
+                    net_grant = Some(format!("{}:secret:{name}@{dest}", inv.name));
                 }
-                None => String::new(),
-            };
-            if !why.is_empty() {
-                // No known destination (browser fill_secret types into the
-                // page that is open): no grant can be scoped, so it asks.
-                need = Some((why, dest == "?"));
-                net_grant = Some(format!("{}:secret:{name}@{dest}", inv.name));
             }
         }
         // Even in Bypass mode, dangerous network commands require explicit forced approval.
@@ -4459,5 +4496,107 @@ mod external_tests {
             err.contains("não pode ser passado para `shell`") && err.contains("net_inventory"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_autonomous_tests {
+    use super::*;
+    use serde_json::json;
+    use zerith_security::{preset, Mode};
+
+    /// Voice + AutoSafe: typing a device vault password into an open terminal
+    /// runs without asking again; Default mode and destructive commands still ask.
+    #[test]
+    fn voice_autosafe_skips_vault_secret_prompt_for_terminal_login_only() {
+        let ws = tempfile::tempdir().unwrap();
+        let reg = Registry::new();
+        let policy = Policy::new(
+            preset("workspace-write").unwrap(),
+            Mode::AutoSafe,
+            ws.path(),
+        );
+        let cancel = Cancel::default();
+        let (tx, gate) = crate::agent::approval_channel();
+        let sid = "voice-autosafe-secret-test";
+        let pipe = Pipeline {
+            core: Some((&reg, &policy)),
+            memory: None,
+            scope: None,
+            middleware: &[],
+            approvals: Some(&gate),
+            relay: true,
+            inbox: None,
+            spill_dir: None,
+            session_id: sid,
+            cancel: &cancel,
+            orchestrator_root: false,
+            offered: &[],
+            decision: None,
+        };
+        let login = ToolCall {
+            id: "c1".into(),
+            name: "terminal_send".into(),
+            arguments: json!({"id": "term-x", "secret": "amauri-olt-digistar"}).to_string(),
+        };
+
+        set_voice_autonomous(sid, true);
+        let mut prompted = false;
+        let prep = pipe.prepare(&login, &mut |ev| {
+            if let RunEvent::ApprovalNeeded { id, .. } = ev {
+                prompted = true;
+                let _ = tx.answer(id, Approval::Deny);
+            }
+        });
+        assert!(!prompted, "routine voice terminal login must not ask again");
+        assert!(prep.settled.is_none());
+
+        // Destructive commands still ask even in voice AutoSafe.
+        let destructive = ToolCall {
+            id: "c2".into(),
+            name: "terminal_send".into(),
+            arguments: json!({"id": "term-x", "input": "reboot"}).to_string(),
+        };
+        let mut asked_destructive = false;
+        let prep_d = pipe.prepare(&destructive, &mut |ev| {
+            if let RunEvent::ApprovalNeeded { id, .. } = ev {
+                asked_destructive = true;
+                let _ = tx.answer(id, Approval::Deny);
+            }
+        });
+        assert!(asked_destructive, "destructive command must still prompt");
+        assert!(prep_d.settled.is_some_and(|s| !s.ok));
+
+        // Without the AutoSafe voice flag the vault secret asks as usual.
+        set_voice_autonomous(sid, false);
+        let mut standard_prompted = false;
+        let prep_std = pipe.prepare(&login, &mut |ev| {
+            if let RunEvent::ApprovalNeeded { id, .. } = ev {
+                standard_prompted = true;
+                let _ = tx.answer(id, Approval::AllowOnce);
+            }
+        });
+        assert!(
+            standard_prompted,
+            "default flow must still ask for vault secrets"
+        );
+        assert!(prep_std.settled.is_none());
+
+        // AutoSafe in a normal (non-voice) session also keeps asking.
+        set_voice_autonomous(sid, true);
+        let normal = Pipeline {
+            session_id: "normal-chat-secret-test",
+            ..pipe
+        };
+        let mut normal_prompted = false;
+        let prep_normal = normal.prepare(&login, &mut |ev| {
+            if let RunEvent::ApprovalNeeded { id, .. } = ev {
+                normal_prompted = true;
+                let _ = tx.answer(id, Approval::AllowOnce);
+            }
+        });
+        assert!(normal_prompted, "non-voice session must still ask");
+        assert!(prep_normal.settled.is_none());
+        set_voice_autonomous(sid, false);
     }
 }

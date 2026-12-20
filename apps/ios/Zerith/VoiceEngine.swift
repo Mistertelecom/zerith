@@ -104,6 +104,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var audioQueue: [Data] = []
     private var isPlayingAudio = false
+    private var liveSpeechWatchdog: DispatchWorkItem?
     private var recordingFile: AVAudioFile?
     private var recordedAudioURL: URL?
     private let recordFileLock = NSLock()
@@ -260,6 +261,8 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.onDisconnected = { [weak self] reason in
             guard let self = self else { return }
             let wasLive = self.isLiveModeActive
+            self.liveSpeechWatchdog?.cancel()
+            self.liveSpeechWatchdog = nil
             self.isLiveModeActive = false
             self.isReconnectingLive = false
             self.isPttPressed = false
@@ -352,16 +355,39 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     func sendGeminiToolResponse(callId: String, result: String) {
+        liveSpeechWatchdog?.cancel()
+        liveSpeechWatchdog = nil
+        let baseline = liveClient.playbackChunkCount()
         if !liveClient.sendToolResponse(callId: callId, result: result) {
             // Se o WebSocket Live caiu ou reconectou durante a execução do Zerith,
             // nunca descarte a resposta: mostre na legenda e fale localmente.
-            DispatchQueue.main.async {
-                self.appendFeed(role: "assistant", text: result)
-                self.spokenCaption = result
-                self.phase = .speaking
-                self.statusText = "Resultado do Zerith"
-                self.enqueueSpeech(result)
+            speakLiveResultLocally(result)
+            return
+        }
+        // O Gemini Live deveria anunciar o resultado, mas se ficar em silêncio
+        // (toolResponse ignorada, modelo mudo etc.) fala localmente para o
+        // usuário nunca ficar sem resposta.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isLiveModeActive, !self.isMuted else { return }
+            if self.liveClient.playbackChunkCount() == baseline
+                && !self.isPlayingAudio && !self.isSynthesizing {
+                self.liveClient.suppressPlayback(for: 8.0)
+                self.speakLiveResultLocally(result)
             }
+        }
+        liveSpeechWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+    }
+
+    private func speakLiveResultLocally(_ result: String) {
+        DispatchQueue.main.async {
+            let clean = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            self.appendFeed(role: "assistant", text: clean)
+            self.spokenCaption = clean
+            self.phase = .speaking
+            self.statusText = "Resultado do Zerith"
+            self.enqueueSpeech(clean)
         }
     }
 
@@ -417,6 +443,8 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func stopGeminiLive(clearResumption: Bool = true) {
         DispatchQueue.main.async {
+            self.liveSpeechWatchdog?.cancel()
+            self.liveSpeechWatchdog = nil
             self.liveClient.disconnect(clearResumption: clearResumption)
             if clearResumption {
                 self.liveElapsedSeconds = 0
@@ -1076,6 +1104,8 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     private func cancelSpeechInternal() {
+        liveSpeechWatchdog?.cancel()
+        liveSpeechWatchdog = nil
         speechQueue.removeAll()
         audioQueue.removeAll()
         isSynthesizing = false
@@ -1196,6 +1226,25 @@ final class VoiceEngine: NSObject, ObservableObject {
                     self.liveClient.sendClientCue(
                         "[SISTEMA] O Zerith pausou aguardando aprovação para: \(req.title) (\(snippet)). Avise em 1 frase curta e natural. \(instruction)"
                     )
+                    // Se o Gemini Live não anunciar a aprovação em ~2,5s, fala
+                    // localmente — o usuário não pode ficar sem saber que o
+                    // turno está parado esperando a decisão dele.
+                    let baseline = self.liveClient.playbackChunkCount()
+                    let fallback = req.allowVoiceConfirm
+                        ? "Preciso da sua confirmação na tela do iPhone. Diga aprovar ou cancelar."
+                        : "Essa ação é crítica. Confirme tocando no botão da tela do iPhone."
+                    let targetId = req.approvalId
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self = self, self.isLiveModeActive, !self.isMuted,
+                              self.approval?.approvalId == targetId,
+                              self.liveClient.playbackChunkCount() == baseline,
+                              !self.isPlayingAudio, !self.isSynthesizing else { return }
+                        self.liveClient.suppressPlayback(for: 6.0)
+                        self.enqueueSpeech(fallback)
+                    }
+                    self.liveSpeechWatchdog?.cancel()
+                    self.liveSpeechWatchdog = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
                 }
                 if voiceConfirmAllowed {
                     let targetId = req.approvalId
@@ -1215,6 +1264,8 @@ final class VoiceEngine: NSObject, ObservableObject {
             } else {
                 self.pendingVoiceApprovalListen = false
                 self.isListeningForApproval = false
+                self.liveSpeechWatchdog?.cancel()
+                self.liveSpeechWatchdog = nil
             }
         }
     }
@@ -1222,6 +1273,8 @@ final class VoiceEngine: NSObject, ObservableObject {
     func respondApproval(_ decision: String) {
         guard let current = approval else { return }
         approval = nil
+        liveSpeechWatchdog?.cancel()
+        liveSpeechWatchdog = nil
         phase = .thinking
         statusText = decision == "approve" ? "Aprovado — executando..." : "Cancelado..."
         if decision == "approve" {

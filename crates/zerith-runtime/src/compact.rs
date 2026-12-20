@@ -2368,7 +2368,7 @@ mod tests {
             .map(|i| format!("{i}\tconteúdo {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let read = concat!(r#"{"path":"/tmp/a.txt","offset":1,"limit":20}"#);
+        let read = r#"{"path":"/tmp/a.txt","offset":1,"limit":20}"#;
         let mut h = items(vec![
             call("x1", "read_file", read),
             ChatMessage::tool("x1", content.clone()),

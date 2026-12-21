@@ -277,6 +277,7 @@ export class GatewayClient implements ZerithClient {
     if (title) body.title = title;
     if (input.workspace) body.workspace = input.workspace;
     if (input.model) body.model = input.model;
+    if (input.profile) body.profile = input.profile.trim();
     return this.request<{ session: SessionSummary }>('/v1/sessions', { method: 'POST', body });
   }
 
@@ -460,6 +461,9 @@ class TurnStream {
   private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeResolve: (() => void) | null = null;
   private lastStatus: StreamStatus | null = null;
+  /// Início da janela em que o SSE ainda não existe no gateway (404
+  /// stream_not_found): o stream só é criado quando o PC publica o 1º evento.
+  private notFoundSince = 0;
 
   constructor(
     private readonly client: GatewayClient,
@@ -580,6 +584,18 @@ class TurnStream {
       }
 
       if (outcome.kind === 'not_found') {
+        // O gateway só cria o stream do turno quando o PC publica o primeiro
+        // evento. Logo após startTurn (202) o SSE quase sempre chega antes
+        // disso e recebe 404 stream_not_found. Antes isso caía na hora no
+        // polling lento de GET /v1/turns/:id (sem deltas; resposta só no fim).
+        // Agora insistimos no SSE por alguns segundos até o stream existir.
+        if (this.notFoundSince === 0) this.notFoundSince = Date.now();
+        if (Date.now() - this.notFoundSince < 45_000) {
+          this.setStatus(this.hasOpened ? 'reconnecting' : 'connecting');
+          this.attempt += 1;
+          await this.wait(Math.min(250 + this.attempt * 100, 900));
+          continue;
+        }
         this.setStatus('fallback');
         const recovered = await this.recoverFromGetTurn(true);
         if (this.closed || this.terminal) return;
@@ -738,6 +754,7 @@ class TurnStream {
     }
     this.hasOpened = true;
     this.attempt = 0;
+    this.notFoundSince = 0;
     this.setStatus('open');
 
     const decoder = new TextDecoder('utf-8');

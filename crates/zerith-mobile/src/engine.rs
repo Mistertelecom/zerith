@@ -413,6 +413,169 @@ pub fn parse_fast_open_url(text: &str) -> Option<(&'static str, String)> {
     None
 }
 
+/// Expands fast browser-search commands on Voice (e.g. `"abra o Google e
+/// pesquise sobre o Facebook"` or `"pesquise por Facebook no navegador"`)
+/// into `(url, spoken_reply)`, so common open+search requests don't wait on
+/// an LLM turn just to open Google.
+pub fn parse_fast_browser_search(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim().trim_end_matches(['.', '!', '?']);
+    if trimmed.is_empty() || trimmed.chars().count() > 140 {
+        return None;
+    }
+    let clean = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let low = clean.to_lowercase();
+    let open_verbs = ["abra ", "abre ", "abrir ", "open "];
+    let search_verbs = [
+        "pesquise ",
+        "pesquisa ",
+        "pesquisar ",
+        "procure ",
+        "busque ",
+        "buscar ",
+    ];
+    let started_with_open = open_verbs.iter().any(|p| low.starts_with(p));
+    let started_with_search = search_verbs.iter().any(|p| low.starts_with(p));
+    if !started_with_open && !started_with_search {
+        return None;
+    }
+    let mut rest = if started_with_open {
+        open_verbs
+            .iter()
+            .find_map(|p| low.strip_prefix(p))?
+            .trim()
+            .to_string()
+    } else {
+        search_verbs
+            .iter()
+            .find_map(|p| low.strip_prefix(p))?
+            .trim()
+            .to_string()
+    };
+    // Remove leading place/object fillers (repeatedly, longest first).
+    loop {
+        let mut stripped = false;
+        for filler in [
+            "no meu computador ",
+            "no meu pc ",
+            "no computador ",
+            "no navegador ",
+            "no browser ",
+            "na internet ",
+            "no google ",
+            "no pc ",
+            "o site do ",
+            "o site ",
+            "o navegador ",
+            "o browser ",
+            "o google ",
+            "google ",
+            "o ",
+            "a ",
+        ] {
+            if let Some(r) = rest.strip_prefix(filler) {
+                let next = r.trim().to_string();
+                if next != rest {
+                    rest = next;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    // "abra o google e pesquise sobre X" / "abra o navegador e pesquise X":
+    // after stripping the leading filler the "google"/"navegador" may already
+    // be gone; if not, remove it before the search verb.
+    for lead in ["google", "navegador", "browser"] {
+        if rest == lead {
+            return None; // plain open URL case handled by parse_fast_open_url
+        }
+        if let Some(after) = rest.strip_prefix(lead) {
+            let after = after.trim_start_matches([',', ' ', 'e']);
+            rest = after.trim().to_string();
+            break;
+        }
+    }
+    if let Some(after) = rest.strip_prefix("e ") {
+        rest = after.trim().to_string();
+    }
+    let mut query = None;
+    for verb in [
+        "pesquise ",
+        "pesquisa ",
+        "pesquisar ",
+        "procure ",
+        "busque ",
+        "buscar ",
+    ] {
+        if let Some(q) = rest.strip_prefix(verb) {
+            query = Some(q.trim().to_string());
+            break;
+        }
+    }
+    let mut query = match query {
+        Some(q) => q,
+        None if started_with_search => rest.clone(),
+        None => return None,
+    };
+    let mut stripped_preposition = false;
+    for prefix in ["sobre ", "por ", "acerca de "] {
+        if let Some(q) = query.strip_prefix(prefix) {
+            query = q.trim().to_string();
+            stripped_preposition = true;
+            break;
+        }
+    }
+    if stripped_preposition {
+        for article in ["o ", "a ", "os ", "as "] {
+            if let Some(q) = query.strip_prefix(article) {
+                query = q.trim().to_string();
+                break;
+            }
+        }
+    }
+    for suffix in [
+        " no navegador",
+        " no browser",
+        " no google",
+        " no meu pc",
+        " no pc",
+        " no computador",
+        " no meu computador",
+    ] {
+        if let Some(q) = query.strip_suffix(suffix) {
+            query = q.trim().to_string();
+            break;
+        }
+    }
+    let query = query.trim().trim_matches(['"', '\'']).trim().to_string();
+    if query.is_empty() || query.chars().count() > 100 {
+        return None;
+    }
+    if query.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let encoded: String = {
+        let mut out = String::new();
+        for b in query.as_bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*b as char)
+                }
+                b' ' => out.push('+'),
+                other => out.push_str(&format!("%{other:02X}")),
+            }
+        }
+        out
+    };
+    let url = format!("https://www.google.com/search?q={encoded}");
+    let reply =
+        format!("Pronto, pesquisei \"{query}\" no Google e abri os resultados no seu navegador.");
+    Some((url, reply))
+}
+
 #[cfg(target_os = "windows")]
 fn open_url_native(url: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -543,10 +706,14 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
         is_voice_session && matches!(job.mode, Mode::AutoSafe),
     );
 
-    // Fast-path for short single-intent browser open commands on Voice
-    // (e.g. "abra o Google no meu computador") when in autoSafe/bypass mode.
+    // Fast-path for short single-intent browser open/search commands on Voice
+    // (e.g. "abra o Google no meu computador", "abra o Google e pesquise
+    // sobre o Facebook") when in autoSafe/bypass mode.
     if is_voice_session && matches!(job.mode, Mode::AutoSafe | Mode::Bypass) {
-        if let Some((label, url)) = parse_fast_open_url(&job.text) {
+        let fast = parse_fast_open_url(&job.text)
+            .map(|(label, url)| (url, format!("Pronto, abri {label} no seu navegador.")))
+            .or_else(|| parse_fast_browser_search(&job.text));
+        if let Some((url, reply)) = fast {
             if io.cancel.is_cancelled() {
                 return ExecOutcome::Cancelled;
             }
@@ -560,7 +727,6 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
                         ),
                     )
                     .ok();
-                let reply = format!("Pronto, abri {label} no seu navegador.");
                 let assistant_msg_id = store
                     .append(
                         &job.session_id,
@@ -582,7 +748,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     saved_tokens: 0,
-                    model_used: Some("fast-path:open_url".into()),
+                    model_used: Some("fast-path:browser".into()),
                     account_id: None,
                     stop_reason: "done".into(),
                 });
@@ -1175,6 +1341,28 @@ mod tests {
         let mut imported = make("Voz", Some("legacy-id"), None);
         imported.source = zerith_sessions::SessionSource::Hermes;
         assert!(!session_is_voice(&imported));
+    }
+
+    #[test]
+    fn parse_fast_browser_search_handles_google_combinations() {
+        let (url, reply) =
+            parse_fast_browser_search("Abra no meu PC o Google e pesquise sobre o Facebook")
+                .expect("google + pesquisa vira fast-path");
+        assert_eq!(url, "https://www.google.com/search?q=facebook");
+        assert!(reply.contains("facebook"));
+        let (url, _) = parse_fast_browser_search("pesquise por Facebook no navegador").unwrap();
+        assert_eq!(url, "https://www.google.com/search?q=facebook");
+        let (url, _) = parse_fast_browser_search("pesquise no google sobre ont").unwrap();
+        assert_eq!(url, "https://www.google.com/search?q=ont");
+        let (url, _) =
+            parse_fast_browser_search("abrir o navegador e pesquise por facebook").unwrap();
+        assert_eq!(url, "https://www.google.com/search?q=facebook");
+        let (url, _) =
+            parse_fast_browser_search("abra o google e pesquise por área de cliente").unwrap();
+        assert_eq!(url, "https://www.google.com/search?q=%C3%A1rea+de+cliente");
+        assert!(parse_fast_browser_search("abra o Google").is_none());
+        assert!(parse_fast_browser_search("grave a ont para amauri").is_none());
+        assert!(parse_fast_browser_search("abra o notepad e pesquise facebook").is_none());
     }
 
     #[test]

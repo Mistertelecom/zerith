@@ -612,13 +612,31 @@ private struct VoiceFullscreenView: View {
                                     }
 
                                     if voice.phase == .listening || voice.phase == .thinking || voice.phase == .acting {
-                                        if !voice.transcript.isEmpty {
+                                        if voice.phase == .acting && !voice.spokenCaption.isEmpty {
+                                            HStack {
+                                                Text(voice.spokenCaption)
+                                                    .font(.system(size: 14.5))
+                                                    .foregroundColor(Color.white.opacity(0.94))
+                                                    .multilineTextAlignment(.leading)
+                                                Spacer(minLength: 28)
+                                            }
+                                            .id("live-bottom")
+                                        } else if !voice.transcript.isEmpty {
                                             HStack {
                                                 Spacer(minLength: 28)
                                                 Text(voice.transcript)
                                                     .font(.system(size: 15.5, weight: .medium))
                                                     .foregroundColor(.white)
                                                     .multilineTextAlignment(.trailing)
+                                            }
+                                            .id("live-bottom")
+                                        } else if !voice.spokenCaption.isEmpty {
+                                            HStack {
+                                                Text(voice.spokenCaption)
+                                                    .font(.system(size: 14.5))
+                                                    .foregroundColor(Color.white.opacity(0.94))
+                                                    .multilineTextAlignment(.leading)
+                                                Spacer(minLength: 28)
                                             }
                                             .id("live-bottom")
                                         }

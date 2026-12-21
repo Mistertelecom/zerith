@@ -20,12 +20,33 @@ import {
 import { friendlyError } from './errors';
 import { getPref, getTurnMode, PREF_KEYS, setPref } from './storage';
 import { cleanForSpeech, SentenceSplitter } from './voiceSentences';
+import {
+  VoiceNarrator,
+  approvalSpeech,
+  describeToolCall,
+  formatFixedStatusCue,
+  normalizeSpeech,
+  sanitizeSpeechText,
+  type VoiceMilestone,
+  type VoiceNarrationMode,
+} from './voiceNarration';
+import { bumpVoiceDiagnostic, recordVoiceDiagnostic } from './voiceDiagnostics';
 import type { ApprovalEventData, ZerithClient } from './types';
 
 export interface VoiceControllerDeps {
   client: ZerithClient;
   openChat: (sessionId: string) => void;
   pushToast: (msg: string, tone?: 'default' | 'info' | 'success' | 'warning' | 'error') => void;
+}
+
+interface LiveStreamEntry {
+  turnId: string;
+  unsubscribe: () => void;
+  release: () => void;
+  startedAt: number;
+  narration: VoiceNarrator;
+  firstProgressRecorded: boolean;
+  pendingQuestion: { turnId: string; questionId: number; single: boolean } | null;
 }
 
 const DESTRUCTIVE_RE = /\b(reboot|reload|reset|factory|erase|wipe|format|shutdown|poweroff|delete|remove|rm\s+-rf|drop\s+table|truncate|uninstall)\b/i;
@@ -59,6 +80,7 @@ export class VoiceController {
   private voiceSessionId: string | null = null;
   private voiceSessionTagged = false;
   private ensureSessionPromise: Promise<string> | null = null;
+  private contextRefreshPromise: Promise<void> | null = null;
   private activeTurnId: string | null = null;
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeNative: (() => void) | null = null;
@@ -74,17 +96,8 @@ export class VoiceController {
   private conciergeAvailable: boolean | null = null;
   private geminiLiveAvailable: boolean | null = null;
   private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
-  private activeLiveStreams = new Map<
-    string,
-    {
-      turnId: string;
-      unsubscribe: () => void;
-      progressTimer: number | null;
-      lastToolLabel: string;
-      cuesSent: number;
-      release: () => void;
-    }
-  >();
+  private activeLiveStreams = new Map<string, LiveStreamEntry>();
+  private narrationTick: number | null = null;
   // Serializes `executar_no_zerith` turns for the singleton Voz session:
   // Gemini Live may issue parallel NON_BLOCKING calls, but the mobile backend
   // accepts only one active turn per session (409 turn_in_progress otherwise).
@@ -100,6 +113,11 @@ export class VoiceController {
   constructor(deps: VoiceControllerDeps) {
     this.deps = deps;
     this.voiceSessionId = getPref(PREF_KEYS.voiceSessionId) || null;
+  }
+
+  private get mode(): VoiceNarrationMode {
+    const raw = getPref(PREF_KEYS.voiceNarration);
+    return raw === 'quiet' || raw === 'detailed' ? raw : 'balanced';
   }
 
   private get ttsModel(): string {
@@ -121,6 +139,8 @@ export class VoiceController {
     if (this.recentTurns.length > 6) {
       this.recentTurns = this.recentTurns.slice(-6);
     }
+    const ctx = this.contextFromRecent();
+    this.saveContextCache(ctx.initialFeed, ctx.conversationContext);
   }
 
   start(): void {
@@ -133,6 +153,15 @@ export class VoiceController {
     });
     void this.syncInventoryContextualTerms();
     void this.syncVoiceCapabilities();
+    // Aquece o cache local de contexto em background para o próximo Live começar sem esperar rede.
+    // Só faz isso se a sessão de voz já existe, para não criar uma sessão "Voz" em toda abertura do app.
+    if (this.voiceSessionId) {
+      void this.refreshVoiceContextSummary();
+    }
+    if (this.narrationTick === null) {
+      // Tick leve (1s) só para vencimento/TTL de marcos; não gera fala por si.
+      this.narrationTick = window.setInterval(() => this.tickNarration(), 1000);
+    }
     if (!this.unsubscribeLifecycle) {
       this.unsubscribeLifecycle = onNativeLifecycle((state) => {
         if (state === 'active' && !this.disposed) {
@@ -193,8 +222,12 @@ export class VoiceController {
         case 'liveSteerTask':
           void this.handleLiveSteerTask(ev.callId, ev.instrucao);
           break;
+        case 'liveAnswerQuestion':
+          void this.handleLiveAnswerQuestion(ev.callId, ev.resposta);
+          break;
         case 'liveGoAway':
-          // Reconexão proativa preservando sessionResumptionHandle.
+          bumpVoiceDiagnostic('reconnects');
+          // Reconexão proativa: contexto já está em memória/cache local.
           void this.handleLiveStartRequested();
           break;
         case 'orbStyleChanged':
@@ -225,65 +258,155 @@ export class VoiceController {
         preferGeminiLive: this.shouldUseGeminiLive(),
         turnMode: getTurnMode(),
         orbStyle: getPref(PREF_KEYS.voiceOrbStyle) || 'fluid',
+        narrationMode: this.mode,
       });
     } catch {
       // Silencioso: mantém voz local e tenta o fluxo normal.
     }
   }
 
-  private async loadVoiceContextSummary(): Promise<{
+  private cleanContextLine(raw: string): string {
+    return raw
+      .replace(/```[\s\S]*?```/g, ' [código] ')
+      .replace(/[*`#]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  private formatContext(items: Array<{ id: string; role: 'user' | 'assistant'; text: string }>): {
     conversationContext: string;
     initialFeed: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
-  }> {
-    const cleanLine = (raw: string) =>
-      raw
-        .replace(/```[\s\S]*?```/g, ' [código] ')
-        .replace(/[*`#]+/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
+  } {
+    const initialFeed = items
+      .map((t) => ({
+        id: t.id,
+        role: t.role,
+        text: this.cleanContextLine(t.text).slice(0, 280),
+      }))
+      .filter((t) => t.text.length > 0);
+    const conversationContext = initialFeed
+      .map((t) => `${t.role === 'user' ? 'Usuário' : 'Zerith'}: ${t.text}`)
+      .join('\n')
+      .slice(-2400);
+    return { conversationContext, initialFeed };
+  }
 
-    const fromRecent = () => {
-      const items = this.recentTurns.slice(-10).map((t, i) => ({
+  private contextFromRecent(): {
+    conversationContext: string;
+    initialFeed: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
+  } {
+    return this.formatContext(
+      this.recentTurns.slice(-10).map((t, i) => ({
         id: `recent-${i}`,
         role: t.role,
-        text: cleanLine(t.text).slice(0, 280),
-      })).filter((t) => t.text.length > 0);
-      const context = items
-        .map((t) => `${t.role === 'user' ? 'Usuário' : 'Zerith'}: ${t.text}`)
-        .join('\n')
-        .slice(-2400);
-      return { conversationContext: context, initialFeed: items };
-    };
+        text: t.text,
+      })),
+    );
+  }
 
+  private saveContextCache(
+    initialFeed: Array<{ id: string; role: 'user' | 'assistant'; text: string }>,
+    conversationContext: string,
+  ): void {
     try {
-      const loadRemote = async () => {
-        const sid = await this.ensureSession();
-        const res = await this.deps.client.getSession(sid, 24);
-        const filtered = (res.messages || [])
-          .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-          .filter((m) => {
-            const c = m.content.trim();
-            return c.length > 0 && !c.startsWith('<system-reminder>') && !c.startsWith('[clock]');
-          })
-          .slice(-10);
-        if (filtered.length === 0) return fromRecent();
-        const initialFeed = filtered.map((m) => ({
-          id: `msg-${m.id}`,
-          role: (m.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
-          text: cleanLine(m.content).slice(0, 280),
-        })).filter((t) => t.text.length > 0);
-        const conversationContext = initialFeed
-          .map((t) => `${t.role === 'user' ? 'Usuário' : 'Zerith'}: ${t.text}`)
-          .join('\n')
-          .slice(-2400);
-        return { conversationContext, initialFeed };
-      };
-      const timeout = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500));
-      const fetched = await Promise.race([loadRemote(), timeout]);
-      return fetched ?? fromRecent();
+      setPref(
+        PREF_KEYS.voiceContextCache,
+        JSON.stringify({
+          baseUrl: this.deps.client.baseUrl,
+          savedAt: Date.now(),
+          initialFeed: initialFeed.slice(-10),
+          conversationContext,
+        }),
+      );
     } catch {
-      return fromRecent();
+      /* armazenamento indisponível: memória da sessão basta */
     }
+  }
+
+  private loadLocalVoiceContext(): {
+    conversationContext: string;
+    initialFeed: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
+  } {
+    const recent = this.contextFromRecent();
+    if (recent.initialFeed.length > 0) return recent;
+    const raw = getPref(PREF_KEYS.voiceContextCache);
+    if (!raw) return { conversationContext: '', initialFeed: [] };
+    try {
+      const parsed = JSON.parse(raw) as {
+        baseUrl?: string;
+        savedAt?: number;
+        initialFeed?: Array<{ id?: string; role?: string; text?: string }>;
+      };
+      if (
+        parsed.baseUrl !== this.deps.client.baseUrl ||
+        !parsed.savedAt ||
+        Date.now() - parsed.savedAt > 24 * 60 * 60 * 1000 ||
+        !Array.isArray(parsed.initialFeed)
+      ) {
+        return { conversationContext: '', initialFeed: [] };
+      }
+      const items = parsed.initialFeed
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
+        .map((m, i) => ({
+          id: typeof m.id === 'string' && m.id ? m.id : `cache-${i}`,
+          role: m.role as 'user' | 'assistant',
+          text: String(m.text || ''),
+        }));
+      return this.formatContext(items);
+    } catch {
+      return { conversationContext: '', initialFeed: [] };
+    }
+  }
+
+  private refreshVoiceContextSummary(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.contextRefreshPromise) return this.contextRefreshPromise;
+    const task = (async () => {
+      const timeout = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500));
+      const remote = await Promise.race([this.fetchRemoteVoiceContext(), timeout]).catch(() => null);
+      if (!remote || this.disposed) return;
+      // Só adota o histórico remoto quando ainda não há fala local mais nova.
+      if (this.recentTurns.length === 0 && remote.turns.length > 0) {
+        this.recentTurns = remote.turns.slice(-10);
+      }
+      const ctx = this.recentTurns.length > 0 ? this.contextFromRecent() : this.formatContext(remote.items);
+      this.saveContextCache(ctx.initialFeed, ctx.conversationContext);
+    })();
+    let wrapped!: Promise<void>;
+    wrapped = task.finally(() => {
+      if (this.contextRefreshPromise === wrapped) this.contextRefreshPromise = null;
+    });
+    this.contextRefreshPromise = wrapped;
+    return wrapped;
+  }
+
+  private async fetchRemoteVoiceContext(): Promise<{
+    items: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
+    turns: Array<{ role: 'user' | 'assistant'; text: string }>;
+  } | null> {
+    const sid = await this.ensureSession();
+    const res = await this.deps.client.getSession(sid, 24);
+    const filtered = (res.messages || [])
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+      .filter((m) => {
+        const c = m.content.trim();
+        return c.length > 0 && !c.startsWith('<system-reminder>') && !c.startsWith('[clock]');
+      })
+      .slice(-10);
+    if (filtered.length === 0) return null;
+    const items = filtered
+      .map((m) => ({
+        id: `msg-${m.id}`,
+        role: (m.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+        text: m.content,
+      }))
+      .map((t) => ({ ...t, text: this.cleanContextLine(t.text).slice(0, 280) }))
+      .filter((t) => t.text.length > 0);
+    if (items.length === 0) return null;
+    return {
+      items,
+      turns: items.map((t) => ({ role: t.role, text: t.text })),
+    };
   }
 
   private async handleLiveStartRequested(): Promise<void> {
@@ -292,12 +415,14 @@ export class VoiceController {
       return;
     }
     nativeVoiceSetState('thinking', { status: 'Obtendo sessão Live...' });
+    const voice = getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede';
+    // Contexto local/cache primeiro: a rede não pode atrasar o início do Live.
+    const ctx = this.loadLocalVoiceContext();
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      const voice = getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede';
-      const [live, ctx] = await Promise.all([
-        this.deps.client.createVoiceLiveToken(voice),
-        this.loadVoiceContextSummary(),
-      ]);
+      const live = await this.deps.client.createVoiceLiveToken(voice);
+      const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+      recordVoiceDiagnostic({ liveTokenMs: Math.max(0, Math.round(elapsed)) });
       if (this.disposed) return;
       nativeVoiceStartLive({
         wsUrl: live.wsUrl,
@@ -306,6 +431,8 @@ export class VoiceController {
         conversationContext: ctx.conversationContext,
         initialFeed: ctx.initialFeed,
       });
+      // Atualiza o cache em background sem segurar a conexão.
+      void this.refreshVoiceContextSummary();
     } catch {
       if (this.disposed) return;
       // Não desliga preferGeminiLive permanentemente: falha pontual cai no fallback só desta vez.
@@ -364,13 +491,24 @@ export class VoiceController {
       releaseGate();
     };
     this.queuedLiveCalls.add(callId);
+    let queueNoticeTimer: number | null = null;
+    if (this.activeLiveStreams.size > 0 || this.queuedLiveCalls.size > 1) {
+      queueNoticeTimer = window.setTimeout(() => {
+        if (this.disposed || !this.queuedLiveCalls.has(callId)) return;
+        const text = 'Anotei. Começo assim que terminar a tarefa atual.';
+        nativeVoiceSetState('acting', { status: 'Na fila de execução...', caption: text });
+        nativeVoiceLiveCue(formatFixedStatusCue({ id: `queue:${callId}`, text }));
+      }, 650);
+    }
     await previous;
+    if (queueNoticeTimer !== null) window.clearTimeout(queueNoticeTimer);
     if (this.disposed || !this.queuedLiveCalls.has(callId)) {
       release();
       return;
     }
     this.queuedLiveCalls.delete(callId);
 
+    const turnStartedAt = Date.now();
     this.rememberTurn('user', cleanPedido);
     nativeVoiceSetState('acting', { status: 'Acionando o Zerith...' });
 
@@ -406,11 +544,23 @@ export class VoiceController {
     }
 
     const turnId = started.turnId;
+    const narration = new VoiceNarrator(() => Date.now(), () => this.mode);
+    narration.beginTurn(turnId, turnStartedAt);
+    const entry: LiveStreamEntry = {
+      turnId,
+      unsubscribe: () => undefined,
+      release,
+      startedAt: turnStartedAt,
+      narration,
+      firstProgressRecorded: false,
+      pendingQuestion: null,
+    };
+    this.activeLiveStreams.set(callId, entry);
     if (this.liveToolClearTimer !== null) {
       window.clearTimeout(this.liveToolClearTimer);
       this.liveToolClearTimer = null;
     }
-    if (this.activeLiveStreams.size === 0) {
+    if (this.activeLiveStreams.size <= 1) {
       this.liveToolActivities = [];
       nativeVoiceSetToolActivity([]);
     }
@@ -420,6 +570,10 @@ export class VoiceController {
     const finish = (resultText: string, outcome: 'ok' | 'error' = 'ok') => {
       if (settled) return;
       settled = true;
+      narration.finish();
+      recordVoiceDiagnostic({
+        finalResultMs: Math.max(0, Date.now() - turnStartedAt),
+      });
       if (this.pendingApprovalTurnId === turnId) {
         this.pendingApprovalTurnId = null;
       }
@@ -454,7 +608,6 @@ export class VoiceController {
     const unsubscribe = this.deps.client.subscribeTurn(turnId, {
       onEvent: (ev) => {
         if (this.disposed || !this.activeLiveStreams.has(callId)) return;
-        const streamEntry = this.activeLiveStreams.get(callId);
         switch (ev.type) {
           case 'delta': {
             const chunk = typeof ev.data?.text === 'string' ? ev.data.text : '';
@@ -462,26 +615,102 @@ export class VoiceController {
             break;
           }
           case 'tool_call': {
+            entry.pendingQuestion = null;
             const toolId = String(ev.data?.id || `${ev.data?.name || 'tool'}-${Date.now()}`);
             const toolName = String(ev.data?.name || ev.data?.tool || 'ferramenta');
-            const rawArgs = typeof ev.data?.args === 'string' ? ev.data.args : JSON.stringify(ev.data?.args || '');
-            const summary = rawArgs.replace(/\s+/g, ' ').replace(/^{|}$/g, '').trim().slice(0, 60);
-            if (streamEntry) streamEntry.lastToolLabel = toolName;
+            const rawArgs = ev.data?.args ?? '';
+            const insight = describeToolCall(toolName, rawArgs);
             const existing = this.liveToolActivities.findIndex((t) => t.id === toolId);
-            const item: NativeVoiceToolActivity = { id: toolId, name: toolName, summary, status: 'running' };
+            const item: NativeVoiceToolActivity = {
+              id: toolId,
+              name: insight?.toolLabel || toolName,
+              summary: insight?.target || '',
+              status: 'running',
+            };
             if (existing >= 0) this.liveToolActivities[existing] = item;
             else this.liveToolActivities = [...this.liveToolActivities, item].slice(-4);
             nativeVoiceSetToolActivity(this.liveToolActivities);
-            nativeVoiceSetState('acting', { status: `Usando ${toolName}...` });
+            if (insight) {
+              nativeVoiceSetState('acting', { status: insight.visualStatus });
+            }
+            const milestone = narration.onToolCall(toolId, toolName, rawArgs);
+            if (milestone) this.emitNarration(entry, milestone);
+            break;
+          }
+          case 'tool_progress': {
+            const toolId = String(ev.data?.toolCallId || '');
+            const toolName = String(ev.data?.tool || 'ferramenta');
+            const chunk = typeof ev.data?.chunk === 'string' ? ev.data.chunk : '';
+            const milestone = narration.onToolProgress(toolId, toolName, chunk);
+            if (milestone) this.emitNarration(entry, milestone);
             break;
           }
           case 'tool_result': {
             const toolId = String(ev.data?.id || '');
+            const toolName = String(ev.data?.name || 'ferramenta');
             const ok = ev.data?.ok !== false;
+            const preview = typeof ev.data?.preview === 'string' ? ev.data.preview : '';
             this.liveToolActivities = this.liveToolActivities.map((t) =>
               t.id === toolId || (!toolId && t.status === 'running') ? { ...t, status: ok ? 'ok' : 'error' } : t,
             );
             nativeVoiceSetToolActivity(this.liveToolActivities);
+            const milestone = narration.onToolResult(toolId, toolName, ok, preview);
+            if (milestone) this.emitNarration(entry, milestone);
+            break;
+          }
+          case 'tasks': {
+            const items = Array.isArray(ev.data?.items) ? ev.data.items : [];
+            const current = items.find(
+              (t: { status?: string }) => String(t?.status || '').toLowerCase() === 'in_progress',
+            );
+            if (current && typeof current.subject === 'string') {
+              const milestone = narration.onTaskSubject(current.subject);
+              if (milestone) this.emitNarration(entry, milestone);
+            }
+            break;
+          }
+          case 'notice': {
+            const noticeText = typeof ev.data?.text === 'string' ? ev.data.text : '';
+            const milestone = narration.onNotice(noticeText);
+            if (milestone) this.emitNarration(entry, milestone);
+            break;
+          }
+          case 'steered': {
+            const milestone = narration.onSteered();
+            if (milestone) this.emitNarration(entry, milestone);
+            break;
+          }
+          case 'question': {
+            const items: Array<{ question?: unknown; header?: unknown; options?: unknown }> = Array.isArray(
+              ev.data?.questions,
+            )
+              ? ev.data.questions
+              : [];
+            const first = items[0];
+            const rawQuestion =
+              typeof first?.question === 'string' && first.question.trim()
+                ? first.question.trim()
+                : typeof first?.header === 'string'
+                  ? first.header.trim()
+                  : '';
+            if (!rawQuestion) break;
+            const optionLabels = Array.isArray(first?.options)
+              ? (first.options as Array<{ label?: unknown }>)
+                  .map((o) => (typeof o?.label === 'string' ? o.label : ''))
+                  .filter(Boolean)
+              : [];
+            const questionId = typeof ev.data?.id === 'number' ? ev.data.id : null;
+            const single = items.length <= 1;
+            if (questionId !== null) {
+              entry.pendingQuestion = { turnId, questionId, single };
+            }
+            const milestone = entry.narration.onQuestion(rawQuestion, optionLabels, single);
+            if (milestone) {
+              this.emitNarration(entry, milestone);
+              if (currentLifecycle() !== 'active') {
+                nativeNotifyLocal('Zerith precisa de uma resposta', milestone.text);
+              }
+            }
             break;
           }
           case 'approval': {
@@ -491,7 +720,9 @@ export class VoiceController {
               const detail = data.summary || 'Confirme para continuar esta ação.';
               const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
               this.pendingApprovalTurnId = turnId;
-              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });
+              entry.narration.onApproval(data.tool || '', detail);
+              const speech = this.approvalSpeechText(data.tool || '', detail, allowVoiceConfirm);
+              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm, speech });
               if (currentLifecycle() !== 'active') {
                 nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
               }
@@ -525,42 +756,40 @@ export class VoiceController {
         }
       },
     });
-    const progressTimer = window.setInterval(() => {
-      const entry = this.activeLiveStreams.get(callId);
-      if (!entry || this.disposed) return;
-      // While waiting for the user's approval, don't narrate progress.
-      if (this.pendingApprovalTurnId === turnId) return;
-      // Keep giving short spoken updates during long ONT/OLT tasks, capped by
-      // time (~5 min) instead of stopping silently after two cues.
-      if (entry.cuesSent >= 20) {
-        if (entry.progressTimer !== null) {
-          window.clearInterval(entry.progressTimer);
-          entry.progressTimer = null;
-        }
-        return;
-      }
-      entry.cuesSent += 1;
-      const label = entry.lastToolLabel || 'tarefa no PC';
-      nativeVoiceLiveCue(
-        `[SISTEMA] O Zerith ainda está executando (${label}) no PC. Dê um status bem curto em 1 frase.`,
-      );
-    }, 15_000);
-    this.activeLiveStreams.set(callId, {
-      turnId,
-      unsubscribe,
-      progressTimer,
-      lastToolLabel: '',
-      cuesSent: 0,
-      release,
-    });
+    entry.unsubscribe = unsubscribe;
+  }
+
+  private emitNarration(entry: LiveStreamEntry, milestone: VoiceMilestone): void {
+    if (this.disposed) return;
+    const snap = entry.narration.snapshot();
+    if (!entry.firstProgressRecorded) {
+      entry.firstProgressRecorded = true;
+      recordVoiceDiagnostic({
+        firstProgressMs: Math.max(0, Date.now() - entry.startedAt),
+      });
+    }
+    if (!snap.pendingApproval) {
+      nativeVoiceSetState('acting', { status: milestone.visualStatus, caption: milestone.text });
+    }
+    if (milestone.speak && !snap.pendingApproval) {
+      nativeVoiceLiveCue(formatFixedStatusCue(milestone));
+      bumpVoiceDiagnostic('narrationSent');
+    }
+  }
+
+  private tickNarration(): void {
+    if (this.disposed || this.activeLiveStreams.size === 0) return;
+    const now = Date.now();
+    for (const entry of this.activeLiveStreams.values()) {
+      const milestone = entry.narration.flushDue(now);
+      if (milestone) this.emitNarration(entry, milestone);
+    }
   }
 
   private cleanupLiveStream(callId: string): void {
     const entry = this.activeLiveStreams.get(callId);
     if (!entry) return;
-    if (entry.progressTimer !== null) {
-      window.clearInterval(entry.progressTimer);
-    }
+    entry.narration.finish();
     entry.unsubscribe();
     this.activeLiveStreams.delete(callId);
     entry.release();
@@ -609,6 +838,10 @@ export class VoiceController {
   dispose(): void {
     this.disposed = true;
     this.ttsEpoch += 1;
+    if (this.narrationTick !== null) {
+      window.clearInterval(this.narrationTick);
+      this.narrationTick = null;
+    }
     nativeVoiceStopLive();
     this.unsubscribeNative?.();
     this.unsubscribeNative = null;
@@ -751,28 +984,83 @@ export class VoiceController {
     await Promise.all(entries.map((e) => this.deps.client.cancelTurn(e.turnId).catch(() => undefined)));
   }
 
+  /** Frase determinística de aprovação: mesma fala no card nativo, no Live e no fallback. */
+  private approvalSpeechText(tool: string, detail: string, allowVoiceConfirm: boolean): string {
+    const base = approvalSpeech(tool, detail);
+    const instruction = allowVoiceConfirm
+      ? ' Diga "aprovar", "aprovar sempre" ou "cancelar".'
+      : ' Confirme tocando no botão.';
+    return sanitizeSpeechText(`${base}${instruction}`, 200) || base;
+  }
+
   /** "Como está?"/"o que está fazendo?" falado no Gemini Live. */
   private handleLiveTaskStatus(callId: string): void {
     const active = Array.from(this.activeLiveStreams.values());
     const queued = this.queuedLiveCalls.size;
     let status = 'Nenhuma tarefa em execução no Zerith neste momento.';
     if (active.length > 0 || queued > 0) {
+      const now = Date.now();
       const parts: string[] = [];
-      if (active.length > 0) {
-        const labels = active
-          .map((e) => e.lastToolLabel)
-          .filter((v, i, arr) => v && arr.indexOf(v) === i)
-          .join(', ');
-        parts.push(
-          labels
-            ? `O Zerith está executando no PC (${labels}).`
-            : 'O Zerith está executando uma tarefa no PC.',
-        );
+      for (const entry of active.slice(0, 2)) {
+        const snap = entry.narration.snapshot(now);
+        const secs = Math.max(0, Math.floor(snap.elapsedMs / 1000));
+        const action = sanitizeSpeechText(snap.actionLabel, 90) || 'executando a tarefa no PC';
+        let line = `Estou ${action} há ${secs} segundos.`;
+        if (snap.waiting) {
+          line += ` Ainda sem resposta do equipamento${snap.waitingSeconds > 0 ? ` há ${snap.waitingSeconds} segundos` : ''}.`;
+        }
+        if (snap.pendingApproval) {
+          line += ' Estou aguardando sua confirmação na tela.';
+        } else if (snap.lastText && normalizeSpeech(snap.lastText) !== normalizeSpeech(`${action}.`)) {
+          line += ` Último marco: ${snap.lastText}`;
+        }
+        parts.push(line);
       }
       if (queued > 0) parts.push(`${queued} pedido(s) na fila.`);
       status = parts.join(' ');
     }
     nativeVoiceLiveToolResult(callId, status, 'consultar_status_tarefa');
+  }
+
+  private async handleLiveAnswerQuestion(callId: string, rawAnswer: string): Promise<void> {
+    const clean = sanitizeSpeechText(String(rawAnswer || ''), 400);
+    if (!clean) {
+      nativeVoiceLiveToolResult(callId, 'A resposta chegou vazia; peça para o usuário repetir.', 'responder_pergunta');
+      return;
+    }
+    for (const entry of this.activeLiveStreams.values()) {
+      const pending = entry.pendingQuestion;
+      if (!pending) continue;
+      if (!pending.single) {
+        nativeVoiceLiveToolResult(
+          callId,
+          'Há várias perguntas pendentes; peça para o usuário responder pelo chat.',
+          'responder_pergunta',
+        );
+        return;
+      }
+      try {
+        const res = await this.deps.client.answerQuestion(pending.turnId, pending.questionId, [clean]);
+        if (entry.pendingQuestion === pending) entry.pendingQuestion = null;
+        if (res && res.ok === false) {
+          nativeVoiceLiveToolResult(callId, 'A pergunta já foi respondida ou expirou.', 'responder_pergunta');
+          return;
+        }
+        nativeVoiceLiveToolResult(
+          callId,
+          'Resposta enviada ao Zerith; ele vai retomar a tarefa com essa informação.',
+          'responder_pergunta',
+        );
+      } catch (err) {
+        nativeVoiceLiveToolResult(
+          callId,
+          `Não foi possível enviar a resposta: ${friendlyError(err)}`,
+          'responder_pergunta',
+        );
+      }
+      return;
+    }
+    nativeVoiceLiveToolResult(callId, 'Não há pergunta pendente do Zerith no momento.', 'responder_pergunta');
   }
 
   /** "Na verdade é a porta 2" / "usa o perfil X": corrige a tarefa sem cancelar. */
@@ -793,6 +1081,8 @@ export class VoiceController {
     }
     try {
       await this.deps.client.steer(active[0].turnId, clean);
+      const milestone = active[0].narration.onSteered();
+      if (milestone) this.emitNarration(active[0], milestone);
       nativeVoiceLiveToolResult(
         callId,
         'Instrução enviada ao Zerith no PC; ele vai incorporar na tarefa em andamento.',
@@ -887,6 +1177,9 @@ export class VoiceController {
   ): Promise<void> {
     this.pendingApprovalTurnId = null;
     nativeVoiceSetApproval(null);
+    for (const entry of this.activeLiveStreams.values()) {
+      if (entry.turnId === turnId) entry.narration.clearApproval();
+    }
     const mapped =
       decision === 'approve_session' ? 'allow_session' : decision === 'approve' ? 'allow' : 'deny';
     try {
@@ -995,11 +1288,12 @@ export class VoiceController {
           }
           case 'tool_call': {
             const toolName = String(ev.data?.name || ev.data?.tool || 'ferramenta');
-            nativeVoiceSetState('acting', { status: `Usando ${toolName}...` });
+            const insight = describeToolCall(toolName, ev.data?.args ?? '');
+            nativeVoiceSetState('acting', { status: insight?.visualStatus || `Usando ${toolName}...` });
             if (!this.spokenAny && !this.announcedTool) {
               this.announcedTool = true;
               // Usa voz local para o aviso curto sem gastar cota do TTS na nuvem.
-              nativeVoiceSpeak('Verificando isso agora.');
+              nativeVoiceSpeak(insight?.text || 'Verificando isso agora.');
             }
             break;
           }
@@ -1009,12 +1303,9 @@ export class VoiceController {
               const title = data.tool ? `Aprovar ${data.tool}?` : 'Aprovação necessária';
               const detail = data.summary || 'Confirme para continuar esta ação.';
               const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
-              this.enqueueSentence(
-                allowVoiceConfirm
-                  ? `Preciso da sua confirmação para ${data.tool || 'continuar'}. Diga aprovar, aprovar sempre ou cancelar.`
-                  : `Ação crítica em ${data.tool || 'equipamento'}. Confirme tocando no botão.`,
-              );
-              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm });
+              const speech = this.approvalSpeechText(data.tool || '', detail, allowVoiceConfirm);
+              this.enqueueSentence(speech);
+              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm, speech });
               if (currentLifecycle() !== 'active') {
                 nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
               }

@@ -23,6 +23,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onCancelTasks: (() -> Void)?
     var onTaskStatus: ((String) -> Void)?
     var onSteerTask: ((String, String) -> Void)?
+    var onAnswerQuestion: ((String, String) -> Void)?
     var onGoAway: (() -> Void)?
     var onReconnectRequested: (() -> Void)?
     var onUsageTick: ((Int, Double) -> Void)?
@@ -144,7 +145,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var lastSpeechDetectedAt: TimeInterval = 0
     private var preRollChunks: [String] = []
     private static let maxPreRollChunks = 6
-    private static let silenceHangover: TimeInterval = 1.2
+    private static let silenceHangover: TimeInterval = 0.85
     private static let idleTimeoutSeconds: TimeInterval = 45.0
     private let stateLock = NSLock()
     private var lastActivityAt: Date = Date()
@@ -199,15 +200,19 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     1. Você é apenas a interface de conversa. Você NÃO tem acesso direto a OLTs, ONTs, SSH, clientes, inventário, memória, arquivos, código ou ao PC.
     2. O Zerith no PC consegue: abrir navegadores, sites (ex.: Google, YouTube, painéis) e programas via `desktop_inspect`, inspecionar tela, operar OLTs/ONTs/GPON/PPPoE/VLAN/MikroTik (Parks, Huawei, ZTE, Fiberhome, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), liberar/gravar ONTs, SSH, consultar inventário, memória, arquivos, código e skills.
     3. Para QUALQUER pedido técnico, de rede, consulta de cliente, memória, inventário, arquivos ou ação no PC (inclusive liberar ONT, abrir sites/navegador/programas), chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo do usuário, com nomes de clientes, equipamentos, OLTs, modelos, serial/posição e detalhes — nunca resuma nem decida que não pode: o agente do PC tem a mesma capacidade total do Zerith no chat e executa de verdade.
-    4. Como `executar_no_zerith` é assíncrona (`NON_BLOCKING`), avise rapidamente de forma natural (em 1 frase curta) que já mandou o Zerith verificar/executar e continue conversando naturalmente enquanto espera o resultado.
-    5. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código).
-    6. Nunca invente resultados técnicos ou finja que executou algo sem o retorno de `executar_no_zerith`.
-    7. Se houver comando crítico exigindo aprovação, avise que o card de aprovação está na tela do iPhone para o usuário confirmar com segurança.
+    4. Ao chamar `executar_no_zerith` pela primeira vez, dê no máximo um reconhecimento MUITO curto (ex.: "Certo." ou "Vou verificar."). Depois fique em silêncio e NÃO invente atualizações de progresso: o sistema envia marcos reais quando existe novidade.
+    5. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código). Diga o que foi feito, o alvo e o resultado concreto.
+    6. Nunca invente resultados técnicos, status ou progresso, e nunca finja que executou algo sem o retorno de `executar_no_zerith`.
+    7. Se houver comando crítico exigindo aprovação, o sistema enviará um STATUS FIXO de aprovação; apenas leia-o exatamente e aguarde a decisão do usuário (toque no card ou voz, quando permitido).
     8. Se o usuário enviar uma foto (ex.: etiqueta de ONT com Serial/MAC ou tela de erro de equipamento), leia todos os códigos e mensagens visíveis com atenção e, se for pedido de ação ou consulta, chame `executar_no_zerith(pedido)` já com esses dados exatos.
     9. Use sempre o histórico recente fornecido abaixo como contexto contínuo desta conversa — saiba exatamente o que já foi pedido e feito antes mesmo se o microfone foi pausado ou reconectado.
     10. Se o usuário pedir para parar/cancelar/abortar a tarefa em andamento, chame `cancelar_tarefa` imediatamente e confirme em 1 frase curta. Se perguntar como está ou o que está fazendo, chame `consultar_status_tarefa` e responda em 1 frase curta com o status retornado.
     11. Na aprovação por voz: "aprovar"/"pode"/"sim" = decisao "approve"; "aprovar sempre"/"pode sempre"/"liberar sempre nesta sessão" = decisao "approve_session"; "negar"/"cancelar"/"não" = decisao "deny". Use exatamente uma dessas três.
     12. Se o usuário quiser corrigir, complementar ou redirecionar uma tarefa que já está em andamento sem cancelá-la (ex.: "na verdade é a ONT da porta 2", "usa o perfil router_veip_vlan_401", "adiciona também o cliente X"), chame `redirecionar_tarefa(instrucao)` com a instrução completa, em vez de chamar `executar_no_zerith` de novo.
+    13. Atualizações operacionais chegam como `[STATUS FIXO #...]`. Leia exatamente o texto entre aspas, uma única vez, sem acrescentar, resumir, comentar ou repetir. Nunca responda a um STATUS FIXO com outra frase além do texto indicado. Se não houver texto novo, fique em silêncio.
+    14. NUNCA narre seu próprio trabalho por iniciativa própria. Não diga "estou vendo", "estou aguardando", "ainda estou executando" ou similares sem um alvo e um fato concreto recebido do sistema. Se o usuário não perguntou nada e não há novidade, fique calado. Não interrompa o usuário; espere o fim da fala dele.
+    15. Peça esclarecimento apenas quando faltar um dado essencial para agir. Prefira uma pergunta curta e objetiva a suposições.
+    16. Se o Zerith pausar com uma pergunta (STATUS FIXO começando com "O Zerith pausou com uma pergunta"), leia a pergunta e as opções exatamente como estão. Quando o usuário responder, chame `responder_pergunta(resposta)` com a resposta completa dita por ele antes de comentar; nunca invente a resposta.
     """
 
     func connect(
@@ -769,6 +774,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                                 "required": ["instrucao"],
                             ],
                         ],
+                        [
+                            "name": "responder_pergunta",
+                            "description": "Envia ao Zerith a resposta do usuário a uma pergunta de esclarecimento que pausou a tarefa, retomando a execução.",
+                            "behavior": "NON_BLOCKING",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "resposta": [
+                                        "type": "STRING",
+                                        "description": "Resposta completa do usuário à pergunta do Zerith, com os dados exatos (número, nome, opção etc.).",
+                                    ],
+                                ],
+                                "required": ["resposta"],
+                            ],
+                        ],
                     ],
                 ],
             ],
@@ -930,6 +950,16 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                     } else {
                         DispatchQueue.main.async {
                             self.onSteerTask?(callId, instrucao)
+                        }
+                    }
+                } else if name == "responder_pergunta" {
+                    let args = (call["args"] as? [String: Any]) ?? [:]
+                    let resposta = ((args["resposta"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if resposta.isEmpty {
+                        sendFunctionResponse(callId: callId, name: "responder_pergunta", result: "Erro: resposta vazia.")
+                    } else {
+                        DispatchQueue.main.async {
+                            self.onAnswerQuestion?(callId, resposta)
                         }
                     }
                 }

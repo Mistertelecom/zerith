@@ -118,6 +118,12 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
+      - name: Testes do narrador de voz (Node)
+        working-directory: apps/ios/web
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types --test tests/voiceNarration.test.mjs
+
       - name: Build web (Vite → apps/ios/web/dist)
         working-directory: apps/ios/web
         run: |

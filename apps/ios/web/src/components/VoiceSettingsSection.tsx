@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, ShieldCheck, Volume2 } from 'lucide-react';
+import { Activity, Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, ShieldCheck, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BottomSheet } from './Sheet';
 import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak, onNativeLifecycle } from '../lib/bridge';
 import { getPref, PREF_KEYS, setPref } from '../lib/storage';
+import { formatVoiceMetrics, loadVoiceDiagnostics } from '../lib/voiceDiagnostics';
 import type { VoiceModelInfo, VoiceModelsResponse } from '../lib/types';
+import type { VoiceNarrationMode } from '../lib/voiceNarration';
 
 const GEMINI_LIVE_VOICES: Array<{ id: string; label: string; note: string }> = [
   { id: 'Aoede', label: 'Aoede', note: 'Feminina natural, equilibrada e conversacional (padrão).' },
@@ -20,6 +22,12 @@ const ORB_STYLES: Array<{ id: string; label: string; note: string }> = [
   { id: 'cubes', label: 'Kinetic Cubes', note: 'Cluster cristalino 3D giratório com pulso de graves e agudos.' },
 ];
 
+const NARRATION_MODES: Array<{ id: VoiceNarrationMode; label: string; note: string }> = [
+  { id: 'balanced', label: 'Equilibrado (padrão)', note: 'Fala só marcos reais: início, troca de alvo, falha e espera longa. Nunca repete frase.' },
+  { id: 'quiet', label: 'Silencioso', note: 'Só fala o resultado final e aprovações. Marcos de progresso ficam apenas na tela.' },
+  { id: 'detailed', label: 'Detalhado', note: 'Inclui passos do plano e check-ins de espera mais frequentes (até 3 por tarefa).' },
+];
+
 function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /\b429\b|rate[\s_-]?limit|too many requests|limite de requisi|quota/i.test(msg);
@@ -30,8 +38,13 @@ export function VoiceSettingsSection() {
   const client = app.client;
   const [catalog, setCatalog] = useState<VoiceModelsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | 'orbStyle' | null>(null);
+  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | 'orbStyle' | 'narration' | null>(null);
   const [testing, setTesting] = useState(false);
+  const [narrationMode, setNarrationMode] = useState<VoiceNarrationMode>(() => {
+    const raw = getPref(PREF_KEYS.voiceNarration);
+    return raw === 'quiet' || raw === 'detailed' ? raw : 'balanced';
+  });
+  const [diagnostics, setDiagnostics] = useState(() => loadVoiceDiagnostics());
 
   const [geminiVoice, setGeminiVoice] = useState<string>(
     () => getPref(PREF_KEYS.voiceGeminiVoice) || 'Aoede',
@@ -63,6 +76,7 @@ export function VoiceSettingsSection() {
     let alive = true;
     const loadModels = (showSpinner: boolean) => {
       if (showSpinner) setLoading(true);
+      setDiagnostics(loadVoiceDiagnostics());
       client
         .getVoiceModels()
         .then((res) => {
@@ -169,6 +183,16 @@ export function VoiceSettingsSection() {
     setPicker(null);
     const label = ORB_STYLES.find((s) => s.id === styleId)?.label || styleId;
     app.toast(`Estilo do Orb: ${label}`, 'success');
+  };
+
+  const chooseNarrationMode = (mode: VoiceNarrationMode) => {
+    setNarrationMode(mode);
+    setPref(PREF_KEYS.voiceNarration, mode);
+    nativeVoiceSetConfig({ narrationMode: mode });
+    app.haptic('selection');
+    setPicker(null);
+    const label = NARRATION_MODES.find((m) => m.id === mode)?.label || mode;
+    app.toast(`Narração da voz: ${label}`, 'success');
   };
 
   const testVoice = async () => {
@@ -313,6 +337,26 @@ export function VoiceSettingsSection() {
             <span className="setting-label">Estilo do Orb (Metal)</span>
             <span className="setting-desc" style={{ display: 'block' }}>
               {ORB_STYLES.find((s) => s.id === orbStyle)?.label || orbStyle} · toque no título do orb para alternar
+            </span>
+          </span>
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+        </button>
+
+        <div className="setting-divider" role="separator" />
+
+        <button
+          type="button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
+          onClick={() => setPicker('narration')}
+        >
+          <span className="setting-label-icon" aria-hidden="true">
+            <Activity size={16} />
+          </span>
+          <span className="setting-row-text">
+            <span className="setting-label">Narração da voz</span>
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {NARRATION_MODES.find((m) => m.id === narrationMode)?.label || narrationMode} · marcos reais, sem frases repetidas
             </span>
           </span>
           <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
@@ -475,9 +519,81 @@ export function VoiceSettingsSection() {
           </span>
           <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
         </button>
+
+        <div className="setting-divider" role="separator" />
+
+        <button
+          type="button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
+          onClick={() => setDiagnostics(loadVoiceDiagnostics())}
+        >
+          <span className="setting-label-icon" aria-hidden="true">
+            <Activity size={16} />
+          </span>
+          <span className="setting-row-text">
+            <span className="setting-label">Diagnóstico de latência (local)</span>
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {formatVoiceMetrics(diagnostics)}
+            </span>
+            <span className="setting-desc" style={{ display: 'block', fontSize: 11 }}>
+              Marcos falados {diagnostics.narrationSent} · toque para atualizar
+            </span>
+          </span>
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+        </button>
       </div>
 
-      {picker === 'orbStyle' ? (
+      {picker === 'narration' ? (
+        <BottomSheet
+          dismissible
+          ariaLabel="Narração da voz"
+          initialFocus=".picker-item.is-selected, .picker-item"
+          className="sheet--picker"
+          layerClassName="sheet-layer--picker"
+          onDismiss={() => setPicker(null)}
+        >
+          <div className="picker-head">
+            <span className="eyebrow">Narração determinística</span>
+            <h2 className="picker-title">Quanta atualização falar durante a tarefa</h2>
+            <p className="picker-desc">
+              Marcos reais (início, alvo, falha, espera longa) são falados uma única vez cada, com cooldown e sem repetir.
+              O status visual no orb continua sempre atualizado.
+            </p>
+          </div>
+          <div className="picker-list" role="listbox" aria-label="Modos de narração">
+            {NARRATION_MODES.map((m) => {
+              const active = narrationMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`picker-item picker-item--model ${active ? 'is-selected' : ''}`}
+                  onClick={() => chooseNarrationMode(m.id)}
+                >
+                  <span className="picker-item-icon picker-item-icon--model" aria-hidden="true">
+                    <Activity size={16} />
+                  </span>
+                  <span className="picker-item-text">
+                    <strong>{m.label}</strong>
+                    <small>{m.note}</small>
+                  </span>
+                  {active ? (
+                    <span className="picker-check" aria-hidden="true">
+                      <Check size={15} strokeWidth={2.6} />
+                    </span>
+                  ) : (
+                    <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div className="sheet-safe-space" />
+        </BottomSheet>
+      ) : picker === 'orbStyle' ? (
         <BottomSheet
           dismissible
           ariaLabel="Estilo do Orb (Metal)"

@@ -403,6 +403,7 @@ export type NativeVoiceEvent =
   | { type: 'liveCancelTasks' }
   | { type: 'liveTaskStatus'; callId: string }
   | { type: 'liveSteerTask'; callId: string; instrucao: string }
+  | { type: 'liveAnswerQuestion'; callId: string; resposta: string }
   | { type: 'liveGoAway' }
   | { type: 'orbStyleChanged'; style: string }
   | { type: 'liveDisconnected'; reason?: string };
@@ -503,6 +504,7 @@ export function nativeVoiceSetConfig(cfg: {
   preferGeminiLive?: boolean;
   turnMode?: string;
   orbStyle?: string;
+  narrationMode?: string;
   contextualTerms?: string[];
 }): void {
   if (!hasNativeBridge()) return;
@@ -523,7 +525,14 @@ export function nativeVoiceSetState(
 }
 
 export function nativeVoiceSetApproval(
-  approval: { turnId: string; approvalId: number; title: string; detail: string; allowVoiceConfirm?: boolean } | null,
+  approval: {
+    turnId: string;
+    approvalId: number;
+    title: string;
+    detail: string;
+    allowVoiceConfirm?: boolean;
+    speech?: string;
+  } | null,
 ): void {
   if (!hasNativeBridge()) return;
   callNative('voiceSetApproval', approval ? { ...approval } : { clear: true }, 5000).catch(() => undefined);

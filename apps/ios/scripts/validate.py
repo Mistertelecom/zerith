@@ -897,6 +897,128 @@ def check_docs() -> None:
 # Main
 # --------------------------------------------------------------------------- #
 
+def check_voice_pipeline() -> None:
+    """Contratos do fluxo de voz determinístico (narração, Live e Swift)."""
+    web = IOS / "web"
+    narration_path = web / "src" / "lib" / "voiceNarration.ts"
+    diag_path = web / "src" / "lib" / "voiceDiagnostics.ts"
+    controller_path = web / "src" / "lib" / "voiceController.ts"
+    settings_path = web / "src" / "components" / "VoiceSettingsSection.tsx"
+    storage_path = web / "src" / "lib" / "storage.ts"
+    bridge_path = web / "src" / "lib" / "bridge.ts"
+    tests_path = web / "tests" / "voiceNarration.test.mjs"
+    live_path = ZERITH / "GeminiLiveClient.swift"
+    engine_path = ZERITH / "VoiceEngine.swift"
+    model_path = ZERITH / "AppModel.swift"
+    paths = [
+        narration_path, diag_path, controller_path, settings_path, storage_path,
+        bridge_path, tests_path, live_path, engine_path, model_path,
+    ]
+    missing_files = [p.name for p in paths if not p.is_file()]
+    if missing_files:
+        fail("fluxo de voz: arquivos ausentes — " + ", ".join(missing_files))
+        return
+    narration = narration_path.read_text(encoding="utf-8")
+    diag = diag_path.read_text(encoding="utf-8")
+    controller = controller_path.read_text(encoding="utf-8")
+    settings = settings_path.read_text(encoding="utf-8")
+    storage = storage_path.read_text(encoding="utf-8")
+    bridge = bridge_path.read_text(encoding="utf-8")
+    live = live_path.read_text(encoding="utf-8")
+    engine = engine_path.read_text(encoding="utf-8")
+    model = model_path.read_text(encoding="utf-8")
+
+    check(
+        all(token in narration for token in (
+            "export class VoiceNarrator", "export function describeToolCall", "export function formatFixedStatusCue",
+            "export function approvalSpeech", "onQuestion", "recentDuplicate", "pendingApproval", "flushDue", "waitCheckIns",
+            "VoiceNarrationMode", "SECRET_WORD_RE", "sanitizeSpeechText",
+        ))
+        and "export function loadVoiceDiagnostics" in diag,
+        "voiceNarration.ts/voiceDiagnostics.ts: narrador puro (dedupe/cooldown/TTL/modos/redação) + métricas locais",
+    )
+    check(
+        "progressTimer" not in controller
+        and "[SISTEMA] O Zerith ainda está executando" not in controller
+        and "setInterval(() => this.tickNarration()" in controller
+        and "VoiceNarrator" in controller
+        and "formatFixedStatusCue" in controller,
+        "voiceController.ts: sem loop de 15s; marcos via eventos + cue [STATUS FIXO]",
+    )
+    check(
+        all(token in controller for token in (
+            "loadLocalVoiceContext", "saveContextCache", "refreshVoiceContextSummary",
+            "queueNoticeTimer", "approvalSpeechText", "normalizeSpeech",
+        ))
+        and "PREF_KEYS.voiceContextCache" in controller,
+        "voiceController.ts: contexto local/cache no início do Live, fila com aviso e status factual",
+    )
+    check(
+        all(token in storage for token in ("voiceNarration:", "voiceContextCache:", "voiceMetrics:")),
+        "storage.ts: prefs de narração, cache de contexto e métricas",
+    )
+    check(
+        "narrationMode?: string;" in bridge and "speech?: string;" in bridge,
+        "bridge.ts: contrato de narração e fala determinística de aprovação",
+    )
+    check(
+        all(token in settings for token in ("NARRATION_MODES", "loadVoiceDiagnostics", "voiceNarration", "narrationMode")),
+        "VoiceSettingsSection.tsx: seletor de narração (equilibrado/silencioso/detalhado) + diagnóstico",
+    )
+    check(
+        all(token in live for token in (
+            "[STATUS FIXO", "NUNCA narre seu próprio trabalho", "Leia exatamente o texto entre aspas",
+            "sem acrescentar, resumir, comentar ou repetir", "fique em silêncio",
+        )),
+        "GeminiLiveClient.swift: systemInstruction proíbe narração própria/ repetição e manda ler STATUS FIXO exato",
+    )
+    hangover_match = re.search(r"silenceHangover: TimeInterval = ([0-9.]+)", live)
+    check(
+        bool(hangover_match) and float(hangover_match.group(1)) <= 1.0,
+        "GeminiLiveClient.swift: hangover de VAD reduzido (<= 1.0s)",
+        hangover_match.group(1) if hangover_match else "ausente",
+    )
+    check(
+        all(token in engine for token in (
+            "pendingLiveCue", "schedulePendingLiveCue", "clearPendingLiveCue", "STATUS FIXO #approval-",
+            "onLiveAnswerQuestion",
+        ))
+        and all(token in live for token in (
+            "responder_pergunta", "onAnswerQuestion", "chame `responder_pergunta(resposta)`",
+        ))
+        and "liveAnswerQuestion" in bridge and "handleLiveAnswerQuestion" in controller
+        and "onLiveAnswerQuestion" in model,
+        "VoiceEngine/swift+web: fila de cue com TTL, cue fixo de aprovação e resposta de pergunta por voz (responder_pergunta)",
+    )
+    check(
+        "deadline: .now() + 1.8, execute: work" in engine
+        and "deadline: .now() + 1.6, execute: work" in engine
+        and "deadline: .now() + 4.0, execute: work" not in engine
+        and "deadline: .now() + 2.5, execute: work" not in engine,
+        "VoiceEngine.swift: watchdogs de resultado (1.8s) e aprovação (1.6s) reduzidos",
+    )
+    check(
+        all(token in model for token in ("narrationMode", "params[\"speech\"]", "speech: speech")),
+        "AppModel.swift: repassa narrationMode e speech de aprovação ao VoiceEngine",
+    )
+    workflow = WORKFLOW.read_text(encoding="utf-8") if WORKFLOW.is_file() else ""
+    check(
+        "node --experimental-strip-types --test tests/voiceNarration.test.mjs" in workflow,
+        "ios.yml: roda os testes do narrador de voz no CI",
+    )
+
+    node = shutil.which("node")
+    if node:
+        result = run([node, "--experimental-strip-types", "--test", str(tests_path)], cwd=str(web))
+        check(
+            result.returncode == 0 and "fail 0" in (result.stdout or ""),
+            "voiceNarration.test.mjs: testes unitários do narrador passam",
+            (result.stderr or result.stdout or "").strip()[-400:],
+        )
+    else:
+        warn("node não encontrado: testes do narrador de voz não foram executados")
+
+
 def check_source_json() -> None:
     """Valida a fonte ESign/AltStore lida pelo iPhone (JSON precisa ser impecável)."""
     path = IOS / "source.json"
@@ -943,6 +1065,7 @@ def main() -> int:
     check_swift()
     check_scripts()
     check_docs()
+    check_voice_pipeline()
     check_source_json()
 
     print("== Resultado ==")

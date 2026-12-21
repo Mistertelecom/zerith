@@ -572,6 +572,11 @@ final class AppModel: NSObject, ObservableObject {
                     self?.voiceEngine.orbStyle = orbStyle
                 }
             }
+            if let narrationMode = params["narrationMode"] as? String, ["balanced", "quiet", "detailed"].contains(narrationMode) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.voiceEngine.narrationMode = narrationMode
+                }
+            }
             if let terms = params["contextualTerms"] as? [String] {
                 voiceEngine.setDynamicContextualTerms(terms)
             }
@@ -662,7 +667,8 @@ final class AppModel: NSObject, ObservableObject {
                 let title = AppModel.nonEmptyString(params["title"]) ?? "Aprovação necessária"
                 let detail = (params["detail"] as? String) ?? ""
                 let allowVoiceConfirm = (params["allowVoiceConfirm"] as? Bool) ?? false
-                voiceEngine.applyApproval(VoiceApprovalRequest(turnId: turnId, approvalId: approvalId, title: title, detail: detail, allowVoiceConfirm: allowVoiceConfirm))
+                let speech = (params["speech"] as? String) ?? ""
+                voiceEngine.applyApproval(VoiceApprovalRequest(turnId: turnId, approvalId: approvalId, title: title, detail: detail, allowVoiceConfirm: allowVoiceConfirm, speech: speech))
             } else {
                 voiceEngine.applyApproval(nil)
             }
@@ -748,6 +754,13 @@ final class AppModel: NSObject, ObservableObject {
                 "type": "liveSteerTask",
                 "callId": callId,
                 "instrucao": instrucao,
+            ])
+        }
+        voiceEngine.onLiveAnswerQuestion = { [weak self] callId, resposta in
+            self?.emitVoiceEvent([
+                "type": "liveAnswerQuestion",
+                "callId": callId,
+                "resposta": resposta,
             ])
         }
         voiceEngine.onLiveGoAway = { [weak self] in

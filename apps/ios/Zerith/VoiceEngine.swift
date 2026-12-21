@@ -23,6 +23,7 @@ struct VoiceApprovalRequest: Equatable {
     let title: String
     let detail: String
     let allowVoiceConfirm: Bool
+    let speech: String
 }
 
 /// Ação de ferramenta em andamento/concluída exibida no card ao vivo do orb.
@@ -71,6 +72,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var conversationFeed: [VoiceFeedEntry] = []
     @Published var turnMode: String = "default"
     @Published var orbStyle: String = "fluid"
+    @Published var narrationMode: String = "balanced"
     @Published var approval: VoiceApprovalRequest?
 
     /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
@@ -90,6 +92,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     var onLiveCancelTasks: (() -> Void)?
     var onLiveTaskStatus: ((String) -> Void)?
     var onLiveSteerTask: ((String, String) -> Void)?
+    var onLiveAnswerQuestion: ((String, String) -> Void)?
     var onLiveGoAway: (() -> Void)?
     var onLiveDisconnected: ((String?) -> Void)?
     var onOrbStyleChanged: ((String) -> Void)?
@@ -110,6 +113,8 @@ final class VoiceEngine: NSObject, ObservableObject {
     private var audioQueue: [Data] = []
     private var isPlayingAudio = false
     private var liveSpeechWatchdog: DispatchWorkItem?
+    private var pendingLiveCue: String?
+    private var pendingLiveCueWork: DispatchWorkItem?
     private var liveToolEpochs: [String: Int] = [:]
     private var recordingFile: AVAudioFile?
     private var recordedAudioURL: URL?
@@ -218,6 +223,10 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveClient.onSteerTask = { [weak self] callId, instrucao in
             guard let self = self else { return }
             self.onLiveSteerTask?(callId, instrucao)
+        }
+        liveClient.onAnswerQuestion = { [weak self] callId, resposta in
+            guard let self = self else { return }
+            self.onLiveAnswerQuestion?(callId, resposta)
         }
         liveClient.onApprovalToolCall = { [weak self] callId, decisao in
             guard let self = self else { return }
@@ -390,6 +399,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     ) {
         liveSpeechWatchdog?.cancel()
         liveSpeechWatchdog = nil
+        clearPendingLiveCue()
         let callEpoch = liveToolEpochs.removeValue(forKey: callId)
         if let callEpoch = callEpoch, callEpoch != liveClient.currentSessionEpoch() {
             // The Live socket reconnected while the agent was working. The
@@ -425,11 +435,12 @@ final class VoiceEngine: NSObject, ObservableObject {
             }
         }
         liveSpeechWatchdog = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
     }
 
     private func speakLiveResultLocally(_ result: String) {
         DispatchQueue.main.async {
+            self.clearPendingLiveCue()
             let clean = result.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return }
             self.appendFeed(role: "assistant", text: clean)
@@ -446,11 +457,43 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func sendLiveCue(_ text: String) {
         guard isLiveModeActive else { return }
-        // Progress/status cues use clientContent(turnComplete=true), which
-        // unconditionally interrupts a generation: skip while the model is
-        // still speaking so we don't cut it mid-sentence.
-        guard !liveClient.isPlaybackActive() else { return }
-        liveClient.sendClientCue(text)
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        // Status cues são marcos factuais (não um loop de relógio). Se o modelo
+        // ainda estiver falando, guarda só o mais recente para tocar assim que
+        // a reprodução terminar, com TTL curto para não falar coisa velha.
+        if liveClient.isPlaybackActive() {
+            pendingLiveCue = clean
+            schedulePendingLiveCue(attempt: 0)
+            return
+        }
+        clearPendingLiveCue()
+        liveClient.sendClientCue(clean)
+    }
+
+    private func clearPendingLiveCue() {
+        pendingLiveCueWork?.cancel()
+        pendingLiveCueWork = nil
+        pendingLiveCue = nil
+    }
+
+    private func schedulePendingLiveCue(attempt: Int) {
+        pendingLiveCueWork?.cancel()
+        guard attempt < 8 else {
+            clearPendingLiveCue()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isLiveModeActive, let text = self.pendingLiveCue else { return }
+            if self.liveClient.isPlaybackActive() {
+                self.schedulePendingLiveCue(attempt: attempt + 1)
+                return
+            }
+            self.clearPendingLiveCue()
+            self.liveClient.sendClientCue(text)
+        }
+        pendingLiveCueWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
     private func sendLiveCueWhenIdle(_ text: String, attempt: Int = 0, completion: (() -> Void)? = nil) {
@@ -461,6 +504,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             }
             return
         }
+        clearPendingLiveCue()
         liveClient.sendClientCue(text)
         completion?()
     }
@@ -510,6 +554,7 @@ final class VoiceEngine: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.liveSpeechWatchdog?.cancel()
             self.liveSpeechWatchdog = nil
+            self.clearPendingLiveCue()
             self.liveClient.disconnect(clearResumption: clearResumption)
             if clearResumption {
                 self.liveElapsedSeconds = 0
@@ -1176,6 +1221,7 @@ final class VoiceEngine: NSObject, ObservableObject {
     private func cancelSpeechInternal() {
         liveSpeechWatchdog?.cancel()
         liveSpeechWatchdog = nil
+        clearPendingLiveCue()
         speechQueue.removeAll()
         audioQueue.removeAll()
         isSynthesizing = false
@@ -1248,6 +1294,9 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     func applyRemoteState(phase: VoicePhase, status: String?, caption: String?, error: String?) {
         DispatchQueue.main.async {
+            if phase == .idle || phase == .error {
+                self.clearPendingLiveCue()
+            }
             if phase != .speaking && self.isSynthesizing && (phase == .thinking || phase == .acting) {
                 // Não interrompe a frase que já está falando.
                 if let status = status { self.statusText = status }
@@ -1297,21 +1346,23 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.pendingVoiceApprovalListen = voiceConfirmAllowed
                 self.triggerHaptic(.warning)
                 if self.isLiveModeActive {
-                    let snippet = String(req.detail.prefix(120)).replacingOccurrences(of: "\n", with: " ")
-                    let instruction = req.allowVoiceConfirm
-                        ? "O usuário pode tocar na tela ou dizer 'aprovar', 'aprovar sempre' ou 'negar' por voz (se ele confirmar, chame responder_aprovacao)."
-                        : "Esta ação é crítica/destrutiva: peça para tocar no botão na tela do iPhone."
-                    let cue = "[SISTEMA] O Zerith pausou aguardando aprovação para: \(req.title) (\(snippet)). Avise em 1 frase curta e natural. \(instruction)"
-                    let fallback = req.allowVoiceConfirm
-                        ? "Preciso da sua confirmação na tela do iPhone. Diga aprovar, aprovar sempre ou cancelar."
-                        : "Essa ação é crítica. Confirme tocando no botão da tela do iPhone."
+                    // Frase determinística vinda do narrador (sem alvo cru/segredo):
+                    // o Live só lê o texto fixo, sem inventar status de aprovação.
+                    let speechText = req.speech.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanSpeech = speechText.isEmpty
+                        ? (req.allowVoiceConfirm
+                            ? "Preciso da sua confirmação na tela do iPhone. Diga aprovar, aprovar sempre ou cancelar."
+                            : "Essa ação é crítica. Confirme tocando no botão da tela do iPhone.")
+                        : speechText.replacingOccurrences(of: "\"", with: "")
+                    let cue = "[STATUS FIXO #approval-\(req.approvalId) — leia exatamente o texto abaixo, uma única vez, sem acrescentar, resumir ou repetir: \"\(cleanSpeech)\"]"
+                    let fallback = cleanSpeech
                     let targetId = req.approvalId
                     // Wait until the model finishes its current sentence before
                     // injecting the cue (clientContent interrupts generation).
                     self.sendLiveCueWhenIdle(cue) { [weak self] in
                         guard let self = self, self.isLiveModeActive, !self.isMuted,
                               self.approval?.approvalId == targetId else { return }
-                        // Se o Gemini Live não anunciar a aprovação em ~2,5s, fala
+                        // Se o Gemini Live não anunciar a aprovação em ~1,6s, fala
                         // localmente — o usuário não pode ficar sem saber que o
                         // turno está parado esperando a decisão dele.
                         let baseline = self.liveClient.playbackChunkCount()
@@ -1325,7 +1376,7 @@ final class VoiceEngine: NSObject, ObservableObject {
                         }
                         self.liveSpeechWatchdog?.cancel()
                         self.liveSpeechWatchdog = work
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
                     }
                 }
                 if voiceConfirmAllowed {

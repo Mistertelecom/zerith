@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.6",
-      "versionDate": "2026-12-20",
-      "versionDescription": "Novo: redirecionar por voz uma tarefa em andamento sem cancelar (\"na verdade é a porta 2\", \"usa o perfil X\"). Inclui cancelar e consultar status por voz (\"para\"/\"como está?\"), aprovação \"aprovar sempre\" para a sessão, proteção contra chamadas duplicadas, progresso falado contínuo em tarefas longas e fallback local seguro se o Live reconectar.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.18/Zerith-v1-9-6-unsigned.ipa",
-      "size": 2907674,
+      "version": "1.9.7",
+      "versionDate": "2026-12-21",
+      "versionDescription": "Chat mobile com streaming em tempo real (corrige atraso da resposta que só aparecia no fim), sessão Voz marcada corretamente no PC e novos atalhos instantâneos de voz para abrir o Google e pesquisar (\"abra o Google e pesquise sobre o Facebook\"). Inclui redirecionar/cancelar/consultar tarefa por voz, aprovação \"aprovar sempre\" e fallback seguro de reconexão do Live.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.19/Zerith-v1-9-7-unsigned.ipa",
+      "size": 2907755,
       "versions": [
+        {
+          "version": "1.9.7",
+          "buildVersion": "22",
+          "date": "2026-12-21",
+          "localizedDescription": "Chat mobile com streaming em tempo real (corrige atraso da resposta que só aparecia no fim), sessão Voz marcada corretamente no PC e novos atalhos instantâneos de voz para abrir o Google e pesquisar (\"abra o Google e pesquise sobre o Facebook\"). Inclui redirecionar/cancelar/consultar tarefa por voz, aprovação \"aprovar sempre\" e fallback seguro de reconexão do Live.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.19/Zerith-v1-9-7-unsigned.ipa",
+          "size": 2907755,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.6",
           "buildVersion": "21",

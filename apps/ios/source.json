@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.8",
+      "version": "1.9.9",
       "versionDate": "2026-12-21",
-      "versionDescription": "Atalhos instantâneos de navegador/pesquisa em todos os chats mobile (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada no PC, entrega de eventos em lote para menor latência, verificação de atualização do IPA com versão/build instalados, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.20/Zerith-v1-9-8-unsigned.ipa",
-      "size": 2915103,
+      "versionDescription": "Sincronização em tempo real entre celular e PC: o chat aberto e a lista de conversas atualizam automaticamente quando o outro dispositivo envia ou conclui mensagens, e um turno iniciado no PC aparece como respondendo no celular. Proteção contra turnos simultâneos na mesma conversa (um único turno ativo por sessão compartilhado pelo banco), além dos atalhos instantâneos de navegador/pesquisa em todos os chats (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.21/Zerith-v1-9-9-unsigned.ipa",
+      "size": 2915532,
       "versions": [
+        {
+          "version": "1.9.9",
+          "buildVersion": "24",
+          "date": "2026-12-21",
+          "localizedDescription": "Sincronização em tempo real entre celular e PC: o chat aberto e a lista de conversas atualizam automaticamente quando o outro dispositivo envia ou conclui mensagens, e um turno iniciado no PC aparece como respondendo no celular. Proteção contra turnos simultâneos na mesma conversa (um único turno ativo por sessão compartilhado pelo banco), além dos atalhos instantâneos de navegador/pesquisa em todos os chats (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.21/Zerith-v1-9-9-unsigned.ipa",
+          "size": 2915532,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.8",
           "buildVersion": "23",

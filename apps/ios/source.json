@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.10",
+      "version": "2.0.0",
       "versionDate": "2026-12-21",
-      "versionDescription": "Correção da resposta repetida no Desktop: ao sincronizar o histórico com o celular, a resposta ao vivo e a resposta já salva não aparecem mais em duplicidade. Inclui a sincronização em tempo real entre celular e PC, trava de turno por sessão, atalhos instantâneos de navegador/pesquisa (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.22/Zerith-v1-9-10-unsigned.ipa",
-      "size": 2915539,
+      "versionDescription": "Nova versão 2.0.0 (build 26) para o ESign/AltStore/Feather reconhecerem a atualização sobre a 1.9.9. Inclui a correção das respostas repetidas no Desktop, sincronização em tempo real entre celular e PC, trava de turno por sessão, atalhos instantâneos de navegador/pesquisa (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.23/Zerith-v2-0-0-unsigned.ipa",
+      "size": 2915529,
       "versions": [
+        {
+          "version": "2.0.0",
+          "buildVersion": "26",
+          "date": "2026-12-21",
+          "localizedDescription": "Nova versão 2.0.0 (build 26) para o ESign/AltStore/Feather reconhecerem a atualização sobre a 1.9.9. Inclui a correção das respostas repetidas no Desktop, sincronização em tempo real entre celular e PC, trava de turno por sessão, atalhos instantâneos de navegador/pesquisa (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.23/Zerith-v2-0-0-unsigned.ipa",
+          "size": 2915529,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.10",
           "buildVersion": "25",

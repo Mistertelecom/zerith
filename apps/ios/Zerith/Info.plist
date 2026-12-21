@@ -4,7 +4,7 @@
 <dict>
 	<!-- Identidade -->
 	<key>CFBundleDevelopmentRegion</key>
-	<string>pt_BR</string>
+	<string>pt-BR</string>
 	<key>CFBundleDisplayName</key>
 	<string>Zerith</string>
 	<key>CFBundleExecutable</key>

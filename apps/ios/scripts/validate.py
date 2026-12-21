@@ -855,6 +855,7 @@ def check_scripts() -> None:
     check("select_simulator.py" in capture_text and "simctl io" in capture_text and "bootstatus" in capture_text, "capture_screenshots.sh: escolhe iPhone, dá boot e usa simctl io screenshot")
     package_text = (IOS / "scripts" / "package_ipa.sh").read_text(encoding="utf-8")
     check("Payload" in package_text and "zip -qry -X" in package_text and "lipo -info" in package_text and "shasum -a 256" in package_text, "package_ipa.sh: Payload/Zerith.app → zip, valida lipo e calcula SHA-256")
+    check("codesign --force --sign -" in package_text and "codesign --verify --deep --strict" in package_text and "_CodeSignature/CodeResources" in package_text, "package_ipa.sh: assinatura ad-hoc placeholder + verificação antes/depois do zip")
 
 
 # --------------------------------------------------------------------------- #

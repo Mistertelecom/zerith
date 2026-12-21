@@ -101,11 +101,17 @@ case "$FILE_OUT" in
   *) fail "file não reporta arm64: $FILE_OUT" ;;
 esac
 
-if codesign -dv "$APP_PATH" >/dev/null 2>&1; then
-  SIGNING_STATUS="assinado (inesperado para o IPA unsigned; o workflow passa CODE_SIGNING_ALLOWED=NO)"
-else
-  SIGNING_STATUS="sem assinatura (esperado: IPA não assinado)"
-fi
+# iOS arm64 binaries need an LC_CODE_SIGNATURE envelope. The build ran with
+# CODE_SIGNING_ALLOWED=NO (no Apple certificate in CI), so apply an ad-hoc
+# placeholder signature (identity "-"). ESign/Feather/AltStore/Sideloadly
+# replace it with the user's certificate + provisioning profile; having a
+# valid envelope also avoids installers that reject completely unsigned arm64
+# binaries.
+codesign --force --sign - --timestamp=none "$APP_PATH" >/dev/null 2>&1 \
+  || fail "não foi possível aplicar a assinatura ad-hoc de placeholder em $APP_PATH."
+codesign --verify --deep --strict --verbose=2 "$APP_PATH" >/dev/null 2>&1 \
+  || fail "assinatura ad-hoc inválida em $APP_PATH."
+SIGNING_STATUS="ad-hoc (identidade '-', sem certificado Apple; reassine com seu certificado antes de instalar)"
 
 # ── Empacotamento Payload/Zerith.app → IPA ──────────────────────────────────
 OUT_DIR="$(dirname "$OUT_IPA")"
@@ -126,6 +132,13 @@ unzip -l "$OUT_IPA" > "$STAGE/ipa-list.txt"
 grep -q 'Payload/Zerith.app/Info.plist' "$STAGE/ipa-list.txt" || fail "IPA sem Payload/Zerith.app/Info.plist."
 grep -q 'Payload/Zerith.app/Web/index.html' "$STAGE/ipa-list.txt" || fail "IPA sem Payload/Zerith.app/Web/index.html."
 grep -q "Payload/Zerith.app/$EXEC_NAME" "$STAGE/ipa-list.txt" || fail "IPA sem o executável Payload/Zerith.app/$EXEC_NAME."
+grep -q 'Payload/Zerith.app/_CodeSignature/CodeResources' "$STAGE/ipa-list.txt" || fail "IPA sem Payload/Zerith.app/_CodeSignature/CodeResources (assinatura ad-hoc)."
+# Verify the exact bytes that will be installed: unzip the final IPA and run
+# codesign again, catching zip tools that drop symlinks/attributes/envelope.
+mkdir -p "$STAGE/check"
+unzip -q "$OUT_IPA" -d "$STAGE/check"
+codesign --verify --deep --strict "$STAGE/check/Payload/Zerith.app" >/dev/null 2>&1 \
+  || fail "assinatura ad-hoc inválida depois de descompactar o IPA."
 
 SHA="$(shasum -a 256 "$OUT_IPA" | awk '{print $1}')"
 SIZE="$(du -h "$OUT_IPA" | awk '{print $1}')"

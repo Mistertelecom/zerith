@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "versionDate": "2026-12-21",
-      "versionDescription": "IPA 2.1.0 (build 27) com assinatura ad-hoc de placeholder (LC_CODE_SIGNATURE + _CodeSignature/CodeResources) para instalação mais confiável via ESign/Feather/AltStore/Sideloadly antes de reassinar com seu certificado. Inclui correção das respostas repetidas no Desktop, sincronização em tempo real celular ↔ PC, trava de turno por sessão, atalhos instantâneos de navegador/pesquisa (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.23/Zerith-v2-1-0-unsigned.ipa",
-      "size": 2960723,
+      "versionDescription": "Modo de Voz reformulado para falar só o que importa: narração determinística por marcos reais (início, troca de alvo, falha e espera longa) com deduplicação, cooldown e TTL — sem repetir \"estou aguardando a OLT\" a cada 15s. Inclui status fixos lidos exatamente pelo Gemini Live, resposta a perguntas do Zerith por voz, modos de narração (Equilibrado, Silencioso e Detalhado) e diagnóstico de latência em Ajustes → Modo de Voz, início do Live com contexto local em cache, reconexão mais rápida, watchdogs de resultado/aprovação reduzidos (1,8s/1,6s), fila de status no orb com alvo e tempo decorrido, e testes unitários do narrador no CI.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.25/Zerith-v2-2-0-unsigned.ipa",
+      "size": 2973003,
       "versions": [
+        {
+          "version": "2.2.0",
+          "buildVersion": "28",
+          "date": "2026-12-21",
+          "localizedDescription": "Modo de Voz reformulado para falar só o que importa: narração determinística por marcos reais (início, troca de alvo, falha e espera longa) com deduplicação, cooldown e TTL — sem repetir \"estou aguardando a OLT\" a cada 15s. Inclui status fixos lidos exatamente pelo Gemini Live, resposta a perguntas do Zerith por voz, modos de narração (Equilibrado, Silencioso e Detalhado) e diagnóstico de latência em Ajustes → Modo de Voz, início do Live com contexto local em cache, reconexão mais rápida, watchdogs de resultado/aprovação reduzidos (1,8s/1,6s), fila de status no orb com alvo e tempo decorrido, e testes unitários do narrador no CI.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.25/Zerith-v2-2-0-unsigned.ipa",
+          "size": 2973003,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "2.1.0",
           "buildVersion": "27",

@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.9",
+      "version": "1.9.10",
       "versionDate": "2026-12-21",
-      "versionDescription": "Sincronização em tempo real entre celular e PC: o chat aberto e a lista de conversas atualizam automaticamente quando o outro dispositivo envia ou conclui mensagens, e um turno iniciado no PC aparece como respondendo no celular. Proteção contra turnos simultâneos na mesma conversa (um único turno ativo por sessão compartilhado pelo banco), além dos atalhos instantâneos de navegador/pesquisa em todos os chats (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.21/Zerith-v1-9-9-unsigned.ipa",
-      "size": 2915532,
+      "versionDescription": "Correção da resposta repetida no Desktop: ao sincronizar o histórico com o celular, a resposta ao vivo e a resposta já salva não aparecem mais em duplicidade. Inclui a sincronização em tempo real entre celular e PC, trava de turno por sessão, atalhos instantâneos de navegador/pesquisa (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.22/Zerith-v1-9-10-unsigned.ipa",
+      "size": 2915539,
       "versions": [
+        {
+          "version": "1.9.10",
+          "buildVersion": "25",
+          "date": "2026-12-21",
+          "localizedDescription": "Correção da resposta repetida no Desktop: ao sincronizar o histórico com o celular, a resposta ao vivo e a resposta já salva não aparecem mais em duplicidade. Inclui a sincronização em tempo real entre celular e PC, trava de turno por sessão, atalhos instantâneos de navegador/pesquisa (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada, eventos em lote, verificação de atualização do IPA, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.22/Zerith-v1-9-10-unsigned.ipa",
+          "size": 2915539,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.9",
           "buildVersion": "24",

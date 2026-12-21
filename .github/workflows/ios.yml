@@ -68,6 +68,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validar source.json (ESign/AltStore/Feather)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re
+          with open('apps/ios/source.json', encoding='utf-8') as f:
+              data = json.load(f)
+          app = next(a for a in data['apps'] if a.get('bundleIdentifier') == 'com.zerith.mobile')
+          assert re.fullmatch(r'\d+\.\d+\.\d+', app['version']), app['version']
+          assert isinstance(app['size'], int) and app['size'] > 0
+          assert app['downloadURL'].startswith('https://github.com/') and app['downloadURL'].endswith('.ipa')
+          first = app['versions'][0]
+          assert first['version'] == app['version'] and first['downloadURL'] == app['downloadURL']
+          assert first['size'] == app['size']
+          print('source.json OK:', app['version'], 'build', first['buildVersion'], app['size'])
+          PY
+
+      - name: Testes Swift do protocolo Gemini Live
+        run: |
+          set -euo pipefail
+          swiftc apps/ios/Zerith/GeminiLiveProtocol.swift apps/ios/scripts/live_protocol_tests/main.swift -o "$RUNNER_TEMP/live_protocol_tests"
+          "$RUNNER_TEMP/live_protocol_tests"
+
       - name: Diagnóstico do ambiente Xcode
         run: |
           set -euo pipefail
@@ -266,6 +289,29 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validar source.json (ESign/AltStore/Feather)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re
+          with open('apps/ios/source.json', encoding='utf-8') as f:
+              data = json.load(f)
+          app = next(a for a in data['apps'] if a.get('bundleIdentifier') == 'com.zerith.mobile')
+          assert re.fullmatch(r'\d+\.\d+\.\d+', app['version']), app['version']
+          assert isinstance(app['size'], int) and app['size'] > 0
+          assert app['downloadURL'].startswith('https://github.com/') and app['downloadURL'].endswith('.ipa')
+          first = app['versions'][0]
+          assert first['version'] == app['version'] and first['downloadURL'] == app['downloadURL']
+          assert first['size'] == app['size']
+          print('source.json OK:', app['version'], 'build', first['buildVersion'], app['size'])
+          PY
+
+      - name: Testes Swift do protocolo Gemini Live
+        run: |
+          set -euo pipefail
+          swiftc apps/ios/Zerith/GeminiLiveProtocol.swift apps/ios/scripts/live_protocol_tests/main.swift -o "$RUNNER_TEMP/live_protocol_tests"
+          "$RUNNER_TEMP/live_protocol_tests"
 
       - name: Diagnóstico do ambiente Xcode / simuladores
         run: |

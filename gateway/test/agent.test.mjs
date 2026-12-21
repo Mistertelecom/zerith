@@ -614,6 +614,47 @@ test('respond: id desconhecido → 204 idempotente; validações; status/headers
   await agent.stop();
 });
 
+test('agent/events/batch grava vários eventos em ordem e valida o lote', async (t) => {
+  const ctx = await setupGateway(t, { logLevel: 'error' });
+
+  const ok = await request(ctx.base, '/agent/events/batch', {
+    method: 'POST', agentToken: AGENT_TOKEN,
+    body: {
+      events: [
+        { turnId: 'turno-lote', type: 'delta', data: { text: 'olá ' } },
+        { turnId: 'turno-lote', type: 'done', data: { text: 'olá mundo' } },
+      ],
+    },
+  });
+  assert.equal(ok.status, 202);
+  assert.equal(ok.json.ok, true);
+  assert.equal(ok.json.count, 2);
+  assert.deepEqual(ok.json.results, [{ seq: 1, terminal: false }, { seq: 2, terminal: true }]);
+
+  // Turno já finalizado -> 409.
+  const again = await request(ctx.base, '/agent/events/batch', {
+    method: 'POST', agentToken: AGENT_TOKEN,
+    body: { events: [{ turnId: 'turno-lote', type: 'delta', data: { text: 'x' } }] },
+  });
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, 'turn_already_terminal');
+
+  // Lote vazio ou item inválido -> 400.
+  const empty = await request(ctx.base, '/agent/events/batch', {
+    method: 'POST', agentToken: AGENT_TOKEN, body: { events: [] },
+  });
+  assert.equal(empty.status, 400);
+  const invalid = await request(ctx.base, '/agent/events/batch', {
+    method: 'POST', agentToken: AGENT_TOKEN,
+    body: { events: [{ turnId: 'x', type: 'tipo inválido!', data: {} }] },
+  });
+  assert.equal(invalid.status, 400);
+  const noAuth = await request(ctx.base, '/agent/events/batch', {
+    method: 'POST', body: { events: [{ turnId: 'x', type: 'done', data: {} }] },
+  });
+  assert.equal(noAuth.status, 401);
+});
+
 test('respond/events mantêm presença; pairing-codes não conta como presença', async (t) => {
   const ctx = await setupGateway(t, { agentPresenceTtlMs: 170, sweepIntervalMs: 20, agentPollMaxMs: 100 });
   const { deviceToken } = await pairDevice(ctx.base);

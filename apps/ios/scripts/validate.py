@@ -896,6 +896,34 @@ def check_docs() -> None:
 # Main
 # --------------------------------------------------------------------------- #
 
+def check_source_json() -> None:
+    """Valida a fonte ESign/AltStore lida pelo iPhone (JSON precisa ser impecável)."""
+    path = IOS / "source.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        check(False, "source.json: JSON válido", str(exc))
+        return
+    check(isinstance(data, dict) and isinstance(data.get("apps"), list), "source.json: estrutura raiz")
+    app = next((a for a in data.get("apps", []) if a.get("bundleIdentifier") == "com.zerith.mobile"), None)
+    check(app is not None, "source.json: app com.zerith.mobile presente")
+    if not app:
+        return
+    version = str(app.get("version", ""))
+    check(bool(re.fullmatch(r"\d+\.\d+\.\d+", version)), "source.json: version semver", version)
+    check(isinstance(app.get("size"), int) and app["size"] > 0, "source.json: size inteiro positivo")
+    url = str(app.get("downloadURL", ""))
+    check(url.startswith("https://github.com/") and url.endswith(".ipa"), "source.json: downloadURL https .ipa", url)
+    versions = app.get("versions")
+    check(isinstance(versions, list) and bool(versions), "source.json: lista versions")
+    if isinstance(versions, list) and versions:
+        first = versions[0]
+        check(first.get("version") == version, "source.json: versions[0].version == app.version")
+        check(bool(re.fullmatch(r"\d+", str(first.get("buildVersion", "")))), "source.json: buildVersion numérico")
+        check(first.get("downloadURL") == url and first.get("size") == app.get("size"), "source.json: topo e versions[0] coerentes")
+        check(str(first.get("date", "")).count("-") == 2, "source.json: date ISO")
+
+
 def main() -> int:
     try:
         import yaml  # type: ignore
@@ -914,6 +942,7 @@ def main() -> int:
     check_swift()
     check_scripts()
     check_docs()
+    check_source_json()
 
     print("== Resultado ==")
     print(f"OK: {len(PASSES)} verificações passaram")

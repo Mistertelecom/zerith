@@ -83,8 +83,74 @@ export function Settings() {
   const [devicesError, setDevicesError] = useState<unknown>(null);
   const [deviceAction, setDeviceAction] = useState<null | { kind: 'revoke'; device: PairedDevice } | { kind: 'revoke-others' }>(null);
   const [deviceBusy, setDeviceBusy] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{
+    status: 'idle' | 'checking' | 'latest' | 'available' | 'error';
+    latestVersion?: string;
+    latestBuild?: string;
+    message?: string;
+  }>({ status: 'idle' });
   const aliveRef = useRef(true);
   const loadedRef = useRef(false);
+
+  const checkAppUpdate = useCallback(async () => {
+    setUpdateInfo({ status: 'checking' });
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(
+        'https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/source.json',
+        { cache: 'no-store', signal: ctrl.signal },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      let data: any;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error('JSON inválido na fonte do ESign (cache antigo?)');
+      }
+      const appEntry = Array.isArray(data?.apps)
+        ? data.apps.find((a: any) => a?.bundleIdentifier === 'com.zerith.mobile')
+        : null;
+      if (!appEntry?.version) throw new Error('app com.zerith.mobile ausente na fonte');
+      const latestVersion = String(appEntry.version);
+      const latestBuild = String(appEntry.versions?.[0]?.buildVersion || '');
+      const installedVersion = String(nativeAppVersion() || '0.0.0');
+      const installedBuild = Number(nativeBuild() || '0');
+      const parse = (v: string) => v.split('.').map((n) => Number(n) || 0);
+      const a = parse(latestVersion);
+      const b = parse(installedVersion);
+      let cmp = 0;
+      for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        if ((a[i] || 0) !== (b[i] || 0)) {
+          cmp = (a[i] || 0) > (b[i] || 0) ? 1 : -1;
+          break;
+        }
+      }
+      const newer =
+        cmp > 0 ||
+        (cmp === 0 && Number(latestBuild || '0') > installedBuild);
+      setUpdateInfo({
+        status: newer ? 'available' : 'latest',
+        latestVersion,
+        latestBuild,
+      });
+    } catch (err) {
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      setUpdateInfo({
+        status: 'error',
+        message: aborted
+          ? 'Tempo esgotado ao consultar a fonte do ESign. Tente novamente.'
+          : `Fonte do ESign indisponível ou inválida (${err instanceof Error ? err.message : String(err)}). Tente novamente em instantes.`,
+      });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAppUpdate();
+  }, [checkAppUpdate]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -616,6 +682,42 @@ export function Settings() {
               </div>
             </div>
             <div className="about-rows">
+              <button
+                type="button"
+                className="about-row"
+                onClick={() => {
+                  app.haptic('light');
+                  void checkAppUpdate();
+                }}
+                disabled={updateInfo.status === 'checking'}
+              >
+                <span className="about-row-icon about-row-icon--sapphire" aria-hidden="true">
+                  <RefreshCw size={16} className={updateInfo.status === 'checking' ? 'spin' : undefined} />
+                </span>
+                <span className="about-row-text">
+                  <strong>
+                    {updateInfo.status === 'checking'
+                      ? 'Verificando atualização…'
+                      : updateInfo.status === 'available'
+                        ? `Atualização disponível: ${updateInfo.latestVersion} (build ${updateInfo.latestBuild})`
+                        : updateInfo.status === 'latest'
+                          ? 'App atualizado'
+                          : updateInfo.status === 'error'
+                            ? 'Fonte do ESign com problema'
+                            : 'Verificar atualização do IPA'}
+                  </strong>
+                  <small>
+                    {updateInfo.status === 'available'
+                      ? 'Abra o AltStore/ESign/Feather para instalar o novo IPA.'
+                      : updateInfo.status === 'latest'
+                        ? `Você está na versão ${appVersion} (build ${build}).`
+                        : updateInfo.status === 'error'
+                          ? updateInfo.message
+                          : 'Consulta a fonte oficial do ESign e compara versão/build instalados.'}
+                  </small>
+                </span>
+                <ChevronRight size={16} className="about-chev" aria-hidden="true" />
+              </button>
               <button type="button" className="about-row" onClick={() => void shareApp()}>
                 <span className="about-row-icon about-row-icon--sapphire" aria-hidden="true">
                   <Share2 size={16} />

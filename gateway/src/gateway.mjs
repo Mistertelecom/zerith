@@ -453,10 +453,11 @@ export class Gateway {
         sendJson(res, 200, { devices, supported: true });
         return;
       }
-      if (pathname === '/agent/poll' || pathname === '/agent/respond' || pathname === '/agent/events') {
+      if (pathname === '/agent/poll' || pathname === '/agent/respond' || pathname === '/agent/events' || pathname === '/agent/events/batch') {
         if (method !== 'POST') { this._methodNotAllowed(res, ['POST']); return; }
         if (pathname === '/agent/poll') await this._handleAgentPoll(req, res, ctx);
         else if (pathname === '/agent/respond') await this._handleAgentRespond(req, res, ctx);
+        else if (pathname === '/agent/events/batch') await this._handleAgentEventsBatch(req, res, ctx);
         else await this._handleAgentEvents(req, res, ctx);
         return;
       }
@@ -1287,6 +1288,59 @@ export class Gateway {
       this.logger.debug('event_stored', { requestId: ctx.requestId, turnId: body.turnId, type: body.type, seq: result.seq });
     }
     sendJson(res, 202, { ok: true, seq: result.seq });
+  }
+
+  /**
+   * POST /agent/events/batch — recebe `{ events: [{ turnId, type, data }, ...] }`
+   * e aplica em ordem, devolvendo `{ ok:true, count, results:[{seq,terminal}] }`.
+   * Reduz dezenas de POSTs por turno a um único round-trip do conector.
+   */
+  async _handleAgentEventsBatch(req, res, ctx) {
+    if (!this._authAgent(req, res, ctx)) return;
+    this._touchAgent(Date.now());
+    const body = await this._readJsonObject(req, res, ctx);
+    if (!body) return;
+    const events = body.events;
+    if (!Array.isArray(events) || events.length === 0 || events.length > 128) {
+      sendJson(res, 400, ERR.badRequest('Campo "events" deve ser um array com 1 a 128 eventos.'));
+      return;
+    }
+    for (const item of events) {
+      if (!item || typeof item !== 'object' || !U.isValidTurnId(item.turnId) || !U.isValidEventType(item.type)) {
+        sendJson(res, 400, ERR.badRequest('Evento do lote com "turnId"/"type" inválido.'));
+        return;
+      }
+    }
+    const results = [];
+    for (const item of events) {
+      const data = item.data === undefined ? null : item.data;
+      let result;
+      try {
+        result = this.streams.append(item.turnId, item.type, data);
+      } catch (error) {
+        if (error instanceof StreamTerminalError || error?.code === 'turn_already_terminal') {
+          sendJson(res, 409, {
+            error: 'Este turno já foi finalizado.',
+            code: 'turn_already_terminal',
+            index: results.length,
+          });
+          return;
+        }
+        if (error instanceof StreamCapacityError || error?.code === 'stream_capacity') {
+          sendJson(res, 503, {
+            error: 'O gateway está temporariamente sem capacidade para novos turnos. Tente novamente.',
+            code: 'gateway_unavailable',
+          }, { 'Retry-After': '1' });
+          return;
+        }
+        throw error;
+      }
+      results.push({ seq: result.seq, terminal: result.terminal });
+      if (result.terminal) {
+        this.logger.info('turn_terminal', { requestId: ctx.requestId, turnId: item.turnId, type: item.type, seq: result.seq });
+      }
+    }
+    sendJson(res, 202, { ok: true, count: results.length, results });
   }
 
   // ------------------------------------------------------------------ SSE

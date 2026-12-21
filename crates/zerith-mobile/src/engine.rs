@@ -390,6 +390,9 @@ pub fn parse_fast_open_url(text: &str) -> Option<(&'static str, String)> {
         "chatgpt" | "chatgpt.com" => {
             return Some(("o ChatGPT", "https://chatgpt.com".to_string()));
         }
+        "navegador" | "browser" | "navegador web" => {
+            return Some(("a página inicial", "https://www.google.com".to_string()));
+        }
         _ => {}
     }
     if target.starts_with("https://") || target.starts_with("http://") {
@@ -438,6 +441,7 @@ pub fn parse_fast_browser_search(text: &str) -> Option<(String, String)> {
     if !started_with_open && !started_with_search {
         return None;
     }
+    let wants_youtube = low.contains("youtube");
     let mut rest = if started_with_open {
         open_verbs
             .iter()
@@ -461,13 +465,16 @@ pub fn parse_fast_browser_search(text: &str) -> Option<(String, String)> {
             "no navegador ",
             "no browser ",
             "na internet ",
+            "no youtube ",
             "no google ",
             "no pc ",
             "o site do ",
             "o site ",
             "o navegador ",
             "o browser ",
+            "o youtube ",
             "o google ",
+            "youtube ",
             "google ",
             "o ",
             "a ",
@@ -488,7 +495,7 @@ pub fn parse_fast_browser_search(text: &str) -> Option<(String, String)> {
     // "abra o google e pesquise sobre X" / "abra o navegador e pesquise X":
     // after stripping the leading filler the "google"/"navegador" may already
     // be gone; if not, remove it before the search verb.
-    for lead in ["google", "navegador", "browser"] {
+    for lead in ["google", "youtube", "navegador", "browser"] {
         if rest == lead {
             return None; // plain open URL case handled by parse_fast_open_url
         }
@@ -540,6 +547,7 @@ pub fn parse_fast_browser_search(text: &str) -> Option<(String, String)> {
         " no navegador",
         " no browser",
         " no google",
+        " no youtube",
         " no meu pc",
         " no pc",
         " no computador",
@@ -570,6 +578,13 @@ pub fn parse_fast_browser_search(text: &str) -> Option<(String, String)> {
         }
         out
     };
+    if wants_youtube {
+        let url = format!("https://www.youtube.com/results?search_query={encoded}");
+        let reply = format!(
+            "Pronto, pesquisei \"{query}\" no YouTube e abri os resultados no seu navegador."
+        );
+        return Some((url, reply));
+    }
     let url = format!("https://www.google.com/search?q={encoded}");
     let reply =
         format!("Pronto, pesquisei \"{query}\" no Google e abri os resultados no seu navegador.");
@@ -706,10 +721,11 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
         is_voice_session && matches!(job.mode, Mode::AutoSafe),
     );
 
-    // Fast-path for short single-intent browser open/search commands on Voice
-    // (e.g. "abra o Google no meu computador", "abra o Google e pesquise
-    // sobre o Facebook") when in autoSafe/bypass mode.
-    if is_voice_session && matches!(job.mode, Mode::AutoSafe | Mode::Bypass) {
+    // Fast-path for short single-intent browser open/search commands on
+    // mobile chats in every mode except Plan (e.g. "abra o Google no meu
+    // computador", "abra o Google e pesquise sobre o Facebook", "abra o
+    // navegador", "pesquise X no YouTube") — instant instead of a full turn.
+    if !matches!(job.mode, Mode::Plan) {
         let fast = parse_fast_open_url(&job.text)
             .map(|(label, url)| (url, format!("Pronto, abri {label} no seu navegador.")))
             .or_else(|| parse_fast_browser_search(&job.text));
@@ -1360,6 +1376,17 @@ mod tests {
         let (url, _) =
             parse_fast_browser_search("abra o google e pesquise por área de cliente").unwrap();
         assert_eq!(url, "https://www.google.com/search?q=%C3%A1rea+de+cliente");
+        let (url, _) = parse_fast_browser_search("abre o youtube e pesquise por ont").unwrap();
+        assert_eq!(url, "https://www.youtube.com/results?search_query=ont");
+        let (url, _) = parse_fast_browser_search("pesquise no youtube configuração ont").unwrap();
+        assert_eq!(
+            url,
+            "https://www.youtube.com/results?search_query=configura%C3%A7%C3%A3o+ont"
+        );
+        assert_eq!(
+            parse_fast_open_url("abra o navegador"),
+            Some(("a página inicial", "https://www.google.com".to_string()))
+        );
         assert!(parse_fast_browser_search("abra o Google").is_none());
         assert!(parse_fast_browser_search("grave a ont para amauri").is_none());
         assert!(parse_fast_browser_search("abra o notepad e pesquise facebook").is_none());

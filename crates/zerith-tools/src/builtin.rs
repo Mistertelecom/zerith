@@ -1488,6 +1488,261 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     Ok(msg)
 }
 
+/// Base64 RFC 4648 local para o rewrite de PowerShell (sem dependência externa).
+fn b64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Rewrites one `powershell ... -Command "<script>"` segment so Git Bash does
+/// not expand `$_`, `$var` or backticks inside the script before PowerShell
+/// sees it: the script is sent as `-EncodedCommand` (UTF-16LE base64), exactly
+/// as Windows PowerShell expects.
+fn rewrite_powershell_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let lower = seg.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut flag: Option<(usize, usize)> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_sq {
+            if c == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'-' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                let rest = &lower[i..];
+                let bound = |n: usize| rest.as_bytes().get(n).is_none_or(u8::is_ascii_whitespace);
+                if rest.starts_with("-encodedcommand") {
+                    return None;
+                } else if rest.starts_with("-command") && bound(8) {
+                    flag = Some((i, i + 8));
+                    break;
+                } else if rest.starts_with("-c") && bound(2) {
+                    flag = Some((i, i + 2));
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let (flag_start, flag_end) = flag?;
+    let mut p = flag_end;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    let script: String;
+    let trailing: &str;
+    if bytes[p] == b'"' {
+        let mut q = p + 1;
+        let mut out = String::new();
+        let mut closed = false;
+        while q < bytes.len() {
+            match bytes[q] {
+                b'\\'
+                    if q + 1 < bytes.len()
+                        && matches!(bytes[q + 1], b'"' | b'\\' | b'$' | b'`') =>
+                {
+                    out.push(bytes[q + 1] as char);
+                    q += 2;
+                }
+                b'"' => {
+                    closed = true;
+                    q += 1;
+                    break;
+                }
+                _ => {
+                    // Preserve multi-byte UTF-8 characters by slicing chars safely.
+                    let ch = seg[q..].chars().next()?;
+                    out.push(ch);
+                    q += ch.len_utf8();
+                }
+            }
+        }
+        if !closed {
+            return None;
+        }
+        script = out;
+        trailing = &seg[q..];
+    } else if bytes[p] == b'\'' {
+        let rest = &seg[p + 1..];
+        let end = rest.find('\'')?;
+        script = rest[..end].to_string();
+        trailing = &rest[end + 1..];
+    } else {
+        let raw = &seg[p..];
+        let trimmed = raw.trim_end();
+        script = trimmed.to_string();
+        trailing = &raw[trimmed.len()..];
+    }
+    if script.trim().is_empty() {
+        return None;
+    }
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    let b64 = b64_encode(&utf16);
+    let prefix = seg[..flag_start].trim_end();
+    Some(format!("{prefix} -EncodedCommand {b64}{trailing}"))
+}
+
+/// Rewrites `powershell`/`pwsh` invocations inside a shell command when Git
+/// Bash is the shell, preserving surrounding `&&`, pipes and redirects. Returns
+/// `None` when there is nothing to rewrite.
+pub(crate) fn rewrite_powershell_for_bash(cmd: &str) -> Option<String> {
+    let low = cmd.to_ascii_lowercase();
+    if !low.contains("powershell") && !low.contains("pwsh") {
+        return None;
+    }
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len() + 96);
+    let mut copied = 0usize;
+    let mut changed = false;
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_sq {
+            if c == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        let boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'&' | b';' | b'|' | b'('
+            );
+        if boundary {
+            let rest = &cmd[i..];
+            let rlow = rest.to_ascii_lowercase();
+            let prog = ["powershell.exe", "powershell", "pwsh.exe", "pwsh"]
+                .into_iter()
+                .find(|name| {
+                    rlow.starts_with(name)
+                        && rest
+                            .as_bytes()
+                            .get(name.len())
+                            .is_none_or(u8::is_ascii_whitespace)
+                });
+            if let Some(name) = prog {
+                // End of this simple command segment (outside quotes).
+                let mut j = i + name.len();
+                let mut sq = false;
+                let mut dq = false;
+                while j < bytes.len() {
+                    let ch = bytes[j];
+                    if sq {
+                        if ch == b'\'' {
+                            sq = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if dq {
+                        if ch == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if ch == b'"' {
+                            dq = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match ch {
+                        b'\'' => sq = true,
+                        b'"' => dq = true,
+                        b'&' | b';' | b'|' | b'\n' | b'\r' => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let seg = &cmd[i..j];
+                if let Some(rewritten) = rewrite_powershell_segment(seg) {
+                    out.push_str(&cmd[copied..i]);
+                    out.push_str(&rewritten);
+                    copied = j;
+                    changed = true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&cmd[copied..]);
+    Some(out)
+}
+
 /// The platform shell: `cmd /C` on Windows, `sh -c` elsewhere.
 ///
 /// The folder of programs that ship with the app (`bundled-tools`) is put at
@@ -1497,10 +1752,16 @@ fn write_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
 /// `PATH` wins.
 pub fn shell_command(cmd: &str) -> Command {
     let bash = zerith_core::shellparse::windows_bash();
+    let rewritten = if bash.is_some() {
+        rewrite_powershell_for_bash(cmd)
+    } else {
+        None
+    };
+    let effective = rewritten.as_deref().unwrap_or(cmd);
     let mut c = if let Some(bash) = bash {
         // Git Bash: `$HOME`, `&&`, `grep`, quotes as a developer writes them.
         let mut c = Command::new(bash);
-        c.arg("-c").arg(cmd);
+        c.arg("-c").arg(effective);
         c
     } else if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -4294,5 +4555,80 @@ mod ondav4_tests {
         assert!(out.contains("Link principal via AS262589."), "{out}");
         assert!(out.contains("| Equipamento | VLAN |"), "{out}");
         assert!(out.contains("| borda-01 | 100 |"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod powershell_rewrite_tests {
+    use super::*;
+
+    fn b64_decode(input: &str) -> Vec<u8> {
+        let val = |b: u8| match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        };
+        let bytes = input.as_bytes();
+        let mut out = Vec::new();
+        for c in bytes.chunks(4) {
+            let a = val(c[0]);
+            let b = val(c[1]);
+            out.push((a << 2) | (b >> 4));
+            if c.get(2).is_some_and(|&x| x != b'=') {
+                let d = val(c[2]);
+                out.push((b << 4) | (d >> 2));
+                if c.get(3).is_some_and(|&x| x != b'=') {
+                    let e = val(c[3]);
+                    out.push((d << 6) | e);
+                }
+            }
+        }
+        out
+    }
+
+    fn decode_utf16(b64: &str) -> String {
+        let bytes = b64_decode(b64);
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn powershell_command_is_encoded_so_bash_does_not_expand_dollars() {
+        let cmd = r#"powershell -NoProfile -Command "Get-Process msedge | Where-Object {$_.MainWindowTitle} | Select-Object -ExpandProperty MainWindowTitle""#;
+        let out = rewrite_powershell_for_bash(cmd).expect("deve reescrever");
+        assert!(out.contains("-EncodedCommand "), "{out}");
+        assert!(!out.contains("$_"), "{out}");
+        let b64 = out.trim().rsplit(' ').next().unwrap();
+        let decoded = decode_utf16(b64);
+        assert_eq!(
+            decoded,
+            r#"Get-Process msedge | Where-Object {$_.MainWindowTitle} | Select-Object -ExpandProperty MainWindowTitle"#
+        );
+    }
+
+    #[test]
+    fn rewrite_keeps_prefixes_and_chained_commands() {
+        let cmd = r#"cd /tmp && powershell.exe -NoProfile -c 'Write-Output "ok"' | cat && pwsh -Command "1+1""#;
+        let out = rewrite_powershell_for_bash(cmd).unwrap();
+        assert!(out.starts_with("cd /tmp && powershell.exe -NoProfile -EncodedCommand "));
+        assert!(out.contains(" | cat && pwsh -EncodedCommand "), "out={out}");
+        assert!(!out.contains("Write-Output"));
+        assert_eq!(rewrite_powershell_for_bash("cargo test"), None);
+    }
+
+    #[test]
+    fn b64_encode_matches_standard_vectors() {
+        assert_eq!(b64_encode(b""), "");
+        assert_eq!(b64_encode(b"f"), "Zg==");
+        assert_eq!(b64_encode(b"fo"), "Zm8=");
+        assert_eq!(b64_encode(b"foo"), "Zm9v");
     }
 }

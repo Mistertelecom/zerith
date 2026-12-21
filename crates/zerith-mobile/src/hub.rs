@@ -181,6 +181,91 @@ impl EventOutbox {
         Some((first, merged_count))
     }
 
+    /// Peeks a batch of pending events in order without removing them.
+    /// Consecutive `delta`/`reasoning` chunks of the same turn are coalesced up
+    /// to `max_delta_len` bytes. Returns `(items, total_raw_events)` where each
+    /// item is `(published_event, raw_count_to_pop_when_delivered)`.
+    pub fn front_batch(
+        &self,
+        timeout: Duration,
+        max_events: usize,
+        max_bytes: usize,
+        max_delta_len: usize,
+    ) -> Option<(Vec<(PublishedEvent, usize)>, usize)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return None;
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout_while(g, timeout, |g| g.queue.is_empty() && !g.closed)
+            .unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.queue.is_empty() {
+            return None;
+        }
+        let max_events = max_events.max(1);
+        let mut items: Vec<(PublishedEvent, usize)> = Vec::new();
+        let mut total_raw = 0usize;
+        let mut total_bytes = 0usize;
+        let mut idx = 0usize;
+        let queue = &g.queue;
+        while idx < queue.len() && total_raw < max_events && total_bytes < max_bytes {
+            let first = queue[idx].clone();
+            let mut merged_count = 1usize;
+            let mut ev = first;
+            let mut est = serde_json::to_string(&ev.event.data)
+                .map(|s| s.len())
+                .unwrap_or(0)
+                + ev.event.kind.len()
+                + ev.turn_id.len()
+                + 64;
+            let mut next_idx = idx + 1;
+            if matches!(ev.event.kind.as_str(), "delta" | "reasoning") {
+                if let Some(base_text) = ev.event.data.get("text").and_then(Value::as_str) {
+                    let mut combined = base_text.to_string();
+                    while next_idx < queue.len() && total_raw + merged_count < max_events {
+                        let next = &queue[next_idx];
+                        if next.turn_id != ev.turn_id || next.event.kind != ev.event.kind {
+                            break;
+                        }
+                        let Some(next_text) = next.event.data.get("text").and_then(Value::as_str)
+                        else {
+                            break;
+                        };
+                        if combined.len() + next_text.len() > max_delta_len {
+                            break;
+                        }
+                        let next_est =
+                            next_text.len() + next.event.kind.len() + next.turn_id.len() + 64;
+                        if !items.is_empty() && total_bytes + est + next_est > max_bytes {
+                            break;
+                        }
+                        combined.push_str(next_text);
+                        merged_count += 1;
+                        est = est.saturating_add(next_est);
+                        next_idx += 1;
+                    }
+                    if merged_count > 1 {
+                        if let Some(obj) = ev.event.data.as_object_mut() {
+                            obj.insert("text".into(), Value::String(combined));
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() && total_bytes + est > max_bytes {
+                break;
+            }
+            total_raw += merged_count;
+            total_bytes += est;
+            items.push((ev, merged_count));
+            idx = next_idx;
+        }
+        if items.is_empty() {
+            return None;
+        }
+        Some((items, total_raw))
+    }
+
     /// Removes `count` events from the front of the outbox.
     pub fn pop_n(&self, count: usize) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());

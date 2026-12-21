@@ -47,6 +47,8 @@ struct VoiceFeedEntry: Identifiable, Equatable {
 /// - TTS em fila de frases (`AVSpeechSynthesizer` / `AVAudioPlayer`) com roteamento consistente no alto-falante.
 final class VoiceEngine: NSObject, ObservableObject {
     @Published var phase: VoicePhase = .idle
+    /// Início da tarefa atual (thinking/acting/approval) para mostrar o tempo decorrido no orb.
+    @Published var taskStartedAt: Date?
     @Published var statusText: String = "Toque para falar"
     @Published var transcript: String = ""
     @Published var spokenCaption: String = ""
@@ -732,9 +734,11 @@ final class VoiceEngine: NSObject, ObservableObject {
         lastTranscriptChangeAt = now
         if isListeningForApproval {
             phase = .approval
+            if taskStartedAt == nil { taskStartedAt = Date() }
             statusText = "Diga \"aprovar\" ou \"cancelar\""
         } else {
             phase = .listening
+            taskStartedAt = nil
             statusText = isHoldToTalk ? "Segurando — solte para enviar" : "Ouvindo..."
         }
         spokenCaption = ""
@@ -910,6 +914,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             }
         }
         phase = .thinking
+        if taskStartedAt == nil { taskStartedAt = Date() }
         statusText = "Pensando..."
         errorMessage = nil
         triggerHaptic(.medium)
@@ -1126,6 +1131,7 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
         if phase == .speaking {
             phase = .idle
+            taskStartedAt = nil
             statusText = "Toque para falar"
         }
         onSpeechDone?()
@@ -1160,6 +1166,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             self.stopListeningInternal(clearTranscript: false)
             self.approval = nil
             self.phase = .idle
+            self.taskStartedAt = nil
             self.statusText = "Toque para falar"
             self.triggerHaptic(.light)
             self.onInterrupt?()
@@ -1250,6 +1257,14 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.approval = nil
             }
             self.phase = phase
+            switch phase {
+            case .thinking, .acting, .approval:
+                if self.taskStartedAt == nil { self.taskStartedAt = Date() }
+            case .idle, .listening, .error:
+                self.taskStartedAt = nil
+            case .speaking:
+                break
+            }
             if let status = status, !status.isEmpty {
                 self.statusText = status
             } else {
@@ -1343,7 +1358,8 @@ final class VoiceEngine: NSObject, ObservableObject {
         liveSpeechWatchdog?.cancel()
         liveSpeechWatchdog = nil
         phase = .thinking
-        statusText = decision == "approve" ? "Aprovado — executando..." : "Cancelado..."
+        if taskStartedAt == nil { taskStartedAt = Date() }
+        statusText = decision == "approve" ? "Aprovado - executando..." : "Cancelado..."
         if decision == "approve" {
             triggerHaptic(.success)
         } else {
@@ -1396,6 +1412,7 @@ final class VoiceEngine: NSObject, ObservableObject {
             self.spokenCaption = ""
             self.errorMessage = nil
             self.phase = .idle
+            self.taskStartedAt = nil
             self.statusText = "Toque para falar"
         }
     }

@@ -410,6 +410,43 @@ impl GatewayClient {
         }
     }
 
+    /// `POST /agent/events/batch`: publishes several turn events in one HTTP
+    /// round trip, preserving order. Gateways without this route answer 404,
+    /// which the connector maps to `Unsupported` and falls back to one-by-one.
+    pub fn publish_events_batch(&self, events: &[(String, &Event)]) -> BatchOutcome {
+        let arr: Vec<Value> = events
+            .iter()
+            .map(|(turn_id, ev)| ev.gateway_body(turn_id))
+            .collect();
+        let body = json!({ "events": arr });
+        match self.post(&self.event_agent, "/agent/events/batch", &body) {
+            HttpResult::Ok { status, body } | HttpResult::Status { status, body } => {
+                if status == 404 || status == 405 {
+                    return BatchOutcome::Unsupported;
+                }
+                if (200..300).contains(&status) {
+                    BatchOutcome::Delivered
+                } else if status == 409 {
+                    BatchOutcome::AlreadyTerminal
+                } else if (400..500).contains(&status) && !matches!(status, 401 | 403 | 408 | 429) {
+                    BatchOutcome::Rejected(safe_message(
+                        &gateway_error_text(status, &body),
+                        &self.token,
+                    ))
+                } else {
+                    BatchOutcome::Retry(safe_message(
+                        &gateway_error_text(status, &body),
+                        &self.token,
+                    ))
+                }
+            }
+            HttpResult::Transport(t) => BatchOutcome::Retry(safe_message(
+                &format!("falha de rede: {}", ellipsize(&t, 200)),
+                &self.token,
+            )),
+        }
+    }
+
     /// `POST /agent/respond`: returns the local handler's answer to the
     /// gateway. Best effort: the gateway answers 204 even for unknown ids.
     pub fn respond(
@@ -527,6 +564,15 @@ fn classify_publish(status: u16, body: &str, token: &str) -> PublishOutcome {
 pub enum PublishOutcome {
     Delivered,
     AlreadyTerminal,
+    Rejected(String),
+    Retry(String),
+}
+
+#[derive(Debug)]
+pub enum BatchOutcome {
+    Delivered,
+    AlreadyTerminal,
+    Unsupported,
     Rejected(String),
     Retry(String),
 }
@@ -945,42 +991,110 @@ fn events_loop(
     let base_ms = options.event_backoff_ms.max(10);
     let max_ms = options.event_backoff_max_ms.max(base_ms);
     let mut delay = base_ms;
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let Some((ev, merged_count)) =
-            outbox.front_wait_coalesced(Duration::from_millis(250), 4096)
+    while !stop.load(Ordering::SeqCst) {
+        let Some((batch, total_raw)) =
+            outbox.front_batch(Duration::from_millis(250), 32, 64 * 1024, 4096)
         else {
             continue;
         };
-        let terminal = crate::types::is_terminal_kind(&ev.event.kind);
-        match client.publish_event(&ev.turn_id, &ev.event) {
-            PublishOutcome::Delivered => {
-                outbox.pop_n(merged_count);
-                status.note_event_delivered();
+        let refs: Vec<(String, &Event)> = batch
+            .iter()
+            .map(|(ev, _)| (ev.turn_id.clone(), &ev.event))
+            .collect();
+        let batch_terminal = batch
+            .last()
+            .is_some_and(|(ev, _)| crate::types::is_terminal_kind(&ev.event.kind));
+        match client.publish_events_batch(&refs) {
+            BatchOutcome::Delivered => {
+                outbox.pop_n(total_raw);
+                for _ in 0..batch.len() {
+                    status.note_event_delivered();
+                }
                 delay = base_ms;
-                if terminal {
-                    eprintln!(
-                        "zerith mobile: evento terminal {} do turno {} entregue ao gateway",
-                        ev.event.kind, ev.turn_id
-                    );
+                if batch_terminal {
+                    if let Some((ev, _)) = batch.last() {
+                        eprintln!(
+                            "zerith mobile: lote com evento terminal {} do turno {} entregue ao gateway ({} eventos)",
+                            ev.event.kind, ev.turn_id, total_raw
+                        );
+                    }
                 }
             }
-            PublishOutcome::AlreadyTerminal => {
-                outbox.pop_n(merged_count);
+            BatchOutcome::AlreadyTerminal => {
+                outbox.pop_n(total_raw);
                 eprintln!(
-                    "zerith mobile: gateway já considerava o turno {} finalizado; evento {} descartado",
-                    ev.turn_id, ev.event.kind
+                    "zerith mobile: gateway já considerava {} turno(s) do lote finalizados; lote descartado",
+                    batch.len()
                 );
                 delay = base_ms;
             }
-            PublishOutcome::Rejected(reason) => {
-                outbox.pop_n(merged_count);
+            BatchOutcome::Unsupported => {
+                // Gateway antigo sem /agent/events/batch: publica em ordem,
+                // um a um, removendo do outbox só o que foi aceito.
+                let mut saw_retry = false;
+                for (ev, count) in &batch {
+                    let terminal = crate::types::is_terminal_kind(&ev.event.kind);
+                    match client.publish_event(&ev.turn_id, &ev.event) {
+                        PublishOutcome::Delivered => {
+                            outbox.pop_n(*count);
+                            status.note_event_delivered();
+                            if terminal {
+                                eprintln!(
+                                    "zerith mobile: evento terminal {} do turno {} entregue ao gateway",
+                                    ev.event.kind, ev.turn_id
+                                );
+                            }
+                        }
+                        PublishOutcome::AlreadyTerminal => {
+                            outbox.pop_n(*count);
+                            eprintln!(
+                                "zerith mobile: gateway já considerava o turno {} finalizado; evento {} descartado",
+                                ev.turn_id, ev.event.kind
+                            );
+                        }
+                        PublishOutcome::Rejected(reason) => {
+                            outbox.pop_n(*count);
+                            let msg = safe_message(
+                                &format!(
+                                    "evento {} do turno {} recusado pelo gateway: {reason}",
+                                    ev.event.kind, ev.turn_id
+                                ),
+                                client.token(),
+                            );
+                            status.note_error(&msg);
+                            eprintln!("zerith mobile: {msg}");
+                        }
+                        PublishOutcome::Retry(reason) => {
+                            let msg = safe_message(
+                                &format!(
+                                    "falha ao publicar evento {} do turno {}: {reason}",
+                                    ev.event.kind, ev.turn_id
+                                ),
+                                client.token(),
+                            );
+                            status.note_error(&msg);
+                            eprintln!(
+                                "zerith mobile: {msg} — nova tentativa em {delay} ms ({} eventos pendentes)",
+                                outbox.len()
+                            );
+                            saw_retry = true;
+                            break;
+                        }
+                    }
+                }
+                if saw_retry {
+                    interruptible_sleep(&stop, delay);
+                    delay = (delay.saturating_mul(2)).min(max_ms);
+                } else {
+                    delay = base_ms;
+                }
+            }
+            BatchOutcome::Rejected(reason) => {
+                outbox.pop_n(total_raw);
                 let msg = safe_message(
                     &format!(
-                        "evento {} do turno {} recusado pelo gateway: {reason}",
-                        ev.event.kind, ev.turn_id
+                        "lote de {} eventos recusado pelo gateway: {reason}",
+                        batch.len()
                     ),
                     client.token(),
                 );
@@ -988,18 +1102,17 @@ fn events_loop(
                 eprintln!("zerith mobile: {msg}");
                 delay = base_ms;
             }
-            PublishOutcome::Retry(reason) => {
+            BatchOutcome::Retry(reason) => {
                 let msg = safe_message(
                     &format!(
-                        "falha ao publicar evento {} do turno {}: {reason}",
-                        ev.event.kind, ev.turn_id
+                        "falha ao publicar lote de {} eventos: {reason}",
+                        batch.len()
                     ),
                     client.token(),
                 );
                 status.note_error(&msg);
                 eprintln!(
-                    "zerith mobile: {msg} — nova tentativa em {} ms ({} eventos pendentes)",
-                    delay,
+                    "zerith mobile: {msg} — nova tentativa em {delay} ms ({} eventos pendentes)",
                     outbox.len()
                 );
                 interruptible_sleep(&stop, delay);

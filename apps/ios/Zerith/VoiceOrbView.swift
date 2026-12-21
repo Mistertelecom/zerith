@@ -1,6 +1,17 @@
 import SwiftUI
 import UIKit
 
+private func voiceStatusDisplay(_ voice: VoiceEngine) -> String {
+    guard let start = voice.taskStartedAt else { return voice.statusText }
+    switch voice.phase {
+    case .thinking, .acting, .approval:
+        let secs = max(0, Int(Date().timeIntervalSince(start)))
+        return "\(voice.statusText) · \(secs)s"
+    default:
+        return voice.statusText
+    }
+}
+
 /// Paleta cromática reativa por fase do Modo de Voz (estética obsidiana `#08090C` com aurora líquida).
 private struct VoicePhasePalette {
     let primary: Color
@@ -540,10 +551,12 @@ private struct VoiceFullscreenView: View {
 
                 // Status + legenda viva
                 VStack(spacing: 12) {
-                    Text(voice.statusText)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(statusColor)
-                        .tracking(0.15)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Text(voiceStatusDisplay(voice))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(statusColor)
+                            .tracking(0.15)
+                    }
 
                     if voice.isLiveModeActive && (voice.liveElapsedSeconds > 0 || voice.isReconnectingLive) {
                         HStack(spacing: 6) {
@@ -651,6 +664,14 @@ private struct VoiceFullscreenView: View {
                 if !voice.activeTools.isEmpty {
                     Button(action: onOpenChat) {
                         VStack(alignment: .leading, spacing: 6) {
+                            if let started = voice.taskStartedAt {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                    let secs = max(0, Int(Date().timeIntervalSince(started)))
+                                    Text("Zerith executando há \(secs)s")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(ZerithPalette.labelSecondary)
+                                }
+                            }
                             ForEach(voice.activeTools.suffix(2)) { tool in
                                 HStack(spacing: 8) {
                                     if tool.status == "running" {

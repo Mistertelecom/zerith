@@ -129,7 +129,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var playedChunkCount = 0
     private var suppressPlaybackUntil: TimeInterval = 0
     private var estimatedPlayoutEnd: TimeInterval = 0
-    private var sessionEpoch = 0
+    private var connectionState = LiveConnectionState()
 
     private var accumulatedInputTranscript = ""
     private var accumulatedOutputTranscript = ""
@@ -253,7 +253,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.pendingPlaybackBuffers = 0
         self.playbackCooldownUntil = 0
         self.estimatedPlayoutEnd = 0
-        self.sessionEpoch += 1
+        self.connectionState.connected()
         if self.sessionStartedAt == nil {
             self.sessionStartedAt = Date()
         }
@@ -360,7 +360,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     func currentSessionEpoch() -> Int {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return sessionEpoch
+        return connectionState.epoch
     }
 
     /// True while Live audio is queued or still playing. Calls that inject
@@ -426,27 +426,11 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         guard isConnected, isSetupComplete, !isDisconnecting, webSocketTask != nil else {
             return false
         }
-        let payload: [String: Any] = [
-            "toolResponse": [
-                "functionResponses": [
-                    [
-                        "id": callId,
-                        "name": name,
-                        "response": [
-                            "result": result,
-                            // Pipecat/Gemini quirk: docs put scheduling inside
-                            // `response`, API reference puts it as a field of
-                            // FunctionResponse; send both so every model reads it.
-                            "scheduling": "WHEN_IDLE",
-                        ],
-                        "scheduling": "WHEN_IDLE",
-                        // Final response for this async call: `will_continue`
-                        // false closes the call; omitting it can leave it open.
-                        "will_continue": false,
-                    ],
-                ],
-            ],
-        ]
+        let payload = GeminiLiveProtocol.functionResponsePayload(
+            callId: callId,
+            name: name,
+            result: result
+        )
         sendJSON(payload)
         return true
     }

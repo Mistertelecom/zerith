@@ -178,27 +178,44 @@ impl Store {
                 "UPDATE sessions SET archived = 0, updated_at = ?1 WHERE id = ?2 AND archived != 0",
                 params![ts, id],
             )?;
+            if source_profile == "voice" {
+                // Hide any old untagged legacy "Voz" duplicates sharing this singleton.
+                self.archive_legacy_voice_duplicates(title, source, &id)?;
+            }
             if let Some(s) = self.session(&id)? {
                 return Ok((s, false));
             }
         }
-        // Adopt the newest untagged legacy "Voz" session instead of creating duplicates.
+        // Adopt a legacy untagged "Voz" session instead of creating duplicates.
+        // When several legacy duplicates exist (created before the iOS app sent
+        // `profile: "voice"`), keep the one with the most messages as the
+        // canonical singleton and archive the rest so the chat list isn't
+        // cluttered and the main history is preserved.
         if source_profile == "voice" {
-            let legacy: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT id FROM sessions WHERE source = ?1 AND source_id IS NULL AND source_profile IS NULL AND archived = 0 AND lower(trim(title)) = lower(trim(?2)) ORDER BY updated_at DESC LIMIT 1",
-                    params![source.as_str(), title],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = legacy {
+            let mut st = self.conn.prepare(
+                "SELECT s.id, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS cnt \
+                 FROM sessions s \
+                 WHERE s.source = ?1 AND s.source_id IS NULL AND s.source_profile IS NULL \
+                   AND s.archived = 0 AND lower(trim(s.title)) = lower(trim(?2)) \
+                 ORDER BY cnt DESC, s.updated_at DESC",
+            )?;
+            let candidates: Vec<String> = st
+                .query_map(params![source.as_str(), title], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            if let Some(id) = candidates.first() {
                 let ts = now_ms();
                 self.conn.execute(
                     "UPDATE sessions SET source_id = ?1, source_profile = ?2, updated_at = ?3 WHERE id = ?4",
                     params![source_id, source_profile, ts, id],
                 )?;
-                if let Some(s) = self.session(&id)? {
+                for other in candidates.iter().skip(1) {
+                    self.conn.execute(
+                        "UPDATE sessions SET archived = 1 WHERE id = ?1",
+                        params![other],
+                    )?;
+                }
+                if let Some(s) = self.session(id)? {
                     return Ok((s, false));
                 }
             }
@@ -229,6 +246,21 @@ impl Store {
     /// Inserts a session that came from another system, or returns the id of
     /// the one already imported under the same (source, source_id, profile).
     /// This is what makes an interrupted import resumable and repeatable.
+    fn archive_legacy_voice_duplicates(
+        &self,
+        title: &str,
+        source: SessionSource,
+        keep_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET archived = 1 \
+             WHERE source = ?1 AND source_id IS NULL AND source_profile IS NULL \
+               AND archived = 0 AND lower(trim(title)) = lower(trim(?2)) AND id != ?3",
+            params![source.as_str(), title, keep_id],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_imported(&self, s: &Session) -> Result<(String, bool)> {
         let existing: Option<String> = self
             .conn
@@ -701,5 +733,44 @@ mod voice_session_tests {
             .unwrap();
         assert!(!created2);
         assert_eq!(again.id, legacy.id);
+    }
+
+    #[test]
+    fn ensure_tagged_session_merges_legacy_duplicates_into_richest_and_archives_rest() {
+        let store = Store::open_in_memory().unwrap();
+        let old = store.create_session("Voz", SessionSource::Native).unwrap();
+        store
+            .append(&old.id, &NewMessage::new(Role::User, "comando antigo"))
+            .unwrap();
+        store
+            .append(
+                &old.id,
+                &NewMessage::new(Role::Assistant, "resposta antiga"),
+            )
+            .unwrap();
+        let dup = store.create_session("Voz", SessionSource::Native).unwrap();
+        store
+            .append(&dup.id, &NewMessage::new(Role::User, "duplicada"))
+            .unwrap();
+
+        let (adopted, created) = store
+            .ensure_tagged_session("Voz", SessionSource::Native, "ios-voice", "voice")
+            .unwrap();
+        assert!(!created);
+        assert_eq!(
+            adopted.id, old.id,
+            "deve preservar a sessão com mais histórico"
+        );
+        let room = store.session(&dup.id).unwrap().unwrap();
+        assert!(room.archived, "duplicata legada deve ser arquivada");
+        let archived_count: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE title = 'Voz' AND archived = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived_count, 1, "apenas uma Voz ativa");
     }
 }

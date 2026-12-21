@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "1.9.7",
+      "version": "1.9.8",
       "versionDate": "2026-12-21",
-      "versionDescription": "Chat mobile com streaming em tempo real (corrige atraso da resposta que só aparecia no fim), sessão Voz marcada corretamente no PC e novos atalhos instantâneos de voz para abrir o Google e pesquisar (\"abra o Google e pesquise sobre o Facebook\"). Inclui redirecionar/cancelar/consultar tarefa por voz, aprovação \"aprovar sempre\" e fallback seguro de reconexão do Live.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.19/Zerith-v1-9-7-unsigned.ipa",
-      "size": 2907755,
+      "versionDescription": "Atalhos instantâneos de navegador/pesquisa em todos os chats mobile (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada no PC, entrega de eventos em lote para menor latência, verificação de atualização do IPA com versão/build instalados, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.20/Zerith-v1-9-8-unsigned.ipa",
+      "size": 2915103,
       "versions": [
+        {
+          "version": "1.9.8",
+          "buildVersion": "23",
+          "date": "2026-12-21",
+          "localizedDescription": "Atalhos instantâneos de navegador/pesquisa em todos os chats mobile (Google, YouTube, abrir navegador e sites), correção de comandos PowerShell com cifrão/aspas, sessão Voz duplicada consolidada no PC, entrega de eventos em lote para menor latência, verificação de atualização do IPA com versão/build instalados, orb de voz com ferramenta atual e tempo decorrido, validação da fonte ESign no CI e testes Swift do protocolo Gemini Live.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.20/Zerith-v1-9-8-unsigned.ipa",
+          "size": 2915103,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.9.7",
           "buildVersion": "22",

@@ -229,6 +229,24 @@ export default function App() {
       return { ...prev, [id]: { ...cur, blocks: kept } };
     });
   }, []);
+  // After stored history already contains the finished answer, the live turn
+  // blocks are redundant. Keeping them made the transcript show the last
+  // answer twice (stored row + live block) and re-append it on the next send.
+  // Failed/streaming/unstored answers stay visible for retry.
+  const clearSyncedTurnBlocks = useCallback(
+    (id: string) => {
+      const cur = turnsRef.current[id];
+      if (!cur || cur.busy || cur.blocks.length === 0) return;
+      const unsaved = cur.blocks.some(
+        (b) =>
+          b.kind === "assistant" &&
+          (b.stored == null || b.streaming || Boolean(b.error)),
+      );
+      if (unsaved) return;
+      clearTurnBlocksIfIdle(id);
+    },
+    [clearTurnBlocksIfIdle],
+  );
   const turn: TurnState = (selected && turns[selected]) || emptyTurn;
   const setTurn = useCallback(
     (next: TurnState | ((prev: TurnState) => TurnState)) => {
@@ -900,6 +918,9 @@ export default function App() {
             }
             return next;
           });
+          // The stored rows now include any finished answer: drop its live
+          // copy so `surface` (messages + turn.blocks) never renders it twice.
+          clearSyncedTurnBlocks(sid);
         })
         .catch(() => undefined);
     };
@@ -919,7 +940,7 @@ export default function App() {
       window.removeEventListener("focus", syncNow);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [setMessages]);
+  }, [setMessages, clearSyncedTurnBlocks]);
 
   useEffect(() => {
     if (!selected) {
@@ -1056,6 +1077,7 @@ export default function App() {
                 .find((b) => b.kind === "assistant")?.stored;
               return borrowIds(prev, list, stored);
             });
+            clearSyncedTurnBlocks(id);
           })
           .catch(() => undefined);
       }
@@ -1747,9 +1769,20 @@ export default function App() {
 
   const surface = useMemo(() => {
     const out: Block[] = [...messages];
+    // Defensive dedupe: a finished live answer whose stored row already came
+    // back from SQLite must not be appended a second time while the idle
+    // cleanup settles. Blocks without a stored id (errors, streaming,
+    // cancellations) are always kept.
+    const storedIds = new Set<number>();
+    for (const b of out) {
+      if (b.kind === "assistant" && b.stored != null) storedIds.add(b.stored);
+    }
+    const live = turn.blocks.filter(
+      (b) => !(b.kind === "assistant" && b.stored != null && storedIds.has(b.stored)),
+    );
     // The assistant draft of the running turn is appended live, so the
     // transcript always ends with what is being produced.
-    return [...out, ...turn.blocks];
+    return [...out, ...live];
   }, [messages, turn.blocks]);
 
   const userHistory = useMemo(() => {

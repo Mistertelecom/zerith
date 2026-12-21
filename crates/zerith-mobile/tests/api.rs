@@ -864,6 +864,74 @@ fn one_active_turn_per_session_conflicts_and_recovery() {
 }
 
 // ---------------------------------------------------------------------------
+// Cross-device active turn lease (Desktop window + mobile connector)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn desktop_active_turn_blocks_mobile_and_shows_running() {
+    let env = TestEnv::start(fast_turn_script());
+    let session = env.create_session(json!({}));
+    let sid = session["id"].as_str().unwrap().to_string();
+
+    // O Desktop (outro processo) reserva o turno no mesmo SQLite.
+    let st = Store::open(env.root.join("zerith.db")).unwrap();
+    assert!(st
+        .claim_active_turn(&sid, "desktop-42-1", "desktop")
+        .unwrap()
+        .is_none());
+
+    // O celular não inicia um segundo turno paralelo na mesma conversa.
+    let (s, e) = env.post(
+        &format!("/v1/sessions/{sid}/turns"),
+        json!({"text": "enviado enquanto o PC responde"}),
+    );
+    assert_error(s, &e, 409, "turn_in_progress");
+    assert!(
+        e.get("activeTurnId").is_none(),
+        "turno do PC não tem stream no hub mobile: {e}"
+    );
+    assert!(e["error"].as_str().unwrap().contains("no PC"), "{e}");
+
+    // A lista e o detalhe informam que a sessão está rodando.
+    let (s, list) = env.get("/v1/sessions?limit=10");
+    assert_eq!(s, 200);
+    let row = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == sid.as_str())
+        .unwrap();
+    assert_eq!(row["running"], true);
+    let (s, detail) = env.get(&format!("/v1/sessions/{sid}"));
+    assert_eq!(s, 200);
+    assert_eq!(detail["session"]["running"], true);
+
+    // E a sessão não pode ser removida enquanto o PC executa.
+    let (s, e) = env.delete(&format!("/v1/sessions/{sid}"));
+    assert_error(s, &e, 409, "turn_in_progress");
+
+    // Quando o PC libera, o celular consegue enviar e o lease é limpo ao fim.
+    st.release_active_turn(&sid, "desktop-42-1").unwrap();
+    let (tid, _) = env.start_turn(&sid, json!({"text": "agora sim"}));
+    env.wait_done(&tid);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let active = Store::open(env.root.join("zerith.db"))
+            .unwrap()
+            .active_turn(&sid)
+            .unwrap();
+        if active.is_none() || std::time::Instant::now() >= deadline {
+            assert!(
+                active.is_none(),
+                "lease mobile deveria ser liberado: {active:?}"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Events before the client opens the SSE stream; replay after/Last-Event-ID
 // ---------------------------------------------------------------------------
 

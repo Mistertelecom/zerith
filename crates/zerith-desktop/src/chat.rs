@@ -211,6 +211,8 @@ fn start_turn(
         approval_channel_with_grants(turns.grants_for(&args.session_id));
     let (questions, question_gate) = question_channel();
     let (inbox, inbox_rx) = inbox_channel();
+    let root = state.root().to_path_buf();
+    let db = state.db();
     let session = args.session_id.clone();
     if !turns.try_start(
         &session,
@@ -224,11 +226,36 @@ fn start_turn(
     ) {
         return Err("Esta conversa já está respondendo".into());
     }
+    // Cross-device guard: the mobile connector shares this SQLite database and
+    // may be running a turn in the same conversation (or another Desktop
+    // process may). Claim the session before spawning the turn thread.
+    let lease_turn_id = format!("desktop-{}-{turn_id}", std::process::id());
+    match state.with_store(|store| {
+        store
+            .claim_active_turn(&session, &lease_turn_id, "desktop")
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(None) => {}
+        Ok(Some(existing)) => {
+            turns.take_if(&session, turn_id);
+            let where_ = if existing.owner == "mobile" {
+                " no celular"
+            } else {
+                " em outro dispositivo"
+            };
+            return Err(format!(
+                "Esta conversa já está respondendo{where_}. Aguarde terminar para enviar outra mensagem."
+            ));
+        }
+        Err(e) => {
+            turns.take_if(&session, turn_id);
+            return Err(format!("Não foi possível registrar o turno: {e}"));
+        }
+    }
+    let active_lease = zerith_sessions::ActiveTurnLease::start(&db, &session, &lease_turn_id);
     turns.cancel_precompact(&session);
     let precompacts = Arc::clone(&turns.precompacts);
 
-    let root = state.root().to_path_buf();
-    let db = state.db();
     let mcp_cache = state.mcp_cache();
     let mode = turn::parse_mode(&args.mode);
 
@@ -279,6 +306,9 @@ fn start_turn(
     };
 
     let spawned = std::thread::Builder::new().spawn(move || {
+        // Cross-device lease: heartbeat while running and release on exit,
+        // including panic/unwind (Drop).
+        let active_lease = active_lease;
         // Whatever happens below, even a panic, the turn ends: the slot frees
         // (else every later message is refused) and the spinner stops.
         let end_app = app.clone();
@@ -335,6 +365,7 @@ fn start_turn(
         if !unread.is_empty() {
             let _ = app.emit("turn:unread", (&session, &unread));
         }
+        drop(active_lease);
         drop(end);
         if let Some((title, body)) = notification_for(&final_outcome) {
             crate::notify::ping(&app, title, &body);

@@ -9,7 +9,7 @@
 //! channel setup.
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ use zerith_runtime::{
     InboxReceiver, InboxSender, QuestionGate, QuestionSender,
 };
 use zerith_security::{Mode, Policy};
-use zerith_sessions::{Session, SessionSource, Store};
+use zerith_sessions::{ActiveTurnLease, Session, SessionSource, Store};
 
 use crate::config::MobileConfig;
 use crate::engine::{
@@ -659,10 +659,32 @@ impl MobileHub {
             if Self::app_session(&store, session_id)?.is_none() {
                 return Err(ApiError::not_found("Sessão não encontrada."));
             }
+            // Cross-device guard: the Desktop window (or another connector
+            // process) may be running a turn in this same SQLite database.
+            if let Some(existing) = store
+                .claim_active_turn(session_id, &turn_id, "mobile")
+                .map_err(|e| internal_error("não foi possível reservar o turno da sessão", &e))?
+            {
+                let where_ = if existing.owner == "desktop" {
+                    " no PC"
+                } else {
+                    " em outro dispositivo"
+                };
+                return Err(ApiError::new(
+                    409,
+                    "turn_in_progress",
+                    format!(
+                        "Já existe um turno em andamento nesta sessão{where_}. Aguarde ele terminar para enviar outra mensagem."
+                    ),
+                ));
+            }
             map.active.insert(session_id.to_string(), turn_id.clone());
             map.by_id.insert(turn_id.clone(), record.clone());
             map.order.push_back(turn_id.clone());
         }
+        // Keeps the cross-device lease alive until the turn thread exits (or
+        // releases it immediately if spawning fails).
+        let active_lease = ActiveTurnLease::start(self.paths.db(), session_id, &turn_id);
         self.started_turns.fetch_add(1, Ordering::SeqCst);
 
         if let Some(title) = title_to_apply {
@@ -691,7 +713,7 @@ impl MobileHub {
         };
         let spawned = std::thread::Builder::new()
             .name(format!("zerith-turn-{}", &turn_id[..8.min(turn_id.len())]))
-            .spawn(move || hub.run_turn(rec, job, gates));
+            .spawn(move || hub.run_turn(rec, job, gates, active_lease));
         if let Err(e) = spawned {
             let msg = format!("Não foi possível iniciar a thread do turno: {e}");
             record.finish(
@@ -714,7 +736,13 @@ impl MobileHub {
 
     /// Body of the turn thread: run the executor, guarantee exactly one
     /// terminal event, release the session, log the outcome.
-    fn run_turn(&self, rec: Arc<TurnRecord>, job: TurnJob, gates: TurnGates) {
+    fn run_turn(
+        &self,
+        rec: Arc<TurnRecord>,
+        job: TurnJob,
+        gates: TurnGates,
+        active_lease: ActiveTurnLease,
+    ) {
         let io = TurnIo {
             cancel: rec.cancel.clone(),
             approvals: gates.approvals,
@@ -778,6 +806,10 @@ impl MobileHub {
                 None,
             ),
         };
+        // Free the cross-device lease before publishing the terminal event so
+        // a device that immediately reacts to `done` never sees a stale
+        // "running" flag for this turn.
+        drop(active_lease);
         let published = rec.finish(kind, data, state, report, error.clone());
         if !published {
             eprintln!(
@@ -840,10 +872,27 @@ impl MobileHub {
         self.find_turn(turn_id).map(|r| r.view())
     }
 
-    /// Whether `session_id` has an active turn (used by `SessionSummary.running`).
+    /// Whether any process/device is running a turn in this session.
     pub fn is_session_running(&self, session_id: &str) -> bool {
+        if self.is_session_running_local(session_id) {
+            return true;
+        }
+        Store::open(self.paths.db())
+            .ok()
+            .and_then(|st| st.active_turn(session_id).ok().flatten())
+            .is_some()
+    }
+
+    /// Only the turns owned by this connector process (no SQLite open).
+    pub fn is_session_running_local(&self, session_id: &str) -> bool {
         let map = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         map.active.contains_key(session_id)
+    }
+
+    /// Session ids with a turn running in this connector process.
+    pub fn local_running_session_ids(&self) -> HashSet<String> {
+        let map = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        map.active.keys().cloned().collect()
     }
 
     pub fn active_turn_for_session(&self, session_id: &str) -> Option<String> {
@@ -868,6 +917,18 @@ impl MobileHub {
                 "Não é possível remover uma sessão com um turno em andamento.",
             )
             .with_extra("activeTurnId", json!(active)));
+        }
+        if let Ok(Some(active)) = store.active_turn(session_id) {
+            let where_ = if active.owner == "desktop" {
+                " no PC"
+            } else {
+                " em outro dispositivo"
+            };
+            return Err(ApiError::new(
+                409,
+                "turn_in_progress",
+                format!("Não é possível remover uma sessão com um turno em andamento{where_}."),
+            ));
         }
         store.delete_session(session_id).map_err(|e| match e {
             zerith_sessions::store::StoreError::NotFound(_) => {

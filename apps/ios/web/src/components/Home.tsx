@@ -148,7 +148,7 @@ export function Home() {
     // sessões concluídas no PC, status do agente).
     const pollIv = window.setInterval(() => {
       if (document.visibilityState === 'visible') void load(true);
-    }, client.mode === 'demo' ? 4500 : 9000);
+    }, client.mode === 'demo' ? 4500 : 5000);
     const onVisible = () => {
       if (document.visibilityState === 'visible') void load(true);
     };

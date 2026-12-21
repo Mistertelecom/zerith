@@ -827,10 +827,14 @@ export default function App() {
   const lastFocusSyncRef = useRef(0);
   useEffect(() => {
     let disposed = false;
-    const syncOnFocus = () => {
+    // Sync with the shared SQLite database while the window is open. The
+    // embedded mobile connector (and turns started on the phone) writes to the
+    // same DB from other threads/processes, so focus-only refresh left the
+    // open chat and sidebar stale until the user switched windows.
+    const syncFromStore = (force = false) => {
       if (disposed || document.hidden) return;
       const now = Date.now();
-      if (now - lastFocusSyncRef.current < 2500) return;
+      if (!force && now - lastFocusSyncRef.current < 1200) return;
       lastFocusSyncRef.current = now;
 
       void api
@@ -856,7 +860,13 @@ export default function App() {
         .catch(() => undefined);
 
       const sid = selectedRef.current;
-      if (!sid || turnsRef.current[sid]?.busy) return;
+      if (
+        !sid ||
+        turnsRef.current[sid]?.busy ||
+        sendingSessionsRef.current.has(sid)
+      ) {
+        return;
+      }
       const epoch = sessionEpochRef.current[sid];
       void api
         .sessionMessages(sid, histLimitRef.current)
@@ -865,7 +875,8 @@ export default function App() {
             disposed ||
             selectedRef.current !== sid ||
             epoch !== sessionEpochRef.current[sid] ||
-            turnsRef.current[sid]?.busy
+            turnsRef.current[sid]?.busy ||
+            sendingSessionsRef.current.has(sid)
           ) {
             return;
           }
@@ -876,7 +887,11 @@ export default function App() {
             if (prev.length === next.length) {
               const pLast = prev[prev.length - 1];
               const nLast = next[next.length - 1];
+              const pFirst = prev[0];
+              const nFirst = next[0];
               if (
+                pFirst?.kind === nFirst?.kind &&
+                blockBody(pFirst) === blockBody(nFirst) &&
                 pLast?.kind === nLast?.kind &&
                 blockBody(pLast) === blockBody(nLast)
               ) {
@@ -888,14 +903,20 @@ export default function App() {
         })
         .catch(() => undefined);
     };
-    const onVisibility = () => {
-      if (!document.hidden) syncOnFocus();
+    const syncNow = () => {
+      lastFocusSyncRef.current = 0;
+      syncFromStore(true);
     };
-    window.addEventListener("focus", syncOnFocus);
+    const onVisibility = () => {
+      if (!document.hidden) syncNow();
+    };
+    window.addEventListener("focus", syncNow);
     document.addEventListener("visibilitychange", onVisibility);
+    const pollIv = window.setInterval(() => syncFromStore(), 2500);
     return () => {
       disposed = true;
-      window.removeEventListener("focus", syncOnFocus);
+      window.clearInterval(pollIv);
+      window.removeEventListener("focus", syncNow);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [setMessages]);
@@ -1378,7 +1399,10 @@ export default function App() {
       });
     } catch (e) {
       setError(String(e));
-      if (markedBusy && id && !String(e).includes("já está respondendo")) {
+      // A refused send (e.g. the same conversation is answering on the phone)
+      // did not start a desktop turn: release the optimistic busy spinner so
+      // the composer is usable again. The periodic sync pulls the real state.
+      if (markedBusy && id) {
         turnsRef.current = {
           ...turnsRef.current,
           [id]: { ...(turnsRef.current[id] ?? emptyTurn), busy: false },

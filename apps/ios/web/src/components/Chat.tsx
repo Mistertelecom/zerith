@@ -35,6 +35,7 @@ import {
   nativeVoicePlayAudio,
   nativeVoiceSetConfig,
   nativeVoiceSpeak,
+  onNativeLifecycle,
 } from '../lib/bridge';
 import { cleanForSpeech } from '../lib/voiceSentences';
 import { BrandMark, ProviderDot } from './Brand';
@@ -166,6 +167,41 @@ function mapHistory(list: MessageView[]): DisplayMessage[] {
   return out;
 }
 
+function sameSessionSummary(a: SessionSummary | null, b: SessionSummary): boolean {
+  if (!a) return false;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.updatedAt === b.updatedAt &&
+    a.archived === b.archived &&
+    a.model === b.model &&
+    a.provider === b.provider &&
+    a.workspace === b.workspace &&
+    a.preview === b.preview &&
+    a.messageCount === b.messageCount &&
+    a.running === b.running
+  );
+}
+
+function sameDisplayMessages(a: DisplayMessage[], b: DisplayMessage[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.role !== y.role ||
+      x.content !== y.content ||
+      (x.reasoning || '') !== (y.reasoning || '') ||
+      (x.createdAt || 0) !== (y.createdAt || 0) ||
+      (x.images?.length || 0) !== (y.images?.length || 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function liveToMessage(live: LiveTurn): DisplayMessage | null {
   const content = live.parts
     .filter((p): p is Extract<typeof p, { kind: 'text' }> => p.kind === 'text')
@@ -216,6 +252,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [steering, setSteering] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
@@ -261,6 +298,15 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       liveRef.current = next;
       return next;
     });
+  }, []);
+
+  const clearLive = useCallback(() => {
+    subRef.current?.();
+    subRef.current = null;
+    liveRef.current = null;
+    setLive(null);
+    setStreamStatus(null);
+    setTransportAuthError(false);
   }, []);
 
   /** Reaplica decisões já aceitas que o evento terminal marcou como expiradas
@@ -385,46 +431,66 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Polling de segurança quando a sessão está rodando mas não temos o turnId
-  // (ex.: app reaberto no meio de um turno). O servidor não expõe activeTurnId
-  // em SessionSummary; então acompanhamos a sessão até `running` virar false.
+  // Sincronização contínua com o histórico do PC (SQLite compartilhado): mesmo
+  // sem turno local rodando, a conversa aberta atualiza quando o Desktop
+  // responde, quando um turno iniciado no PC aparece como `running`, etc.
   useEffect(() => {
-    if (live || loading || loadError || !session?.running) return;
+    if (live || loading || loadError || sending) return;
     let cancelled = false;
     const tick = async () => {
+      if (document.visibilityState === 'hidden') return;
+      if (liveRef.current || sendingRef.current) return;
       try {
         const res = await client.getSession(sessionId);
-        if (cancelled || !aliveRef.current) return;
-        // se um turno ao vivo começou enquanto isso, não sobrescreve a transcrição
-        if (liveRef.current) return;
-        setSession(res.session);
-        setMessages(mapHistory(res.messages || []));
+        if (cancelled || !aliveRef.current || liveRef.current || sendingRef.current) return;
+        setSession((prev) => (sameSessionSummary(prev, res.session) ? prev : res.session));
+        const mapped = mapHistory(res.messages || []);
+        setMessages((prev) => (sameDisplayMessages(prev, mapped) ? prev : mapped));
       } catch {
         /* tenta de novo no próximo tick */
       }
     };
-    const iv = window.setInterval(() => void tick(), client.mode === 'demo' ? 1300 : 2200);
+    const iv = window.setInterval(() => void tick(), client.mode === 'demo' ? 1300 : 2500);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void tick();
+    };
+    const onFocus = () => void tick();
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    const offLifecycle = onNativeLifecycle((state) => {
+      if (state === 'active') void tick();
+    });
     return () => {
       cancelled = true;
       window.clearInterval(iv);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+      offLifecycle();
     };
-  }, [live, loading, loadError, session?.running, sessionId, client]);
+  }, [live, loading, loadError, sending, sessionId, client]);
 
-  // Depois do terminal, atualiza o resumo (título renomeado pelo backend, etc.)
+  // Depois do terminal (done/cancelled), substitui o card ao vivo pelo
+  // histórico persistido — que já tem a resposta final — e volta ao polling
+  // contínuo. Em `failed` mantemos o card com "Tentar novamente".
   useEffect(() => {
-    if (!live || live.status === 'streaming') return;
+    if (!live || live.status === 'streaming' || live.status === 'failed') return;
     const turnId = live.turnId;
     const t = window.setTimeout(async () => {
       try {
         const res = await client.getSession(sessionId);
         if (!aliveRef.current) return;
-        if (liveRef.current?.turnId === turnId) setSession(res.session);
+        if (liveRef.current?.turnId !== turnId) return;
+        if (liveRef.current.status === 'streaming') return;
+        setSession((prev) => (sameSessionSummary(prev, res.session) ? prev : res.session));
+        const mapped = mapHistory(res.messages || []);
+        setMessages((prev) => (sameDisplayMessages(prev, mapped) ? prev : mapped));
+        clearLive();
       } catch {
-        /* mantém o resumo atual */
+        /* mantém o card atual; o próximo envio ou sync recarrega */
       }
-    }, 420);
+    }, 450);
     return () => window.clearTimeout(t);
-  }, [live?.status, live?.turnId, client, sessionId, live]);
+  }, [live, client, sessionId, clearLive]);
 
   // Toast quando uma aprovação/pergunta some porque o turno terminou.
   useEffect(() => {
@@ -515,15 +581,6 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     },
     [],
   );
-
-  const clearLive = useCallback(() => {
-    subRef.current?.();
-    subRef.current = null;
-    liveRef.current = null;
-    setLive(null);
-    setStreamStatus(null);
-    setTransportAuthError(false);
-  }, []);
 
   const handleSteer = useCallback(
     async (raw: string): Promise<boolean> => {
@@ -650,6 +707,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       archiveCurrentLive(liveNow);
       if (liveNow) clearLive();
       setComposerError(null);
+      sendingRef.current = true;
       setSending(true);
       setDraft('');
       setPendingImages([]);
@@ -704,6 +762,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
         setComposerError(friendlyError(err, 'send'));
         app.haptic('error');
       } finally {
+        sendingRef.current = false;
         if (aliveRef.current) setSending(false);
       }
     },
@@ -741,6 +800,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     const text = lastSentRef.current;
     if (!text || sending || liveRef.current?.status === 'streaming') return;
     setComposerError(null);
+    sendingRef.current = true;
     setSending(true);
     app.haptic('light');
     clearLive();
@@ -764,6 +824,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       setComposerError(friendlyError(err, 'send'));
       app.haptic('error');
     } finally {
+      sendingRef.current = false;
       if (aliveRef.current) setSending(false);
     }
   }, [app, attachLive, clearLive, client, sending, session?.model, sessionId]);

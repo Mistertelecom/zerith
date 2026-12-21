@@ -317,6 +317,19 @@ pub async fn delete_session(
     turns: tauri::State<'_, crate::chat::Turns>,
     id: String,
 ) -> Cmd<()> {
+    // A turn running on the phone (same SQLite active_turns lease) cannot be
+    // cancelled from here; refuse instead of deleting under it.
+    if let Ok(Some(active)) = state.with_store(|st| st.active_turn(&id).map_err(|e| e.to_string()))
+    {
+        let where_ = if active.owner == "mobile" {
+            " no celular"
+        } else {
+            " em outro dispositivo"
+        };
+        return Err(format!(
+            "Não é possível excluir uma conversa com um turno em andamento{where_}."
+        ));
+    }
     turns.with(&id, |r| r.cancel.cancel());
     turns.remove_grants(&id);
     turns.cancel_precompact(&id);

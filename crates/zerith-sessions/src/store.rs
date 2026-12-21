@@ -7,7 +7,11 @@ use crate::migrations::{self, now_ms};
 use crate::types::{Message, NewMessage, Role, Session, SessionSource};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -25,6 +29,81 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 pub struct Store {
     conn: Connection,
+}
+
+/// A heartbeat older than this means the turn's process crashed or hung; the
+/// session can be claimed again. Live turns refresh every 20s.
+pub const ACTIVE_TURN_STALE_MS: i64 = 120_000;
+
+/// A turn currently running in a session, shared across processes via SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTurn {
+    pub session_id: String,
+    pub turn_id: String,
+    pub owner: String,
+    pub started_at: i64,
+    pub heartbeat_at: i64,
+}
+
+/// Keeps an [`Store::claim_active_turn`] lease alive while a turn runs and
+/// releases it when dropped. One background thread touches the heartbeat row
+/// every 20s; the turn itself never needs to remember to update it.
+pub struct ActiveTurnLease {
+    db_path: PathBuf,
+    session_id: String,
+    turn_id: String,
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ActiveTurnLease {
+    pub fn start(
+        db_path: impl Into<PathBuf>,
+        session_id: impl Into<String>,
+        turn_id: impl Into<String>,
+    ) -> Self {
+        let db_path = db_path.into();
+        let session_id = session_id.into();
+        let turn_id = turn_id.into();
+        let (tx, rx) = mpsc::channel::<()>();
+        let hb_db = db_path.clone();
+        let hb_session = session_id.clone();
+        let hb_turn = turn_id.clone();
+        let worker = std::thread::Builder::new()
+            .name("zerith-turn-heartbeat".into())
+            .spawn(move || loop {
+                match rx.recv_timeout(Duration::from_secs(20)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Ok(store) = Store::open(&hb_db) {
+                            let _ = store.touch_active_turn(&hb_session, &hb_turn);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            db_path,
+            session_id,
+            turn_id,
+            stop: Some(tx),
+            worker,
+        }
+    }
+}
+
+impl Drop for ActiveTurnLease {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Ok(store) = Store::open(&self.db_path) {
+            let _ = store.release_active_turn(&self.session_id, &self.turn_id);
+        }
+    }
 }
 
 /// What [`Store::rewrite_text`] changed (or would change).
@@ -123,6 +202,115 @@ impl Store {
     /// (`zerith-memory`). The store stops existing afterwards.
     pub fn into_conn(self) -> Connection {
         self.conn
+    }
+
+    /// The non-stale active turn of `session_id`, if any process/device holds it.
+    pub fn active_turn(&self, session_id: &str) -> Result<Option<ActiveTurn>> {
+        let stale_before = now_ms() - ACTIVE_TURN_STALE_MS;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id, turn_id, owner, started_at, heartbeat_at \
+                 FROM active_turns WHERE session_id = ?1 AND heartbeat_at >= ?2",
+                params![session_id, stale_before],
+                |r| {
+                    Ok(ActiveTurn {
+                        session_id: r.get(0)?,
+                        turn_id: r.get(1)?,
+                        owner: r.get(2)?,
+                        started_at: r.get(3)?,
+                        heartbeat_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Sessions with a non-stale active turn, for list views in one query.
+    pub fn active_turn_ids(&self) -> Result<HashSet<String>> {
+        let stale_before = now_ms() - ACTIVE_TURN_STALE_MS;
+        let mut st = self
+            .conn
+            .prepare("SELECT session_id FROM active_turns WHERE heartbeat_at >= ?1")?;
+        let rows = st.query_map(params![stale_before], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+    }
+
+    /// Claims the running-turn slot of `session_id`. `Ok(None)` means claimed;
+    /// `Ok(Some(existing))` means another live turn owns the slot. Stale rows
+    /// (crashed process) are replaced atomically under `BEGIN IMMEDIATE`.
+    pub fn claim_active_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        owner: &str,
+    ) -> Result<Option<ActiveTurn>> {
+        let tx = self.write_tx()?;
+        let now = now_ms();
+        let stale_before = now - ACTIVE_TURN_STALE_MS;
+        let existing: Option<ActiveTurn> = tx
+            .query_row(
+                "SELECT session_id, turn_id, owner, started_at, heartbeat_at \
+                 FROM active_turns WHERE session_id = ?1 AND heartbeat_at >= ?2",
+                params![session_id, stale_before],
+                |r| {
+                    Ok(ActiveTurn {
+                        session_id: r.get(0)?,
+                        turn_id: r.get(1)?,
+                        owner: r.get(2)?,
+                        started_at: r.get(3)?,
+                        heartbeat_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing.turn_id == turn_id && existing.owner == owner {
+                tx.commit()?;
+                return Ok(None);
+            }
+            return Ok(Some(existing));
+        }
+        tx.execute(
+            "INSERT INTO active_turns(session_id, turn_id, owner, started_at, heartbeat_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4) \
+             ON CONFLICT(session_id) DO UPDATE SET \
+               turn_id = excluded.turn_id, owner = excluded.owner, \
+               started_at = excluded.started_at, heartbeat_at = excluded.heartbeat_at",
+            params![session_id, turn_id, owner, now],
+        )?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Refreshes the lease heartbeat. Returns false when the row no longer
+    /// belongs to this turn (released or taken over after going stale).
+    pub fn touch_active_turn(&self, session_id: &str, turn_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE active_turns SET heartbeat_at = ?1 WHERE session_id = ?2 AND turn_id = ?3",
+            params![now_ms(), session_id, turn_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Removes the lease of `turn_id` (never another turn's row).
+    pub fn release_active_turn(&self, session_id: &str, turn_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM active_turns WHERE session_id = ?1 AND turn_id = ?2",
+            params![session_id, turn_id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes every active-turn row of a deleted session immediately (the
+    /// ON DELETE CASCADE also covers it, but delete_session may bypass FK in
+    /// old databases).
+    pub fn clear_active_turn(&self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM active_turns WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
     }
 
     pub fn schema_version(&self) -> Result<i32> {
@@ -772,5 +960,95 @@ mod voice_session_tests {
             )
             .unwrap();
         assert_eq!(archived_count, 1, "apenas uma Voz ativa");
+    }
+}
+
+#[cfg(test)]
+mod active_turn_tests {
+    use super::*;
+
+    #[test]
+    fn claim_is_exclusive_release_frees_and_touch_keeps_lease() {
+        let store = Store::open_in_memory().unwrap();
+        let s = store.create_session("Chat", SessionSource::Native).unwrap();
+        assert!(store.active_turn(&s.id).unwrap().is_none());
+
+        // Primeiro turno (celular) ocupa a sessão.
+        assert!(store
+            .claim_active_turn(&s.id, "turn-mobile", "mobile")
+            .unwrap()
+            .is_none());
+        let active = store.active_turn(&s.id).unwrap().unwrap();
+        assert_eq!(active.owner, "mobile");
+        assert_eq!(active.turn_id, "turn-mobile");
+        assert!(store.active_turn_ids().unwrap().contains(&s.id));
+
+        // O PC não pode iniciar outro turno enquanto o celular roda.
+        let busy = store
+            .claim_active_turn(&s.id, "turn-desktop", "desktop")
+            .unwrap()
+            .expect("deve retornar o turno ativo");
+        assert_eq!(busy.owner, "mobile");
+
+        // Reivindicar o próprio turno é idempotente.
+        assert!(store
+            .claim_active_turn(&s.id, "turn-mobile", "mobile")
+            .unwrap()
+            .is_none());
+        assert!(store.touch_active_turn(&s.id, "turn-mobile").unwrap());
+        // Outro turno não renova nem libera o lease alheio.
+        assert!(!store.touch_active_turn(&s.id, "turn-desktop").unwrap());
+        store.release_active_turn(&s.id, "turn-desktop").unwrap();
+        assert_eq!(store.active_turn(&s.id).unwrap().unwrap().owner, "mobile");
+
+        store.release_active_turn(&s.id, "turn-mobile").unwrap();
+        assert!(store.active_turn(&s.id).unwrap().is_none());
+        assert!(!store.active_turn_ids().unwrap().contains(&s.id));
+
+        // Depois de liberado, o PC consegue iniciar.
+        assert!(store
+            .claim_active_turn(&s.id, "turn-desktop", "desktop")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stale_active_turn_from_crashed_process_is_reclaimed() {
+        let store = Store::open_in_memory().unwrap();
+        let s = store.create_session("Chat", SessionSource::Native).unwrap();
+        assert!(store
+            .claim_active_turn(&s.id, "dead-turn", "mobile")
+            .unwrap()
+            .is_none());
+        let stale = now_ms() - ACTIVE_TURN_STALE_MS - 1_000;
+        store
+            .conn()
+            .execute(
+                "UPDATE active_turns SET heartbeat_at = ?1 WHERE session_id = ?2",
+                params![stale, s.id],
+            )
+            .unwrap();
+        assert!(store.active_turn(&s.id).unwrap().is_none());
+        assert!(!store.active_turn_ids().unwrap().contains(&s.id));
+        assert!(store
+            .claim_active_turn(&s.id, "fresh-turn", "desktop")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.active_turn(&s.id).unwrap().unwrap().turn_id,
+            "fresh-turn"
+        );
+    }
+
+    #[test]
+    fn deleting_session_drops_active_turn_lease() {
+        let store = Store::open_in_memory().unwrap();
+        let s = store.create_session("Chat", SessionSource::Native).unwrap();
+        assert!(store
+            .claim_active_turn(&s.id, "t1", "desktop")
+            .unwrap()
+            .is_none());
+        store.delete_session(&s.id).unwrap();
+        assert!(store.active_turn_ids().unwrap().is_empty());
     }
 }

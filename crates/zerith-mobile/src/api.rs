@@ -176,6 +176,7 @@ fn summary_of(
     session: &Session,
     last: Option<&str>,
     message_count: i64,
+    running: bool,
 ) -> SessionSummary {
     let default = wire::default_model(settings);
     let model = session
@@ -220,7 +221,7 @@ fn summary_of(
         workspace,
         preview: last.map(session_preview).unwrap_or_default(),
         message_count,
-        running: hub.is_session_running(&session.id),
+        running,
     }
 }
 
@@ -228,7 +229,17 @@ fn summary_for(hub: &MobileHub, store: &Store, session: &Session) -> SessionSumm
     let ws = workspace_of(hub, store, &session.id);
     let settings = load_settings(hub, &ws);
     let (count, last) = session_stats(store, &session.id);
-    summary_of(hub, store, &settings, session, last.as_deref(), count)
+    let running = hub.is_session_running_local(&session.id)
+        || store.active_turn(&session.id).ok().flatten().is_some();
+    summary_of(
+        hub,
+        store,
+        &settings,
+        session,
+        last.as_deref(),
+        count,
+        running,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -521,6 +532,12 @@ fn list_sessions(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErro
                 format!("Não foi possível listar as sessões: {e}"),
             )
         })?;
+    // Running turns may belong to this connector or to the Desktop window /
+    // another process sharing the DB; one query covers the whole page.
+    let mut running_ids = hub.local_running_session_ids();
+    if let Ok(db_ids) = st.active_turn_ids() {
+        running_ids.extend(db_ids);
+    }
     // `query` filters title AND the last text, so in that case every session's
     // last text has to be read; without a query only the requested page is
     // summarized. Either way the heavy columns are never loaded for sessions
@@ -545,7 +562,15 @@ fn list_sessions(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErro
                 .take(limit)
                 .map(|(s, last)| {
                     let (count, _) = session_stats(&st, &s.id);
-                    summary_of(hub, &st, &settings, s, last.as_deref(), count)
+                    summary_of(
+                        hub,
+                        &st,
+                        &settings,
+                        s,
+                        last.as_deref(),
+                        count,
+                        running_ids.contains(&s.id),
+                    )
                 })
                 .collect();
             (total, page)
@@ -558,7 +583,15 @@ fn list_sessions(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErro
                 .take(limit)
                 .map(|s| {
                     let (count, last) = session_stats(&st, &s.id);
-                    summary_of(hub, &st, &settings, s, last.as_deref(), count)
+                    summary_of(
+                        hub,
+                        &st,
+                        &settings,
+                        s,
+                        last.as_deref(),
+                        count,
+                        running_ids.contains(&s.id),
+                    )
                 })
                 .collect();
             (total, page)
@@ -659,7 +692,9 @@ fn create_session(hub: &MobileHub, req: &Request) -> Result<RouteOutcome, ApiErr
     } else {
         session_stats(&st, &fresh.id)
     };
-    let summary = summary_of(hub, &st, &settings, &fresh, last.as_deref(), count);
+    let running = hub.is_session_running_local(&fresh.id)
+        || st.active_turn(&fresh.id).ok().flatten().is_some();
+    let summary = summary_of(hub, &st, &settings, &fresh, last.as_deref(), count, running);
     let payload = json!({ "session": summary });
     Ok(if created {
         RouteOutcome::created(payload)
@@ -727,7 +762,9 @@ fn patch_session(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcom
     let _ = session;
     let fresh = find_app_session(&st, id)?;
     let (count, last) = session_stats(&st, id);
-    let summary = summary_of(hub, &st, &settings, &fresh, last.as_deref(), count);
+    let running = hub.is_session_running_local(&fresh.id)
+        || st.active_turn(&fresh.id).ok().flatten().is_some();
+    let summary = summary_of(hub, &st, &settings, &fresh, last.as_deref(), count, running);
     Ok(RouteOutcome::ok(json!({"session": summary})))
 }
 

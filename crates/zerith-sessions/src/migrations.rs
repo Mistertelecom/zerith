@@ -9,7 +9,7 @@ use rusqlite::Connection;
 /// Highest version this build knows. Migrations are applied by version number,
 /// not by "everything above the maximum", so a gap (v6 present, v5 not yet) is
 /// filled in later instead of being skipped forever.
-pub const CURRENT_VERSION: i32 = 14;
+pub const CURRENT_VERSION: i32 = 15;
 
 /// Sequential migrations. Index 0 is version 1.
 const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
@@ -18,7 +18,8 @@ const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 /// Task list owns v5, checkpoints v6, usage/cooldowns v7, session folder v8,
 /// prompt cache & TTFT metrics v9, scheduled cron tasks v10, memory curation v11,
 /// memory proof_count/occurred_at and lightweight entity/link graph v12,
-/// living memory pages (Mental Models) v13, sqlite-vec semantic index v14.
+/// living memory pages (Mental Models) v13, sqlite-vec semantic index v14,
+/// cross-device active turn claims v15.
 const VERSIONED: &[(i32, &str)] = &[
     (5, V5),
     (6, V6),
@@ -30,7 +31,22 @@ const VERSIONED: &[(i32, &str)] = &[
     (12, V12),
     (13, V13),
     (14, V14),
+    (15, V15),
 ];
+
+const V15: &str = r#"
+-- One running turn per session, shared by every process/device using the DB
+-- (Desktop window, embedded mobile connector, `zerith mobile serve`). Rows are
+-- refreshed by a heartbeat and removed when the turn ends; a stale row (crashed
+-- process) is replaced automatically.
+CREATE TABLE IF NOT EXISTS active_turns (
+    session_id   TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id      TEXT NOT NULL,
+    owner        TEXT NOT NULL,
+    started_at   INTEGER NOT NULL,
+    heartbeat_at INTEGER NOT NULL
+);
+"#;
 
 const V14: &str = r#"
 -- Offline semantic vector index (sqlite-vec) + metadata for incremental backfill.

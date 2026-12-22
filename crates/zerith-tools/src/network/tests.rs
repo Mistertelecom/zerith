@@ -617,7 +617,7 @@ fn fake_router(prompt: &'static str) -> u16 {
                 let _ = s.write_all(b"\r\nend\r\n");
             } else if cmd == "sh clock" {
                 let _ = s.write_all(b"*12:30:45.123 UTC Wed Dec 2 2026\r\n");
-            } else if cmd == "show ip interface brief" {
+            } else if cmd.starts_with("show ip interface brief") {
                 let gi1 = if gi1_down {
                     "administratively down down    "
                 } else {
@@ -648,7 +648,7 @@ fn fake_router(prompt: &'static str) -> u16 {
     port
 }
 
-fn with_fake_router(
+pub(super) fn with_fake_router(
     prompt: &'static str,
     vendor: &str,
     f: impl FnOnce(&str, &CallCtx<'_>, &Exec<'_>),

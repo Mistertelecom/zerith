@@ -6772,6 +6772,7 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
         .and_then(|v| Vendor::parse(&v))
         .unwrap_or_default();
     let mut paging_off = false;
+    let guard = guarded::before(id, vendor, &cmds, exec);
 
     let mut sections = Vec::with_capacity(cmds.len());
     let (mut printed, mut broken) = (String::new(), false);
@@ -6893,6 +6894,9 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
             }
         }
     }
+    if let Some(told) = guard.and_then(|g| g.after(id, &cmds, exec)) {
+        sections.push(told);
+    }
     Ok(Batch {
         text: format!("{}{}", reopened.unwrap_or_default(), sections.join("\n\n")),
         output: printed,
@@ -6903,6 +6907,7 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
 mod config_mode;
 mod diff;
 pub mod dns;
+mod guarded;
 pub mod impact;
 pub mod intel;
 pub mod live;

@@ -226,8 +226,9 @@ pub fn format_routing(r: &RoutingSettings) -> String {
                 out.push('\n');
             }
             out.push_str(&format!("  {:<16} -> {}", c.name, c.models.join(", ")));
-            if let Some(fast) = c.fast_model.as_deref().filter(|m| !m.is_empty()) {
-                out.push_str(&format!(" (consultas: {fast})"));
+            if c.network {
+                let exec = c.subagent_model.as_deref().unwrap_or("");
+                out.push_str(&format!(" (rede, executor: {exec})"));
             }
         }
     }

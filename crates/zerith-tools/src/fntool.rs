@@ -103,6 +103,7 @@ pub(crate) fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 pub(crate) fn extra() -> Vec<Box<dyn Tool>> {
     let mut v = crate::tasks::all();
     v.extend(crate::agent_tool::all(true));
+    v.extend(crate::case_tool::all());
     v.extend(crate::skill_tool::all());
     v.extend(crate::ask_user::all());
     v.extend(crate::jobs::all());

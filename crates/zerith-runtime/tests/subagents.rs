@@ -3644,14 +3644,14 @@ fn a_background_childs_result_reaches_the_parent_without_asking() {
     assert!(events.iter().any(|ev| ev.kind == "subagent/delivered"));
 }
 
-// ---- fast mode ---------------------------------------------------------------
+// ---- network mode ------------------------------------------------------------
 
-/// Runs `prompt` on a fast-mode combo; returns the models asked, in order (the
+/// Runs `prompt` on a network mode combo; returns the models asked, in order (the
 /// decision model left out), and the report.
-fn fast_mode_turn(
+fn network_turn(
     prompt: &str,
     lookup: f64,
-    reply: impl Fn(&str, usize) -> Reply + Send + Sync + 'static,
+    reply: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
 ) -> (Vec<String>, zerith_runtime::TurnReport, tempfile::TempDir) {
     let asked: Arc<Mutex<Vec<String>>> = Default::default();
     let log = asked.clone();
@@ -3667,7 +3667,7 @@ fn fast_mode_turn(
             ));
         }
         log.lock().unwrap().push(model.clone());
-        reply(&model, tool_msgs(b).len())
+        reply(&model, b)
     });
     let e = env(Mode::AcceptEdits);
     std::fs::write(e.dir.path().join("a.txt"), "conteúdo").unwrap();
@@ -3683,10 +3683,10 @@ fn fast_mode_turn(
     };
     settings.routing.decision_model = Some("conta:decisor".into());
     settings.routing.combos.push(zerith_core::ComboEntry {
-        name: "Rede Rápida".into(),
+        name: "Modo Rede".into(),
         models: vec!["conta:grande".into()],
-        fast_model: Some("conta:pequeno".into()),
-        ..Default::default()
+        subagent_model: Some("conta:pequeno".into()),
+        network: true,
     });
     let reg = Registry::new();
     let report = run_agent_turn(
@@ -3702,7 +3702,7 @@ fn fast_mode_turn(
             ..AgentOptions::default()
         },
         &e.sid,
-        "Rede Rápida",
+        "Modo Rede",
         prompt,
         &Cancel::default(),
         |_| {},
@@ -3713,9 +3713,9 @@ fn fast_mode_turn(
 }
 
 #[test]
-fn fast_mode_answers_a_lookup_on_the_small_model() {
-    let (models, report, _d) = fast_mode_turn("qual o conteúdo de a.txt?", 0.95, |_, results| {
-        if results == 0 {
+fn network_mode_answers_a_lookup_on_the_small_model() {
+    let (models, report, _d) = network_turn("qual o conteúdo de a.txt?", 0.95, |_, b| {
+        if tool_msgs(b).is_empty() {
             calls(&[("c1", "read_file", json!({"path": "a.txt"}))])
         } else {
             text("é isto")
@@ -3726,15 +3726,15 @@ fn fast_mode_answers_a_lookup_on_the_small_model() {
 }
 
 #[test]
-fn fast_mode_leaves_doubt_to_the_main_model() {
-    let (models, _, _d) = fast_mode_turn("veja a.txt", 0.6, |_, _| text("ok"));
+fn network_mode_leaves_doubt_to_the_main_model() {
+    let (models, _, _d) = network_turn("veja a.txt", 0.6, |_, _| text("ok"));
     assert_eq!(models, ["grande"]);
 }
 
 #[test]
-fn in_fast_mode_only_the_main_model_changes_anything() {
-    let (models, report, dir) = fast_mode_turn("veja a.txt", 0.95, |model, results| {
-        if results == 0 {
+fn in_network_mode_only_the_main_model_changes_anything() {
+    let (models, report, dir) = network_turn("veja a.txt", 0.95, |model, b| {
+        if tool_msgs(b).is_empty() {
             let path = format!("{model}.txt");
             calls(&[("c1", "write_file", json!({"path": path, "content": "x"}))])
         } else {
@@ -3749,8 +3749,8 @@ fn in_fast_mode_only_the_main_model_changes_anything() {
 }
 
 #[test]
-fn a_small_model_that_fails_hands_the_step_over() {
-    let (models, report, _d) = fast_mode_turn("veja a.txt", 0.95, |model, _| {
+fn an_executor_that_fails_hands_the_step_over() {
+    let (models, report, _d) = network_turn("veja a.txt", 0.95, |model, _| {
         if model == "pequeno" {
             bad_request()
         } else {
@@ -3759,4 +3759,62 @@ fn a_small_model_that_fails_hands_the_step_over() {
     });
     assert_eq!(models.last().map(String::as_str), Some("grande"));
     assert_eq!(report.text, "respondido");
+}
+
+#[test]
+fn hypotheses_go_to_executors_that_can_only_read() {
+    let refused: Arc<Mutex<Vec<String>>> = Default::default();
+    let board: Arc<Mutex<String>> = Default::default();
+    let tools: Arc<Mutex<Vec<String>>> = Default::default();
+    let (r, bd, tl) = (refused.clone(), board.clone(), tools.clone());
+    let (models, report, _d) = network_turn("o PPPoE do cliente caiu", 0.1, move |model, b| {
+        let results = tool_msgs(b);
+        if model == "grande" {
+            return match results.last() {
+                None => calls(&[(
+                    "c1",
+                    "investigate",
+                    json!({"symptom": "PPPoE caiu", "hypotheses": [
+                        {"claim": "sinal ruim", "check": "ONT 1"},
+                        {"claim": "VLAN errada", "check": "porta 2"}
+                    ]}),
+                )]),
+                Some(m) => {
+                    *bd.lock().unwrap() = m["content"].as_str().unwrap_or("").into();
+                    text("a VLAN está errada")
+                }
+            };
+        }
+        if prompt_of(b).contains("sinal ruim") {
+            return text("Resultado: descartada\n-20 dBm");
+        }
+        match results.last() {
+            None => {
+                *tl.lock().unwrap() = tool_names(b);
+                calls(&[(
+                    "c1",
+                    "net_api",
+                    json!({"method": "POST", "url": "https://127.0.0.1:1/x"}),
+                )])
+            }
+            Some(m) => {
+                r.lock()
+                    .unwrap()
+                    .push(m["content"].as_str().unwrap_or("").into());
+                text("Resultado: confirmada\nVLAN 10 na porta 2")
+            }
+        }
+    });
+    assert_eq!(models.iter().filter(|m| *m == "grande").count(), 2);
+    assert_eq!(models.iter().filter(|m| *m == "pequeno").count(), 3);
+    assert_eq!(report.text, "a VLAN está errada");
+    let board = board.lock().unwrap().clone();
+    assert!(board.contains("[descartada] sinal ruim"), "{board}");
+    assert!(board.contains("[confirmada] VLAN errada"), "{board}");
+    assert!(refused.lock().unwrap()[0].contains("só lê"));
+    let tools = tools.lock().unwrap().clone();
+    assert!(tools.iter().any(|t| t == "net_connect"), "{tools:?}");
+    for t in ["shell", "write_file", "net_change", "agent", "investigate"] {
+        assert!(!tools.iter().any(|x| x == t), "{t}");
+    }
 }

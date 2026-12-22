@@ -445,10 +445,10 @@ pub struct ComboEntry {
     /// `models` the orchestrator and this the model its subagents use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_model: Option<String>,
-    /// Set = fast mode: simple lookups start on this model, everything else
-    /// (and every change) stays on `models`. See `zerith_runtime::fast_lane`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fast_model: Option<String>,
+    /// The network mode: `models` judge and change, `subagent_model` reads
+    /// the devices. See `zerith_runtime::network_mode`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -486,6 +486,10 @@ pub struct RoutingSettings {
     pub compact_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_model: Option<String>,
+    /// Asked when `decision_model` fails. Absent: `typesafe/jev-1.16` on the
+    /// same account, when that account is OpenRouter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_fallback_model: Option<String>,
     /// Optional fallback vision model used automatically to inspect screenshots
     /// and user-attached images when the active chat model lacks native vision
     /// (e.g. DeepSeek text models).

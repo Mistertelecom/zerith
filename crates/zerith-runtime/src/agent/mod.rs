@@ -457,6 +457,24 @@ fn turn_body(
         .map(|m| m.content)
         .collect();
     let skill_query = crate::effective_skill_query(prompt, &prior_user_msgs);
+    let decision = crate::decision::DecisionClient::from_settings(ctx.settings, client.config());
+    // A child's task prompt names its skills already.
+    let picks = match decision.as_ref().filter(|_| agent.subagents.depth == 0) {
+        Some(d) => crate::picks::choose(
+            d,
+            &crate::picks::state(title, &prior_user_msgs, prompt),
+            ctx.skills.filter(|_| skill_tool),
+            ctx.memory.zip(ctx.scope),
+            cancel,
+        ),
+        None => Default::default(),
+    };
+    if picks != Default::default() {
+        log.emit(
+            "turn/picks",
+            json!({"skills": picks.skills, "facts": picks.facts}),
+        );
+    }
     let mut prompt_ctx = crate::build_prompt_context_with_skill_query(
         title,
         ctx,
@@ -464,6 +482,7 @@ fn turn_body(
         session_id,
         prompt,
         &skill_query,
+        &picks,
     );
     if let Some(r) = prompt_ctx.dynamic_reminder.as_deref() {
         let names = crate::preloaded_skill_names(r);
@@ -494,6 +513,14 @@ fn turn_body(
         prompt_ctx
             .static_system
             .push_str(&orchestrator_block(model, exec_label));
+    }
+    let network_mode =
+        agent.subagents.depth == 0 && crate::network_mode::active(ctx.settings, model);
+    if network_mode {
+        prompt_ctx.static_system.push_str("\n\n");
+        prompt_ctx
+            .static_system
+            .push_str(crate::network_mode::RULES);
     }
     let mut merged_dyn = agent
         .dynamic_context
@@ -642,7 +669,6 @@ fn turn_body(
         hist.push(ChatMessage::synthetic_user(rem.to_string()), id);
     }
 
-    let decision = crate::decision::DecisionClient::from_settings(ctx.settings, client.config());
     let active_model_id = first.map_or(model, |c| c.model.as_str());
     let active_supports_vision =
         crate::vision::model_supports_vision(routed_cfg.kind, active_model_id);
@@ -726,6 +752,9 @@ fn turn_body(
             } else {
                 HashSet::new()
             };
+            if network_mode {
+                sticky.insert("rede");
+            }
             if large_registry && !is_root_orchestrator {
                 if let Some(d) = decision.as_ref() {
                     let already_matched = ["rede", "workflows", "browser"].iter().any(|g| {
@@ -748,6 +777,7 @@ fn turn_body(
                 .filter(|s| !s.source.starts_with(zerith_tools::DEFERRED_SOURCE))
                 // Old names (`shell_output`) run but are not offered.
                 .filter(|s| !s.source.starts_with(zerith_tools::ALIAS_SOURCE))
+                .filter(|s| network_mode || s.name != "investigate")
                 .filter(|s| starts_in_plan || s.name != crate::guards::EXIT_PLAN_MODE)
                 .filter(|s| {
                     if is_root_orchestrator {
@@ -946,16 +976,16 @@ fn turn_body(
     // makes a turn eligible for extra steps past its budget.
     let mut last_progress_step = 0usize;
 
-    // Fast mode: the main gateway waits here while the small model answers.
+    // Network mode: the judge waits here while the executor answers a lookup.
     let mut main_gateway = None;
     let mut fast_failed = 0usize;
     if agent.subagents.depth == 0 && !folded_now {
-        if let Some(mut fast) = crate::fast_lane::pick(
+        if let Some(mut fast) = crate::network_mode::pick(
             ctx.settings,
             model,
             decision.as_ref(),
             client.config(),
-            &crate::fast_lane::Request {
+            &crate::network_mode::Request {
                 prompt,
                 recent: &recent_turn_summary(&rows),
                 context: hist.tokens() + schema_tokens,
@@ -965,7 +995,7 @@ fn turn_body(
         ) {
             fast.final_retry = gateway.final_retry;
             log.emit(
-                "turn/fast_lane",
+                "turn/executor",
                 json!({"model": fast.candidates.first().map(|c| c.model.as_str())}),
             );
             main_gateway = Some(std::mem::replace(&mut gateway, fast));
@@ -976,10 +1006,10 @@ fn turn_body(
     while step < max_steps {
         step += 1;
         on_event(RunEvent::Step { n: step });
-        if main_gateway.is_some() && crate::fast_lane::spent(step, fast_failed) {
+        if main_gateway.is_some() && crate::network_mode::spent(step, fast_failed) {
             if let Some(main) = main_gateway.take() {
                 log.emit(
-                    "turn/fast_lane_end",
+                    "turn/executor_end",
                     json!({"step": step, "failed": fast_failed, "why": "spent"}),
                 );
                 gateway = main;
@@ -1228,18 +1258,18 @@ fn turn_body(
         for f in failed.drain(..) {
             log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
         }
-        // Fast mode: the small model failed, or wants to do more than read.
-        // Nothing of it runs; the main model answers this step and stays.
+        // Network mode: the executor failed, or wants to do more than read.
+        // Nothing of it runs; the judge answers this step and stays.
         let hand_over = main_gateway.is_some()
             && match &out {
-                Ok((o, _, _)) => crate::fast_lane::needs_main(&o.calls),
+                Ok((o, _, _)) => crate::network_mode::needs_main(&o.calls),
                 Err(RunError::Provider(ProviderError::Cancelled)) => false,
                 Err(_) => painted.is_empty(),
             };
         let out = match main_gateway.take_if(|_| hand_over) {
             Some(main) => {
                 log.emit(
-                    "turn/fast_lane_end",
+                    "turn/executor_end",
                     json!({"step": step, "failed": fast_failed,
                            "why": if out.is_ok() { "change" } else { "error" }}),
                 );
@@ -2621,17 +2651,22 @@ fn open_tasks_note(store: &Store, session_id: &str) -> Option<String> {
     use zerith_sessions::tasks::TodoStatus;
     let open: Vec<String> = store
         .todo_list(session_id)
-        .ok()?
+        .unwrap_or_default()
         .into_iter()
         .filter(|t| matches!(t.status, TodoStatus::Pending | TodoStatus::InProgress))
         .map(|t| format!("- #{} [{}] {}", t.id, t.status.as_str(), t.subject))
         .collect();
-    (!open.is_empty()).then(|| {
+    let tasks = (!open.is_empty()).then(|| {
         format!(
             "[The conversation was compacted. Open tasks still on your list:\n{}\nUpdate them with task_update as you go.]",
             open.join("\n")
         )
-    })
+    });
+    // The open case (`investigate`) comes back the same way.
+    match (tasks, crate::case::open_note(store, session_id)) {
+        (Some(t), Some(c)) => Some(format!("{t}\n\n{c}")),
+        (t, c) => t.or(c),
+    }
 }
 
 fn log_hook_errors(log: &TurnLog<'_>, event: HookEvent, errors: &[String]) {

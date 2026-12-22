@@ -19,7 +19,7 @@ use zerith_providers::Cancel;
 use crate::{Result, ToolError};
 
 /// One `agent` tool call, parsed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentRequest {
     pub description: String,
     pub prompt: String,
@@ -275,6 +275,19 @@ pub trait Services: Send + Sync {
         _deadline: Instant,
     ) -> std::result::Result<String, String> {
         Err("subagentes indisponíveis neste contexto".into())
+    }
+
+    /// `investigate`: tests hypotheses in parallel, read-only, and returns the
+    /// case board of `session`.
+    fn investigate(
+        &self,
+        _session: &str,
+        _args: &Value,
+        _cancel: &Cancel,
+        _deadline: Instant,
+        _sink: EventSink,
+    ) -> std::result::Result<String, String> {
+        Err("investigação indisponível neste contexto".into())
     }
 
     /// `task_create`, `task_update` or `task_list` on the session's checklist;

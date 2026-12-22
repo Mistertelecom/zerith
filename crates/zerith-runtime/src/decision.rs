@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use zerith_core::Settings;
@@ -26,6 +27,11 @@ use zerith_providers::{
 /// Upper bound on every auxiliary decision call so a slow or dead endpoint
 /// can never stall a turn.
 pub const DECISION_TIMEOUT_MS: u64 = 2_500;
+
+/// The fallback of an OpenRouter decision model when none was picked.
+const DEFAULT_FALLBACK: &str = "typesafe/jev-1.16";
+/// How long a model that failed is skipped while there is another to ask.
+const REST: Duration = Duration::from_secs(60);
 
 const EFFORT_OPTIONS: &[&str] = &["low", "medium", "high"];
 const RISK_OPTIONS: &[&str] = &["routine_safe", "caution_change", "lockout_or_destructive"];
@@ -61,6 +67,10 @@ fn is_chat_model(model: &str) -> bool {
     CHAT_MODELS.lock().is_ok_and(|m| m.contains(model))
 }
 
+/// Routes that failed lately, by [`Route::key`]: a dead endpoint costs its
+/// whole timeout, and a turn asks several questions.
+static RESTING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
 /// Said once per run: a decision model that never answers looked exactly like
 /// one that works, because every caller falls back in silence.
 fn note_failure(model: &str, error: &ProviderError) {
@@ -68,9 +78,7 @@ fn note_failure(model: &str, error: &ProviderError) {
     if !matches!(error, ProviderError::Cancelled) {
         SAID.call_once(|| {
             let why: String = error.to_string().chars().take(200).collect();
-            eprintln!(
-                "zerith: modelo de decisão {model} não respondeu, usando regras fixas: {why}"
-            );
+            eprintln!("zerith: modelo de decisão {model} não respondeu, seguindo sem ele: {why}");
         });
     }
 }
@@ -121,8 +129,13 @@ impl RiskAdvisory {
     }
 }
 
-/// Fail-open auxiliary client bound to `settings.routing.decision_model`.
+/// Fail-open auxiliary client: `settings.routing.decision_model`, then its
+/// fallback when that one does not answer.
 pub struct DecisionClient {
+    routes: Vec<Route>,
+}
+
+struct Route {
     client: Client,
     model: String,
     /// The endpoint has `/decisions` (OpenRouter): decision models answer only
@@ -130,52 +143,46 @@ pub struct DecisionClient {
     decisions: bool,
 }
 
-impl DecisionClient {
-    /// Builds a decision client when `settings.routing.decision_model` is set
-    /// and non-empty. Performs zero network I/O.
-    pub fn from_settings(
-        settings: Option<&Settings>,
-        fallback_cfg: &ProviderConfig,
-    ) -> Option<Self> {
-        let settings = settings?;
-        let spec = settings
-            .routing
-            .decision_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let (gw, _) = crate::resolve_gateway(settings, spec, fallback_cfg);
-        let mut cand = gw.candidates.into_iter().next()?;
-        if cand.model.trim().is_empty() {
+impl Route {
+    fn new(mut config: ProviderConfig, model: String) -> Option<Self> {
+        if model.trim().is_empty() {
             return None;
         }
-        cand.config.timeout_ms = if cand.config.timeout_ms == 0 {
+        config.timeout_ms = if config.timeout_ms == 0 {
             DECISION_TIMEOUT_MS
         } else {
-            cand.config.timeout_ms.min(DECISION_TIMEOUT_MS)
+            config.timeout_ms.min(DECISION_TIMEOUT_MS)
         };
-        let decisions = cand.config.base_url.contains("openrouter.ai");
-        let client = Client::new(cand.config)
-            .ok()?
-            .with_retry(RetryPolicy::none());
+        let decisions = config.base_url.contains("openrouter.ai");
+        let client = Client::new(config).ok()?.with_retry(RetryPolicy::none());
         Some(Self {
             client,
-            model: cand.model,
+            model,
             decisions,
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_client(client: Client, model: impl Into<String>) -> Self {
-        Self {
-            client: client.with_retry(RetryPolicy::none()),
-            model: model.into(),
-            decisions: false,
-        }
+    fn key(&self) -> String {
+        format!("{} {}", self.client.config().base_url, self.model)
     }
 
-    pub fn model(&self) -> &str {
-        &self.model
+    fn resting(&self) -> bool {
+        let key = self.key();
+        RESTING
+            .lock()
+            .is_ok_and(|r| r.iter().any(|(k, t)| *k == key && t.elapsed() < REST))
+    }
+
+    fn failed(&self, error: &ProviderError) {
+        if matches!(error, ProviderError::Cancelled) {
+            return;
+        }
+        note_failure(&self.model, error);
+        if let Ok(mut r) = RESTING.lock() {
+            let key = self.key();
+            r.retain(|(k, t)| *k != key && t.elapsed() < REST);
+            r.push((key, Instant::now()));
+        }
     }
 
     fn score_options(
@@ -185,9 +192,6 @@ impl DecisionClient {
         options: &[&str],
         cancel: &Cancel,
     ) -> Option<HashMap<String, f64>> {
-        if cancel.is_cancelled() {
-            return None;
-        }
         if self.decisions && !is_chat_model(&self.model) {
             let criteria: Vec<(&str, &str)> =
                 options.iter().map(|o| (*o, option_hint(o))).collect();
@@ -197,10 +201,13 @@ impl DecisionClient {
             {
                 Ok(scores) => return Some(scores),
                 // Refused as asked: maybe a chat model. Anything else (limit,
-                // timeout) would fail there too and only cost time.
-                Err(ProviderError::Http { status, .. }) if (400..500).contains(&status) => {}
+                // no credit, timeout) would fail there too and only cost time.
+                Err(ProviderError::Http {
+                    status: 400 | 404 | 405 | 422,
+                    ..
+                }) => {}
                 Err(e) => {
-                    note_failure(&self.model, &e);
+                    self.failed(&e);
                     return None;
                 }
             }
@@ -217,7 +224,7 @@ impl DecisionClient {
         let comp = match self.client.complete(&req, cancel) {
             Ok(c) => c,
             Err(e) => {
-                note_failure(&self.model, &e);
+                self.failed(&e);
                 return None;
             }
         };
@@ -227,6 +234,77 @@ impl DecisionClient {
             }
         }
         parse_scores(&comp.text, options)
+    }
+}
+
+impl DecisionClient {
+    /// Builds a decision client when `settings.routing.decision_model` is set
+    /// and non-empty. Performs zero network I/O.
+    pub fn from_settings(
+        settings: Option<&Settings>,
+        fallback_cfg: &ProviderConfig,
+    ) -> Option<Self> {
+        let settings = settings?;
+        let named = |spec: &Option<String>| {
+            let spec = spec.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let (gw, _) = crate::resolve_gateway(settings, spec, fallback_cfg);
+            let cand = gw.candidates.into_iter().next()?;
+            Some((cand.config, cand.model))
+        };
+        let (config, model) = named(&settings.routing.decision_model)?;
+        let second = named(&settings.routing.decision_fallback_model).or_else(|| {
+            config
+                .base_url
+                .contains("openrouter.ai")
+                .then(|| (config.clone(), DEFAULT_FALLBACK.to_string()))
+        });
+        let mut routes = vec![Route::new(config, model)?];
+        if let Some(r) = second.and_then(|(c, m)| Route::new(c, m)) {
+            if r.key() != routes[0].key() {
+                routes.push(r);
+            }
+        }
+        Some(Self { routes })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_client(client: Client, model: impl Into<String>) -> Self {
+        Self {
+            routes: vec![Route {
+                client: client.with_retry(RetryPolicy::none()),
+                model: model.into(),
+                decisions: false,
+            }],
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.routes[0].model
+    }
+
+    /// The first answer, in order. A route that failed lately is skipped
+    /// while another one is awake.
+    fn first<T>(&self, cancel: &Cancel, ask: impl Fn(&Route) -> Option<T>) -> Option<T> {
+        let awake: Vec<&Route> = self.routes.iter().filter(|r| !r.resting()).collect();
+        let order = if awake.is_empty() {
+            self.routes.iter().collect()
+        } else {
+            awake
+        };
+        order
+            .into_iter()
+            .take_while(|_| !cancel.is_cancelled())
+            .find_map(ask)
+    }
+
+    fn score_options(
+        &self,
+        system: &str,
+        user: &str,
+        options: &[&str],
+        cancel: &Cancel,
+    ) -> Option<HashMap<String, f64>> {
+        self.first(cancel, |r| r.score_options(system, user, options, cancel))
     }
 
     /// Chooses an effective reasoning effort (`"low"`, `"medium"`, or `"high"`)
@@ -285,6 +363,38 @@ impl DecisionClient {
         self.score_options(LANE_SYSTEM, &user, LANE_OPTIONS, cancel)
             .and_then(|s| s.get("lookup").copied())
             .is_some_and(|p| p >= 0.8)
+    }
+
+    /// Scores each of `options` (name, description) for `state`, best first.
+    /// Only on an endpoint made for it: a chat model asked to weigh a dozen
+    /// options is slow and poorly calibrated.
+    pub(crate) fn rank(
+        &self,
+        question: &str,
+        state: &str,
+        options: &[(String, String)],
+        cancel: &Cancel,
+    ) -> Option<Vec<(String, f64)>> {
+        if options.len() < 2 {
+            return None;
+        }
+        let criteria: Vec<(&str, &str)> = options
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        let state = zerith_security::redact_exact(&clip_chars(state, 1_800));
+        let scores = self.first(cancel, |r| {
+            if !r.decisions {
+                return None;
+            }
+            r.client
+                .decide(&r.model, question, &criteria, &state, cancel)
+                .map_err(|e| r.failed(&e))
+                .ok()
+        })?;
+        let mut v: Vec<(String, f64)> = scores.into_iter().collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Some(v)
     }
 
     /// Strictly additive suggestion for unlocking one extra tool group
@@ -843,8 +953,8 @@ mod tests {
         settings.routing.decision_model = Some("microsoft/microsoft-decision-1.1".into());
         let dc = DecisionClient::from_settings(Some(&settings), &fallback).unwrap();
         assert_eq!(dc.model(), "microsoft/microsoft-decision-1.1");
-        assert!(dc.client.config().timeout_ms <= DECISION_TIMEOUT_MS);
-        assert_eq!(dc.client.retry_policy().max_retries, 0);
+        assert!(dc.routes[0].client.config().timeout_ms <= DECISION_TIMEOUT_MS);
+        assert_eq!(dc.routes[0].client.retry_policy().max_retries, 0);
     }
 
     #[test]
@@ -1165,7 +1275,7 @@ mod tests {
         cfg.api_key = Some("sk-test".into());
         cfg.timeout_ms = 2_000;
         let mut dc = DecisionClient::from_client(Client::new(cfg).unwrap(), model);
-        dc.decisions = true;
+        dc.routes[0].decisions = true;
         dc
     }
 
@@ -1206,6 +1316,41 @@ mod tests {
         let dc = decisions_client(url, "teste/limitado");
         assert_eq!(dc.suggest_extra_tool_group("oi", &Cancel::default()), None);
         assert_eq!(server.join().unwrap(), ["/v1/decisions"]);
+    }
+
+    #[test]
+    fn the_fallback_answers_and_the_failed_model_rests() {
+        let ok = r#"{"answers":{"q":{"type":"choice","choice":"rede","probabilities":{"rede":0.98,"general":0.02}}}}"#;
+        let (url, first) = paths_server(vec![(429, "{}")]);
+        let (url2, second) = paths_server(vec![(200, ok), (200, ok)]);
+        let mut dc = decisions_client(url, "teste/principal");
+        dc.routes
+            .append(&mut decisions_client(url2, "teste/reserva").routes);
+        // The first server answers once: asking it again would hang the join.
+        for _ in 0..2 {
+            let got = dc.suggest_extra_tool_group("a antena parou", &Cancel::default());
+            assert_eq!(got, Some("rede"));
+        }
+        assert_eq!(first.join().unwrap().len(), 1);
+        assert_eq!(second.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_openrouter_decision_model_always_has_a_fallback() {
+        let mut cfg = ProviderConfig::new(ProviderKind::OpenAi);
+        cfg.base_url = "https://openrouter.ai/api/v1".into();
+        cfg.api_key = Some("sk-test".into());
+        let mut st = Settings::default();
+        let models = |st: &Settings| -> Vec<String> {
+            let dc = DecisionClient::from_settings(Some(st), &cfg).unwrap();
+            dc.routes.iter().map(|r| r.model.clone()).collect()
+        };
+        st.routing.decision_model = Some("teste/principal".into());
+        assert_eq!(models(&st), ["teste/principal", DEFAULT_FALLBACK]);
+        st.routing.decision_fallback_model = Some("teste/reserva".into());
+        assert_eq!(models(&st), ["teste/principal", "teste/reserva"]);
+        st.routing.decision_fallback_model = Some("teste/principal".into());
+        assert_eq!(models(&st), ["teste/principal"]);
     }
 
     #[test]

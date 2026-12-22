@@ -1,13 +1,15 @@
-//! Fast mode: a combo with `fast_model` answers simple lookups on a smaller,
-//! quicker model and leaves everything else to its main one.
+//! The network mode: a combo with `network = true`, picked in the chat, runs
+//! network work on two models. The judge (`models`) reasons, decides and
+//! makes every change; the executor (`subagent_model`) only reads devices.
 //!
-//! The person chooses it by picking the combo; a plain model never routes.
-//! Two rules keep the smaller model from costing quality:
-//! - it starts a turn only when the decision model is confident the request is
-//!   a simple lookup; with no decision model, or no answer, the main one runs;
-//! - it only ever *reads*. A call that could change anything is dropped before
-//!   it runs and the step is asked again of the main model, which then keeps
-//!   the turn. The same happens after repeated failures or a long turn.
+//! - A simple lookup is answered by the executor alone, when the decision
+//!   model is confident that it is one. With no decision model, or no answer,
+//!   the judge runs.
+//! - A problem with an unknown cause goes through `investigate`: the judge
+//!   writes hypotheses, executors test them in parallel ([`crate::case`]).
+//! - The executor never changes anything: such a call is dropped before it
+//!   runs and the step is asked again of the judge, which then keeps the
+//!   turn. The same happens after repeated failures or a long turn.
 
 use serde_json::Value;
 use zerith_core::Settings;
@@ -28,13 +30,23 @@ const MAX_FAILED: usize = 3;
 /// A lookup that needs more steps than this was not simple.
 const MAX_STEPS: usize = 12;
 
-/// The combo's `fast_model`, when `model` names such a combo.
-pub(crate) fn configured<'a>(settings: Option<&'a Settings>, model: &str) -> Option<&'a str> {
+/// Whether `model` names a network mode combo.
+pub(crate) fn active(settings: Option<&Settings>, model: &str) -> bool {
+    settings
+        .and_then(|s| s.routing.combo(model.trim()))
+        .is_some_and(|c| c.network && !c.models.is_empty())
+}
+
+/// What the judge reads each turn of this mode (cached: it never changes).
+pub(crate) const RULES: &str = "# Modo Rede\nVocê é o julgador: raciocina, decide e faz as alterações. O executor é um modelo mais rápido que só lê os equipamentos.\n- Consulta direta ou causa já evidente: resolva você mesmo, em poucos comandos agrupados.\n- Causa desconhecida com duas ou mais explicações plausíveis: use `investigate`. Escolha hipóteses que dividem o problema (física, camada 2, autenticação, rota, serviço), não variações da mesma, e diga em cada `check` o equipamento e o resultado que confirma ou descarta.\n- Depois de cada rodada, escreva em uma ou duas frases o parecer parcial: a causa mais provável e o que falta. Se duas rodadas não provarem a causa, entregue o melhor parecer com o grau de certeza em vez de continuar em silêncio.\n- O quadro é a memória do caso: não refaça consulta que já tem prova nele.\n- Com a causa provada, corrija, confira que o sintoma sumiu e encerre com `verdict`.";
+
+/// The executor model, when `model` names a network mode combo with one.
+pub(crate) fn executor<'a>(settings: Option<&'a Settings>, model: &str) -> Option<&'a str> {
     settings?
         .routing
         .combo(model.trim())
-        .filter(|c| !c.models.is_empty())?
-        .fast_model
+        .filter(|c| c.network && !c.models.is_empty())?
+        .subagent_model
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
@@ -48,7 +60,7 @@ pub(crate) struct Request<'a> {
     pub main_sees_images: bool,
 }
 
-/// The gateway of the fast model when this turn may start on it.
+/// The executor's gateway when this turn may start on it.
 pub(crate) fn pick(
     settings: Option<&Settings>,
     model: &str,
@@ -57,7 +69,7 @@ pub(crate) fn pick(
     req: &Request<'_>,
     cancel: &Cancel,
 ) -> Option<Gateway> {
-    let fast = configured(settings, model)?;
+    let fast = executor(settings, model)?;
     if req.context > MAX_CONTEXT
         || crate::decision::heuristic_effort(req.prompt) == "high"
         || crate::vision::has_local_image_ref(req.prompt)
@@ -82,6 +94,39 @@ pub(crate) fn pick(
         .then_some(gateway)
 }
 
+/// Tools an investigation child gets, all of them guarded by [`only_reads`].
+pub(crate) const CHILD_TOOLS: &[&str] = &[
+    "net_connect",
+    "net_inventory",
+    "terminal_batch",
+    "terminal_close",
+    "net_probe",
+    "net_path",
+    "net_dns",
+    "net_snmp",
+    "net_zabbix",
+    "net_api",
+    "skill",
+    "skill_search",
+    "read_file",
+    "grep",
+    "sleep",
+];
+
+/// Refuses, in an investigation child, whatever is not proven to only read.
+pub(crate) struct ReadsOnly;
+
+impl crate::Middleware for ReadsOnly {
+    fn before(&self, call: &mut crate::ToolInvocation) -> crate::Flow {
+        if only_reads(&call.name, &call.args) {
+            return crate::Flow::Continue;
+        }
+        crate::Flow::Deny(
+            "a investigação só lê. Se a hipótese depende de uma alteração, diga isso no resultado; quem altera é o julgador.".into(),
+        )
+    }
+}
+
 fn fits(context: usize, window: usize) -> bool {
     context + HEADROOM <= window
 }
@@ -100,15 +145,15 @@ pub(crate) fn spent(step: usize, failed: usize) -> bool {
 }
 
 /// An allow-list: a tool nobody listed counts as a change.
-fn only_reads(tool: &str, args: &Value) -> bool {
+pub(crate) fn only_reads(tool: &str, args: &Value) -> bool {
     if let Some((risk, _, _)) = crate::pipeline::classify_terminal_call(tool, args) {
         return risk == NetCmdRisk::ReadOnly;
     }
     match tool {
         "read_file" | "grep" | "glob" | "list_dir" | "skill" | "skill_search"
         | "session_search" | "memory_search" | "web_search" | "web_fetch" | "net_connect"
-        | "net_backup" | "terminal_close" | "terminal_list" | "sleep" | "ask_user"
-        | "task_plan" => true,
+        | "net_backup" | "net_probe" | "net_path" | "net_dns" | "net_ip_intel" | "net_diff"
+        | "terminal_close" | "terminal_list" | "sleep" | "ask_user" | "task_plan" => true,
         "net_inventory" => args
             .get("action")
             .and_then(Value::as_str)
@@ -123,23 +168,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_combo_with_a_fast_model_routes() {
+    fn only_a_network_combo_routes() {
         let mut s = Settings::default();
         s.routing.combos.push(zerith_core::ComboEntry {
-            name: "Rede Rápida".into(),
+            name: "Modo Rede".into(),
             models: vec!["conta:grande".into()],
-            fast_model: Some("conta:pequeno".into()),
-            ..Default::default()
+            network: true,
+            subagent_model: Some("conta:pequeno".into()),
         });
         s.routing.combos.push(zerith_core::ComboEntry {
             name: "Normal".into(),
             models: vec!["conta:grande".into()],
+            subagent_model: Some("conta:pequeno".into()),
             ..Default::default()
         });
-        assert_eq!(configured(Some(&s), "Rede Rápida"), Some("conta:pequeno"));
-        assert_eq!(configured(Some(&s), "Normal"), None);
-        assert_eq!(configured(Some(&s), "conta:grande"), None);
-        assert_eq!(configured(None, "Rede Rápida"), None);
+        assert_eq!(executor(Some(&s), "Modo Rede"), Some("conta:pequeno"));
+        assert_eq!(executor(Some(&s), "Normal"), None);
+        assert_eq!(executor(Some(&s), "conta:grande"), None);
+        assert_eq!(executor(None, "Modo Rede"), None);
         // Without a decision model nothing is assumed simple.
         let req = Request {
             prompt: "qual o sinal da ONT?",
@@ -148,15 +194,7 @@ mod tests {
             main_sees_images: false,
         };
         let cfg = ProviderConfig::default();
-        assert!(pick(
-            Some(&s),
-            "Rede Rápida",
-            None,
-            &cfg,
-            &req,
-            &Cancel::default()
-        )
-        .is_none());
+        assert!(pick(Some(&s), "Modo Rede", None, &cfg, &req, &Cancel::default()).is_none());
     }
 
     #[test]

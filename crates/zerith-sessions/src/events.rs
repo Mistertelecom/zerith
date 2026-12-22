@@ -107,6 +107,19 @@ impl Store {
         Ok(turns)
     }
 
+    /// The payload of the newest event of `kind`, if any.
+    pub fn last_event(&self, session_id: &str, kind: &str) -> Result<Option<Value>> {
+        let text: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM events WHERE session_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
+                params![session_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+    }
+
     /// When the newest event of `kind` was written (ms), if any.
     pub fn last_event_at(&self, session_id: &str, kind: &str) -> Result<Option<i64>> {
         Ok(self

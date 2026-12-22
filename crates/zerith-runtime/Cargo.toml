@@ -15,6 +15,7 @@ zerith-security = { path = "../zerith-security" }
 # `which` for the billion-context launcher (PATHEXT on Windows).
 zerith-mcp = { path = "../zerith-mcp" }
 zerith-plugins = { path = "../zerith-plugins" }
+serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 thiserror.workspace = true

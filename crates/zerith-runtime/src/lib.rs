@@ -18,6 +18,7 @@ pub mod bili;
 pub mod btw;
 mod budget;
 pub mod bundled;
+mod case;
 mod claims;
 mod clock;
 mod code_exec;
@@ -26,12 +27,13 @@ pub mod cost;
 pub mod decision;
 pub mod events;
 mod fast_apply;
-mod fast_lane;
 pub mod goal;
 pub mod guards;
 mod lang;
 pub mod learn;
 pub mod memory_request;
+mod network_mode;
+mod picks;
 pub mod pipeline;
 pub mod plan;
 pub mod question;
@@ -758,7 +760,15 @@ pub fn build_prompt_context(
     session_id: &str,
     prompt: &str,
 ) -> PromptContext {
-    build_prompt_context_with_skill_query(_title, ctx, skill_tool, session_id, prompt, prompt)
+    build_prompt_context_with_skill_query(
+        _title,
+        ctx,
+        skill_tool,
+        session_id,
+        prompt,
+        prompt,
+        &picks::Picks::default(),
+    )
 }
 
 fn env_summary() -> &'static str {
@@ -845,13 +855,14 @@ fn coding_workspace_block(dir: &std::path::Path) -> Option<String> {
     ))
 }
 
-pub fn build_prompt_context_with_skill_query(
+pub(crate) fn build_prompt_context_with_skill_query(
     _title: &str,
     ctx: TurnContext<'_>,
     skill_tool: bool,
     session_id: &str,
     prompt: &str,
     skill_query: &str,
+    picks: &picks::Picks,
 ) -> PromptContext {
     let paths = zerith_core::Paths::resolve();
     let dir = ctx
@@ -904,7 +915,7 @@ pub fn build_prompt_context_with_skill_query(
         let budget = ctx
             .settings
             .map_or(MEMORY_BUDGET_CHARS, |s| s.memory.budget_chars);
-        let known = recall_block_within(mem, scope, prompt, budget);
+        let known = recall_block_within(mem, scope, prompt, budget, &picks.facts);
         if !known.is_empty() {
             dyn_parts.push(known);
         }
@@ -952,7 +963,11 @@ pub fn build_prompt_context_with_skill_query(
                             zerith_tools::network::load_inventory(d, Some(paths.root())).ok()
                         })
                         .unwrap_or_default();
-                    let likely = likely_skills(lib, skill_query, &devices);
+                    let likely = picks::merge(
+                        &picks.skills,
+                        likely_skills(lib, skill_query, &devices),
+                        LIKELY_SKILLS,
+                    );
                     if !likely.is_empty() {
                         // On a network turn the skill is the procedure: loaded
                         // before acting. Elsewhere the list is a hint.
@@ -1064,7 +1079,7 @@ pub(crate) fn inject_dynamic_reminder(
 /// degrade the answer, not block it.
 #[cfg(test)]
 pub(crate) fn recall_block(memory: &dyn MemoryBackend, scope: &Scope, query: &str) -> String {
-    recall_block_within(memory, scope, query, MEMORY_BUDGET_CHARS)
+    recall_block_within(memory, scope, query, MEMORY_BUDGET_CHARS, &[])
 }
 
 /// [`recall_block`] within `budget` characters (`[memory] budget_chars`).
@@ -1073,6 +1088,7 @@ pub(crate) fn recall_block_within(
     scope: &Scope,
     query: &str,
     budget: usize,
+    picked: &[i64],
 ) -> String {
     // Instructions (the person's rules) apply to every turn, whatever was
     // asked. Decisions, entities (clients, hosts, IPs), facts and project
@@ -1203,6 +1219,14 @@ pub(crate) fn recall_block_within(
     let facts = confirmed_rules
         .cloned()
         .map(|f| (f, false))
+        // What the decision model chose leads the word matches.
+        .chain(
+            picked
+                .iter()
+                .filter_map(|id| recent.iter().find(|f| f.id == *id))
+                .cloned()
+                .map(|f| (f, false)),
+        )
         .chain(hits.into_iter().map(|h| (h.fact, false)))
         .chain(inferred_rules.cloned().map(|f| (f, false)))
         .chain(profile.into_iter().cloned().map(|f| (f, true)));

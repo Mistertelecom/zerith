@@ -296,6 +296,8 @@ const WRAP_UP: &str = "[aviso automático do Zerith] Seu tempo está acabando. N
 pub enum Allow {
     /// `read_file`, `list_dir`, `glob`, `grep`.
     ReadOnly,
+    /// Reads network devices and nothing else (see [`crate::network_mode`]).
+    Network,
     /// Everything the parent has.
     All,
     /// The definition's `tools` minus `disallowedTools`.
@@ -342,6 +344,11 @@ const GENERAL: &str = concat!(
     "REGRAS:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. Nunca sobrescreva código existente sem preservá-lo (use `edit_file` para ajustes incrementais).\n2. Siga as decisões que vieram no pedido (contrato, nomes, formato, o que não mexer); não redesenhe. Se uma delas não funciona, pare e diga por quê em vez de inventar outra.\n3. Antes de entregar, rode a verificação que o pedido indicou; sem ela, a mais próxima (teste, build, lint ou execução do que você mudou). Nunca diga que passou sem ter rodado.\n4. Se o mesmo comando falhar 2 vezes, pare de repetir: mude a estratégia ou reporte o erro exato.\n5. Ao escrever código, aplique segurança por padrão: queries parametrizadas, authn/authz por recurso (IDOR, falha fechada), validação de input/path/upload/SSRF, sem segredos ou fallbacks inseguros hardcoded nem bypass de TLS.\n6. Se o trabalho não couber no seu tempo, entregue a parte pronta e verificada (`Estado: parcial`) em vez de deixar edições pela metade.\n7. O resumo final traz: o que foi feito, arquivos criados ou alterados, o comando de verificação e a saída dele (com exit code) e o que ficou pendente."
 );
 
+/// Tests one hypothesis of a case board (`investigate`).
+const INVESTIGATOR: &str = "Você testa uma hipótese sobre um problema de rede, somente leitura. Faça só o que decide a hipótese.\n1. Conecte com `net_connect` pelo nome do inventário.\n2. Mande as consultas necessárias juntas em um `terminal_batch`. Se um comando for recusado, consulte a ajuda da CLI (`?`) uma vez e corrija.\n3. Pare assim que houver prova. Se não houver como provar com leitura, diga o que falta.\n4. Feche a sessão com `terminal_close`.\nResponda com a primeira linha exatamente `Resultado: confirmada`, `Resultado: descartada` ou `Resultado: inconclusiva`. Depois, em até 8 linhas, as provas: equipamento, comando e o valor lido, copiado da saída. Não deduza o que não leu. Se vir algo anormal fora da hipótese, acrescente uma linha `Também visto:`.";
+/// Steps an investigation child may take.
+const INVESTIGATOR_STEPS: u32 = 14;
+
 fn builtin(name: &str) -> Option<(&'static str, Allow)> {
     Some(match name {
         "review" => (REVIEW, Allow::ReadOnly),
@@ -357,6 +364,7 @@ fn builtin(name: &str) -> Option<(&'static str, Allow)> {
             "Você é o subagente Executor Técnico do Zerith. Execute diretamente todas as tarefas operacionais pedidas pelo Orquestrador usando as ferramentas disponíveis (`net_connect`, `terminal_batch`, `net_broadcast`, `net_vpn`, `net_probe`, `net_path`, `net_backup`, `net_transfer`, `net_diff`, `shell`, `read_file`, `repo_map`, `lsp`, `diagnostics`, `edit_file`, `write_file`, `multi_edit`, `replace_files`, `apply_patch`, `grep`, `glob`).\nREGRAS CRÍTICAS DE SEGURANÇA:\n1. Antes de usar `write_file`, verifique se o arquivo já existe com `list_dir`/`read_file`. NUNCA sobrescreva código existente do usuário sem preservar ou fazer backup (use `edit_file` para ajustes incrementais ou copie para `<arquivo>.bak` se precisar reescrever).\n2. Para abrir app com janela (exe gerado, `tauri dev`, Tkinter, PyQt) use `desktop_inspect action=launch` **UMA ÚNICA VEZ** (print e feche); servidor contínuo: `shell` com `run_in_background: true` **UMA ÚNICA VEZ** e conclua imediatamente — NUNCA execute janela GUI em primeiro plano nem repita chamadas de abertura em loop. Para ver ou testar página/app web (inclusive localhost), use a ferramenta `browser` (navigate, snapshot, click, screenshot); para janela desktop, `desktop_inspect`. Nunca escreva scripts CDP/Playwright/Puppeteer nem abra chrome.exe/msedge.exe pelo shell.\n3. Se qualquer comando falhar 2 vezes seguidas, pare de repetir o mesmo comando, mude a estratégia ou reporte exatamente o erro.\n4. Ao escrever código: use queries parametrizadas (sem interpolar input em SQL, shell, HTML ou paths), valide authn/authz por recurso (IDOR, falha fechada), valide tamanho/tipo/destino (uploads e SSRF), nunca grave segredos/fallbacks inseguros nem desabilite TLS/CORS seguro, e inclua testes negativos de segurança para auth/APIs/uploads.\n5. Ao terminar, o resumo final deve trazer: o que foi feito, arquivos criados/alterados, o comando de verificação que você rodou e a saída dele (com exit code), e o que ficou pendente. Nunca diga que passou sem ter rodado a verificação.",
             Allow::All,
         ),
+        "investigador" => (INVESTIGATOR, Allow::Network),
         "general" | "default" => (
             GENERAL,
             Allow::All,
@@ -394,6 +402,11 @@ pub fn resolve_agent(workspace: &Path, name: Option<&str>) -> Result<Resolved, S
         if name == "review" {
             def.effort = Some("high".into());
         }
+        // It collects; the judge is the one that thinks it over.
+        if allow == Allow::Network {
+            def.effort = Some("medium".into());
+            def.max_turns = Some(INVESTIGATOR_STEPS);
+        }
         return Ok(Resolved {
             name: name.into(),
             def,
@@ -418,6 +431,10 @@ pub fn child_registry(base: &Registry, r: &Resolved, depth: usize) -> Registry {
     let names: Vec<&str> = all.iter().map(String::as_str).collect();
     let allowed: Vec<String> = match r.allow {
         Allow::ReadOnly => READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect(),
+        Allow::Network => crate::network_mode::CHILD_TOOLS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         Allow::All => all.clone(),
         Allow::Def => {
             let mut t = r.def.effective_tools(&names);
@@ -2639,7 +2656,9 @@ impl Services for Runtime {
         // Visual work used to be refused once at the root. The model decides
         // what to delegate; the child gets the method a redesign needs and
         // the parent a reminder to check the screen itself.
-        let visual = resolved.allow != Allow::ReadOnly && is_visual_work(&req.prompt);
+        let visual = !matches!(resolved.allow, Allow::ReadOnly | Allow::Network)
+            && is_visual_work(&req.prompt);
+        let network = resolved.allow == Allow::Network;
         let registry = child_registry(&self.base, &resolved, depth);
         let policy = child_policy(&self.policy, resolved.def.permission_mode.as_deref());
         let id = format!("sub-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
@@ -2773,7 +2792,10 @@ impl Services for Runtime {
             ),
         };
         let totals = self.saved.clone();
-        let middleware = self.middleware.clone();
+        let mut middleware = self.middleware.clone();
+        if network {
+            middleware.insert(0, Arc::new(crate::network_mode::ReadsOnly));
+        }
         // Only the first level takes a permit; deeper children run under it.
         let permit_gate = (self.depth == 0).then(|| (self.gate.clone(), self.limit));
         let limit = self.limit.unwrap_or_else(profile_limit);
@@ -3081,6 +3103,26 @@ impl Services for Runtime {
             }
             _ => Err(format!("operação desconhecida: {op}")),
         }
+    }
+
+    fn investigate(
+        &self,
+        session: &str,
+        args: &Value,
+        cancel: &Cancel,
+        deadline: Instant,
+        sink: EventSink,
+    ) -> Result<String, String> {
+        let ask = |description: String, prompt: String, until: Instant| {
+            let req = AgentRequest {
+                description,
+                prompt,
+                agent: Some("investigador".into()),
+                ..AgentRequest::default()
+            };
+            self.agent(session, req, cancel, until, sink.clone())
+        };
+        crate::case::run(self.db()?, session, args, cancel, deadline, &ask)
     }
 
     fn tasks(&self, session: &str, op: &str, args: &Value) -> Result<String, String> {

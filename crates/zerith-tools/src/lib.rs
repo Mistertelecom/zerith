@@ -17,6 +17,7 @@ mod authoring;
 mod blender;
 mod browser;
 mod builtin;
+mod case_tool;
 mod desktop;
 mod diagnostics;
 mod fntool;

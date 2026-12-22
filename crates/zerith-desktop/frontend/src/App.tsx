@@ -66,7 +66,7 @@ import type { SettingsTab } from "./components/Settings";
 import { Composer, type CommandName } from "./components/Composer";
 import { Logo, ZerithMark } from "./components/ui";
 import { catalogEntry, NOT_CHAT } from "./lib/catalog";
-import { resolveAccountModelIds } from "./lib/accountModels";
+import { pickerAccounts, resolveAccountModelIds } from "./lib/accountModels";
 import { titleOf } from "./lib/title";
 import { TitleBar, type AppView } from "./components/TitleBar";
 import { BotEmblem, emblemForAgent } from "./components/BotEmblem";
@@ -1734,10 +1734,10 @@ export default function App() {
       value: n,
       label: "Perfil · " + n,
     }));
-    for (const a of [...accounts].sort((x, y) => x.priority - y.priority)) {
-      if (!a.enabled) continue;
-      const name =
-        a.label || catalogEntry(a.oauth_tool || a.provider)?.name || a.id;
+    for (const { account: a, name } of pickerAccounts(
+      accounts,
+      (x) => x.label || catalogEntry(x.oauth_tool || x.provider)?.name || x.id,
+    )) {
       const ids = resolveAccountModelIds(a, { live: liveModels[a.id] });
       for (const m of ids)
         out.push({ value: a.id + ":" + m, label: name + " · " + m });

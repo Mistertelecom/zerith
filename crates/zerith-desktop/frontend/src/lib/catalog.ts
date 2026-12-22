@@ -48,6 +48,14 @@ export const CATALOG: CatalogEntry[] = [
         name: "Claude Fable 5.2",
       },
       {
+        id: "claude-opus-5-6",
+        name: "Claude Opus 5.6",
+      },
+      {
+        id: "claude-sonnet-5-6",
+        name: "Claude Sonnet 5.6",
+      },
+      {
         id: "claude-opus-5-5",
         name: "Claude Opus 5.5",
       },

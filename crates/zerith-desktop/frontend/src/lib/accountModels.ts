@@ -98,3 +98,30 @@ export function mergeModelChoices(params: {
   push(params.defaultModel, false);
   return out;
 }
+
+/**
+ * Order and name of the accounts in a model picker. Accounts with the same name
+ * sit together and say which one each is: a second login listed far below, as
+ * plain "Claude Code", was taken for models that never showed up.
+ */
+export function pickerAccounts<
+  A extends Pick<Account, "id" | "priority" | "enabled">,
+>(
+  accounts: readonly A[],
+  nameOf: (account: A) => string,
+): { account: A; name: string }[] {
+  const on = accounts
+    .filter((a) => a.enabled)
+    .sort((x, y) => x.priority - y.priority);
+  const names = on.map(nameOf);
+  return on
+    .map((account, i) => ({
+      account,
+      name: names.indexOf(names[i]) === names.lastIndexOf(names[i])
+        ? names[i]
+        : `${names[i]} (${account.id})`,
+      group: names.indexOf(names[i]),
+    }))
+    .sort((a, b) => a.group - b.group)
+    .map(({ account, name }) => ({ account, name }));
+}

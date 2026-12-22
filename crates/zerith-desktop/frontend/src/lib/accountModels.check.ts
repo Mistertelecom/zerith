@@ -1,8 +1,7 @@
 import {
   mergeModelChoices,
   normalizeModelList,
-  resolveAccountModelIds,
-} from "./accountModels.ts";
+  resolveAccountModelIds, pickerAccounts } from "./accountModels.ts";
 
 function assertEq<T>(actual: T, expected: T, label: string): void {
   const a = JSON.stringify(actual);
@@ -155,3 +154,23 @@ console.log("accountModels.check.ts: all checks passed");
   );
 }
 console.log("accountModels.check: generators filtered");
+
+// Two logins of the same tool: kept together and told apart.
+{
+  const acc = (id: string, priority = 0, enabled = true) => ({ id, priority, enabled });
+  const nameOf = (a: { id: string }) => (a.id.startsWith("claude") ? "Claude Code" : a.id);
+  assertEq(
+    pickerAccounts(
+      [acc("claude"), acc("antigravity"), acc("claude-2"), acc("off", 0, false), acc("router", 1)],
+      nameOf,
+    ).map((p) => p.name),
+    ["Claude Code (claude)", "Claude Code (claude-2)", "antigravity", "router"],
+    "same-named accounts together",
+  );
+  assertEq(
+    pickerAccounts([acc("claude")], nameOf).map((p) => p.name),
+    ["Claude Code"],
+    "a single account keeps its plain name",
+  );
+}
+console.log("accountModels.check: picker accounts grouped");

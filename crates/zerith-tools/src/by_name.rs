@@ -56,6 +56,23 @@ fn word_at(text: &str, line: usize, character: usize) -> Option<String> {
     best.map(|(_, w)| w.to_string())
 }
 
+/// `Store` in `Store::last_event(` on this line, for `last_event`. Only a
+/// type (capital letter): `self` and variables say nothing without types.
+fn owner_in(row: &str, name: &str) -> Option<String> {
+    row.match_indices(name).find_map(|(at, _)| {
+        let before = row[..at]
+            .strip_suffix("::")
+            .or_else(|| row[..at].strip_suffix('.'))?;
+        let from = before
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        let owner = &before[from..];
+        owner
+            .starts_with(char::is_uppercase)
+            .then(|| owner.to_string())
+    })
+}
+
 fn listed(mut lines: Vec<String>) -> String {
     let more = lines.len().saturating_sub(MAX_LINES);
     lines.truncate(MAX_LINES);
@@ -104,6 +121,7 @@ pub(crate) fn run(
             lang.is_none() || Language::detect(p) == lang
         })?;
 
+    let mut narrowed = None;
     let (title, lines) = if action == "symbols" {
         let wanted = query.unwrap_or("").to_lowercase();
         let mut hits: Vec<(bool, String)> = Vec::new();
@@ -128,10 +146,16 @@ pub(crate) fn run(
         let title = format!("{} símbolo(s)", hits.len());
         (title, hits.into_iter().map(|(_, l)| l).collect())
     } else {
+        // `Store::last_event`, asked or written at the position, says which
+        // `last_event`: the one inside something called `Store`.
+        let owner: Option<String>;
         let name = match query {
-            // `Store::last_event` and `store.last_event` are looked up by the
-            // last part.
-            Some(q) => q.rsplit([':', '.']).next().unwrap_or(q).to_string(),
+            Some(q) => {
+                let mut parts = q.rsplit([':', '.']).filter(|p| !p.is_empty());
+                let name = parts.next().unwrap_or(q).to_string();
+                owner = parts.next().map(str::to_string);
+                name
+            }
             None => {
                 let line = args["line"].as_u64().filter(|n| *n > 0).ok_or_else(|| {
                     ToolError::BadArguments(
@@ -139,20 +163,50 @@ pub(crate) fn run(
                     )
                 })?;
                 let ch = args["character"].as_u64().unwrap_or(0);
-                word_at(&read(&path)?, line as usize - 1, ch as usize).ok_or_else(|| {
+                let text = read(&path)?;
+                let name = word_at(&text, line as usize - 1, ch as usize).ok_or_else(|| {
                     ToolError::Failed(format!(
                         "nenhum símbolo na linha {line} de {}",
                         path.display()
                     ))
-                })?
+                })?;
+                let row = text.lines().nth(line as usize - 1).unwrap_or("");
+                owner = owner_in(row, &name);
+                name
             }
         };
+        // Files that define `name` inside the owner, or that name the owner:
+        // the others are about something else called the same.
+        let cites = |sig: &str, w: &str| {
+            sig.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|x| x == w)
+        };
+        let inside = |f: &FileSyms, s: &Sym, o: &str| {
+            f.syms.iter().any(|c| {
+                c.line <= s.line && s.end <= c.end && !std::ptr::eq(c, s) && cites(&c.sig, o)
+            }) || cites(s.sig.split(name.as_str()).next().unwrap_or(""), o)
+        };
+        let is_def = |s: &Sym| s.name.as_deref() == Some(name.as_str());
+        let owner = owner.filter(|o| {
+            files
+                .iter()
+                .any(|(_, _, f)| f.syms.iter().any(|s| is_def(s) && inside(f, s, o)))
+        });
+        let about = |f: &FileSyms| {
+            owner.as_ref().is_none_or(|o| {
+                f.refs.contains_key(o)
+                    || f.syms
+                        .iter()
+                        .any(|s| s.name.as_ref() == Some(o) || (is_def(s) && inside(f, s, o)))
+            })
+        };
+        narrowed.clone_from(&owner);
         let mut lines = Vec::new();
         if action == "definition" {
             let mut hits: Vec<(bool, String)> = Vec::new();
             for (rel, p, f) in &files {
                 for s in &f.syms {
-                    if s.name.as_deref() == Some(name.as_str()) {
+                    if is_def(s) && owner.as_ref().is_none_or(|o| inside(f, s, o)) {
                         hits.push((*p != path, format!("{rel}:{}-{}: {}", s.line, s.end, s.sig)));
                     }
                 }
@@ -161,7 +215,10 @@ pub(crate) fn run(
             hits.sort_by_key(|(other, _)| *other);
             lines.extend(hits.into_iter().map(|(_, l)| l));
         } else {
-            for (rel, p, f) in files.iter().filter(|(_, _, f)| f.refs.contains_key(&name)) {
+            for (rel, p, f) in files
+                .iter()
+                .filter(|(_, _, f)| f.refs.contains_key(&name) && about(f))
+            {
                 exec.check()?;
                 let text = read(p)?;
                 let rows: Vec<&str> = text.lines().collect();
@@ -212,6 +269,13 @@ pub(crate) fn run(
     };
 
     let mut out = format!("[busca por nome, não por tipo: {title}]");
+    if let Some(o) = narrowed {
+        out.push_str(&if action == "definition" {
+            format!("\n[só as que ficam dentro de `{o}`]")
+        } else {
+            format!("\n[só arquivos que citam `{o}`; sem o prefixo a busca pega todos]")
+        });
+    }
     if partial {
         out.push_str(
             "\n[projeto grande: parte dos arquivos não foi lida a tempo; repita para completar]",
@@ -288,7 +352,7 @@ mod tests {
                 assert!(!def.contains("web/a.ts"), "{def}");
 
                 let refs = call(json!({"action": "references", "path": "src/main.rs", "query": "Store::last_event"}));
-                let at: Vec<&str> = refs.lines().skip(1).map(|l| l.split(": ").next().unwrap()).collect();
+                let at: Vec<&str> = refs.lines().filter(|l| l.starts_with("src/")).map(|l| l.split(": ").next().unwrap()).collect();
                 assert_eq!(at, ["src/main.rs:4", "src/main.rs:5", "src/main.rs:8", "src/main.rs:9"], "{refs}");
 
                 let callers = call(json!({"action": "callers", "path": "src/store.rs", "line": 3, "character": 12}));
@@ -301,6 +365,44 @@ mod tests {
                 assert!(found.contains("src/store.rs:3"), "{found}");
                 let none = call(json!({"action": "definition", "path": "src/main.rs", "query": "nada_disso"}));
                 assert!(none.contains("0 definição"), "{none}");
+            },
+        );
+    }
+
+    #[test]
+    fn the_owner_of_a_name_tells_two_methods_apart() {
+        with_project(
+            &[
+                (
+                    "a.rs",
+                    "pub struct Store;\nimpl Store {\n    pub fn new() -> Self { Store }\n}\n",
+                ),
+                (
+                    "b.rs",
+                    "pub struct Queue;\nimpl Queue {\n    pub fn new() -> Self { Queue }\n}\n",
+                ),
+                ("c.rs", "fn one() {\n    let s = Store::new();\n}\n"),
+                ("d.rs", "fn two() {\n    let q = Queue::new();\n}\n"),
+            ],
+            |_, call| {
+                for args in [
+                    json!({"action": "definition", "path": "c.rs", "query": "Store::new"}),
+                    json!({"action": "definition", "path": "c.rs", "line": 2, "character": 19}),
+                ] {
+                    let def = call(args);
+                    assert!(def.contains("a.rs:3") && !def.contains("b.rs"), "{def}");
+                }
+                let callers =
+                    call(json!({"action": "callers", "path": "a.rs", "query": "Store::new"}));
+                assert!(
+                    callers.contains("c.rs:1") && !callers.contains("d.rs"),
+                    "{callers}"
+                );
+                // Without an owner, or with one that defines nothing, all.
+                for q in ["new", "nada::new"] {
+                    let all = call(json!({"action": "callers", "path": "a.rs", "query": q}));
+                    assert!(all.contains("c.rs:1") && all.contains("d.rs:1"), "{all}");
+                }
             },
         );
     }

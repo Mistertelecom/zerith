@@ -35,6 +35,7 @@ pub mod pipeline;
 pub mod plan;
 pub mod question;
 pub mod review;
+pub mod routines;
 pub mod spill;
 mod stuck;
 pub mod subagent;
@@ -905,6 +906,13 @@ pub fn build_prompt_context_with_skill_query(
         let known = recall_block_within(mem, scope, prompt, budget);
         if !known.is_empty() {
             dyn_parts.push(known);
+        }
+    }
+
+    if skill_tool {
+        let routines = routines::prompt_block(&routines::dir());
+        if !routines.is_empty() {
+            dyn_parts.push(routines);
         }
     }
 

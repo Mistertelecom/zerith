@@ -1,5 +1,6 @@
 //! In Bypass mode, a change on the session's own way in still asks, and other
-//! changes do not. Its own binary: it points ZERITH_HOME at a scratch folder.
+//! changes do not; a saved routine goes through the same gate. Its own binary:
+//! it points ZERITH_HOME at a scratch folder.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -135,36 +136,24 @@ fn router() -> (u16, Arc<Mutex<Vec<String>>>) {
     (port, ran)
 }
 
-#[test]
-fn bypass_still_asks_before_cutting_its_own_way_in() {
-    let dir = workspace();
+/// One scratch data folder for the whole binary: tests run side by side.
+fn home() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = HOME.get_or_init(workspace);
     std::env::set_var("ZERITH_HOME", dir.path().join("home"));
-    let (port, ran) = router();
-    let run = |id, command: &str| {
-        calls(&[(
-            id,
-            "net_broadcast",
-            json!({"vendor": "mikrotik", "command": command}),
-        )])
-    };
-    let fake = serve(vec![
-        calls(&[(
-            "c",
-            "net_connect",
-            json!({"host": "127.0.0.1", "port": port, "vendor": "mikrotik",
-                   "transport": "telnet", "user": "admin"}),
-        )]),
-        run("a", "/ip address print"),
-        run("b", "/interface disable ether5"),
-        run("d", "/interface disable ether1"),
-        text("feito"),
-    ]);
+}
+
+/// Runs one turn in Bypass mode, denying every prompt; returns the prompts and
+/// the tool results.
+fn turn(responses: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let dir = workspace();
+    let fake = serve(responses);
     let store = Store::open_in_memory().unwrap();
     let sid = session(&store);
     let policy = Policy::new(preset("workspace-write").unwrap(), Mode::Bypass, dir.path());
     let (tx, gate) = approval_channel();
     let reg = Registry::new();
-    let mut asked = Vec::new();
+    let (mut asked, mut results) = (Vec::new(), Vec::new());
     run_agent_turn(
         &store,
         &client(&fake.url, Protocol::OpenAi),
@@ -179,18 +168,88 @@ fn bypass_still_asks_before_cutting_its_own_way_in() {
         "m",
         "ajuste as portas",
         &Cancel::default(),
-        |e| {
-            if let RunEvent::ApprovalNeeded { id, summary, .. } = &e {
-                asked.push(summary.clone());
-                let (tx, id) = (tx.clone(), *id);
+        |e| match e {
+            RunEvent::ApprovalNeeded { id, summary, .. } => {
+                asked.push(summary);
+                let tx = tx.clone();
                 std::thread::spawn(move || tx.answer(id, Approval::Deny));
             }
+            RunEvent::ToolResult { .. } => results.push(format!("{e:?}")),
+            _ => {}
         },
     )
     .unwrap();
+    (asked, results)
+}
+
+#[test]
+fn bypass_still_asks_before_cutting_its_own_way_in() {
+    home();
+    let (port, ran) = router();
+    let routine = "print(net_broadcast(vendor='mikrotik', command=ARGS['cmd']))";
+    zerith_runtime::routines::save(
+        &zerith_runtime::routines::dir(),
+        "porta",
+        "desliga uma porta; args: cmd",
+        routine,
+    )
+    .unwrap();
+    let run = |id, command: &str| {
+        calls(&[(
+            id,
+            "net_broadcast",
+            json!({"vendor": "mikrotik", "command": command}),
+        )])
+    };
+    let by_routine = |id, command: &str| {
+        calls(&[(
+            id,
+            "execute_code",
+            json!({"routine": "porta", "args": {"cmd": command}}),
+        )])
+    };
+    let (asked, results) = turn(vec![
+        calls(&[(
+            "c",
+            "net_connect",
+            json!({"host": "127.0.0.1", "port": port, "vendor": "mikrotik",
+                   "transport": "telnet", "user": "admin"}),
+        )]),
+        run("a", "/ip address print"),
+        run("b", "/interface disable ether5"),
+        run("d", "/interface disable ether1"),
+        by_routine("e", "/interface disable ether7"),
+        by_routine("f", "/interface disable ether1"),
+        text("feito"),
+    ]);
     let ran = ran.lock().unwrap().join(" | ");
-    assert_eq!(asked.len(), 1, "{asked:?} / {ran}");
-    assert!(asked[0].contains("gerência"), "{asked:?}");
+    assert_eq!(asked.len(), 2, "{asked:?} / {ran} / {results:?}");
+    assert!(asked.iter().all(|a| a.contains("gerência")), "{asked:?}");
     assert!(ran.contains("disable ether5"), "{ran}");
+    assert!(ran.contains("disable ether7"), "{ran} {results:?}");
     assert!(!ran.contains("disable ether1"), "{ran}");
+}
+
+/// The first run writes and keeps the script; the next one only names it.
+#[test]
+fn a_script_saved_on_the_first_run_is_named_on_the_next() {
+    home();
+    let (asked, results) = turn(vec![
+        calls(&[(
+            "a",
+            "execute_code",
+            json!({"code": "print('ola ' + ARGS['nome'])", "args": {"nome": "um"},
+                   "save_as": "saudar", "description": "cumprimenta; args: nome"}),
+        )]),
+        calls(&[(
+            "b",
+            "execute_code",
+            json!({"routine": "saudar", "args": {"nome": "dois"}}),
+        )]),
+        text("feito"),
+    ]);
+    assert!(asked.is_empty(), "{asked:?}");
+    let all = results.join("\n");
+    assert!(all.contains("rotina `saudar` salva"), "{all}");
+    assert!(all.contains("ola dois"), "{all}");
 }

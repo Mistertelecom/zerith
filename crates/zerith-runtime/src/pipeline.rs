@@ -355,6 +355,20 @@ impl Pipeline<'_> {
                 inv.name = real;
             }
         }
+        // A saved routine becomes its script here, so that rules, hooks and
+        // the approval card all see the code that will run.
+        if inv.name == "execute_code" {
+            let dir = crate::routines::dir();
+            if let Some(saved) = crate::routines::save_last(&dir, self.session_id, &inv.args) {
+                return match saved {
+                    Ok(text) => settle(inv, true, text),
+                    Err(e) => settle(inv, false, format!("erro: {e}")),
+                };
+            }
+            if let Err(why) = crate::routines::resolve(&dir, &mut inv.args) {
+                return settle(inv, false, why);
+            }
+        }
         if let Some(why) = masked_marker_misuse(&inv.name, &inv.args, &inv.cwd) {
             return settle(inv, false, why);
         }

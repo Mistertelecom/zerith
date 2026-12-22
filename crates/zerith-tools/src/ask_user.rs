@@ -113,10 +113,14 @@ fn sleep() -> Box<dyn Tool> {
 fn execute_code() -> Box<dyn Tool> {
     make_with(
         "execute_code",
-        "Roda um script Python que chama as ferramentas do Zerith e devolve só o que ele imprime. Use quando precisar de 3 ou mais chamadas com lógica entre elas: o mesmo comando em vários equipamentos, filtrar uma saída enorme antes de ela entrar no contexto, laço com nova tentativa. Para uma chamada só, use a ferramenta direto. No script já estão disponíveis, sem import: shell, read_file, grep, glob, list_dir, write_file, edit_file, web_fetch, web_search, net_inventory, net_probe, net_path, net_diff, terminal_open, terminal_send, terminal_batch, terminal_close, json_parse e ToolError; cada função recebe os mesmos argumentos nomeados da ferramenta (ex.: `shell(command=\"ping -c1 10.0.0.1\")`) e devolve o texto do resultado, ou levanta ToolError. Cada chamada segue as mesmas regras, aprovações e mascaramento de segredos de uma chamada normal. Limites: 5 minutos, 50 chamadas por script, 50 KB de saída (início e fim).",
+        "Roda um script Python que chama as ferramentas do Zerith e devolve só o que ele imprime. Use quando precisar de 3 ou mais chamadas com lógica entre elas: o mesmo comando em vários equipamentos, filtrar uma saída enorme antes de ela entrar no contexto, laço com nova tentativa. Para uma chamada só, use a ferramenta direto. No script já estão disponíveis, sem import: shell, read_file, grep, glob, list_dir, write_file, edit_file, web_fetch, web_search, net_inventory, net_probe, net_path, net_diff, terminal_open, terminal_send, terminal_batch, terminal_close, json_parse e ToolError; cada função recebe os mesmos argumentos nomeados da ferramenta (ex.: `shell(command=\"ping -c1 10.0.0.1\")`) e devolve o texto do resultado, ou levanta ToolError. Cada chamada segue as mesmas regras, aprovações e mascaramento de segredos de uma chamada normal. Limites: 5 minutos, 50 chamadas por script, 50 KB de saída (início e fim). Rotinas: `save_as` guarda o script se ele terminar bem, para não escrevê-lo de novo (use quando a tarefa tende a se repetir: consulta de equipamento, autorização, relatório); leia o que muda de `ARGS`, sem valores fixos nem senha. `routine` roda uma rotina salva com `args`.",
         json!({"type": "object", "properties": {
-            "code": {"type": "string", "description": "script Python; imprima o resultado final com print()"}
-        }, "required": ["code"]}),
+            "code": {"type": "string", "description": "script Python; imprima o resultado final com print()"},
+            "routine": {"type": "string", "description": "nome de uma rotina salva, no lugar de `code`"},
+            "args": {"type": "object", "description": "parâmetros, lidos no script como o dict ARGS"},
+            "save_as": {"type": "string", "description": "salvar como rotina (a-z, 0-9, -, _); sem `code`, salva o último script que terminou bem"},
+            "description": {"type": "string", "description": "com save_as: o que a rotina faz e quais args usa"}
+        }}),
         "o que o script imprimiu, e o número de chamadas feitas",
         Permission::Shell,
         330,

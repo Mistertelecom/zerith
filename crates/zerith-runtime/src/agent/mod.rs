@@ -1722,6 +1722,13 @@ fn turn_body(
                             out.output.push('\n');
                             out.output.push_str(&hint);
                         }
+                        crate::routines::after_run(
+                            &crate::routines::dir(),
+                            session_id,
+                            &p.inv.args,
+                            out.ok,
+                            &mut out.output,
+                        );
                         out
                     };
                     p.settled = Some(crate::pipeline::ToolOutcome::new(out.ok, out.output));

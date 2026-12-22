@@ -3817,3 +3817,29 @@ fn jump_host_password_selection_handles_two_prompts_and_key_jump() {
         None
     );
 }
+
+#[test]
+fn a_recursive_rm_is_dangerous_only_outside_scratch() {
+    let risk = |c: &str| classify_network_command(Vendor::Linux, c);
+    // The three waits measured on 21/12: cleanup under /tmp.
+    for cmd in [
+        "rm -rf /tmp/dnstest",
+        "set -e; rm -rf /tmp/dnstest && mkdir -p /tmp/dnstest",
+        "pkill -f x ; sleep 1; rm -rf /tmp/dnstest; systemctl start dnsmon-server",
+        "rm -rf /tmp/snap.json /tmp/p.html /tmp/dnstest; ls /tmp | grep -i dnsmon",
+    ] {
+        assert_eq!(risk(cmd), NetCmdRisk::Mutation, "{cmd}");
+    }
+    for cmd in [
+        "rm -rf /",
+        "rm -rf /tmp/../etc",
+        "rm -rf $X",
+        "rm -fr /var/lib/dnsmon",
+        "true & rm -rf /etc",
+        "echo x | rm -rf /home",
+        "for d in a b; do rm -rf $d; done",
+        "rm -rf /tmp/x; /system reboot",
+    ] {
+        assert_eq!(risk(cmd), NetCmdRisk::Dangerous, "{cmd}");
+    }
+}

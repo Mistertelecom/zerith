@@ -1028,9 +1028,185 @@ pub fn file_args(part: &str, d: Dialect) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Recursive `rm` calls found anywhere in `cmd`, read as sh (chains, pipes,
+/// `$(...)`, `sh -c`). `None`: there is none. `Some(true)`: all of them only
+/// remove literal paths inside a named directory under `/tmp` or `/var/tmp`.
+/// `Some(false)`: something else, or something the text does not show.
+///
+/// ponytail: a symlink already on the target machine
+/// (`/tmp/a/link/x`) cannot be seen from the text; only the ones this same
+/// line could create (`ln`, `mv`, `mount` into scratch) are caught.
+pub fn recursive_rm_is_scratch_only(cmd: &str) -> Option<bool> {
+    let parts = analyze_in(cmd, Dialect::Sh);
+    let mut found = None;
+    let mut planted = false;
+    for (raw, inner) in parts.raw.iter().zip(&parts.inner) {
+        planted |= moves_into_scratch(inner);
+        if let Some(scratch) = recursive_rm(inner) {
+            // `env`/`VAR=x`/`xargs` change what runs or add unseen arguments.
+            let shown = !has_env_mutation_in(raw, Dialect::Sh);
+            found = Some(found.unwrap_or(true) && scratch && shown);
+        }
+    }
+    found.map(|scratch| scratch && !planted)
+}
+
+/// `Some` for a simple command that is a recursive `rm` (also behind `sudo` or
+/// a loop/branch keyword); the value says whether every target is scratch.
+pub fn recursive_rm(part: &str) -> Option<bool> {
+    let all = tokens(part, Dialect::Sh);
+    let mut t = all.as_slice();
+    while t
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "do" | "then" | "else" | "run" | "{" | "!"))
+    {
+        t = &t[1..];
+    }
+    if t.first()
+        .is_some_and(|c| matches!(base_name(c).as_str(), "sudo" | "doas"))
+    {
+        t = skip_flags(&t[1..], &["-u", "-g", "-C", "-p"]);
+    }
+    let (name, args) = t.split_first()?;
+    if base_name(name) != "rm" {
+        return None;
+    }
+    let mut recursive = false;
+    let mut scratch = true;
+    let mut targets = 0;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        // A comment ends the command; discarding output removes nothing.
+        if arg.starts_with('#') {
+            break;
+        }
+        if matches!(arg, "2>&1" | ">/dev/null" | "2>/dev/null" | "&>/dev/null") {
+            continue;
+        }
+        if matches!(arg, ">" | "2>" | "&>") && args.get(i).is_some_and(|a| a == "/dev/null") {
+            i += 1;
+            continue;
+        }
+        if options && arg == "--" {
+            options = false;
+        } else if options && arg.len() > 1 && arg.starts_with('-') {
+            recursive |=
+                arg == "--recursive" || (!arg.starts_with("--") && arg.contains(['r', 'R']));
+            scratch &= arg != "--no-preserve-root";
+        } else {
+            targets += 1;
+            scratch &= is_scratch_path(&unquote(arg));
+        }
+    }
+    recursive.then_some(scratch && targets > 0)
+}
+
+/// A literal path strictly inside a named entry of `/tmp` or `/var/tmp`.
+/// Globs are fine deeper down (`/tmp/build/*.o`), never on the entry itself
+/// (`/tmp/*`), and never on a dot name (`.*` can reach `..`).
+fn is_scratch_path(path: &str) -> bool {
+    const GLOB: [char; 3] = ['*', '?', '['];
+    let Some(rest) = path
+        .strip_prefix("/tmp/")
+        .or_else(|| path.strip_prefix("/var/tmp/"))
+    else {
+        return false;
+    };
+    // Variables, substitutions, escapes, braces and stray quotes hide the
+    // real target. A trailing `/` follows a symlink into what it points to.
+    if rest.contains(['$', '`', '\\', '{', '}', '~', '"', '\'', '>', '<']) {
+        return false;
+    }
+    rest.split('/').enumerate().all(|(depth, name)| {
+        let glob = name.contains(GLOB);
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !(glob && (depth == 0 || name.starts_with('.')))
+    })
+}
+
+/// `ln`, `mv` or `mount` whose destination is in scratch: a later `rm` there
+/// could reach what lives outside it.
+fn moves_into_scratch(part: &str) -> bool {
+    let t = tokens(part, Dialect::Sh);
+    let Some((name, args)) = t.split_first() else {
+        return false;
+    };
+    let (name, args) = match base_name(name).as_str() {
+        "sudo" | "doas" => match args.split_first() {
+            Some((n, a)) => (base_name(n), a),
+            None => return false,
+        },
+        n => (n.to_string(), args),
+    };
+    if !matches!(name.as_str(), "ln" | "mv" | "mount") {
+        return false;
+    }
+    let scratch = |a: &str| {
+        let a = unquote(a);
+        a.starts_with("/tmp") || a.starts_with("/var/tmp")
+    };
+    let targets_dir = args
+        .iter()
+        .any(|a| a.starts_with("-t") || a.starts_with("--target-directory"));
+    if targets_dir {
+        args.iter().any(|a| a.contains("/tmp"))
+    } else {
+        args.last().is_some_and(|a| scratch(a))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_named_scratch_entries_are_free_to_remove() {
+        for ok in [
+            "rm -rf /tmp/dnstest",
+            "rm -rf /tmp/dnstest && mkdir -p /tmp/dnstest",
+            "rm -rf /tmp/snap.json /tmp/p.html /var/tmp/x/*.log",
+            "sudo rm -fr -- /tmp/build 2>/dev/null",
+            "rm -r \"/tmp/a b\" > /dev/null 2>&1 # limpeza",
+            "mv /tmp/new /usr/local/bin/x; rm -Rf /tmp/build",
+        ] {
+            assert_eq!(recursive_rm_is_scratch_only(ok), Some(true), "{ok}");
+        }
+        for bad in [
+            "rm -rf /",
+            "rm -rf /tmp",
+            "rm -rf /tmp/",
+            "rm -rf /tmp/*",
+            "rm -rf /tmp/.*",
+            "rm -rf /tmp/a/.*",
+            "rm -rf /tmp/link/",
+            "rm -rf /tmp/../etc",
+            "rm -rf $X",
+            "rm -rf /tmp/$X",
+            "rm -rf /tmp/{a,../etc}",
+            "rm -rf /tmp/a /etc",
+            "rm -f -r /etc",
+            "rm --recursive build",
+            "cd /tmp && rm -rf x",
+            "ls | xargs rm -rf /tmp/a",
+            "bash -c 'rm -rf /etc'",
+            "ln -s /etc /tmp/x && rm -rf /tmp/x/ssl",
+            "mv /etc /tmp/x; rm -rf /tmp/x",
+            "rm -rf --no-preserve-root /tmp/x",
+            "echo $(rm -rf /home)",
+            "do rm -rf $x",
+            "if true; then rm -rf /; fi",
+        ] {
+            assert_eq!(recursive_rm_is_scratch_only(bad), Some(false), "{bad}");
+        }
+        for none in ["ls /tmp", "rm -f /etc/hosts", "grep -r \"rm -rf\" ."] {
+            assert_eq!(recursive_rm_is_scratch_only(none), None, "{none}");
+        }
+    }
 
     // The older checks below describe sh: single quotes quote, `$( )` runs.
     fn split_compound_sh(cmd: &str) -> Vec<String> {

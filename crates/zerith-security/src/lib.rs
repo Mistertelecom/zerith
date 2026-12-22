@@ -714,7 +714,24 @@ impl Policy {
 /// Detects destructive / service-impacting shell commands that must always
 /// prompt for confirmation even in [`Mode::AutoSafe`].
 pub fn is_auto_safe_destructive(cmd: &str) -> bool {
-    let low = cmd.to_ascii_lowercase();
+    // A command that only reads may name anything (`grep -r remove src`).
+    if shellparse::all_read_only(cmd) {
+        return false;
+    }
+    if shellparse::recursive_rm_is_scratch_only(cmd) == Some(false) {
+        return true;
+    }
+    // Scratch removals are cleared; the rest of the line is still checked.
+    let mut rest = cmd.to_string();
+    for part in shellparse::analyze_in(cmd, shellparse::Dialect::Sh).inner {
+        if shellparse::recursive_rm(&part).is_some()
+            && shellparse::recursive_rm_is_scratch_only(&part) == Some(true)
+        {
+            rest = rest.replacen(&part, " ", 1);
+        }
+    }
+    // `--format=...` picks an output layout; it is not the `format` command.
+    let low = rest.to_ascii_lowercase().replace("--format", " ");
     const PHRASES: &[&str] = &[
         "rm -rf",
         "rm -fr",
@@ -3294,8 +3311,28 @@ mod tests {
             Verdict::Allow
         );
 
+        // Named scratch entries are not destructive, and words that only a
+        // read mentions are not commands.
+        for ok_cmd in [
+            "rm -rf /tmp/dnstest && mkdir -p /tmp/dnstest",
+            "rm -rf /tmp/snap.json /tmp/p.html; ls /tmp",
+            "grep -rn \"remove\" src",
+            "git log --format=%h -5",
+        ] {
+            assert_eq!(
+                p.check_tool("shell", &Action::Shell(ok_cmd.into())),
+                Verdict::Allow,
+                "expected Allow for: {ok_cmd}"
+            );
+        }
+
         // Destructive commands always prompt.
         for bad_cmd in [
+            "rm -rf /tmp/*",
+            "rm -rf /tmp/../etc",
+            "rm -rf $X",
+            "rm -f -r /etc",
+            "rm -rf /tmp/a && systemctl reboot",
             "ssh olt-amauri 'reboot'",
             "ssh router 'reload'",
             "rm -rf /opt/data",

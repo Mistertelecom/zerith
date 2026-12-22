@@ -1905,7 +1905,6 @@ fn is_dangerous_core(low: &str) -> bool {
         "clear ip bgp",
         "clear route",
         "reset bgp",
-        "rm -rf",
         "mkfs",
         "dd if=",
         "iptables -f",
@@ -1984,7 +1983,11 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
     if low.is_empty() {
         return NetCmdRisk::ReadOnly;
     }
-    if is_dangerous_segment(&low) {
+    // A recursive `rm` is judged by what it removes (the original case: paths
+    // are case-sensitive), not by how its flags are spelled.
+    if zerith_core::shellparse::recursive_rm_is_scratch_only(seg) == Some(false)
+        || is_dangerous_segment(&low)
+    {
         return NetCmdRisk::Dangerous;
     }
     // Changing privilege level reads nothing and changes nothing: `enable`

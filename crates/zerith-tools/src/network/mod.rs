@@ -1774,10 +1774,60 @@ pub fn build_telnet_command(dev: &DeviceEntry) -> std::result::Result<String, St
     } else {
         format!("{host}:{port}")
     };
+    // OpenSSH reads `host:port` as a host name: the port goes in `-p`.
+    let (jump_user, jump_host, jump_port) = parse_jump_host_target(jump);
+    let jump = match jump_port {
+        Some(_) => match &jump_user {
+            Some(u) => format!("{u}@{jump_host}"),
+            None => jump_host,
+        },
+        None => jump.to_string(),
+    };
+    let port_flag = jump_port.map_or_else(String::new, |p| format!(" -p {p}"));
     Ok(format!(
         "{TELNET_VIA_SSH}ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
-         -o ConnectTimeout=15{key} -W {target} {jump}"
+         -o ConnectTimeout=15{key}{port_flag} -W {target} {jump}"
     ))
+}
+
+/// Telnet behind a bastion that wants a password: `ssh -W` has nowhere to
+/// type it, so the native client forwards a local port and telnet goes there.
+/// `None` when this device is not that case.
+/// ponytail: one forward per login, alive until Zerith closes; sessions are
+/// reused, so logins are few.
+fn telnet_through_password_jump(
+    dev: &DeviceEntry,
+    jump_password: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    if dev.transport != DeviceTransport::Telnet {
+        return Ok(None);
+    }
+    let (Some(jump), Some(password)) = (dev.jump_host.as_deref(), jump_password) else {
+        return Ok(None);
+    };
+    let mut hops: Vec<&str> = jump.split(',').map(str::trim).collect();
+    let last = hops.pop().unwrap_or_default();
+    let (user, host, port) = parse_jump_host_target(last);
+    let bastion = ssh_native::SshHop {
+        host,
+        port: port.unwrap_or(22),
+        user: user.unwrap_or_else(|| dev.user.trim().to_string()),
+        password: Some(password.to_string()),
+        identity_file: None,
+    };
+    let forward = ssh_native::open_local_port_forward(
+        Some(&hops.join(",")),
+        None,
+        dev.user.trim(),
+        bastion,
+        dev.host.trim(),
+        if dev.port == 0 { 23 } else { dev.port },
+        0,
+        timeout,
+    )
+    .map_err(|e| ToolError::Failed(format!("salto SSH até o telnet: {e}")))?;
+    Ok(Some(format!("telnet://{}", forward.local_addr)))
 }
 
 /// The note for an ssh refused because the device's host key changed: what
@@ -5728,7 +5778,6 @@ fn connect_single_candidate(
         }
     }
 
-    let cmd = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
     let ConnectPasswords {
         password,
         enable_password,
@@ -5742,6 +5791,15 @@ fn connect_single_candidate(
     }
 
     let secs = args["timeout_secs"].as_u64().unwrap_or(25).clamp(5, 120);
+    let forwarded = telnet_through_password_jump(
+        &dev,
+        jump_password.as_deref(),
+        Duration::from_secs(secs.min(20)),
+    )?;
+    let cmd = match &forwarded {
+        Some(local) => local.clone(),
+        None => build_connect_command(&dev).map_err(ToolError::BadArguments)?,
+    };
     let disable_paging = args["disable_paging"].as_bool().unwrap_or(true);
     let re = Regex::new(LOGIN_EXPECT).ok();
     let open_timeout = if dev.transport == DeviceTransport::Serial {
@@ -5824,7 +5882,10 @@ fn connect_single_candidate(
         dev.vendor = seen;
         if dev.transport != DeviceTransport::Serial {
             let _ = terminal::close_terminal(&id);
-            let fixed = build_connect_command(&dev).map_err(ToolError::BadArguments)?;
+            let fixed = match &forwarded {
+                Some(local) => local.clone(),
+                None => build_connect_command(&dev).map_err(ToolError::BadArguments)?,
+            };
             (id, banner, alive) = open(&fixed, &dev, secrets.clone())?;
         }
         device_note.push_str(&note);
@@ -5897,7 +5958,10 @@ fn connect_single_candidate(
         }
     }
 
-    let max_pw_prompts = if dev.jump_host.is_some() { 2 } else { 1 };
+    // Through a forward, every question is the device's: the bastion's
+    // password must never be typed into it.
+    let prompt_jump = dev.jump_host.as_deref().filter(|_| forwarded.is_none());
+    let max_pw_prompts = if prompt_jump.is_some() { 2 } else { 1 };
     let mut used_jump_pw = false;
     let mut used_target_pw = false;
     for step in 0..max_pw_prompts {
@@ -5907,15 +5971,15 @@ fn connect_single_candidate(
         let Some(pw) = choose_password_for_prompt(
             &banner,
             &dev.host,
-            dev.jump_host.as_deref(),
-            jump_password.as_deref(),
+            prompt_jump,
+            jump_password.as_deref().filter(|_| forwarded.is_none()),
             password.as_deref(),
             &mut used_jump_pw,
             &mut used_target_pw,
         ) else {
             break;
         };
-        let pw_expect = if dev.jump_host.is_some() && step == 0 && !used_target_pw {
+        let pw_expect = if prompt_jump.is_some() && step == 0 && !used_target_pw {
             re.as_ref()
         } else {
             None

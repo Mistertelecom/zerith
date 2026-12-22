@@ -1661,6 +1661,55 @@ fn a_login_behind_press_return_reaches_the_prompt_without_waiting_it_out() {
     });
 }
 
+/// Asking the CLI for help and wiping the line is how a new firmware is
+/// learned: the session must stay usable.
+#[test]
+fn clearing_a_half_typed_line_does_not_lock_the_session() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let _ = s.write_all(b"R1# ");
+        let mut b = [0u8; 1];
+        while let Ok(1) = s.read(&mut b) {
+            if b[0] == b'\r' {
+                let _ = s.write_all(b"\r\nR1# ");
+            }
+            if b[0] == b'?' {
+                let _ = s.write_all(b"\r\n  onu  Configure onu\r\nR1# no ");
+            }
+        }
+    });
+    with_env(|ctx, exec| {
+        let args = json!({"transport": "telnet", "host": "127.0.0.1", "port": port,
+                          "vendor": "cisco_ios", "remember": false, "disable_paging": false});
+        let out = net_connect(&args, ctx, exec).unwrap();
+        let id = out.split_whitespace().next().unwrap();
+        let send = |input: &str, enter: bool| {
+            terminal::send_session_command(
+                "terminal_send",
+                id,
+                Some(input),
+                None,
+                enter,
+                None,
+                Duration::from_secs(1),
+                true,
+                exec,
+            )
+            .unwrap()
+            .0
+        };
+        let help = send("no ?", false);
+        assert!(!help.contains("ainda em execução"), "{help}");
+        send("\u{15}", false);
+        let next = send("show clock", true);
+        assert!(!next.contains("não enviado"), "{next}");
+        let _ = terminal::close_terminal(id);
+    });
+}
+
 #[test]
 fn the_login_regex_stops_on_prompts_and_questions_not_on_banners() {
     let re = Regex::new(LOGIN_EXPECT).unwrap();
@@ -1899,6 +1948,10 @@ fn telnet_through_a_jump_host_and_changed_host_key() {
         t.contains(r#" -i "C:\Users\João Pedro\.ssh\id_ed25519" "#),
         "{t}"
     );
+    dev.jump_host = Some("noc@192.0.2.9:9090".into());
+    let t = build_telnet_command(&dev).unwrap();
+    assert!(t.ends_with(" -p 9090 -W 10.0.0.1:23 noc@192.0.2.9"), "{t}");
+    dev.jump_host = Some("noc@bastiao.isp.net".into());
     dev.identity_file = Some("-oProxyCommand=x".into());
     assert!(build_telnet_command(&dev).is_err());
     dev.identity_file = None;

@@ -1340,11 +1340,10 @@ pub(crate) fn send_session_command_with(
     exec: &Exec<'_>,
 ) -> Result<(String, bool)> {
     let started = Instant::now();
-    let typed_cmd = if secret_val.is_none() {
-        input_str
-    } else {
-        None
-    };
+    // `?` without Enter only asks the CLI for help: nothing was run, so
+    // there is nothing to wait for.
+    let help_only = !enter && input_str.is_some_and(|i| i.ends_with('?'));
+    let typed_cmd = input_str.filter(|_| secret_val.is_none() && !help_only);
     let mut t = {
         let mut table = lock();
         let Some(t) = table.remove(id) else {
@@ -1859,6 +1858,8 @@ const HOLD_SETTLE: Duration = Duration::from_secs(5);
 /// a command not known to only read.
 fn must_finish(t: &Term, cmd: &str) -> bool {
     !cmd.trim().is_empty()
+        // Ctrl+U after a `?` edits the line: nothing is left running by it.
+        && !cmd.chars().all(char::is_control)
         && t.meta
             .vendor
             .as_deref()

@@ -2615,14 +2615,16 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         make_with(
             "net_inventory",
             "Inventário de equipamentos, servidores e VMs por cliente (`.zerith/inventory.toml` e o global). \
-             `action`: `list` (padrão; filtros `client`, `site`, `vpn`, `tag`, `vendor`, `role`, `query`), \
+             `action`: `list` (padrão, com filtros), \
              `upsert` (cadastra ou atualiza; `password` vai para o cofre de segredos), \
              `upsert_client` (define usuário, jump_host, VPN e senha padrão no cofre para todo o cliente), \
-             `remove`, `save_vpn` (grava o `.conf` WireGuard em `~/.zerith/vpn/<vpn>.conf`). \
-             Sempre respeite o `name` escolhido pelo usuário (não troque pelo `hostname_real`). \
-             Use antes de conectar, para achar host, usuário e VPN.",
+             `remove`, `save_vpn` (grava o `.conf` WireGuard em `~/.zerith/vpn/<vpn>.conf`), \
+             `card` (ficha: `text` grava, sem ele mostra). \
+             Mantenha o `name` do usuário (não troque pelo `hostname_real`). \
+             Use para achar host, usuário e VPN.",
             json!({"type": "object", "properties": {
-                "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn"},
+                "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn | card"},
+                "text": {"type": "string", "description": "card: comandos que funcionaram, PONs, VLANs, perfis, como salvar (até 1500 caracteres, sem senha)"},
                 "name": {"type": "string", "description": "nome do equipamento/VM (ex.: core-01, pve-01, olt-centro)"},
                 "client": {"type": "string", "description": "nome do cliente/empresa (ex.: TelecomSul, HospitalVida)"},
                 "site": {"type": "string", "description": "POP / Datacenter / Filial (ex.: DC-Curitiba, POP-Norte)"},
@@ -2743,7 +2745,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             "terminal_batch",
             "Roda uma lista de comandos num terminal aberto (`terminal_open` ou `net_connect`) e devolve a saída \
              separada por comando, passando a paginação e marcando erros de CLI. Comando contínuo (monitor, \
-             `print follow`, ping sem fim) ou que estoura o prazo é interrompido (q/Ctrl+C) e o lote segue.",
+             `print follow`, ping sem fim) ou que estoura o prazo é interrompido (q/Ctrl+C) e o lote segue. \
+             Para esperar um estado, use `until`, não `sleep`.",
             json!({"type": "object", "properties": {
                 "id": {"type": "string"},
                 // Só texto no schema: `anyOf` é recusado por parte dos provedores
@@ -2753,7 +2756,9 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "stop_on_error": {"type": "boolean", "description": "padrão true"},
                 "auto_page": {"type": "boolean", "description": "padrão true"},
                 "parse": {"type": "boolean", "description": "return each show/display table as JSON rows (TextFSM, ntc-templates or the user's own) instead of the screen; raw output for a command with no template"},
-                "timeout_secs": {"type": "integer", "description": "prazo por comando, padrão 20, máximo 300"}
+                "timeout_secs": {"type": "integer", "description": "prazo por comando, padrão 20, máximo 300"},
+                "until": {"type": "string", "description": "só leitura: repete o lote a cada 3 s até a saída casar este regex; use âncoras (`\\bactive\\b` não casa `inactive`)"},
+                "until_secs": {"type": "integer", "description": "espera máxima do until, padrão 60, máximo 300"}
             }, "required": ["id", "commands"]}),
             "saída estruturada de cada comando",
             Permission::Shell,
@@ -4637,6 +4642,34 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
         .to_ascii_lowercase();
 
     match action.as_str() {
+        "card" => {
+            let name = str_arg(args, "name")?;
+            let client = opt_str(args, "client");
+            let devices = load_inventory(ctx.workspace, Some(&root)).map_err(ToolError::Failed)?;
+            let found: Vec<&DeviceEntry> = devices
+                .iter()
+                .filter(|d| {
+                    d.name.eq_ignore_ascii_case(name)
+                        && client.is_none_or(|c| {
+                            d.client
+                                .as_deref()
+                                .is_some_and(|x| x.eq_ignore_ascii_case(c))
+                        })
+                })
+                .collect();
+            let [device] = found[..] else {
+                return Err(ToolError::BadArguments(format!(
+                    "{} equipamentos com o nome `{name}` no inventário; a ficha pede um: informe \
+                     `client`, ou cadastre antes com upsert",
+                    found.len()
+                )));
+            };
+            return match opt_str(args, "text") {
+                Some(text) => cards::save(&root, device, text).map_err(ToolError::Failed),
+                None => Ok(cards::read(&root, device)
+                    .unwrap_or_else(|| "esse equipamento ainda não tem ficha".into())),
+            };
+        }
         "save_vpn" => {
             let vpn_name = opt_str(args, "vpn")
                 .or_else(|| opt_str(args, "name"))
@@ -6181,6 +6214,22 @@ fn connect_single_candidate(
 }
 
 fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let mut out = connect_device(args, ctx, exec)?;
+    if !out.contains("— sessão encerrou") {
+        let resolved = resolve_connect_target(args, ctx)?;
+        if resolved.from_inventory {
+            let root = zerith_core::Paths::resolve().root().to_path_buf();
+            let device = resolved
+                .original_inventory
+                .as_ref()
+                .unwrap_or(&resolved.dev);
+            out.push_str(&cards::on_connect(&root, device));
+        }
+    }
+    Ok(out)
+}
+
+fn connect_device(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let resolved = resolve_connect_target(args, ctx)?;
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let new_session = args["new_session"].as_bool().unwrap_or(false);
@@ -6609,6 +6658,22 @@ pub(crate) fn remember_refused(id: &str, cmd: &str, why: &'static str) {
 }
 
 fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    match opt_str(args, "until") {
+        Some(pattern) => until::wait(pattern, args, ctx, exec),
+        None => Ok(run_batch(args, ctx, exec)?.text),
+    }
+}
+
+struct Batch {
+    /// What the model reads.
+    text: String,
+    /// What the commands printed, without echoes and notes.
+    output: String,
+    /// Something went wrong: do not send these commands again.
+    broken: bool,
+}
+
+fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> {
     let id = str_arg(args, "id")?;
     let items = batch_items(args);
     if items.is_empty() {
@@ -6629,6 +6694,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
     let mut paging_off = false;
 
     let mut sections = Vec::with_capacity(cmds.len());
+    let (mut printed, mut broken) = (String::new(), false);
     for (idx, (cmd, own_secs)) in items.iter().enumerate() {
         let explicit = own_secs.or(args["timeout_secs"].as_u64());
         let secs = explicit
@@ -6640,12 +6706,14 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
                 idx + 1,
                 cmds.len()
             ));
+            broken = true;
             break;
         }
         let (sent, adjusted) = match prepare_network_command(vendor, cmd) {
             Ok(p) => p,
             Err(why) => {
                 sections.push(format!("### {cmd}\n[não enviado pelo Zerith: {why}]"));
+                broken = true;
                 continue;
             }
         };
@@ -6663,6 +6731,13 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
         )?;
         let mut note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
         let refused = has_cli_error(&out);
+        printed.push_str(&until::without_echo(&out, &sent));
+        printed.push('\n');
+        broken |= refused.is_some()
+            || !alive
+            || out.contains("não enviado pelo Zerith")
+            || out.contains(terminal::STILL_RUNNING_NOTE)
+            || out.contains(terminal::UNSYNCED_NOTE);
         if let Some(why) = refused {
             if let Some(before) = refused_before(id, &sent) {
                 note.push_str(&format!(
@@ -6738,13 +6813,14 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
             }
         }
     }
-    Ok(format!(
-        "{}{}",
-        reopened.unwrap_or_default(),
-        sections.join("\n\n")
-    ))
+    Ok(Batch {
+        text: format!("{}{}", reopened.unwrap_or_default(), sections.join("\n\n")),
+        output: printed,
+        broken,
+    })
 }
 
+pub mod cards;
 mod diff;
 pub mod dns;
 pub mod impact;
@@ -6759,6 +6835,7 @@ pub mod ssh_native;
 pub mod state;
 #[cfg(test)]
 mod tests;
+mod until;
 
 pub use diff::{compute_hierarchical_net_diff, sanitize_config_line_on_demand};
 use diff::{load_config_input, net_diff};

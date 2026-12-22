@@ -48,6 +48,7 @@ fn fake_device(prompt: &'static str) -> (u16, Arc<Mutex<Seen>>) {
         let mut busy: Option<Busy> = None;
         let mut asking = false;
         let mut repl = false;
+        let mut polls = 0;
         loop {
             let mut b = [0u8; 1];
             let key = match s.read(&mut b) {
@@ -141,6 +142,13 @@ fn fake_device(prompt: &'static str) -> (u16, Arc<Mutex<Seen>>) {
                 let _ = s.write_all(
                     format!(" 0   127.0.0.1/8    127.0.0.0    ether1\r\n{prompt}").as_bytes(),
                 );
+            } else if cmd == "show onu state" {
+                // The ONT comes back on the third look.
+                polls += 1;
+                let state = if polls < 3 { "INACTIVE" } else { "ACTIVE" };
+                let _ = s.write_all(format!("Status: {state}\r\n{prompt}").as_bytes());
+            } else if cmd == "show bad" {
+                let _ = s.write_all(format!("% Invalid input detected\r\n{prompt}").as_bytes());
             } else if cmd == "show slow" {
                 start("end of table", true, Duration::from_secs(30));
             } else if cmd == "erase config" {
@@ -534,4 +542,83 @@ fn a_change_asks_only_when_it_crosses_the_way_in_or_the_redundancy() {
     )
     .unwrap();
     assert_eq!(load_redundancy(&ws, None)[0].members.len(), 2);
+}
+
+fn until(id: &str, ctx: &CallCtx<'_>, exec: &Exec<'_>, cmd: &str, pattern: &str) -> Result<String> {
+    terminal_batch(
+        &json!({"id": id, "commands": [cmd], "until": pattern, "until_secs": 8}),
+        ctx,
+        exec,
+    )
+}
+
+#[test]
+fn until_reads_again_until_the_ont_is_back() {
+    with_olt(|id, ctx, exec, seen| {
+        let t = Instant::now();
+        let out = until(id, ctx, exec, "show onu state", r"\bACTIVE\b").unwrap();
+        let took = t.elapsed();
+        let s = seen();
+        println!(
+            "MEDIDA espera por estado: {} leituras em {:.1}s, sem pausa fixa",
+            s.ran.len(),
+            took.as_secs_f32()
+        );
+        assert!(out.starts_with("[condição atendida"), "{out}");
+        assert_eq!(s.ran.len(), 3, "{out}");
+        // Only the last reading goes to the model.
+        assert!(!out.contains("INACTIVE"), "{out}");
+        assert!(took < Duration::from_secs(12), "{took:?}");
+    });
+}
+
+#[test]
+fn until_is_not_satisfied_by_the_command_it_typed() {
+    with_olt(|id, ctx, exec, seen| {
+        // The pattern is in the echo and nowhere in the answer.
+        let out = until(id, ctx, exec, "show version", "version$|show").unwrap();
+        // "ok: show version" is the fake device repeating it: drop that too.
+        assert!(out.starts_with("[condição NÃO atendida"), "{out}");
+        assert!(seen().ran.len() >= 2, "{out}");
+    });
+}
+
+#[test]
+fn until_never_repeats_a_change() {
+    with_olt(|id, ctx, exec, seen| {
+        for cmd in [
+            "copy running-config startup-config",
+            "no onu 1",
+            "erase config",
+            "python3",
+        ] {
+            let err = until(id, ctx, exec, cmd, "x").unwrap_err().to_string();
+            assert!(err.contains("leitura"), "{cmd}: {err}");
+        }
+        assert_eq!(seen().ran, Vec::<String>::new());
+    });
+}
+
+#[test]
+fn until_stops_at_a_refused_command() {
+    with_olt(|id, ctx, exec, seen| {
+        let out = until(id, ctx, exec, "show bad", "x").unwrap();
+        assert!(out.starts_with("[espera encerrada"), "{out}");
+        assert_eq!(seen().ran.len(), 1, "{out}");
+    });
+}
+
+#[test]
+fn a_cancel_ends_the_wait_at_once() {
+    with_olt(|id, ctx, exec, _| {
+        let cancel = exec.cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2500));
+            cancel.cancel();
+        });
+        let t = Instant::now();
+        let out = until(id, ctx, exec, "show onu state", "never").unwrap();
+        assert!(t.elapsed() < Duration::from_secs(6), "{out}");
+        assert!(out.contains("cancelad"), "{out}");
+    });
 }

@@ -920,6 +920,24 @@ pub fn build_prompt_context_with_skill_query(
             dyn_parts.push(routines);
         }
     }
+    // The cards of the devices the request cites. Volatile like the lists
+    // above, so the cached prefix does not change with them.
+    if let Some(data) = ctx
+        .skills
+        .and_then(|l| l.root().parent())
+        .filter(|_| skill_tool && !builds_software(skill_query))
+    {
+        let devices = dir
+            .as_deref()
+            .and_then(|d| zerith_tools::network::load_inventory(d, Some(data)).ok())
+            .unwrap_or_default();
+        let cards = zerith_tools::network::cards::prompt_block(data, &devices, &|name| {
+            names_skill(skill_query, name)
+        });
+        if !cards.is_empty() {
+            dyn_parts.push(cards);
+        }
+    }
 
     if let Some(lib) = ctx.skills {
         let pinned = ctx.agent.map_or(&[][..], |a| a.skills.as_slice());
@@ -3204,6 +3222,65 @@ fn names_skill(prompt: &str, name: &str) -> bool {
 #[cfg(test)]
 mod skills_tests {
     use super::*;
+
+    /// A device card travels with the request that cites the device, in the
+    /// volatile part: the cached prefix is the same with and without it.
+    #[test]
+    fn a_device_card_comes_with_the_request_that_cites_it() {
+        let dir = tempfile::Builder::new().tempdir_in(scratch()).unwrap();
+        let data = dir.path();
+        std::fs::write(
+            data.join("inventory.toml"),
+            "[[devices]]\nname = \"olt-ficha\"\nclient = \"ficticio\"\nhost = \"192.0.2.7\"\n\
+             user = \"admin\"\nvendor = \"parks_olt\"\n",
+        )
+        .unwrap();
+        let lib = zerith_skills::Library::open(data.join("skills")).unwrap();
+        let build = |prompt: &str| {
+            build_prompt_context(
+                "t",
+                TurnContext {
+                    skills: Some(&lib),
+                    project_dir: Some(data),
+                    no_project_instructions: true,
+                    ..TurnContext::default()
+                },
+                true,
+                "s",
+                prompt,
+            )
+        };
+        let cited = "veja o sinal na olt-ficha";
+        let before = build(cited);
+        assert!(before
+            .dynamic_reminder
+            .unwrap()
+            .contains("Sem ficha: ficticio/olt-ficha"));
+
+        std::fs::create_dir_all(data.join("device-cards")).unwrap();
+        std::fs::write(
+            data.join("device-cards/ficticio__olt-ficha.md"),
+            "PON 1 usa a VLAN 100\n",
+        )
+        .unwrap();
+        let with = build(cited);
+        assert!(with
+            .dynamic_reminder
+            .unwrap()
+            .contains("PON 1 usa a VLAN 100"));
+        assert_eq!(with.static_system, before.static_system);
+
+        for other in [
+            "corrija o erro de compilação no parser em Rust",
+            "crie um site para o cliente ficticio",
+        ] {
+            let out = build(other).dynamic_reminder.unwrap_or_default();
+            assert!(
+                !out.contains("VLAN 100") && !out.contains("Sem ficha"),
+                "{out}"
+            );
+        }
+    }
 
     /// With a model chosen, the prompt says the model can generate it; with
     /// none, nothing is said (the tool does not exist then).

@@ -19,6 +19,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         "Auditoria determinística, topologia persistente e planejamento de mudança segura para \
          Cisco ASR/IOS-XE/XR/NX-OS, Datacom (DmOS e DmSwitch), Ubiquiti RF (airOS/airMAX/LTU/UniFi), \
          Linux SRE e construção/persistência de topologia com diff e blast radius (`topology_build` / `topology_store`). \
+         `topology_build` só com `client` (ou `devices` do inventário) consulta os vizinhos de todos os equipamentos \
+         ao mesmo tempo e monta o mapa: use no lugar de entrar em cada um. \
          Em `mode=\"commands\"` (padrão sem `output`), gera lotes read-only por modelo; \
          em `mode=\"parse\"` (automático quando há `output`/`outputs`), analisa saídas sem regex \
          frágil e retorna JSON estruturado com achados (`critical`/`warning`/`ok`); \
@@ -92,7 +94,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             let topo = json!({
                 "devices": {
                     "type": "array",
-                    "description": "topology_build/store: lista de nós/dispositivos"
+                    "description": "topology_build/store: lista de nós/dispositivos; nomes do inventário, sem outros dados, são consultados na hora"
                 },
                 "lldp": {
                     "description": "topology_build/store: vizinhos LLDP (array JSON ou texto CLI)"
@@ -155,7 +157,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         },
         "JSON estruturado com comandos de auditoria, achados (critical/warning/ok), métricas, Mermaid, topologia persistente/diff ou receita de mudança segura",
         Permission::Read,
-        30,
+        120,
         true,
         net_audit_action,
         run_net_audit,
@@ -180,6 +182,13 @@ fn is_topology_mutation(args: &Value) -> bool {
 }
 
 fn net_audit_action(args: &Value, ctx: &CallCtx<'_>) -> Result<Option<zerith_security::Action>> {
+    if opt_str(args, "action") == Some("topology_build")
+        && crate::network::gather::wanted(args, ctx).is_some()
+    {
+        // It logs in to the devices, to read.
+        let who = opt_str(args, "client").unwrap_or("inventory devices");
+        return Ok(Some(zerith_security::Action::Network(who.to_string())));
+    }
     if is_topology_mutation(args) {
         // The same directory the write goes to, or the check guards another.
         Ok(Some(zerith_security::Action::Write(resolve_topology_dir(
@@ -313,7 +322,10 @@ fn run_net_audit(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Str
             "parse" => to_pretty_json(&linux_sre_parse(args)?),
             _ => unreachable!(),
         },
-        "topology_build" => to_pretty_json(&topology_build_and_maybe_save(args, ctx)?),
+        "topology_build" => match crate::network::gather::wanted(args, ctx) {
+            Some(devices) => to_pretty_json(&topology_from_devices(args, devices, ctx, exec)?),
+            None => to_pretty_json(&topology_build_and_maybe_save(args, ctx)?),
+        },
         "topology_store" => to_pretty_json(&topology_store(args, ctx)?),
         other => Err(ToolError::BadArguments(format!(
             "action desconhecida '{other}' (use cisco_asr_audit, datacom_audit, ubiquiti_rf_audit, linux_sre_audit, topology_build ou topology_store)"
@@ -2677,6 +2689,11 @@ fn topology_build(args: &Value) -> Result<Value> {
     parse_structured_links(args.get("ospf"), "ospf", &mut nodes, &mut edges);
     parse_structured_links(args.get("rf_links"), "rf", &mut nodes, &mut edges);
 
+    for link in args["links"].as_array().into_iter().flatten() {
+        let kind = link["kind"].as_str().unwrap_or("lldp");
+        parse_structured_links(Some(&json!([link])), kind, &mut nodes, &mut edges);
+    }
+
     if let Some(raw) = opt_str(args, "output") {
         parse_cli_topology_text(raw, "lldp", &mut nodes, &mut edges);
     }
@@ -2957,6 +2974,49 @@ fn persist_topology(
     Ok((path, diff))
 }
 
+/// Asks the devices themselves. The map of a whole client is saved; a device
+/// that did not answer keeps the links the last map had for it.
+fn topology_from_devices(
+    args: &Value,
+    devices: Vec<crate::network::DeviceEntry>,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+) -> Result<Value> {
+    let whole = args["devices"].is_null();
+    let got = crate::network::gather::gather(devices, ctx, exec)?;
+    let mut links = got.links;
+    let mut kept = 0;
+    let last = opt_str(args, "client")
+        .and_then(|c| sanitize_client_slug(c).ok())
+        .map(|slug| resolve_topology_dir(args, ctx).join(format!("{slug}.json")))
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<PersistedTopology>(&b).ok());
+    for e in last.iter().flat_map(|m| &m.edges) {
+        let quiet = got.silent.contains_key(&e.from) || got.silent.contains_key(&e.to);
+        let there = links.iter().any(|l| {
+            (l["from"] == e.from && l["to"] == e.to) || (l["from"] == e.to && l["to"] == e.from)
+        });
+        if quiet && !there {
+            links.push(serde_json::to_value(e).unwrap_or_default());
+            kept += 1;
+        }
+    }
+    let mut full = args.clone();
+    full["devices"] = json!(got.devices);
+    full["links"] = json!(links);
+    if args["save"].is_null() {
+        // A few devices are not the client's map.
+        full["save"] = json!(whole && got.silent.len() < got.devices.len());
+    }
+    let mut built = topology_build_and_maybe_save(&full, ctx)?;
+    if let Some(o) = built.as_object_mut() {
+        o.insert("collected_in_secs".into(), json!(got.secs));
+        o.insert("sem_resposta".into(), json!(got.silent));
+        o.insert("links_kept_from_last_map".into(), json!(kept));
+    }
+    Ok(built)
+}
+
 fn topology_build_and_maybe_save(args: &Value, ctx: &CallCtx<'_>) -> Result<Value> {
     let mut built = topology_build(args)?;
     if args["save"].as_bool().unwrap_or(false) {
@@ -3037,6 +3097,11 @@ fn topology_store(args: &Value, ctx: &CallCtx<'_>) -> Result<Value> {
                 "path": path.display().to_string(),
                 "client": snap.client,
                 "saved_at_unix": snap.saved_at_unix,
+                "age_hours": SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+                    .saturating_sub(snap.saved_at_unix)
+                    / 3600,
                 "nodes": snap.nodes,
                 "edges": snap.edges,
                 "anomalies": snap.anomalies,

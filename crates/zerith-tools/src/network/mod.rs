@@ -6907,6 +6907,7 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
 mod config_mode;
 mod diff;
 pub mod dns;
+pub(crate) mod gather;
 mod guarded;
 pub mod impact;
 pub mod intel;

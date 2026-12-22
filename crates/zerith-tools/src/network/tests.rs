@@ -1627,11 +1627,46 @@ fn native_telnet_handshake_logs_in_and_disables_paging_fast() {
     let _ = crate::terminal::close_terminal(term_id);
 }
 
+/// Parks asks for Enter before it asks who is there; without it the first
+/// command was typed into the password question.
+#[test]
+fn a_login_behind_press_return_reaches_the_prompt_without_waiting_it_out() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let _ = s.write_all(b"\r\n\r\nPress <RETURN> to get started\r\n\r\n");
+        let mut asks = ["\r\nUsername: ", "\r\nPassword: ", "\r\nParks# "].into_iter();
+        let mut b = [0u8; 1];
+        while let Ok(1) = s.read(&mut b) {
+            if b[0] == b'\r' {
+                let _ = s.write_all(asks.next().unwrap_or("\r\nParks# ").as_bytes());
+            }
+        }
+    });
+    with_env(|ctx, exec| {
+        let args = json!({"transport": "telnet", "host": "127.0.0.1", "port": port,
+                          "vendor": "parks_olt", "user": "admin", "password": "x",
+                          "remember": false, "disable_paging": false});
+        let started = std::time::Instant::now();
+        let out = net_connect(&args, ctx, exec).unwrap();
+        assert!(out.contains("Parks#"), "{out}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        let _ = terminal::close_terminal(out.split_whitespace().next().unwrap());
+    });
+}
+
 #[test]
 fn the_login_regex_stops_on_prompts_and_questions_not_on_banners() {
     let re = Regex::new(LOGIN_EXPECT).unwrap();
     for done in [
         "Username:",
+        "\r\nPress <RETURN> to get started\r\n\r\n",
         "User Access Verification\r\nUsername: ",
         ">>User name:",
         "login as: ",

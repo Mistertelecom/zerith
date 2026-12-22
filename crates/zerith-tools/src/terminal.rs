@@ -1033,6 +1033,14 @@ pub(crate) struct OpenSpec<'a> {
 /// out of the table and is not taken. Idea from OpenSSH `ControlMaster` /
 /// `ControlPersist` and the per-host connection of netmiko / scrapli /
 /// Nornir: one session per device, kept between tasks.
+/// Whether the conversation running `exec` may type in terminal `id`.
+pub(crate) fn usable_by(id: &str, exec: &Exec<'_>) -> bool {
+    let me = exec.host.session();
+    meta_table()
+        .lock()
+        .is_ok_and(|m| m.get(id).is_none_or(|t| t.owner.is_none() || t.owner == me))
+}
+
 pub(crate) fn live_device_session(login_key: &str, exec: &Exec<'_>) -> Option<(String, String)> {
     reap();
     let owner = exec.host.session();

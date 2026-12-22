@@ -600,6 +600,22 @@ mod tests {
         assert_ne!(token(), token());
     }
 
+    /// The model only uses in a script what the description says is there.
+    #[test]
+    fn the_description_names_the_device_tools_and_the_real_cap() {
+        let reg = zerith_tools::Registry::new();
+        let spec = reg
+            .specs()
+            .into_iter()
+            .find(|s| s.name == "execute_code")
+            .expect("execute_code");
+        for tool in ["net_connect", "net_backup", "terminal_batch"] {
+            assert!(ALLOWED.contains(&tool));
+            assert!(spec.description.contains(tool), "{tool}");
+        }
+        assert!(spec.description.contains(&format!("{MAX_CALLS} chamadas")));
+    }
+
     #[test]
     fn allowed_tools_include_wave_d_and_code_tools_with_64_call_cap() {
         assert_eq!(MAX_CALLS, 64);

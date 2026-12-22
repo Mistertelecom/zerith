@@ -5352,6 +5352,18 @@ fn net_vpn(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String> {
     }
 }
 
+/// `Press <RETURN> to get started` (Parks, a Cisco console): nothing is
+/// asked until Enter is sent.
+fn banner_waits_for_return(text: &str) -> bool {
+    let tail = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    tail.contains("press <return> to get started") || tail.contains("press return to get started")
+}
+
 pub fn banner_requests_username(text: &str) -> bool {
     let tail = text
         .lines()
@@ -5384,7 +5396,7 @@ pub fn banner_requests_password(text: &str) -> bool {
 /// and of the line: a banner/MOTD with `#` or `>` in a sentence
 /// (`Welcome to router #1 > authorized use only`) or a row of `#####` is
 /// not a prompt.
-pub(super) const LOGIN_EXPECT: &str = r"(?im)((user\s*name|username|login|login as|user|password|passphrase[^\n]*)\s*:|^[^\s#>$%]*\w\S*( ?\([^)\n]*\))?\s?[>#$%]|^\[[^\]\n]+\])\s*\z";
+pub(super) const LOGIN_EXPECT: &str = r"(?im)((user\s*name|username|login|login as|user|password|passphrase[^\n]*)\s*:|press\s+<?return>?\s+to\s+get\s+started|^[^\s#>$%]*\w\S*( ?\([^)\n]*\))?\s?[>#$%]|^\[[^\]\n]+\])\s*\z";
 
 /// The prompt is the user (non-privileged) mode of a vendor with
 /// `enable`/`super`: `R1>`, `ZXAN>`, `MA5800-X7>`, `User>`; Huawei VRP
@@ -5844,6 +5856,25 @@ fn connect_single_candidate(
         alive = wake_alive;
         if !wake_out.is_empty() {
             banner = wake_out;
+        }
+    }
+
+    if alive && banner_waits_for_return(&banner) {
+        let (after_enter, enter_alive) = terminal::send_session_command(
+            "net_connect",
+            &id,
+            Some(""),
+            None,
+            true,
+            re.as_ref(),
+            Duration::from_secs(secs),
+            true,
+            exec,
+        )?;
+        alive = enter_alive;
+        if !after_enter.is_empty() {
+            banner.push('\n');
+            banner.push_str(&after_enter);
         }
     }
 

@@ -141,6 +141,8 @@ fn home() {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let dir = HOME.get_or_init(workspace);
     std::env::set_var("ZERITH_HOME", dir.path().join("home"));
+    // Never the machine's own vault.
+    std::env::set_var("ZERITH_SECRETS_BACKEND", "file");
 }
 
 /// Runs one turn in Bypass mode, denying every prompt; returns the prompts and
@@ -252,4 +254,77 @@ fn a_script_saved_on_the_first_run_is_named_on_the_next() {
     let all = results.join("\n");
     assert!(all.contains("rotina `saudar` salva"), "{all}");
     assert!(all.contains("ola dois"), "{all}");
+}
+
+/// A fictitious OLT that logs in the way a Parks does, for any number of
+/// sessions.
+fn olt() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            std::thread::spawn(move || {
+                let _ = s.write_all(b"\r\nPress <RETURN> to get started\r\n");
+                let mut asks = ["\r\nUsername: ", "\r\nPassword: ", "\r\nParks# "].into_iter();
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                while s.read(&mut b).is_ok_and(|n| n > 0) {
+                    match b[0] {
+                        b'\n' => {}
+                        b'\r' => {
+                            let cmd =
+                                String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+                            let reply = asks.next().map_or_else(
+                                || format!("{cmd}\r\nhostname FAKE\r\nParks# "),
+                                str::to_string,
+                            );
+                            let _ = s.write_all(reply.as_bytes());
+                        }
+                        k => line.push(k),
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// The path a device routine takes: log in by inventory name, run a command,
+/// back up. The second run is another conversation, with the first one's
+/// session still open.
+#[test]
+fn a_routine_reaches_an_inventory_device_from_any_conversation() {
+    home();
+    let root = zerith_core::Paths::resolve().root().to_path_buf();
+    std::fs::create_dir_all(&root).unwrap();
+    zerith_core::secrets::set_secret("sim-olt", "admin").unwrap();
+    std::fs::write(
+        root.join("inventory.toml"),
+        format!(
+            "[[devices]]\nclient = \"Sim\"\nname = \"olt\"\nhost = \"127.0.0.1\"\nport = {}\n\
+             transport = \"telnet\"\nuser = \"admin\"\nvendor = \"parks_olt\"\nrole = \"olt\"\n\
+             secret_ref = \"sim-olt\"\n",
+            olt()
+        ),
+    )
+    .unwrap();
+    let code = "tid = net_connect(device=ARGS['olt']).split()[0]\n\
+                print(terminal_batch(id=tid, commands=['show running-config']))\n\
+                print('copia:', net_backup(device=ARGS['olt']))";
+    for _ in 0..2 {
+        let (asked, results) = turn(vec![
+            calls(&[(
+                "a",
+                "execute_code",
+                json!({"code": code, "args": {"olt": "Sim/olt"}}),
+            )]),
+            text("feito"),
+        ]);
+        let all = results.join("\n");
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(all.contains("ok: true"), "{all}");
+        assert!(all.contains("hostname FAKE"), "{all}");
+        assert!(all.contains("copia:"), "{all}");
+    }
 }

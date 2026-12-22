@@ -1536,7 +1536,8 @@ pub(super) fn net_backup(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
         let active = terminal::list_active_terminals();
         if let Some(existing) = active
             .into_iter()
-            .find(|t| snapshot_matches_device(t, &dev))
+            // Another conversation's session would only be refused.
+            .find(|t| snapshot_matches_device(t, &dev) && terminal::usable_by(&t.id, exec))
         {
             vec![existing]
         } else {
@@ -1548,6 +1549,7 @@ pub(super) fn net_backup(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Re
             .into_iter()
             .filter(|t| {
                 t.alive
+                    && terminal::usable_by(&t.id, exec)
                     && t.client
                         .as_deref()
                         .is_some_and(|c| c.to_ascii_lowercase().contains(&client_low))

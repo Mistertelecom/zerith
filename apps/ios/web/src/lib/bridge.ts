@@ -42,6 +42,7 @@ export type NativeAction =
   | 'voiceStartLive'
   | 'voiceStopLive'
   | 'voiceLiveToolResult'
+  | 'voiceLiveUnavailable'
   | 'voiceLiveCue'
   | 'voiceSetToolActivity'
   | 'appReady';
@@ -474,6 +475,12 @@ export function nativeVoiceStopLive(): void {
   callNative('voiceStopLive', {}, 5000).catch(() => undefined);
 }
 
+/** No Live session could be opened: the app waits for the name again, or uses the plain microphone. */
+export function nativeVoiceLiveUnavailable(): void {
+  if (!hasNativeBridge()) return;
+  callNative('voiceLiveUnavailable', {}, 5000).catch(() => undefined);
+}
+
 export function nativeVoiceLiveToolResult(
   callId: string,
   result: string,
@@ -531,6 +538,8 @@ export function nativeVoiceSetApproval(
     title: string;
     detail: string;
     allowVoiceConfirm?: boolean;
+    /** Runs only after the user says "confirmo", never a plain yes. */
+    critical?: boolean;
     speech?: string;
   } | null,
 ): void {

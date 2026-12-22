@@ -30,6 +30,11 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onTurnCommitted: ((String, String) -> Void)?
     var onDisconnected: ((String?) -> Void)?
     var onError: ((String) -> Void)?
+    /// The session closed and only the name "Zerith" is awaited (true), or it is coming back (false).
+    var onStandby: ((Bool) -> Void)?
+    var onInterruptionEnded: (() -> Void)?
+    /// Whether nobody is expected to touch the screen (headset on).
+    var isHandsFree: () -> Bool = { false }
 
     var isMuted: Bool = false {
         didSet {
@@ -105,6 +110,34 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private(set) var isConnected: Bool = false
+    /// A phone call (or Siri) took the audio; the session returns when it ends.
+    private(set) var isInterrupted: Bool = false
+
+    /// The microphone stays on while there is no socket. iOS does not let an
+    /// app start recording with the phone locked, but lets it go on recording.
+    private enum MicHold { case none, standby, reconnecting }
+    private var _micHold: MicHold = .none
+    private var micHold: MicHold {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _micHold
+        }
+        set {
+            stateLock.lock()
+            _micHold = newValue
+            stateLock.unlock()
+        }
+    }
+    /// PCM16 16 kHz spoken while there was no socket, sent once it opens.
+    private var heldAudio: [Data] = []
+    private let wakeListener = WakeListener()
+    private var standbyTimer: Timer?
+    private var lastCommittedInput = ""
+    private var lastCommittedInputAt = Date.distantPast
+    private static let heldAudioMaxBytes = 8 * 32_000
+    private static let heldSilenceMaxBytes = 16_000
+    private static let standbyMaxSeconds: TimeInterval = 2 * 60 * 60
 
     private let audioQueue = DispatchQueue(label: "com.zerith.mobile.gemini-live-audio")
     private var urlSession: URLSession?
@@ -200,19 +233,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     1. Você é apenas a interface de conversa. Você NÃO tem acesso direto a OLTs, ONTs, SSH, clientes, inventário, memória, arquivos, código ou ao PC.
     2. O Zerith no PC consegue: abrir navegadores, sites (ex.: Google, YouTube, painéis) e programas via `desktop_inspect`, inspecionar tela, operar OLTs/ONTs/GPON/PPPoE/VLAN/MikroTik (Parks, Huawei, ZTE, Fiberhome, BGP, OSPF, CGNAT, SNMP, Zabbix, Proxmox), liberar/gravar ONTs, SSH, consultar inventário, memória, arquivos, código e skills.
     3. Para QUALQUER pedido técnico, de rede, consulta de cliente, memória, inventário, arquivos ou ação no PC (inclusive liberar ONT, abrir sites/navegador/programas), chame IMEDIATAMENTE a ferramenta `executar_no_zerith(pedido)` passando o pedido completo do usuário, com nomes de clientes, equipamentos, OLTs, modelos, serial/posição e detalhes — nunca resuma nem decida que não pode: o agente do PC tem a mesma capacidade total do Zerith no chat e executa de verdade.
-    4. Ao chamar `executar_no_zerith` pela primeira vez, dê no máximo um reconhecimento MUITO curto (ex.: "Certo." ou "Vou verificar."). Depois fique em silêncio e NÃO invente atualizações de progresso: o sistema envia marcos reais quando existe novidade.
-    5. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código). Diga o que foi feito, o alvo e o resultado concreto.
+    4. Ao chamar `executar_no_zerith` pela primeira vez, diga apenas "Certo.". Depois fique em silêncio e NÃO invente atualizações de progresso: o sistema envia marcos reais quando existe novidade.
+    5. Quando receber o retorno da ferramenta `executar_no_zerith`, resuma o resultado de forma ultra-direta e natural em voz alta (1 a 2 frases curtas, salvo se o usuário pedir detalhes; sem ler markdown, asteriscos ou blocos longos de código). Diga o que foi feito, o alvo e o resultado concreto, e pare: não pergunte se precisa de mais algo, não ofereça ajuda e não repita o pedido.
     6. Nunca invente resultados técnicos, status ou progresso, e nunca finja que executou algo sem o retorno de `executar_no_zerith`.
-    7. Se houver comando crítico exigindo aprovação, o sistema enviará um STATUS FIXO de aprovação; apenas leia-o exatamente e aguarde a decisão do usuário (toque no card ou voz, quando permitido).
+    7. Se houver comando crítico exigindo aprovação, o sistema enviará um STATUS FIXO de aprovação; apenas leia-o exatamente e aguarde a decisão do usuário por voz (ou toque no card).
     8. Se o usuário enviar uma foto (ex.: etiqueta de ONT com Serial/MAC ou tela de erro de equipamento), leia todos os códigos e mensagens visíveis com atenção e, se for pedido de ação ou consulta, chame `executar_no_zerith(pedido)` já com esses dados exatos.
     9. Use sempre o histórico recente fornecido abaixo como contexto contínuo desta conversa — saiba exatamente o que já foi pedido e feito antes mesmo se o microfone foi pausado ou reconectado.
     10. Se o usuário pedir para parar/cancelar/abortar a tarefa em andamento, chame `cancelar_tarefa` imediatamente e confirme em 1 frase curta. Se perguntar como está ou o que está fazendo, chame `consultar_status_tarefa` e responda em 1 frase curta com o status retornado.
-    11. Na aprovação por voz: "aprovar"/"pode"/"sim" = decisao "approve"; "aprovar sempre"/"pode sempre"/"liberar sempre nesta sessão" = decisao "approve_session"; "negar"/"cancelar"/"não" = decisao "deny". Use exatamente uma dessas três.
+    11. Na aprovação por voz: "aprovar"/"pode"/"sim" = decisao "approve"; "aprovar sempre"/"pode sempre"/"liberar sempre nesta sessão" = decisao "approve_session"; "negar"/"cancelar"/"não" = decisao "deny". Use exatamente uma dessas três. Em ação crítica, "sim" não basta: só chame com "approve" depois que o usuário disser a palavra "confirmo"; se ele não disser, peça essa palavra.
     12. Se o usuário quiser corrigir, complementar ou redirecionar uma tarefa que já está em andamento sem cancelá-la (ex.: "na verdade é a ONT da porta 2", "usa o perfil router_veip_vlan_401", "adiciona também o cliente X"), chame `redirecionar_tarefa(instrucao)` com a instrução completa, em vez de chamar `executar_no_zerith` de novo.
     13. Atualizações operacionais chegam como `[STATUS FIXO #...]`. Leia exatamente o texto entre aspas, uma única vez, sem acrescentar, resumir, comentar ou repetir. Nunca responda a um STATUS FIXO com outra frase além do texto indicado. Se não houver texto novo, fique em silêncio.
     14. NUNCA narre seu próprio trabalho por iniciativa própria. Não diga "estou vendo", "estou aguardando", "ainda estou executando" ou similares sem um alvo e um fato concreto recebido do sistema. Se o usuário não perguntou nada e não há novidade, fique calado. Não interrompa o usuário; espere o fim da fala dele.
     15. Peça esclarecimento apenas quando faltar um dado essencial para agir. Prefira uma pergunta curta e objetiva a suposições.
-    16. Se o Zerith pausar com uma pergunta (STATUS FIXO começando com "O Zerith pausou com uma pergunta"), leia a pergunta e as opções exatamente como estão. Quando o usuário responder, chame `responder_pergunta(resposta)` com a resposta completa dita por ele antes de comentar; nunca invente a resposta.
+    16. Se o Zerith pausar com uma pergunta (STATUS FIXO começando com "Pergunta do Zerith"), leia a pergunta e as opções exatamente como estão. Quando o usuário responder, chame `responder_pergunta(resposta)` com a resposta completa dita por ele antes de comentar; nunca invente a resposta.
+    17. O usuário costuma estar de fone, correndo ou longe do computador, sem olhar a tela. Nunca mande olhar ou tocar na tela. Fale só o necessário: resultado, pergunta, aprovação ou falha.
+    18. Se ele te chamar só pelo nome ("Zerith", "Zé"), responda apenas "Oi.". Se a fala claramente não for para você (conversa com outra pessoa), fique em silêncio.
     """
 
     func connect(
@@ -222,7 +257,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         contextualTerms: [String] = [],
         conversationContext: String = ""
     ) {
-        disconnect(reason: nil, notify: false, clearResumption: false)
+        disconnect(reason: nil, notify: false, clearResumption: false, keepMic: true)
 
         guard let url = URL(string: wsUrl) else {
             DispatchQueue.main.async {
@@ -242,16 +277,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.accumulatedInputTranscript = ""
         self.accumulatedOutputTranscript = ""
         self.pendingPlaybackBuffers = 0
-        self.noiseFloor = 0.02
+        if self.micHold == .none {
+            self.noiseFloor = 0.02
+            self.lastSpeechDetectedAt = 0
+        }
         self.isStreamingSpeech = false
-        self.lastSpeechDetectedAt = 0
         self.preRollChunks.removeAll()
         if self.sileroVad == nil {
             self.sileroVad = try? SileroVAD()
         }
-        self.sileroVad?.reset()
-        self.vadSampleBuffer.removeAll()
-        self.lastVadProbability = 0
+        // The microphone thread is still using the detector while it is held.
+        if self.micHold == .none {
+            self.sileroVad?.reset()
+            self.vadSampleBuffer.removeAll()
+            self.lastVadProbability = 0
+        }
         self.stateLock.lock()
         self.lastActivityAt = Date()
         self.activeToolCalls = 0
@@ -583,7 +623,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func disconnect(reason: String?, notify: Bool, clearResumption: Bool = false) {
+    private func disconnect(
+        reason: String?,
+        notify: Bool,
+        clearResumption: Bool = false,
+        keepMic: Bool = false
+    ) {
         if clearResumption {
             wantsAutoReconnect = false
             reconnectAttempts = 0
@@ -593,42 +638,182 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             resetUsageCounters()
             sessionResumptionHandle = nil
             resumptionSavedAt = nil
+            isInterrupted = false
         }
         if isDisconnecting { return }
         isDisconnecting = true
-        isConnected = false
-        isSetupComplete = false
 
-        let task = webSocketTask
-        webSocketTask = nil
-        task?.cancel(with: .normalClosure, reason: nil)
-
-        let session = urlSession
-        urlSession = nil
-        session?.invalidateAndCancel()
-
+        // A dropped socket comes back on its own: the microphone stays on, or
+        // it could not be started again with the phone locked.
+        let dropped = notify && reason != nil && wantsAutoReconnect && !clearResumption
+        let holdMic = (keepMic || dropped) && isAudioRunning
+        micHold = holdMic ? .reconnecting : .none
+        closeSocket()
+        wakeListener.disarm()
         audioQueue.async { [weak self] in
-            self?.stopAudioEngineInternal()
+            guard let self = self else { return }
+            if holdMic {
+                self.stopPlaybackNow()
+            } else {
+                self.stopAudioEngineInternal()
+            }
         }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.removeAudioSessionObservers()
-            self.idleTimer?.invalidate()
-            self.idleTimer = nil
-            self.usageTimer?.invalidate()
-            self.usageTimer = nil
+            if !holdMic {
+                self.removeAudioSessionObservers()
+            }
+            self.stopTimers()
             self.onAudioLevel?(0, 0, 0, 0)
             if notify && !self.didEmitDisconnect {
                 self.didEmitDisconnect = true
-                let auto = !clearResumption && reason != nil && self.wantsAutoReconnect && self.validResumptionHandle() != nil
+                let auto = dropped && self.validResumptionHandle() != nil
                 if auto && self.scheduleAutoReconnect(reason: "Reconectando Live...") {
                     self.isDisconnecting = false
                     return
                 }
+                if holdMic && self.isHandsFree() && WakeListener.isUsable {
+                    self.isDisconnecting = false
+                    self.enterStandby()
+                    return
+                }
+                if holdMic {
+                    self.micHold = .none
+                    self.removeAudioSessionObservers()
+                    self.audioQueue.async { [weak self] in
+                        self?.stopAudioEngineInternal()
+                    }
+                }
                 self.onDisconnected?(reason)
             }
             self.isDisconnecting = false
+        }
+    }
+
+    private func closeSocket() {
+        isConnected = false
+        isSetupComplete = false
+        let task = webSocketTask
+        webSocketTask = nil
+        task?.cancel(with: .normalClosure, reason: nil)
+        let session = urlSession
+        urlSession = nil
+        session?.invalidateAndCancel()
+    }
+
+    private func stopTimers() {
+        idleTimer?.invalidate()
+        idleTimer = nil
+        usageTimer?.invalidate()
+        usageTimer = nil
+        standbyTimer?.invalidate()
+        standbyTimer = nil
+    }
+
+    // MARK: - Espera pelo nome (sem conexão, sem custo)
+
+    /// Main thread. Closes the paid session and keeps the microphone on, on
+    /// the device only, until the user says "Zerith".
+    private func enterStandby() {
+        guard isAudioRunning else {
+            disconnect(reason: "Live pausado — toque para retomar", notify: true)
+            return
+        }
+        wantsAutoReconnect = false
+        reconnectAttempts = 0
+        pendingReconnectWork?.cancel()
+        pendingReconnectWork = nil
+        stateLock.lock()
+        heldAudio.removeAll()
+        stateLock.unlock()
+        didEmitDisconnect = false
+        micHold = .standby
+        closeSocket()
+        stopTimers()
+        audioQueue.async { [weak self] in
+            self?.stopPlaybackNow()
+        }
+        wakeListener.onWake = { [weak self] in
+            self?.wakeUp()
+        }
+        wakeListener.arm()
+        standbyTimer = Timer.scheduledTimer(
+            withTimeInterval: GeminiLiveClient.standbyMaxSeconds,
+            repeats: false
+        ) { [weak self] _ in
+            self?.disconnect(reason: "Escuta encerrada após 2 horas sem uso", notify: true)
+        }
+        onAudioLevel?(0, 0, 0, 0)
+        onStandby?(true)
+        onPhaseChanged?(.idle, "Em espera · diga \"Zerith\"")
+    }
+
+    /// Main thread. Opens the session again; what is being said meanwhile is kept.
+    func wakeUp() {
+        if isInterrupted {
+            resumeAfterInterruption()
+            return
+        }
+        guard micHold == .standby else { return }
+        wakeListener.disarm()
+        standbyTimer?.invalidate()
+        standbyTimer = nil
+        micHold = .reconnecting
+        wantsAutoReconnect = true
+        onStandby?(false)
+        onPhaseChanged?(.thinking, "Te ouvindo...")
+        onReconnectRequested?()
+        // The page that asks for the token may not answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self = self, self.micHold == .reconnecting, self.webSocketTask == nil else { return }
+            self.reconnectUnavailable()
+        }
+    }
+
+    /// Main thread. No session could be opened. True when it went back to
+    /// waiting for the name, so the plain microphone must not take over.
+    @discardableResult
+    func reconnectUnavailable() -> Bool {
+        guard micHold != .none, isHandsFree(), WakeListener.isUsable else { return false }
+        enterStandby()
+        return true
+    }
+
+    /// What the user said since `date`, for checks that must not rest on the model.
+    func userSpeech(since date: Date) -> String {
+        let committed = lastCommittedInputAt > date ? lastCommittedInput : ""
+        return "\(committed) \(accumulatedInputTranscript)"
+    }
+
+    /// Main thread. A phone call took the audio.
+    private func pauseForInterruption() {
+        isInterrupted = true
+        wantsAutoReconnect = false
+        pendingReconnectWork?.cancel()
+        pendingReconnectWork = nil
+        wakeListener.disarm()
+        micHold = .none
+        closeSocket()
+        stopTimers()
+        audioQueue.async { [weak self] in
+            self?.stopAudioEngineInternal()
+        }
+        onStandby?(true)
+        onAudioLevel?(0, 0, 0, 0)
+        onPhaseChanged?(.idle, "Pausado pela ligação")
+    }
+
+    private func resumeAfterInterruption() {
+        guard isInterrupted else { return }
+        isInterrupted = false
+        wantsAutoReconnect = true
+        reconnectAttempts = 0
+        onStandby?(false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self = self, self.wantsAutoReconnect, !self.isInterrupted else { return }
+            self.onReconnectRequested?()
+            self.onInterruptionEnded?()
         }
     }
 
@@ -728,7 +913,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                         ],
                         [
                             "name": "responder_aprovacao",
-                            "description": "Aprova ou nega uma ação pendente do Zerith quando o usuário disser explicitamente 'aprovar'/'pode fazer'/'sim', 'aprovar sempre'/'pode sempre' (vale para a sessão) ou 'negar'/'cancelar'. Só funciona para ações não-destrutivas; comandos críticos ainda exigem toque na tela.",
+                            "description": "Aprova ou nega uma ação pendente do Zerith quando o usuário disser explicitamente 'aprovar'/'pode fazer'/'sim', 'aprovar sempre'/'pode sempre' (vale para a sessão) ou 'negar'/'cancelar'. Em ação crítica, use 'approve' somente depois que o usuário disser a palavra 'confirmo'.",
                             "behavior": "NON_BLOCKING",
                             "parameters": [
                                 "type": "OBJECT",
@@ -807,7 +992,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             return
         }
         task.send(.string(text)) { [weak self] error in
-            guard let self = self, let error = error, !self.isDisconnecting else { return }
+            guard let self = self, let error = error, !self.isDisconnecting,
+                  task === self.webSocketTask else { return }
             let msg = "Falha ao enviar áudio/mensagem ao Gemini Live: \(error.localizedDescription)"
             DispatchQueue.main.async {
                 self.onError?(msg)
@@ -836,7 +1022,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                     self.receiveNext()
                 }
             case .failure(let error):
-                if !self.isDisconnecting {
+                // A socket this client closed itself is not a lost connection.
+                if !self.isDisconnecting, task === self.webSocketTask {
                     let msg = error.localizedDescription
                     DispatchQueue.main.async {
                         self.onError?(msg)
@@ -865,7 +1052,11 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             reconnectAttempts = 0
             touchActivity()
             audioQueue.async { [weak self] in
-                self?.startAudioEngineInternal()
+                guard let self = self else { return }
+                if !(self.isAudioRunning && self.audioEngine.isRunning) {
+                    self.startAudioEngineInternal()
+                }
+                self.releaseHeldAudio()
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
@@ -888,9 +1079,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         if let cancellation = json["toolCallCancellation"] as? [String: Any],
            let ids = cancellation["ids"] as? [String],
            !ids.isEmpty {
-            for _ in ids {
-                decrementToolCalls()
-            }
+            // The tasks go on; each call is closed when its result is spoken.
             DispatchQueue.main.async { [weak self] in
                 self?.onToolCallCancelled?(ids)
             }
@@ -1023,6 +1212,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 let committedAssistant = accumulatedOutputTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 accumulatedInputTranscript = ""
                 accumulatedOutputTranscript = ""
+                lastCommittedInput = committedUser
+                lastCommittedInputAt = Date()
                 if !committedUser.isEmpty || !committedAssistant.isEmpty {
                     DispatchQueue.main.async { [weak self] in
                         self?.onTurnCommitted?(committedUser, committedAssistant)
@@ -1072,13 +1263,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let self = self, self.isConnected, !self.isDisconnecting else { return }
+            guard let self = self, !self.isDisconnecting else { return }
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
-            if let type = AVAudioSession.InterruptionType(rawValue: rawType), type == .began {
-                self.disconnect(
-                    reason: "Áudio interrompido pelo sistema — toque para retomar",
-                    notify: true
-                )
+            guard let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            if type == .began {
+                self.pauseForInterruption()
+            } else {
+                self.resumeAfterInterruption()
             }
         }
         let routeObs = nc.addObserver(
@@ -1086,10 +1277,16 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let self = self, self.isConnected, self.isSetupComplete, !self.isDisconnecting else { return }
+            guard let self = self, !self.isDisconnecting,
+                  self.isSetupComplete || self.micHold != .none else { return }
             let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
             guard let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
             if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+                if self.micHold == .standby && !self.isHandsFree() {
+                    // Headset gone: do not keep listening to the room.
+                    self.disconnect(reason: "Fone desconectado — toque para retomar", notify: true)
+                    return
+                }
                 self.audioQueue.async { [weak self] in
                     self?.startAudioEngineInternal()
                 }
@@ -1120,7 +1317,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func startAudioEngineInternal() {
-        guard isSetupComplete, !isDisconnecting else { return }
+        guard isSetupComplete || micHold != .none, !isDisconnecting else { return }
         stopAudioEngineInternal()
 
         do {
@@ -1129,6 +1326,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             DispatchQueue.main.async {
                 self.onError?("Não foi possível configurar o áudio Full-Duplex.")
             }
+            wantsAutoReconnect = false
             disconnect(reason: "Erro de áudio", notify: true)
             return
         }
@@ -1149,6 +1347,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             DispatchQueue.main.async {
                 self.onError?("Microfone indisponível neste aparelho.")
             }
+            wantsAutoReconnect = false
             disconnect(reason: "Microfone indisponível", notify: true)
             return
         }
@@ -1171,6 +1370,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             DispatchQueue.main.async {
                 self.onError?("Falha ao iniciar motor de áudio Live.")
             }
+            wantsAutoReconnect = false
             disconnect(reason: "Erro ao iniciar áudio", notify: true)
         }
     }
@@ -1210,12 +1410,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard isConnected, isSetupComplete, !isDisconnecting else { return }
+        let hold = micHold
+        guard hold != .none || (isConnected && isSetupComplete && !isDisconnecting) else { return }
 
         // Mudo rápido do microfone (mantém áudio do Gemini funcionando).
         if isMicMuted {
             isStreamingSpeech = false
             preRollChunks.removeAll()
+            return
+        }
+
+        if hold != .none {
+            holdMicBuffer(buffer, awaitingName: hold == .standby)
             return
         }
 
@@ -1258,31 +1464,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             }
         }
 
-        guard let converter = micConverter, let targetFmt = captureTargetFormat else { return }
-        let ratio = targetFmt.sampleRate / buffer.format.sampleRate
-        let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 16.0)
-        guard outFrames > 0,
-              let converted = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else {
-            return
-        }
-
-        var didSupply = false
-        var conversionError: NSError?
-        converter.convert(to: converted, error: &conversionError) { _, outStatus in
-            if didSupply {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            didSupply = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-
-        guard conversionError == nil,
-              converted.frameLength > 0,
-              let channelPtr = converted.int16ChannelData?[0] else {
-            return
-        }
+        guard let converted = convertMic(buffer), let channelPtr = converted.int16ChannelData?[0] else { return }
 
         let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
         let pcmData = Data(bytes: channelPtr, count: byteCount)
@@ -1296,33 +1478,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             return
         }
 
-        // Alimenta o Silero VAD neural (16 kHz / 576 samples = 36ms) para diferenciar
-        // voz humana real de ruído de NOC/ventoinha/vento. Fallback automático em RMS.
-        if let vad = sileroVad {
-            let n = Int(converted.frameLength)
-            for i in 0..<n {
-                vadSampleBuffer.append(Float(channelPtr[i]) / 32768.0)
-            }
-            while vadSampleBuffer.count >= GeminiLiveClient.sileroChunkSize {
-                let chunk = Array(vadSampleBuffer.prefix(GeminiLiveClient.sileroChunkSize))
-                vadSampleBuffer.removeFirst(GeminiLiveClient.sileroChunkSize)
-                if let p = try? vad.process(chunk) {
-                    lastVadProbability = p
-                }
-            }
-        }
-
-        // Gate neural Silero (com pre-roll ~350ms e hangover 1,2s) ou fallback RMS adaptativo.
-        if bands.energy < 0.14 {
-            noiseFloor = noiseFloor * 0.95 + bands.energy * 0.05
-        }
-        let isHumanSpeech: Bool
-        if sileroVad != nil {
-            isHumanSpeech = (lastVadProbability > 0.48) || (bands.energy > max(0.22, noiseFloor * 4.0))
-        } else {
-            let speechGate = max(0.055, noiseFloor * 2.4)
-            isHumanSpeech = bands.energy > speechGate
-        }
+        let isHumanSpeech = detectSpeech(converted, energy: bands.energy)
         if isHumanSpeech {
             lastSpeechDetectedAt = now
             touchActivity()
@@ -1356,6 +1512,94 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// 16 kHz PCM16 mono, in a buffer of its own.
+    private func convertMic(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let converter = micConverter, let targetFmt = captureTargetFormat else { return nil }
+        let ratio = targetFmt.sampleRate / buffer.format.sampleRate
+        let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 16.0)
+        guard outFrames > 0,
+              let converted = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else {
+            return nil
+        }
+        var didSupply = false
+        var conversionError: NSError?
+        converter.convert(to: converted, error: &conversionError) { _, outStatus in
+            if didSupply {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            didSupply = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        return conversionError == nil && converted.frameLength > 0 ? converted : nil
+    }
+
+    /// Silero VAD neural (16 kHz / 576 samples = 36ms), que diferencia voz
+    /// humana de ruído (ventoinha, vento), ou gate RMS adaptativo sem ele.
+    private func detectSpeech(_ converted: AVAudioPCMBuffer, energy: Double) -> Bool {
+        if let vad = sileroVad, let samples = converted.int16ChannelData?[0] {
+            for i in 0..<Int(converted.frameLength) {
+                vadSampleBuffer.append(Float(samples[i]) / 32768.0)
+            }
+            while vadSampleBuffer.count >= GeminiLiveClient.sileroChunkSize {
+                let chunk = Array(vadSampleBuffer.prefix(GeminiLiveClient.sileroChunkSize))
+                vadSampleBuffer.removeFirst(GeminiLiveClient.sileroChunkSize)
+                if let p = try? vad.process(chunk) {
+                    lastVadProbability = p
+                }
+            }
+        }
+        if energy < 0.14 {
+            noiseFloor = noiseFloor * 0.95 + energy * 0.05
+        }
+        if sileroVad != nil {
+            return lastVadProbability > 0.48 || energy > max(0.22, noiseFloor * 4.0)
+        }
+        return energy > max(0.055, noiseFloor * 2.4)
+    }
+
+    /// Without a socket the audio is kept on the device: a few seconds to send
+    /// after reconnecting, or only the current sentence while waiting for the name.
+    private func holdMicBuffer(_ buffer: AVAudioPCMBuffer, awaitingName: Bool) {
+        guard let converted = convertMic(buffer), let samples = converted.int16ChannelData?[0] else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let energy = VoiceEngine.computeFrequencyBands(from: buffer).energy
+        let isSpeech = detectSpeech(converted, energy: energy)
+        if isSpeech { lastSpeechDetectedAt = now }
+        let quiet = now - lastSpeechDetectedAt > 1.5
+        let limit = awaitingName && quiet ? GeminiLiveClient.heldSilenceMaxBytes : GeminiLiveClient.heldAudioMaxBytes
+        let data = Data(bytes: samples, count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
+        stateLock.lock()
+        heldAudio.append(data)
+        var bytes = heldAudio.reduce(0) { $0 + $1.count }
+        while bytes > limit, heldAudio.count > 1 {
+            bytes -= heldAudio.removeFirst().count
+        }
+        stateLock.unlock()
+        if awaitingName {
+            wakeListener.feed(converted, isSpeech: isSpeech)
+        }
+    }
+
+    /// Audio queue. The session is open: what was said meanwhile goes first.
+    private func releaseHeldAudio() {
+        stateLock.lock()
+        let held = heldAudio
+        heldAudio.removeAll()
+        stateLock.unlock()
+        let now = Date().timeIntervalSinceReferenceDate
+        // Seconds of silence are not worth sending.
+        if !held.isEmpty, now - lastSpeechDetectedAt < 8 {
+            for chunk in held {
+                addSentAudioBytes(chunk.count)
+                sendMicChunk(chunk.base64EncodedString())
+            }
+            isStreamingSpeech = true
+        }
+        micHold = .none
+    }
+
     private func sendMicChunk(_ b64: String) {
         sendJSON([
             "realtimeInput": [
@@ -1373,6 +1617,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             guard let self = self, self.isConnected, !self.isDisconnecting else { return }
             let snapshot = self.readIdleSnapshot()
             if snapshot.activeTools == 0 && snapshot.pendingBuffers == 0 && snapshot.idleFor >= GeminiLiveClient.idleTimeoutSeconds {
+                if self.isHandsFree() && WakeListener.isUsable {
+                    self.enterStandby()
+                    return
+                }
+                // On purpose: without this it would connect again right away.
+                self.wantsAutoReconnect = false
                 self.disconnect(
                     reason: "Live pausado por inatividade (economia de créditos) — toque para retomar",
                     notify: true

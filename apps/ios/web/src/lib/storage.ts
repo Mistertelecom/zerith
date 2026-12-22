@@ -38,6 +38,7 @@ export const PREF_KEYS = {
   voiceGeminiVoice: 'zerith.voice.geminiVoice',
   voiceOrbStyle: 'zerith.voice.orbStyle',
   voiceNarration: 'zerith.voice.narration',
+  voiceModel: 'zerith.voice.model',
   voiceSessionId: 'zerith.voice.sessionId',
   voiceContextCache: 'zerith.voice.contextCache',
   voiceMetrics: 'zerith.voice.metrics',
@@ -181,6 +182,14 @@ export function setPref(key: string, value: string): void {
 
 export function removePref(key: string): void {
   safeRemove(key);
+}
+
+/**
+ * Voice runs like the PC does: routine work goes ahead and only what is
+ * dangerous asks. A mode the user picked in the app still wins.
+ */
+export function getVoiceTurnMode(): TurnMode {
+  return safeGet(PREF_KEYS.turnMode) ? getTurnMode() : 'autoSafe';
 }
 
 export function getTurnMode(): TurnMode {

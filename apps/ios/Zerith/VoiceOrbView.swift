@@ -987,6 +987,10 @@ private struct VoiceFullscreenView: View {
     }
 
     private func handlePrimaryOrbTap() {
+        if voice.isLiveStandby {
+            voice.wakeLive()
+            return
+        }
         if voice.isLiveModeActive && voice.phase == .speaking {
             voice.interruptLiveSpeechOnly()
             return
@@ -1006,7 +1010,8 @@ private struct VoiceFullscreenView: View {
             voice.interrupt()
             voice.startListening()
         case .thinking, .acting:
-            voice.interrupt()
+            // Adds to the running task. Stopping it has its own button.
+            voice.startListening()
         case .approval:
             break
         case .idle, .error:
@@ -1018,9 +1023,13 @@ private struct VoiceFullscreenView: View {
         if voice.isLiveModeActive && voice.phase == .speaking {
             return "hand.raised.fill"
         }
+        if voice.isLiveModeActive && !voice.isLiveStandby && voice.phase != .approval {
+            // What the tap does here is mute the microphone.
+            return voice.isMicMuted ? "mic.slash.fill" : "mic.fill"
+        }
         switch voice.phase {
         case .listening: return "arrow.up"
-        case .thinking, .acting: return "stop.fill"
+        case .thinking, .acting: return "mic.fill"
         default: return "waveform"
         }
     }
@@ -1029,10 +1038,13 @@ private struct VoiceFullscreenView: View {
         if voice.isLiveModeActive && voice.phase == .speaking {
             return "Cortar fala"
         }
+        if voice.isLiveModeActive && !voice.isLiveStandby && voice.phase != .approval {
+            return voice.isMicMuted ? "Reativar microfone" : "Silenciar microfone"
+        }
         switch voice.phase {
         case .listening: return "Enviar agora"
         case .speaking: return "Interromper e falar"
-        case .thinking, .acting: return "Cancelar"
+        case .thinking, .acting: return "Complementar a tarefa"
         default: return "Falar"
         }
     }

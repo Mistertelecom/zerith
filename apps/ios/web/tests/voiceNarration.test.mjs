@@ -120,15 +120,18 @@ test('texto duplicado em 60s é suprimido por normalização', () => {
   assert.equal(normalizeSpeech('Conexão restabelecida!'), normalizeSpeech('conexao restabelecida'));
 });
 
-test('modo silencioso só mantém tela/aprovação e nunca narra progresso ou check-in', () => {
+test('modo silencioso não narra etapas: um único aviso se demorar, e só', () => {
   const t = makeNarrator('quiet');
   t.setNow(5000);
   assert.equal(t.narrator.onToolCall('c1', 'net_connect', { device: 'OLT-01' }), null);
   assert.equal(t.narrator.onTaskSubject('Verificar ONT'), null);
   assert.equal(t.narrator.onNotice('Conexão restabelecida.'), null);
   assert.equal(t.narrator.onToolProgress('c1', 'net_connect', 'aguardando resposta'), null);
-  t.setNow(120000);
-  assert.equal(t.narrator.flushDue(120000), null);
+  assert.equal(t.narrator.onToolResult('c1', 'net_connect', false, 'timeout'), null);
+  assert.equal(t.narrator.flushDue(44000), null);
+  assert.equal(t.narrator.flushDue(45000)?.text, 'Ainda estou nisso, te aviso.');
+  t.setNow(600000);
+  assert.equal(t.narrator.flushDue(600000), null);
 
   const approval = t.narrator.onApproval('run_command', 'reiniciar a OLT');
   assert.ok(approval);
@@ -199,7 +202,7 @@ test('aprovação pausa narração; decisão retoma sem emendar status antigo', 
   const approval = t.narrator.onApproval('run_command', 'reiniciar OLT-CENTRO');
   assert.ok(approval);
   assert.equal(approval.speak, false);
-  assert.match(approval.text, /confirmação para executar o comando/);
+  assert.equal(approval.text, 'Posso executar o comando em OLT-CENTRO? Diga aprovar ou cancelar.');
   assert.equal(t.narrator.snapshot(5000).pendingApproval, true);
 
   t.setNow(20000);
@@ -246,21 +249,19 @@ test('pergunta do Zerith vira marco falado, com opções e dedupe', () => {
   assert.equal(q.speak, true);
   assert.match(q.text, /Qual ONT devo liberar\?/);
   assert.match(q.text, /Opções: Porta 1, Porta 2\./);
-  assert.match(q.text, /por voz ou pelo chat/);
   assert.equal(t.narrator.snapshot(5000).lastText, q.text);
 
   t.setNow(9000);
   assert.equal(t.narrator.onQuestion('Qual ONT devo liberar?', ['Porta 1', 'Porta 2'], true), null);
 
   t.setNow(60000);
-  const multi = t.narrator.onQuestion('Qual cliente?', [], false);
-  assert.ok(multi);
-  assert.match(multi.text, /Responda pelo chat/);
-  assert.doesNotMatch(multi.text, /por voz/);
+  assert.equal(t.narrator.onQuestion('Qual cliente')?.text, 'Pergunta do Zerith: Qual cliente?');
 });
 
 test('cue de status fixo é exato e remove aspas do texto', () => {
   const cue = formatFixedStatusCue({ id: 'turn-1:phase:2', text: 'Conectando a OLT "CENTRO".' });
   assert.match(cue, /^\[STATUS FIXO #turn-1:phase:2 — leia exatamente o texto abaixo, uma única vez, sem acrescentar, resumir ou repetir: "Conectando a OLT CENTRO\."\]$/);
-  assert.equal(approvalSpeech('run_command', 'reiniciar a OLT (OLT-CENTRO)'), 'Preciso da sua confirmação para executar o comando em OLT-CENTRO.');
+  assert.match(approvalSpeech('terminal_send', 'reboot em OLT-CENTRO', 'critical'), /^Ação crítica: reboot em OLT-CENTRO\. Para executar, diga confirmo\./);
+  // A secret in the command never reaches the voice.
+  assert.doesNotMatch(approvalSpeech('terminal_send', 'reset senha=abc123', 'critical'), /abc123/);
 });

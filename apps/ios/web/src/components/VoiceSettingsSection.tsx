@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Activity, Check, ChevronRight, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, ShieldCheck, Volume2 } from 'lucide-react';
+import { Activity, Check, ChevronRight, Cpu, Infinity as InfinityIcon, Loader2, Mic, Play, Radio, ShieldAlert, ShieldCheck, Volume2 } from 'lucide-react';
 import { useApp } from '../app-context';
+import { ModelPickerSheet } from './Pickers';
 import { BottomSheet } from './Sheet';
 import { nativeVoicePlayAudio, nativeVoiceSetConfig, nativeVoiceSpeak, onNativeLifecycle } from '../lib/bridge';
-import { getPref, PREF_KEYS, setPref } from '../lib/storage';
+import { getPref, getVoiceTurnMode, PREF_KEYS, setPref } from '../lib/storage';
 import { formatVoiceMetrics, loadVoiceDiagnostics } from '../lib/voiceDiagnostics';
-import type { VoiceModelInfo, VoiceModelsResponse } from '../lib/types';
+import type { ModelInfo, VoiceModelInfo, VoiceModelsResponse } from '../lib/types';
 import type { VoiceNarrationMode } from '../lib/voiceNarration';
 
 const GEMINI_LIVE_VOICES: Array<{ id: string; label: string; note: string }> = [
@@ -23,9 +24,9 @@ const ORB_STYLES: Array<{ id: string; label: string; note: string }> = [
 ];
 
 const NARRATION_MODES: Array<{ id: VoiceNarrationMode; label: string; note: string }> = [
-  { id: 'balanced', label: 'Equilibrado (padrão)', note: 'Fala só marcos reais: início, troca de alvo, falha e espera longa. Nunca repete frase.' },
-  { id: 'quiet', label: 'Silencioso', note: 'Só fala o resultado final e aprovações. Marcos de progresso ficam apenas na tela.' },
-  { id: 'detailed', label: 'Detalhado', note: 'Inclui passos do plano e check-ins de espera mais frequentes (até 3 por tarefa).' },
+  { id: 'quiet', label: 'Só o necessário (padrão)', note: 'Resultado, pergunta, aprovação e falha. Um único aviso se a tarefa demorar.' },
+  { id: 'balanced', label: 'Principais etapas', note: 'Também fala quando muda de equipamento, quando uma etapa falha e em espera longa.' },
+  { id: 'detailed', label: 'Detalhado', note: 'Inclui os passos do plano e avisos de espera mais frequentes.' },
 ];
 
 function isRateLimitError(err: unknown): boolean {
@@ -38,11 +39,13 @@ export function VoiceSettingsSection() {
   const client = app.client;
   const [catalog, setCatalog] = useState<VoiceModelsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | 'orbStyle' | 'narration' | null>(null);
+  const [picker, setPicker] = useState<'tts' | 'stt' | 'geminiVoice' | 'orbStyle' | 'narration' | 'agent' | null>(null);
+  const [agentModels, setAgentModels] = useState<ModelInfo[]>([]);
+  const [agentModel, setAgentModel] = useState<string>(() => getPref(PREF_KEYS.voiceModel) || '');
   const [testing, setTesting] = useState(false);
   const [narrationMode, setNarrationMode] = useState<VoiceNarrationMode>(() => {
     const raw = getPref(PREF_KEYS.voiceNarration);
-    return raw === 'quiet' || raw === 'detailed' ? raw : 'balanced';
+    return raw === 'balanced' || raw === 'detailed' ? raw : 'quiet';
   });
   const [diagnostics, setDiagnostics] = useState(() => loadVoiceDiagnostics());
 
@@ -69,7 +72,7 @@ export function VoiceSettingsSection() {
     () => getPref(PREF_KEYS.voiceGeminiLive) !== '0',
   );
   const [autoSafeEnabled, setAutoSafeEnabled] = useState<boolean>(
-    () => getPref(PREF_KEYS.turnMode) === 'autoSafe',
+    () => getVoiceTurnMode() === 'autoSafe',
   );
 
   useEffect(() => {
@@ -96,6 +99,12 @@ export function VoiceSettingsSection() {
         });
     };
     loadModels(true);
+    client
+      .bootstrap()
+      .then((b) => {
+        if (alive) setAgentModels(b.models || []);
+      })
+      .catch(() => undefined);
     const off = onNativeLifecycle((state) => {
       if (state === 'active') loadModels(false);
     });
@@ -183,6 +192,13 @@ export function VoiceSettingsSection() {
     setPicker(null);
     const label = ORB_STYLES.find((s) => s.id === styleId)?.label || styleId;
     app.toast(`Estilo do Orb: ${label}`, 'success');
+  };
+
+  const chooseAgentModel = (id: string) => {
+    setAgentModel(id);
+    setPref(PREF_KEYS.voiceModel, id);
+    app.haptic('selection');
+    setPicker(null);
   };
 
   const chooseNarrationMode = (mode: VoiceNarrationMode) => {
@@ -348,6 +364,27 @@ export function VoiceSettingsSection() {
           type="button"
           className="setting-row setting-row--link"
           style={linkRowStyle}
+          onClick={() => setPicker('agent')}
+          disabled={!agentModels.length}
+        >
+          <span className="setting-label-icon" aria-hidden="true">
+            <Cpu size={16} />
+          </span>
+          <span className="setting-row-text">
+            <span className="setting-label">Modelo das tarefas por voz</span>
+            <span className="setting-desc" style={{ display: 'block' }}>
+              {agentModel ? agentModels.find((m) => m.id === agentModel)?.label || agentModel : 'O mesmo do computador'}
+            </span>
+          </span>
+          <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
+        </button>
+
+        <div className="setting-divider" role="separator" />
+
+        <button
+          type="button"
+          className="setting-row setting-row--link"
+          style={linkRowStyle}
           onClick={() => setPicker('narration')}
         >
           <span className="setting-label-icon" aria-hidden="true">
@@ -356,7 +393,7 @@ export function VoiceSettingsSection() {
           <span className="setting-row-text">
             <span className="setting-label">Narração da voz</span>
             <span className="setting-desc" style={{ display: 'block' }}>
-              {NARRATION_MODES.find((m) => m.id === narrationMode)?.label || narrationMode} · marcos reais, sem frases repetidas
+              {NARRATION_MODES.find((m) => m.id === narrationMode)?.label || narrationMode}
             </span>
           </span>
           <ChevronRight size={16} className="picker-chev" aria-hidden="true" />
@@ -418,12 +455,12 @@ export function VoiceSettingsSection() {
           </span>
           <div className="setting-row-text">
             <strong className="setting-label" id="voice-continuous-label">
-              Modo contínuo (mãos-livres)
+              Mãos livres
             </strong>
             <p className="setting-desc">
               {continuousMode
-                ? 'Volta a ouvir automaticamente após o Zerith terminar de falar.'
-                : 'Toque no orb para falar novamente após cada resposta.'}
+                ? 'Sempre em escuta enquanto a voz estiver aberta: em silêncio, espera você dizer "Zerith". Funciona com a tela bloqueada.'
+                : 'Liga sozinho com fone de ouvido. No alto-falante, a voz pausa depois de 45 s em silêncio.'}
             </p>
           </div>
           <button
@@ -453,7 +490,7 @@ export function VoiceSettingsSection() {
             </strong>
             <p className="setting-desc">
               {autoSafeEnabled
-                ? 'SSH/OLT rotineiros (inclusive login com senha do cofre em terminal de rede), edições e MCP rodam direto; reboot, reset, delete, rm -rf, credenciais locais e configs críticas ainda pedem toque.'
+                ? 'SSH/OLT rotineiros (inclusive login com senha do cofre em terminal de rede), edições e MCP rodam direto; reboot, reset, delete, rm -rf, credenciais locais e configs críticas ainda pedem a sua aprovação.'
                 : 'Ative para evitar aprovações repetitivas em voz e chat mantendo travas de segurança contra comandos destrutivos.'}
             </p>
           </div>
@@ -481,7 +518,7 @@ export function VoiceSettingsSection() {
             </strong>
             <p className="setting-desc">
               {voiceApproval
-                ? 'Ativa para ações simples ("aprovar"/"cancelar"); "aprovar sempre" libera a sessão. Críticas pedem toque.'
+                ? 'Diga "aprovar" ou "cancelar". Ação crítica só roda com a palavra "confirmo".'
                 : 'Desativada — toda aprovação exige toque no botão.'}
             </p>
           </div>
@@ -544,7 +581,17 @@ export function VoiceSettingsSection() {
         </button>
       </div>
 
-      {picker === 'narration' ? (
+      {picker === 'agent' ? (
+        <ModelPickerSheet
+          models={[{ id: '', label: 'O mesmo do computador', provider: 'Padrão' }, ...agentModels]}
+          selected={agentModel}
+          onSelect={chooseAgentModel}
+          onClose={() => setPicker(null)}
+          title="Modelo das tarefas por voz"
+          eyebrow="Voz"
+          description="Consultas rápidas de rede funcionam bem no Modo Rede, se você já o configurou no computador."
+        />
+      ) : picker === 'narration' ? (
         <BottomSheet
           dismissible
           ariaLabel="Narração da voz"
@@ -554,11 +601,10 @@ export function VoiceSettingsSection() {
           onDismiss={() => setPicker(null)}
         >
           <div className="picker-head">
-            <span className="eyebrow">Narração determinística</span>
-            <h2 className="picker-title">Quanta atualização falar durante a tarefa</h2>
+            <span className="eyebrow">Fala durante a tarefa</span>
+            <h2 className="picker-title">O que o Zerith fala</h2>
             <p className="picker-desc">
-              Marcos reais (início, alvo, falha, espera longa) são falados uma única vez cada, com cooldown e sem repetir.
-              O status visual no orb continua sempre atualizado.
+              O andamento aparece sempre na tela. Para ouvir, pergunte “como está?”.
             </p>
           </div>
           <div className="picker-list" role="listbox" aria-label="Modos de narração">

@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 8795 --strictPort",
     "typecheck": "tsc --noEmit",
-    "test:voice": "node --experimental-strip-types --test tests/voiceNarration.test.mjs tests/startTurnOnce.test.mjs",
+    "test:voice": "node --experimental-strip-types --test tests/voiceNarration.test.mjs tests/startTurnOnce.test.mjs tests/voiceDialog.test.mjs tests/voiceController.test.mjs",
     "capture": "node scripts/capture.mjs",
     "e2e": "node scripts/e2e.mjs",
     "test:real": "node scripts/test-real.mjs",

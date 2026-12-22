@@ -124,6 +124,13 @@ final class AppModel: NSObject, ObservableObject {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.setURLSchemeHandler(handler, forURLScheme: BundleSchemeHandler.scheme)
 
+        // The page runs the voice tasks, and iOS freezes it when the phone
+        // locks even while the app itself goes on (background audio). No public
+        // API changes that; on a system without this one the page just freezes.
+        if configuration.responds(to: NSSelectorFromString("_setAlwaysRunsAtForegroundPriority:")) {
+            configuration.setValue(true, forKey: "alwaysRunsAtForegroundPriority")
+        }
+
         let createdWebView = WKWebView(frame: .zero, configuration: configuration)
         self.webView = createdWebView
         super.init()
@@ -317,8 +324,8 @@ final class AppModel: NSObject, ObservableObject {
     func handleAppDidEnterBackground() {
         isAppActive = false
         if !voiceEngine.isLiveModeActive {
+            // A result being spoken goes on with the phone locked.
             voiceEngine.stopListening(clearTranscript: false)
-            voiceEngine.cancelSpeech()
         }
         updatePrivacyShield()
         notifyLifecycle("background")
@@ -610,6 +617,10 @@ final class AppModel: NSObject, ObservableObject {
             }
             resolve(id, value: true)
 
+        case "voiceLiveUnavailable":
+            voiceEngine.liveUnavailable()
+            resolve(id, value: true)
+
         case "voiceStopLive":
             voiceEngine.stopGeminiLive()
             resolve(id, value: true)
@@ -667,8 +678,9 @@ final class AppModel: NSObject, ObservableObject {
                 let title = AppModel.nonEmptyString(params["title"]) ?? "Aprovação necessária"
                 let detail = (params["detail"] as? String) ?? ""
                 let allowVoiceConfirm = (params["allowVoiceConfirm"] as? Bool) ?? false
+                let critical = (params["critical"] as? Bool) ?? false
                 let speech = (params["speech"] as? String) ?? ""
-                voiceEngine.applyApproval(VoiceApprovalRequest(turnId: turnId, approvalId: approvalId, title: title, detail: detail, allowVoiceConfirm: allowVoiceConfirm, speech: speech))
+                voiceEngine.applyApproval(VoiceApprovalRequest(turnId: turnId, approvalId: approvalId, title: title, detail: detail, allowVoiceConfirm: allowVoiceConfirm, critical: critical, speech: speech))
             } else {
                 voiceEngine.applyApproval(nil)
             }

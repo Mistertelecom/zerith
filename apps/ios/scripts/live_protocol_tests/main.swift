@@ -46,3 +46,27 @@ let emptyPayload = GeminiLiveProtocol.functionResponsePayload(
 expect(JSONSerialization.isValidJSONObject(emptyPayload), "payload com unicode válido")
 
 print("OK: GeminiLiveProtocol tests (functionResponse scheduling/will_continue + connection epoch)")
+
+// 3. Aprovação por voz: ação crítica só com "confirmo".
+for said in ["sim", "pode", "Pode, sim.", "aprovar", "Confirmo!"] {
+    expect(VoiceConsent.decide(said, critical: false) == "approve", "\(said) aprova ação comum")
+}
+expect(VoiceConsent.decide("aprovar sempre", critical: false) == "approve_session", "sempre vale para a sessão")
+for said in ["não", "não aprovar", "cancela", "melhor cancelar"] {
+    expect(VoiceConsent.decide(said, critical: false) == "deny", "\(said) nega")
+}
+expect(VoiceConsent.decide("pode ser que a outra esteja com problema", critical: false) == nil, "conversa não aprova")
+expect(VoiceConsent.decide("", critical: false) == nil, "silêncio não aprova")
+for said in ["sim", "pode", "aprovar sempre", "ok"] {
+    expect(VoiceConsent.decide(said, critical: true) == nil, "\(said) não basta para ação crítica")
+}
+expect(VoiceConsent.decide("Eu confirmo.", critical: true) == "approve", "confirmo aprova ação crítica")
+expect(VoiceConsent.decide("não confirmo", critical: true) == "deny", "negação vence")
+
+// 4. Nome que acorda a voz em espera.
+for said in ["Zerith", "ei Zerite, como está?", "Zé Rite veja a OLT", "Olá Zé", "Zenite abre o Google"] {
+    expect(VoiceWake.matches(said), "\(said) acorda")
+}
+for said in ["o zero está errado", "a série terminou", "fui na casa do Zé", "bom dia", ""] {
+    expect(!VoiceWake.matches(said), "\(said) não acorda")
+}

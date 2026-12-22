@@ -57,6 +57,9 @@ interface PendingDue {
   expiresAt: number;
 }
 
+/** Long enough that silence starts to feel like a failure. */
+const STILL_WORKING_MS = 45_000;
+
 const SECRET_WORD_RE = /(senha|password|passwd|passcode|token|secret|segredo|api[_-]?key|chave|authorization|bearer|cookie|credential)/i;
 const WAIT_CHUNK_RE = /(executando h[aá]\s+\d+|sem nova sa[ií]da|aguardando|waiting|timed? ?out|timeout|tentando novamente|retrying|conectando|connecting|sem resposta)/i;
 const APPROVAL_TARGET_RE = /\b(ONT|ONU|OLT|CTO|MikroTik|Huawei|ZTE|Fiberhome|Parks|porta|cliente)\b(?:[\s:#-]+([A-Za-z0-9À-ÿ_.-]{1,32}))?/gi;
@@ -311,13 +314,21 @@ function friendlyApprovalAction(tool: string): string {
   return 'continuar esta ação';
 }
 
-/** Frase curta para o bloqueio de aprovação; o card na tela traz os detalhes. */
-export function approvalSpeech(tool: string, summary: string): string {
+export type ApprovalByVoice = 'simple' | 'critical' | 'touch';
+
+/**
+ * What is said when an action waits for approval. With no screen in sight the
+ * sentence must carry the target, and a critical action also says what it is.
+ */
+export function approvalSpeech(tool: string, summary: string, how: ApprovalByVoice = 'simple'): string {
   const action = friendlyApprovalAction(tool);
   const target = approvalTarget(summary);
-  return target
-    ? `Preciso da sua confirmação para ${action} em ${target}.`
-    : `Preciso da sua confirmação para ${action}.`;
+  const what = target ? `${action} em ${target}` : action;
+  if (how === 'critical') {
+    const detail = sanitizeSpeechText(summary, 110).replace(/[.…\s]+$/, '');
+    return `Ação crítica: ${detail || what}. Para executar, diga confirmo. Para desistir, diga cancelar.`;
+  }
+  return how === 'touch' ? `Preciso que você aprove na tela: ${what}.` : `Posso ${what}? Diga aprovar ou cancelar.`;
 }
 
 /** Texto enviado ao Gemini Live: frase fixa, sem espaço para o modelo inventar status. */
@@ -351,8 +362,9 @@ export class VoiceNarrator {
   private lastFailureAt = 0;
   private lastTaskKey = '';
   private lastStatusText = '';
+  private toldStillWorking = false;
 
-  constructor(clock: () => number = () => Date.now(), modeGetter: () => VoiceNarrationMode = () => 'balanced') {
+  constructor(clock: () => number = () => Date.now(), modeGetter: () => VoiceNarrationMode = () => 'quiet') {
     this.clock = clock;
     this.modeGetter = modeGetter;
   }
@@ -376,11 +388,12 @@ export class VoiceNarrator {
     this.lastFailureAt = startedAt - 60_000;
     this.lastTaskKey = '';
     this.lastStatusText = '';
+    this.toldStillWorking = false;
   }
 
   private get mode(): VoiceNarrationMode {
     const m = this.modeGetter();
-    return m === 'quiet' || m === 'detailed' || m === 'balanced' ? m : 'balanced';
+    return m === 'quiet' || m === 'detailed' || m === 'balanced' ? m : 'quiet';
   }
 
   private get cooldownMs(): number {
@@ -550,6 +563,7 @@ export class VoiceNarrator {
     this.pending = null;
     this.waitSince = null;
     const text = approvalSpeech(tool, summary);
+    this.toldStillWorking = true;
     const m = this.createMilestone(
       'blocker',
       text,
@@ -577,7 +591,7 @@ export class VoiceNarrator {
     this.lastSpokenAt = Math.max(this.lastSpokenAt, now);
   }
 
-  onQuestion(question: string, optionLabels: string[] = [], allowVoice = true): VoiceMilestone | null {
+  onQuestion(question: string, optionLabels: string[] = []): VoiceMilestone | null {
     const clean = cleanLabel(question, 160);
     if (!clean) return null;
     const opts = optionLabels
@@ -585,11 +599,10 @@ export class VoiceNarrator {
       .map((o) => cleanLabel(o, 32))
       .filter(Boolean);
     const optionsPart = opts.length > 0 ? ` Opções: ${opts.join(', ')}.` : '';
-    const answerPart = allowVoice ? ' Responda por voz ou pelo chat.' : ' Responda pelo chat.';
     const now = this.clock();
     const m = this.createMilestone(
       'blocker',
-      `O Zerith pausou com uma pergunta: ${clean}.${optionsPart}${answerPart}`,
+      `Pergunta do Zerith: ${/[.?!]$/.test(clean) ? clean : `${clean}?`}${optionsPart}`,
       `question:${clean.toLowerCase()}`,
       'Pergunta do Zerith · aguardando resposta',
       95,
@@ -663,7 +676,8 @@ export class VoiceNarrator {
         return null;
       }
     }
-    if (this.mode === 'quiet' || this.waitSince === null) return null;
+    if (this.mode === 'quiet') return this.stillWorking(now);
+    if (this.waitSince === null) return null;
     const maxCheckIns = this.mode === 'detailed' ? 3 : 2;
     if (this.waitCheckIns >= maxCheckIns) return null;
     const minWait = this.mode === 'detailed' ? 15_000 : 25_000;
@@ -692,6 +706,14 @@ export class VoiceNarrator {
       this.waitCheckIns += 1;
     }
     return accepted;
+  }
+
+  /** The one thing the quiet mode says on its own: the task is still running. */
+  private stillWorking(now: number): VoiceMilestone | null {
+    if (this.toldStillWorking || now - this.startedAt < STILL_WORKING_MS) return null;
+    this.toldStillWorking = true;
+    const m = this.createMilestone('wait', 'Ainda estou nisso, te aviso.', 'still', 'Ainda em execução', 30, 15_000, true, now);
+    return m ? this.accept(m, now) : null;
   }
 
   finish(): void {

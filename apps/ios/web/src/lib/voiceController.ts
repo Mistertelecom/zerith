@@ -4,6 +4,7 @@ import {
   nativeVoiceCancelSpeech,
   nativeVoiceLiveCue,
   nativeVoiceLiveToolResult,
+  nativeVoiceLiveUnavailable,
   nativeVoicePlayAudio,
   nativeVoiceSetApproval,
   nativeVoiceSetConfig,
@@ -18,7 +19,9 @@ import {
   type NativeVoiceToolActivity,
 } from './bridge';
 import { friendlyError } from './errors';
-import { getPref, getTurnMode, PREF_KEYS, setPref } from './storage';
+import { followTurn } from './followTurn';
+import { getPref, getVoiceTurnMode, PREF_KEYS, setPref } from './storage';
+import { readQuestions, spokenIntent, type SpokenQuestions } from './voiceDialog';
 import { cleanForSpeech, SentenceSplitter } from './voiceSentences';
 import {
   VoiceNarrator,
@@ -27,11 +30,12 @@ import {
   formatFixedStatusCue,
   normalizeSpeech,
   sanitizeSpeechText,
+  type ApprovalByVoice,
   type VoiceMilestone,
   type VoiceNarrationMode,
 } from './voiceNarration';
 import { bumpVoiceDiagnostic, recordVoiceDiagnostic } from './voiceDiagnostics';
-import type { ApprovalEventData, StartTurnInput, ZerithClient } from './types';
+import type { ApprovalEventData, StartTurnInput, TurnEvent, ZerithClient } from './types';
 import { mayHaveStarted, startTurnOnce } from './startTurnOnce';
 
 // What to say when a task did not start, or may have.
@@ -48,22 +52,27 @@ export interface VoiceControllerDeps {
   pushToast: (msg: string, tone?: 'default' | 'info' | 'success' | 'warning' | 'error') => void;
 }
 
-interface LiveStreamEntry {
+const LOST = 'Perdi a conexão com o PC. A tarefa continua lá e eu aviso quando voltar.';
+const GAVE_UP = 'Não consegui retomar a conexão com o PC. Confira o resultado na conversa de voz.';
+
+/** A task started by voice, through Gemini Live or the plain microphone. */
+interface VoiceTask {
   turnId: string;
+  live: boolean;
   unsubscribe: () => void;
   release: () => void;
   startedAt: number;
   narration: VoiceNarrator;
   firstProgressRecorded: boolean;
-  pendingQuestion: { turnId: string; questionId: number; single: boolean } | null;
+  pendingQuestion: SpokenQuestions | null;
 }
 
 const DESTRUCTIVE_RE = /\b(reboot|reload|reset|factory|erase|wipe|format|shutdown|poweroff|delete|remove|rm\s+-rf|drop\s+table|truncate|uninstall)\b/i;
 const RATE_LIMIT_RE = /\b429\b|rate[\s_-]?limit|too many requests|limite de requisi|quota/i;
 
-function canConfirmByVoice(tool: string, summary: string): boolean {
-  if (getPref(PREF_KEYS.voiceApproval) === '0') return false;
-  return !DESTRUCTIVE_RE.test(`${tool} ${summary}`);
+function approvalByVoice(tool: string, summary: string): ApprovalByVoice {
+  if (getPref(PREF_KEYS.voiceApproval) === '0') return 'touch';
+  return DESTRUCTIVE_RE.test(`${tool} ${summary}`) ? 'critical' : 'simple';
 }
 
 function minCharsForTtsModel(model: string): number {
@@ -82,7 +91,7 @@ function minCharsForTtsModel(model: string): number {
  *   e faz fallback automático para `AVSpeechSynthesizer` em caso de 429/erro.
  * - STT: padrão grátis Apple Speech `pt-BR` (`local:ios-speech`); se o usuário escolher um
  *   modelo OpenRouter STT, transcreve o clip gravado com fallback para o texto local.
- * - Aprovação por voz: habilitada apenas para ações não destrutivas.
+ * - Aprovação por voz: ações destrutivas só com a palavra "confirmo".
  */
 export class VoiceController {
   private readonly deps: VoiceControllerDeps;
@@ -90,22 +99,20 @@ export class VoiceController {
   private voiceSessionTagged = false;
   private ensureSessionPromise: Promise<string> | null = null;
   private contextRefreshPromise: Promise<void> | null = null;
-  private activeTurnId: string | null = null;
-  private unsubscribeStream: (() => void) | null = null;
+  /** The running task of the plain microphone; Live tasks are in `activeLiveStreams`. */
+  private task: VoiceTask | null = null;
+  private starting: Promise<void> | null = null;
   private unsubscribeNative: (() => void) | null = null;
   private unsubscribeLifecycle: (() => void) | null = null;
   private lastSpokenNorm = '';
-  private splitter = new SentenceSplitter(24);
   private ttsChain: Promise<void> = Promise.resolve();
   private ttsEpoch = 0;
-  private spokenAny = false;
-  private announcedTool = false;
   private notifiedTtsFallback = false;
   private defaultAutoTts: string | null = null;
   private conciergeAvailable: boolean | null = null;
   private geminiLiveAvailable: boolean | null = null;
   private recentTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
-  private activeLiveStreams = new Map<string, LiveStreamEntry>();
+  private activeLiveStreams = new Map<string, VoiceTask>();
   private narrationTick: number | null = null;
   // Serializes `executar_no_zerith` turns for the singleton Voz session:
   // Gemini Live may issue parallel NON_BLOCKING calls, but the mobile backend
@@ -113,7 +120,11 @@ export class VoiceController {
   private liveTurnGate: Promise<void> = Promise.resolve();
   private queuedLiveCalls = new Set<string>();
   private pendingApprovalTurnId: string | null = null;
-  private recentLiveRequests = new Map<string, { at: number; callId: string }>();
+  private recentLiveRequests = new Map<string, { at: number; callId: string; running: boolean }>();
+  /** Calls Gemini dropped because the user spoke; their tasks keep running. */
+  private droppedLiveCalls = new Set<string>();
+  /** Dropped call → the newer call that asked for the same thing. */
+  private replyTo = new Map<string, string>();
   private seenLiveCallIds = new Map<string, number>();
   private liveToolActivities: NativeVoiceToolActivity[] = [];
   private liveToolClearTimer: number | null = null;
@@ -126,7 +137,7 @@ export class VoiceController {
 
   private get mode(): VoiceNarrationMode {
     const raw = getPref(PREF_KEYS.voiceNarration);
-    return raw === 'quiet' || raw === 'detailed' ? raw : 'balanced';
+    return raw === 'balanced' || raw === 'detailed' ? raw : 'quiet';
   }
 
   private get ttsModel(): string {
@@ -145,8 +156,8 @@ export class VoiceController {
     const clean = text.trim();
     if (!clean) return;
     this.recentTurns.push({ role, text: clean.slice(0, 300) });
-    if (this.recentTurns.length > 6) {
-      this.recentTurns = this.recentTurns.slice(-6);
+    if (this.recentTurns.length > 10) {
+      this.recentTurns = this.recentTurns.slice(-10);
     }
     const ctx = this.contextFromRecent();
     this.saveContextCache(ctx.initialFeed, ctx.conversationContext);
@@ -157,7 +168,7 @@ export class VoiceController {
     nativeVoiceSetConfig({
       useCloudStt: this.sttModel !== 'local:ios-speech',
       continuousMode: getPref(PREF_KEYS.voiceContinuous) === '1',
-      turnMode: getTurnMode(),
+      turnMode: getVoiceTurnMode(),
       orbStyle: getPref(PREF_KEYS.voiceOrbStyle) || 'fluid',
     });
     void this.syncInventoryContextualTerms();
@@ -208,18 +219,11 @@ export class VoiceController {
           void this.handleLiveToolCall(ev.callId, ev.pedido);
           break;
         case 'liveToolCancelled':
+          // Gemini drops its open calls whenever the user speaks over it.
+          // That is not "stop": the task goes on and its result is spoken.
+          // Stopping is `liveCancelTasks`.
           for (const cid of ev.ids || []) {
-            // A call still waiting in the session queue: never start it.
-            this.queuedLiveCalls.delete(cid);
-            const entry = this.activeLiveStreams.get(cid);
-            if (entry) {
-              this.cleanupLiveStream(cid);
-              if (this.activeLiveStreams.size === 0) {
-                this.pendingApprovalTurnId = null;
-                nativeVoiceSetApproval(null);
-              }
-              void this.deps.client.cancelTurn(entry.turnId).catch(() => undefined);
-            }
+            if (this.queuedLiveCalls.has(cid) || this.activeLiveStreams.has(cid)) this.droppedLiveCalls.add(cid);
           }
           break;
         case 'liveCancelTasks':
@@ -248,8 +252,10 @@ export class VoiceController {
           }
           break;
         case 'speechDone':
-          if (!this.activeTurnId) {
+          if (!this.task) {
             nativeVoiceSetState('idle', { status: 'Toque para falar' });
+          } else if (!this.task.narration.snapshot().pendingApproval) {
+            nativeVoiceSetState('acting', { status: 'Executando...' });
           }
           break;
       }
@@ -265,7 +271,7 @@ export class VoiceController {
       this.geminiLiveAvailable = Boolean(models.geminiLiveAvailable);
       nativeVoiceSetConfig({
         preferGeminiLive: this.shouldUseGeminiLive(),
-        turnMode: getTurnMode(),
+        turnMode: getVoiceTurnMode(),
         orbStyle: getPref(PREF_KEYS.voiceOrbStyle) || 'fluid',
         narrationMode: this.mode,
       });
@@ -437,20 +443,34 @@ export class VoiceController {
         wsUrl: live.wsUrl,
         model: live.model,
         voiceName: live.voiceName,
-        conversationContext: ctx.conversationContext,
+        conversationContext: [ctx.conversationContext, this.pendingContext()].filter(Boolean).join('\n'),
         initialFeed: ctx.initialFeed,
       });
       // Atualiza o cache em background sem segurar a conexão.
       void this.refreshVoiceContextSummary();
     } catch {
       if (this.disposed) return;
-      // Não desliga preferGeminiLive permanentemente: falha pontual cai no fallback só desta vez.
-      this.deps.pushToast(
-        'Gemini Live indisponível agora — usando Concierge + voz neural.',
-        'warning',
-      );
-      nativeVoiceStart({ forceFallback: true });
+      // Falha pontual: o app decide entre voltar à espera (fone) e o microfone comum.
+      this.deps.pushToast('Gemini Live indisponível agora.', 'warning');
+      nativeVoiceLiveUnavailable();
     }
+  }
+
+  /** What the running tasks wait for, so a new Live session can take the answer. */
+  private pendingContext(): string {
+    const lines: string[] = [];
+    for (const task of this.activeLiveStreams.values()) {
+      const question = task.pendingQuestion?.current();
+      const snap = task.narration.snapshot();
+      if (question) {
+        lines.push(`Há uma pergunta pendente do Zerith: ${question.question} A próxima fala deve ser a resposta; use responder_pergunta.`);
+      } else if (snap.pendingApproval) {
+        lines.push(`Há uma aprovação pendente: ${snap.lastText} Use responder_aprovacao com a decisão.`);
+      } else {
+        lines.push('Há uma tarefa em andamento no Zerith.');
+      }
+    }
+    return lines.join('\n');
   }
 
   private startVoiceTurn(sessionId: string, input: StartTurnInput) {
@@ -488,14 +508,27 @@ export class VoiceController {
       .replace(/\s+/g, ' ')
       .trim();
     for (const [key, entry] of this.recentLiveRequests) {
-      if (nowTs - entry.at > 60_000) this.recentLiveRequests.delete(key);
+      if (!entry.running && nowTs - entry.at > 60_000) this.recentLiveRequests.delete(key);
     }
     const duplicate = this.recentLiveRequests.get(normalized);
-    if (duplicate && nowTs - duplicate.at < 8000) {
+    if (duplicate?.running && this.droppedLiveCalls.has(duplicate.callId)) {
+      // Asked again after speaking over it: same task, answered to the new call.
+      const before = this.replyTo.get(duplicate.callId);
+      if (before) nativeVoiceLiveToolResult(before, 'Continua em andamento.', undefined, true);
+      this.replyTo.set(duplicate.callId, callId);
+      return;
+    }
+    if (duplicate && (duplicate.running || nowTs - duplicate.at < 8000)) {
       nativeVoiceLiveToolResult(callId, 'Este mesmo pedido já está em andamento no Zerith; não vou repetir a ação.');
       return;
     }
-    this.recentLiveRequests.set(normalized, { at: nowTs, callId });
+    this.recentLiveRequests.set(normalized, { at: nowTs, callId, running: true });
+    const answer = (text: string, outcome: 'ok' | 'error') => {
+      // A failed request may be repeated at once.
+      if (outcome === 'error') this.recentLiveRequests.delete(normalized);
+      else this.recentLiveRequests.set(normalized, { at: Date.now(), callId, running: false });
+      this.answerLiveCall(callId, text);
+    };
 
     // Wait for the previous Live turn on the Voz session (if any) before
     // starting this one, so parallel `executar_no_zerith` calls never collide
@@ -524,6 +557,7 @@ export class VoiceController {
     await previous;
     if (queueNoticeTimer !== null) window.clearTimeout(queueNoticeTimer);
     if (this.disposed || !this.queuedLiveCalls.has(callId)) {
+      this.recentLiveRequests.delete(normalized);
       release();
       return;
     }
@@ -539,7 +573,7 @@ export class VoiceController {
     } catch (err) {
       release();
       const msg = friendlyError(err);
-      nativeVoiceLiveToolResult(callId, `Não foi possível acessar a sessão do Zerith: ${msg}`);
+      answer(`Não foi possível acessar a sessão do Zerith: ${msg}`, 'error');
       return;
     }
     if (this.disposed) {
@@ -547,21 +581,21 @@ export class VoiceController {
       return;
     }
 
-    const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.startVoiceTurn(sessionId, { text: cleanPedido, mode });
+      started = await this.startVoiceTurn(sessionId, this.turnInput(cleanPedido));
     } catch (err) {
       release();
-      nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${startFailure(err)}`);
+      answer(`Erro ao iniciar tarefa no Zerith: ${startFailure(err)}`, 'error');
       return;
     }
 
     const turnId = started.turnId;
     const narration = new VoiceNarrator(() => Date.now(), () => this.mode);
     narration.beginTurn(turnId, turnStartedAt);
-    const entry: LiveStreamEntry = {
+    const entry: VoiceTask = {
       turnId,
+      live: true,
       unsubscribe: () => undefined,
       release,
       startedAt: turnStartedAt,
@@ -616,10 +650,10 @@ export class VoiceController {
         .replace(/[ \t]{2,}/g, ' ')
         .trim();
       const clipped = compact.slice(0, 1200) || 'Tarefa concluída sem texto de retorno.';
-      nativeVoiceLiveToolResult(callId, clipped);
+      answer(clipped, outcome);
     };
 
-    const unsubscribe = this.deps.client.subscribeTurn(turnId, {
+    entry.unsubscribe = followTurn((h) => this.deps.client.subscribeTurn(turnId, h), {
       onEvent: (ev) => {
         if (this.disposed || !this.activeLiveStreams.has(callId)) return;
         switch (ev.type) {
@@ -694,55 +728,12 @@ export class VoiceController {
             if (milestone) this.emitNarration(entry, milestone);
             break;
           }
-          case 'question': {
-            const items: Array<{ question?: unknown; header?: unknown; options?: unknown }> = Array.isArray(
-              ev.data?.questions,
-            )
-              ? ev.data.questions
-              : [];
-            const first = items[0];
-            const rawQuestion =
-              typeof first?.question === 'string' && first.question.trim()
-                ? first.question.trim()
-                : typeof first?.header === 'string'
-                  ? first.header.trim()
-                  : '';
-            if (!rawQuestion) break;
-            const optionLabels = Array.isArray(first?.options)
-              ? (first.options as Array<{ label?: unknown }>)
-                  .map((o) => (typeof o?.label === 'string' ? o.label : ''))
-                  .filter(Boolean)
-              : [];
-            const questionId = typeof ev.data?.id === 'number' ? ev.data.id : null;
-            const single = items.length <= 1;
-            if (questionId !== null) {
-              entry.pendingQuestion = { turnId, questionId, single };
-            }
-            const milestone = entry.narration.onQuestion(rawQuestion, optionLabels, single);
-            if (milestone) {
-              this.emitNarration(entry, milestone);
-              if (currentLifecycle() !== 'active') {
-                nativeNotifyLocal('Zerith precisa de uma resposta', milestone.text);
-              }
-            }
+          case 'question':
+            this.askQuestion(entry, ev);
             break;
-          }
-          case 'approval': {
-            const data = (ev.data || {}) as ApprovalEventData;
-            if (typeof data.id === 'number') {
-              const title = data.tool ? `Aprovar ${data.tool}?` : 'Aprovação necessária';
-              const detail = data.summary || 'Confirme para continuar esta ação.';
-              const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
-              this.pendingApprovalTurnId = turnId;
-              entry.narration.onApproval(data.tool || '', detail);
-              const speech = this.approvalSpeechText(data.tool || '', detail, allowVoiceConfirm);
-              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm, speech });
-              if (currentLifecycle() !== 'active') {
-                nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
-              }
-            }
+          case 'approval':
+            this.askApproval(entry, ev);
             break;
-          }
           case 'done': {
             const finalRaw =
               (typeof ev.data?.text === 'string' && ev.data.text.trim()) || partialText.trim();
@@ -764,16 +755,81 @@ export class VoiceController {
           }
         }
       },
-      onStatus: (status) => {
-        if (status === 'error' && this.activeLiveStreams.has(callId)) {
-          finish('Conexão perdida enquanto o Zerith executava a tarefa.', 'error');
-        }
-      },
+      onLost: () => nativeVoiceSpeak(LOST),
+      onGaveUp: () => finish(GAVE_UP, 'error'),
     });
-    entry.unsubscribe = unsubscribe;
   }
 
-  private emitNarration(entry: LiveStreamEntry, milestone: VoiceMilestone): void {
+  private turnInput(text: string): StartTurnInput {
+    const model = getPref(PREF_KEYS.voiceModel);
+    return { text, mode: getVoiceTurnMode(), ...(model ? { model } : {}) };
+  }
+
+  /** Answers a Live call, or the newer one that took its place. */
+  private answerLiveCall(callId: string, text: string, silent = false): void {
+    const heir = this.replyTo.get(callId);
+    this.replyTo.delete(callId);
+    this.droppedLiveCalls.delete(callId);
+    if (heir) nativeVoiceLiveToolResult(callId, text, undefined, true);
+    nativeVoiceLiveToolResult(heir ?? callId, text, undefined, silent);
+  }
+
+  private askQuestion(task: VoiceTask, ev: TurnEvent): void {
+    const questions = readQuestions(ev.data);
+    if (!questions) return;
+    task.pendingQuestion = questions;
+    this.sayQuestion(task);
+  }
+
+  private sayQuestion(task: VoiceTask): void {
+    const q = task.pendingQuestion?.current();
+    const milestone = q && task.narration.onQuestion(q.question, q.options);
+    if (!milestone) return;
+    this.emitNarration(task, milestone);
+    if (currentLifecycle() !== 'active') nativeNotifyLocal('Zerith precisa de uma resposta', milestone.text);
+  }
+
+  /** Records a spoken answer; what to say back, or null when the next question was asked. */
+  private async answerQuestion(task: VoiceTask, text: string): Promise<string | null> {
+    const pending = task.pendingQuestion;
+    if (!pending) return 'Não há pergunta pendente do Zerith no momento.';
+    const all = pending.answer(text);
+    if (!all) {
+      this.sayQuestion(task);
+      return null;
+    }
+    task.pendingQuestion = null;
+    try {
+      const res = await this.deps.client.answerQuestion(task.turnId, pending.questionId, all);
+      return res?.ok === false ? 'A pergunta já foi respondida ou expirou.' : 'Certo.';
+    } catch (err) {
+      return `Não foi possível enviar a resposta: ${friendlyError(err)}`;
+    }
+  }
+
+  private askApproval(task: VoiceTask, ev: TurnEvent): void {
+    const data = (ev.data || {}) as ApprovalEventData;
+    if (typeof data.id !== 'number') return;
+    const title = data.tool ? `Aprovar ${data.tool}?` : 'Aprovação necessária';
+    const detail = data.summary || 'Confirme para continuar esta ação.';
+    const how = approvalByVoice(data.tool || '', detail);
+    const speech = approvalSpeech(data.tool || '', detail, how);
+    task.narration.onApproval(data.tool || '', detail);
+    if (task.live) this.pendingApprovalTurnId = task.turnId;
+    else this.enqueueSentence(speech);
+    nativeVoiceSetApproval({
+      turnId: task.turnId,
+      approvalId: data.id,
+      title,
+      detail,
+      allowVoiceConfirm: how !== 'touch',
+      critical: how === 'critical',
+      speech,
+    });
+    if (currentLifecycle() !== 'active') nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
+  }
+
+  private emitNarration(entry: VoiceTask, milestone: VoiceMilestone): void {
     if (this.disposed) return;
     const snap = entry.narration.snapshot();
     if (!entry.firstProgressRecorded) {
@@ -786,15 +842,16 @@ export class VoiceController {
       nativeVoiceSetState('acting', { status: milestone.visualStatus, caption: milestone.text });
     }
     if (milestone.speak && !snap.pendingApproval) {
-      nativeVoiceLiveCue(formatFixedStatusCue(milestone));
+      if (entry.live) nativeVoiceLiveCue(formatFixedStatusCue(milestone));
+      else nativeVoiceSpeak(milestone.text);
       bumpVoiceDiagnostic('narrationSent');
     }
   }
 
   private tickNarration(): void {
-    if (this.disposed || this.activeLiveStreams.size === 0) return;
+    if (this.disposed) return;
     const now = Date.now();
-    for (const entry of this.activeLiveStreams.values()) {
+    for (const entry of [...this.activeLiveStreams.values(), ...(this.task ? [this.task] : [])]) {
       const milestone = entry.narration.flushDue(now);
       if (milestone) this.emitNarration(entry, milestone);
     }
@@ -830,8 +887,10 @@ export class VoiceController {
         seen.add(key);
         terms.push(clean);
       };
+      // Every client name first: a long inventory would otherwise use up the
+      // limit on the first clients' devices.
+      for (const group of inv.clients ?? []) push(group.client);
       for (const group of inv.clients ?? []) {
-        push(group.client);
         for (const dev of group.devices ?? []) {
           push(dev.name);
           push(dev.site);
@@ -928,19 +987,19 @@ export class VoiceController {
   }
 
   private cleanupStream(): void {
-    this.unsubscribeStream?.();
-    this.unsubscribeStream = null;
+    this.task?.narration.finish();
+    this.task?.unsubscribe();
+    this.task = null;
   }
 
   private async cancelActive(): Promise<void> {
-    const turnId = this.activeTurnId;
+    const turnId = this.task?.turnId;
     const liveEntries = Array.from(this.activeLiveStreams.entries()).map(([callId, entry]) => ({
       callId,
       turnId: entry.turnId,
     }));
     const liveTurnIds = liveEntries.map((e) => e.turnId);
     const queued = Array.from(this.queuedLiveCalls);
-    this.activeTurnId = null;
     this.ttsEpoch += 1;
     this.ttsChain = Promise.resolve();
     this.queuedLiveCalls.clear();
@@ -948,7 +1007,6 @@ export class VoiceController {
     this.recentLiveRequests.clear();
     this.cleanupAllLiveStreams();
     this.cleanupStream();
-    this.splitter.reset();
     this.lastSpokenNorm = '';
     nativeVoiceCancelSpeech();
     nativeVoiceSetApproval(null);
@@ -956,10 +1014,10 @@ export class VoiceController {
     // user interrupted the orb the Live socket may already be closed and we
     // must not start talking after an interrupt).
     for (const id of queued) {
-      nativeVoiceLiveToolResult(id, 'Tarefa cancelada pelo usuário.', undefined, true);
+      this.answerLiveCall(id, 'Tarefa cancelada pelo usuário.', true);
     }
     for (const e of liveEntries) {
-      nativeVoiceLiveToolResult(e.callId, 'Tarefa cancelada pelo usuário.', undefined, true);
+      this.answerLiveCall(e.callId, 'Tarefa cancelada pelo usuário.', true);
     }
     if (turnId) {
       await this.deps.client.cancelTurn(turnId).catch(() => undefined);
@@ -985,26 +1043,16 @@ export class VoiceController {
     this.cleanupAllLiveStreams();
     this.ttsEpoch += 1;
     this.ttsChain = Promise.resolve();
-    this.splitter.reset();
     this.lastSpokenNorm = '';
     nativeVoiceCancelSpeech();
     nativeVoiceSetApproval(null);
     for (const id of queued) {
-      nativeVoiceLiveToolResult(id, 'Tarefa cancelada pelo usuário.', undefined, true);
+      this.answerLiveCall(id, 'Tarefa cancelada pelo usuário.', true);
     }
     for (const e of entries) {
-      nativeVoiceLiveToolResult(e.callId, 'Tarefa cancelada pelo usuário.', undefined, true);
+      this.answerLiveCall(e.callId, 'Tarefa cancelada pelo usuário.', true);
     }
     await Promise.all(entries.map((e) => this.deps.client.cancelTurn(e.turnId).catch(() => undefined)));
-  }
-
-  /** Frase determinística de aprovação: mesma fala no card nativo, no Live e no fallback. */
-  private approvalSpeechText(tool: string, detail: string, allowVoiceConfirm: boolean): string {
-    const base = approvalSpeech(tool, detail);
-    const instruction = allowVoiceConfirm
-      ? ' Diga "aprovar", "aprovar sempre" ou "cancelar".'
-      : ' Confirme tocando no botão.';
-    return sanitizeSpeechText(`${base}${instruction}`, 200) || base;
   }
 
   /** "Como está?"/"o que está fazendo?" falado no Gemini Live. */
@@ -1013,68 +1061,33 @@ export class VoiceController {
     const queued = this.queuedLiveCalls.size;
     let status = 'Nenhuma tarefa em execução no Zerith neste momento.';
     if (active.length > 0 || queued > 0) {
-      const now = Date.now();
-      const parts: string[] = [];
-      for (const entry of active.slice(0, 2)) {
-        const snap = entry.narration.snapshot(now);
-        const secs = Math.max(0, Math.floor(snap.elapsedMs / 1000));
-        const action = sanitizeSpeechText(snap.actionLabel, 90) || 'executando a tarefa no PC';
-        let line = `Estou ${action} há ${secs} segundos.`;
-        if (snap.waiting) {
-          line += ` Ainda sem resposta do equipamento${snap.waitingSeconds > 0 ? ` há ${snap.waitingSeconds} segundos` : ''}.`;
-        }
-        if (snap.pendingApproval) {
-          line += ' Estou aguardando sua confirmação na tela.';
-        } else if (snap.lastText && normalizeSpeech(snap.lastText) !== normalizeSpeech(`${action}.`)) {
-          line += ` Último marco: ${snap.lastText}`;
-        }
-        parts.push(line);
-      }
+      const parts = active.slice(0, 2).map((entry) => this.statusLine(entry));
       if (queued > 0) parts.push(`${queued} pedido(s) na fila.`);
       status = parts.join(' ');
     }
     nativeVoiceLiveToolResult(callId, status, 'consultar_status_tarefa');
   }
 
+  /** What the task is doing now, in one sentence. */
+  private statusLine(task: VoiceTask): string {
+    const snap = task.narration.snapshot(Date.now());
+    if (snap.pendingApproval) return 'Estou esperando a sua aprovação.';
+    if (task.pendingQuestion) return `Estou esperando a sua resposta. ${task.pendingQuestion.current()?.question ?? ''}`.trim();
+    const secs = Math.floor(snap.elapsedMs / 1000);
+    const time = secs < 60 ? `${secs} segundos` : `${Math.floor(secs / 60)} min`;
+    const action = sanitizeSpeechText(snap.actionLabel, 90) || 'executando a tarefa no PC';
+    return `Estou ${action}, há ${time}.${snap.waiting ? ' O equipamento ainda não respondeu.' : ''}`;
+  }
+
   private async handleLiveAnswerQuestion(callId: string, rawAnswer: string): Promise<void> {
-    const clean = sanitizeSpeechText(String(rawAnswer || ''), 400);
-    if (!clean) {
-      nativeVoiceLiveToolResult(callId, 'A resposta chegou vazia; peça para o usuário repetir.', 'responder_pergunta');
-      return;
-    }
-    for (const entry of this.activeLiveStreams.values()) {
-      const pending = entry.pendingQuestion;
-      if (!pending) continue;
-      if (!pending.single) {
-        nativeVoiceLiveToolResult(
-          callId,
-          'Há várias perguntas pendentes; peça para o usuário responder pelo chat.',
-          'responder_pergunta',
-        );
-        return;
-      }
-      try {
-        const res = await this.deps.client.answerQuestion(pending.turnId, pending.questionId, [clean]);
-        if (entry.pendingQuestion === pending) entry.pendingQuestion = null;
-        if (res && res.ok === false) {
-          nativeVoiceLiveToolResult(callId, 'A pergunta já foi respondida ou expirou.', 'responder_pergunta');
-          return;
-        }
-        nativeVoiceLiveToolResult(
-          callId,
-          'Resposta enviada ao Zerith; ele vai retomar a tarefa com essa informação.',
-          'responder_pergunta',
-        );
-      } catch (err) {
-        nativeVoiceLiveToolResult(
-          callId,
-          `Não foi possível enviar a resposta: ${friendlyError(err)}`,
-          'responder_pergunta',
-        );
-      }
-      return;
-    }
-    nativeVoiceLiveToolResult(callId, 'Não há pergunta pendente do Zerith no momento.', 'responder_pergunta');
+    const clean = String(rawAnswer || '').trim().slice(0, 400);
+    const task = Array.from(this.activeLiveStreams.values()).find((t) => t.pendingQuestion);
+    const said = !clean
+      ? 'A resposta chegou vazia; peça para o usuário repetir.'
+      : task
+        ? await this.answerQuestion(task, clean)
+        : 'Não há pergunta pendente do Zerith no momento.';
+    nativeVoiceLiveToolResult(callId, said ?? 'Resposta anotada; a próxima pergunta já foi enviada.', 'responder_pergunta', said === null);
   }
 
   /** "Na verdade é a porta 2" / "usa o perfil X": corrige a tarefa sem cancelar. */
@@ -1191,7 +1204,7 @@ export class VoiceController {
   ): Promise<void> {
     this.pendingApprovalTurnId = null;
     nativeVoiceSetApproval(null);
-    for (const entry of this.activeLiveStreams.values()) {
+    for (const entry of [...this.activeLiveStreams.values(), ...(this.task ? [this.task] : [])]) {
       if (entry.turnId === turnId) entry.narration.clearApproval();
     }
     const mapped =
@@ -1212,189 +1225,206 @@ export class VoiceController {
   }
 
   private async handleUserSpeech(text: string): Promise<void> {
-    await this.cancelActive();
+    // Spoken while the previous request is still on its way to the PC.
+    if (this.starting) await this.starting;
+    if (this.disposed) return;
+    // A Live task goes on after Live itself drops to the plain microphone.
+    const running = this.task ?? Array.from(this.activeLiveStreams.values())[0];
+    if (running && (await this.speakToRunningTask(running, text))) return;
+    if (spokenIntent(text) !== 'other') {
+      this.say(spokenIntent(text) === 'cancel' ? 'Não há nada em execução.' : 'Nenhuma tarefa em execução.');
+      return;
+    }
+    const run = this.startTask(text);
+    this.starting = run;
+    try {
+      await run;
+    } finally {
+      if (this.starting === run) this.starting = null;
+    }
+  }
+
+  private say(text: string): void {
+    this.lastSpokenNorm = '';
+    this.enqueueSentence(text);
+  }
+
+  /** Nobody is looking at the screen: a failure is said, not only shown. */
+  private sayFailure(status: string, message: string): void {
+    nativeVoiceSetState('error', { status, error: message });
+    nativeVoiceSpeak(sanitizeSpeechText(message, 200) || status);
+  }
+
+  /**
+   * A sentence spoken while a task runs works as in the PC's chat: it goes to
+   * the running task. False when the task ended meanwhile.
+   */
+  private async speakToRunningTask(task: VoiceTask, text: string): Promise<boolean> {
+    const intent = spokenIntent(text);
+    if (intent === 'cancel') {
+      await this.cancelActive();
+      this.say('Cancelado.');
+      return true;
+    }
+    if (intent === 'status') {
+      this.say(this.statusLine(task));
+      return true;
+    }
+    if (task.pendingQuestion) {
+      const said = await this.answerQuestion(task, text);
+      if (said) this.say(said);
+      return true;
+    }
+    try {
+      const res = await this.deps.client.steer(task.turnId, text);
+      if (!res.ok) return false;
+      this.rememberTurn('user', text);
+      this.say('Certo.');
+    } catch (err) {
+      this.sayFailure('Não enviado', friendlyError(err));
+    }
+    return true;
+  }
+
+  private async startTask(text: string): Promise<void> {
+    this.cleanupStream();
+    this.ttsEpoch += 1;
+    this.ttsChain = Promise.resolve();
+    this.lastSpokenNorm = '';
+    nativeVoiceCancelSpeech();
     nativeVoiceSetConfig({ useCloudStt: this.sttModel !== 'local:ios-speech' });
-    this.splitter = new SentenceSplitter(minCharsForTtsModel(this.ttsModel));
-    this.spokenAny = false;
-    this.announcedTool = false;
     this.notifiedTtsFallback = false;
     const historySnapshot = [...this.recentTurns];
     this.rememberTurn('user', text);
-    nativeVoiceSetState('thinking', { status: 'Ouvindo e entendendo...' });
+    nativeVoiceSetState('thinking', { status: 'Entendendo...' });
 
-    // Intermediário ultra-rápido (Concierge):
-    // - Conversa casual -> responde em ~0,3–0,6s sem acordar o agente pesado.
-    // - Comando técnico/PC -> fala um ack humano imediato ENQUANTO o Zerith executa em paralelo.
-    let conciergeUsed = false;
+    // Ready by the time the quick step below answers.
+    const session = this.ensureSession();
+    session.catch(() => undefined);
+
+    // Small talk is answered here, without waking the agent on the PC.
+    let summarizer = false;
     if (this.conciergeAvailable !== false) {
       try {
-        const routed = await this.deps.client.voiceConcierge({
-          mode: 'route',
-          text,
-          history: historySnapshot,
-        });
+        const routed = await this.deps.client.voiceConcierge({ mode: 'route', text, history: historySnapshot });
         if (this.disposed) return;
         this.conciergeAvailable = true;
-        conciergeUsed = true;
-        const fastReply = (routed.reply || '').trim();
-        if (routed.action === 'chat' && fastReply) {
-          this.spokenAny = true;
-          this.rememberTurn('assistant', fastReply);
-          this.enqueueSentence(fastReply);
+        summarizer = true;
+        const reply = (routed.reply || '').trim();
+        if (routed.action === 'chat' && reply) {
+          this.rememberTurn('assistant', reply);
+          this.enqueueSentence(reply);
           return;
-        }
-        if (fastReply) {
-          this.announcedTool = true;
-          this.enqueueSentence(fastReply);
         }
       } catch {
         // PC antigo sem /v1/voice/concierge ou provedor offline -> segue o fluxo padrão.
-        conciergeUsed = false;
       }
     }
 
-    nativeVoiceSetState('thinking', { status: conciergeUsed ? 'Acionando o Zerith...' : 'Pensando...' });
-
-    let sessionId: string;
+    nativeVoiceSetState('thinking', { status: 'Acionando o Zerith...' });
+    let turnId: string;
     try {
-      sessionId = await this.ensureSession();
+      const sessionId = await session;
+      turnId = (await this.startVoiceTurn(sessionId, this.turnInput(text))).turnId;
     } catch (err) {
-      nativeVoiceSetState('error', { status: 'Sem conexão', error: friendlyError(err) });
+      this.sayFailure('Não enviado', startFailure(err));
       return;
     }
+    if (this.disposed) return;
+    // Local voice: heard at once, and all that is said until there is a result.
+    nativeVoiceSpeak('Certo.');
 
-    const mode = getTurnMode();
-    let started: { turnId: string };
-    try {
-      started = await this.startVoiceTurn(sessionId, { text, mode });
-    } catch (err) {
-      nativeVoiceSetState('error', { status: 'Erro ao enviar', error: startFailure(err) });
-      return;
-    }
+    const narration = new VoiceNarrator(() => Date.now(), () => this.mode);
+    narration.beginTurn(turnId);
+    const task: VoiceTask = {
+      turnId,
+      live: false,
+      unsubscribe: () => undefined,
+      release: () => undefined,
+      startedAt: Date.now(),
+      narration,
+      firstProgressRecorded: false,
+      pendingQuestion: null,
+    };
+    this.task = task;
+    let partial = '';
+    const close = () => {
+      nativeVoiceSetApproval(null);
+      if (this.task === task) this.cleanupStream();
+    };
 
-    const turnId = started.turnId;
-    this.activeTurnId = turnId;
-    let fallbackText = '';
-
-    this.unsubscribeStream = this.deps.client.subscribeTurn(turnId, {
+    task.unsubscribe = followTurn((h) => this.deps.client.subscribeTurn(turnId, h), {
       onEvent: (ev) => {
-        if (this.disposed || this.activeTurnId !== turnId) return;
+        if (this.disposed || this.task !== task) return;
+        const milestone = (m: VoiceMilestone | null) => {
+          if (m) this.emitNarration(task, m);
+        };
+        const toolId = String(ev.data?.id || ev.data?.toolCallId || '');
+        const tool = String(ev.data?.name || ev.data?.tool || 'ferramenta');
         switch (ev.type) {
-          case 'delta': {
-            const chunk = typeof ev.data?.text === 'string' ? ev.data.text : '';
-            if (!chunk) return;
-            fallbackText += chunk;
-            if (!conciergeUsed) {
-              const sentences = this.splitter.push(chunk);
-              for (const s of sentences) {
-                this.spokenAny = true;
-                this.enqueueSentence(s);
-              }
-            }
+          case 'delta':
+            if (typeof ev.data?.text === 'string') partial += ev.data.text;
             break;
-          }
           case 'tool_call': {
-            const toolName = String(ev.data?.name || ev.data?.tool || 'ferramenta');
-            const insight = describeToolCall(toolName, ev.data?.args ?? '');
-            nativeVoiceSetState('acting', { status: insight?.visualStatus || `Usando ${toolName}...` });
-            if (!this.spokenAny && !this.announcedTool) {
-              this.announcedTool = true;
-              // Usa voz local para o aviso curto sem gastar cota do TTS na nuvem.
-              nativeVoiceSpeak(insight?.text || 'Verificando isso agora.');
-            }
+            task.pendingQuestion = null;
+            const insight = describeToolCall(tool, ev.data?.args ?? '');
+            nativeVoiceSetState('acting', { status: insight?.visualStatus || `Usando ${tool}...` });
+            milestone(narration.onToolCall(toolId, tool, ev.data?.args ?? ''));
             break;
           }
-          case 'approval': {
-            const data = (ev.data || {}) as ApprovalEventData;
-            if (typeof data.id === 'number') {
-              const title = data.tool ? `Aprovar ${data.tool}?` : 'Aprovação necessária';
-              const detail = data.summary || 'Confirme para continuar esta ação.';
-              const allowVoiceConfirm = canConfirmByVoice(data.tool || '', detail);
-              const speech = this.approvalSpeechText(data.tool || '', detail, allowVoiceConfirm);
-              this.enqueueSentence(speech);
-              nativeVoiceSetApproval({ turnId, approvalId: data.id, title, detail, allowVoiceConfirm, speech });
-              if (currentLifecycle() !== 'active') {
-                nativeNotifyLocal('Aprovação necessária · Zerith', `${title}: ${detail}`);
-              }
-            }
+          case 'tool_progress':
+            milestone(narration.onToolProgress(toolId, tool, String(ev.data?.chunk ?? '')));
             break;
-          }
+          case 'tool_result':
+            milestone(narration.onToolResult(toolId, tool, ev.data?.ok !== false, ''));
+            break;
+          case 'question':
+            this.askQuestion(task, ev);
+            break;
+          case 'approval':
+            this.askApproval(task, ev);
+            break;
           case 'done': {
-            const finalRaw =
-              (typeof ev.data?.text === 'string' && ev.data.text.trim()) || fallbackText.trim();
+            const final = (typeof ev.data?.text === 'string' && ev.data.text.trim()) || partial.trim();
+            close();
             if (currentLifecycle() !== 'active') {
-              nativeNotifyLocal('Zerith concluiu', cleanForSpeech(finalRaw) || 'Tarefa finalizada no PC.');
+              nativeNotifyLocal('Zerith concluiu', cleanForSpeech(final) || 'Tarefa finalizada no PC.');
             }
-            if (conciergeUsed && finalRaw) {
-              const cleanShort = cleanForSpeech(finalRaw);
-              const needsSummary =
-                cleanShort.length > 220 || finalRaw.includes('```') || finalRaw.includes('| ---');
-              if (!needsSummary && cleanShort) {
-                this.spokenAny = true;
-                this.rememberTurn('assistant', cleanShort);
-                this.enqueueSentence(cleanShort);
-              } else {
-                const epoch = this.ttsEpoch;
-                void this.deps.client
-                  .voiceConcierge({ mode: 'summarize', text, agentReply: finalRaw })
-                  .then((res) => {
-                    if (this.disposed || this.ttsEpoch !== epoch) return;
-                    const spoken = (res.reply || '').trim() || cleanShort;
-                    if (spoken) {
-                      this.spokenAny = true;
-                      this.rememberTurn('assistant', spoken);
-                      this.enqueueSentence(spoken);
-                    }
-                  })
-                  .catch(() => {
-                    if (this.disposed || this.ttsEpoch !== epoch) return;
-                    if (cleanShort) {
-                      this.spokenAny = true;
-                      this.rememberTurn('assistant', cleanShort);
-                      this.enqueueSentence(cleanShort);
-                    }
-                  });
-              }
-            } else {
-              const tail = this.splitter.flush();
-              if (tail) {
-                this.spokenAny = true;
-                this.enqueueSentence(tail);
-              } else if (!this.spokenAny && finalRaw) {
-                this.spokenAny = true;
-                this.enqueueSentence(finalRaw);
-              } else if (!this.spokenAny) {
-                nativeVoiceSetState('idle', { status: 'Toque para falar' });
-              }
-              if (finalRaw) this.rememberTurn('assistant', cleanForSpeech(finalRaw));
-            }
-            nativeVoiceSetApproval(null);
-            this.activeTurnId = null;
-            this.cleanupStream();
+            void this.sayResult(text, final, summarizer);
             break;
           }
-          case 'failed': {
-            const msg = String(ev.data?.message || ev.data?.error || 'Falha ao responder.');
-            nativeVoiceSetApproval(null);
-            nativeVoiceSetState('error', { status: 'Erro', error: msg });
-            this.activeTurnId = null;
-            this.cleanupStream();
+          case 'failed':
+            close();
+            this.sayFailure('Erro', String(ev.data?.message || ev.data?.error || 'Falha ao responder.'));
             break;
-          }
-          case 'cancelled': {
-            nativeVoiceSetApproval(null);
+          case 'cancelled':
+            close();
             nativeVoiceSetState('idle', { status: 'Toque para falar' });
-            this.activeTurnId = null;
-            this.cleanupStream();
             break;
-          }
         }
       },
-      onStatus: (status) => {
-        if (status === 'error' && this.activeTurnId === turnId) {
-          nativeVoiceSetState('error', { status: 'Conexão perdida', error: 'Não foi possível acompanhar a resposta.' });
-        }
+      onLost: () => nativeVoiceSpeak(LOST),
+      onGaveUp: () => {
+        close();
+        this.sayFailure('Conexão perdida', GAVE_UP);
       },
     });
+  }
+
+  private async sayResult(request: string, final: string, summarizer: boolean): Promise<void> {
+    let spoken = cleanForSpeech(final);
+    const epoch = this.ttsEpoch;
+    if (summarizer && (spoken.length > 220 || final.includes('```') || final.includes('| ---'))) {
+      const short = await this.deps.client
+        .voiceConcierge({ mode: 'summarize', text: request, agentReply: final })
+        .catch(() => null);
+      if (this.disposed || this.ttsEpoch !== epoch) return;
+      spoken = (short?.reply || '').trim() || spoken;
+    }
+    if (!spoken) spoken = 'Pronto.';
+    this.rememberTurn('assistant', spoken);
+    const splitter = new SentenceSplitter(minCharsForTtsModel(this.ttsModel));
+    const tail = [...splitter.push(spoken), splitter.flush()];
+    for (const sentence of tail) if (sentence) this.enqueueSentence(sentence);
   }
 }

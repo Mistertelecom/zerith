@@ -23,6 +23,8 @@ struct VoiceApprovalRequest: Equatable {
     let title: String
     let detail: String
     let allowVoiceConfirm: Bool
+    /// Runs only after the user says "confirmo".
+    let critical: Bool
     let speech: String
 }
 
@@ -66,13 +68,15 @@ final class VoiceEngine: NSObject, ObservableObject {
     @Published var isHoldToTalk: Bool = false
     @Published var isLiveModeActive: Bool = false
     @Published var isReconnectingLive: Bool = false
+    /// Waiting for the name "Zerith", or paused by a phone call.
+    @Published var isLiveStandby: Bool = false
     @Published var liveElapsedSeconds: Int = 0
     @Published var liveEstimatedCostBrl: Double = 0
     @Published var activeTools: [VoiceToolActivity] = []
     @Published var conversationFeed: [VoiceFeedEntry] = []
     @Published var turnMode: String = "default"
     @Published var orbStyle: String = "fluid"
-    @Published var narrationMode: String = "balanced"
+    @Published var narrationMode: String = "quiet"
     @Published var approval: VoiceApprovalRequest?
 
     /// Atualizado pelo `VoiceOrbOverlay` para evitar reabrir o microfone com o orb fechado.
@@ -121,6 +125,11 @@ final class VoiceEngine: NSObject, ObservableObject {
     private let recordFileLock = NSLock()
     private var isListeningForApproval = false
     private var pendingVoiceApprovalListen = false
+    private var approvalShownAt = Date.distantPast
+    private var approvalRetries = 0
+    /// Results that arrived during a phone call.
+    private var speechAfterCall: [String] = []
+    private static let maxApprovalRetries = 3
 
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -178,6 +187,22 @@ final class VoiceEngine: NSObject, ObservableObject {
     }
 
     private func wireLiveCallbacks() {
+        liveClient.isHandsFree = { [weak self] in
+            guard let self = self, !self.isPushToTalk else { return false }
+            return self.continuousMode || GeminiLiveClient.hasExternalAudioOutput()
+        }
+        liveClient.onStandby = { [weak self] waiting in
+            guard let self = self else { return }
+            self.isLiveStandby = waiting
+            // In a pocket the screen may turn off.
+            UIApplication.shared.isIdleTimerDisabled = !waiting && self.isLiveModeActive
+        }
+        liveClient.onInterruptionEnded = { [weak self] in
+            guard let self = self else { return }
+            let waiting = self.speechAfterCall
+            self.speechAfterCall.removeAll()
+            waiting.forEach { self.enqueueSpeech($0) }
+        }
         liveClient.onPhaseChanged = { [weak self] newPhase, status in
             guard let self = self, self.isLiveModeActive else { return }
             if self.approval != nil && newPhase != .approval {
@@ -230,6 +255,7 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
         liveClient.onApprovalToolCall = { [weak self] callId, decisao in
             guard let self = self else { return }
+            let said = self.liveClient.userSpeech(since: self.approvalShownAt)
             guard let current = self.approval else {
                 self.liveClient.sendFunctionResponse(
                     callId: callId,
@@ -245,8 +271,16 @@ final class VoiceEngine: NSObject, ObservableObject {
                     name: "responder_aprovacao",
                     result: "Ação negada e cancelada."
                 )
+            } else if current.allowVoiceConfirm && current.critical
+                && VoiceConsent.decide(said, critical: true) != "approve" {
+                // Checked against what was heard, not against the model's word.
+                self.liveClient.sendFunctionResponse(
+                    callId: callId,
+                    name: "responder_aprovacao",
+                    result: "Ação crítica ainda não aprovada: peça para o usuário dizer a palavra confirmo."
+                )
             } else if current.allowVoiceConfirm {
-                if decisao == "approve_session" {
+                if decisao == "approve_session" && !current.critical {
                     self.respondApproval("approve_session")
                     self.liveClient.sendFunctionResponse(
                         callId: callId,
@@ -265,12 +299,17 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.liveClient.sendFunctionResponse(
                     callId: callId,
                     name: "responder_aprovacao",
-                    result: "Esta ação é crítica/destrutiva e exige confirmação manual no botão da tela do iPhone."
+                    result: "A aprovação por voz está desligada nos Ajustes; confirme no botão da tela do iPhone."
                 )
             }
         }
         liveClient.onToolCallCancelled = { [weak self] ids in
             guard let self = self else { return }
+            // Gemini closes its open calls when the user speaks over it. The
+            // task goes on, and an old epoch makes its result be spoken here.
+            for id in ids where self.liveToolEpochs[id] != nil {
+                self.liveToolEpochs[id] = -1
+            }
             self.onLiveToolCallCancelled?(ids)
         }
         liveClient.onGoAway = { [weak self] in
@@ -301,6 +340,8 @@ final class VoiceEngine: NSObject, ObservableObject {
             self.liveSpeechWatchdog?.cancel()
             self.liveSpeechWatchdog = nil
             self.isLiveModeActive = false
+            self.isLiveStandby = false
+            self.speechAfterCall.removeAll()
             self.isReconnectingLive = false
             self.isPttPressed = false
             UIApplication.shared.isIdleTimerDisabled = false
@@ -352,9 +393,18 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.conversationFeed = Array(initialFeed.suffix(20))
             }
             self.errorMessage = nil
-            self.approval = nil
-            self.cancelSpeechInternal()
-            self.stopListeningInternal(clearTranscript: true)
+            // Coming back to a session: a pending approval and a sentence
+            // being spoken belong to the task that is still running.
+            if !self.isLiveModeActive {
+                self.approval = nil
+                self.cancelSpeechInternal()
+                self.stopListeningInternal(clearTranscript: true)
+            }
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined,
+               UIApplication.shared.applicationState == .active {
+                // Needed to wait for the name "Zerith" with the session closed.
+                SFSpeechRecognizer.requestAuthorization { _ in }
+            }
             let session = AVAudioSession.sharedInstance()
             session.requestRecordPermission { [weak self] micGranted in
                 guard let self = self else { return }
@@ -374,8 +424,9 @@ final class VoiceEngine: NSObject, ObservableObject {
                     self.isPttPressed = false
                     self.isLiveModeActive = true
                     self.isReconnectingLive = false
+                    self.isLiveStandby = false
                     UIApplication.shared.isIdleTimerDisabled = true
-                    self.phase = .thinking
+                    self.phase = self.approval == nil ? .thinking : .approval
                     self.statusText = "Conectando Live..."
                     self.spokenCaption = ""
                     self.liveClient.connect(
@@ -462,6 +513,10 @@ final class VoiceEngine: NSObject, ObservableObject {
         // Status cues são marcos factuais (não um loop de relógio). Se o modelo
         // ainda estiver falando, guarda só o mais recente para tocar assim que
         // a reprodução terminar, com TTL curto para não falar coisa velha.
+        if !liveClient.isConnected {
+            speakCueLocally(clean)
+            return
+        }
         if liveClient.isPlaybackActive() {
             pendingLiveCue = clean
             schedulePendingLiveCue(attempt: 0)
@@ -469,6 +524,31 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
         clearPendingLiveCue()
         liveClient.sendClientCue(clean)
+    }
+
+    /// The session is closed or coming back: says the quoted text of the cue here.
+    private func speakCueLocally(_ cue: String) {
+        let parts = cue.components(separatedBy: "\"")
+        guard parts.count >= 3 else { return }
+        enqueueSpeech(parts[1])
+    }
+
+    /// Opens the Live session again, by a tap or after a result was spoken.
+    func wakeLive() {
+        guard isLiveModeActive else { return }
+        liveClient.wakeUp()
+    }
+
+    /// The page could not open a Live session.
+    func liveUnavailable() {
+        DispatchQueue.main.async {
+            if self.isLiveModeActive && self.liveClient.reconnectUnavailable() {
+                self.triggerHaptic(.warning)
+                return
+            }
+            self.stopGeminiLive()
+            self.startListeningFallback()
+        }
     }
 
     private func clearPendingLiveCue() {
@@ -562,6 +642,8 @@ final class VoiceEngine: NSObject, ObservableObject {
                 self.activeTools = []
             }
             self.isReconnectingLive = false
+            self.isLiveStandby = false
+            self.speechAfterCall.removeAll()
             self.isPttPressed = false
             if self.isLiveModeActive {
                 self.isLiveModeActive = false
@@ -780,7 +862,7 @@ final class VoiceEngine: NSObject, ObservableObject {
         if isListeningForApproval {
             phase = .approval
             if taskStartedAt == nil { taskStartedAt = Date() }
-            statusText = "Diga \"aprovar\" ou \"cancelar\""
+            statusText = approval?.critical == true ? "Diga \"confirmo\" ou \"cancelar\"" : "Diga \"aprovar\" ou \"cancelar\""
         } else {
             phase = .listening
             taskStartedAt = nil
@@ -869,6 +951,10 @@ final class VoiceEngine: NSObject, ObservableObject {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !hasHeardSpeech && trimmed.isEmpty {
             if elapsed >= VoiceEngine.startupSilenceTimeout {
+                if isListeningForApproval {
+                    listenForApprovalAgain(saying: nil)
+                    return
+                }
                 stopListeningInternal(clearTranscript: true)
                 phase = .idle
                 statusText = "Toque para falar"
@@ -941,6 +1027,10 @@ final class VoiceEngine: NSObject, ObservableObject {
         let recordedData = stopCloudClipRecording()
         stopListeningInternal(clearTranscript: false)
         finalizing = false
+        if wasApprovalListen && approval != nil && text.isEmpty {
+            listenForApprovalAgain(saying: nil)
+            return
+        }
         guard !text.isEmpty || recordedData != nil else {
             phase = .idle
             statusText = "Toque para falar"
@@ -948,13 +1038,15 @@ final class VoiceEngine: NSObject, ObservableObject {
         }
         transcript = text
         if wasApprovalListen {
-            if let decision = VoiceEngine.parseVoiceApproval(text) {
+            let critical = approval?.critical ?? false
+            if let decision = VoiceConsent.decide(text, critical: critical) {
                 respondApproval(decision)
                 return
             }
             if approval != nil {
-                phase = .approval
-                statusText = "Não entendi — toque ou diga \"aprovar\" / \"cancelar\""
+                listenForApprovalAgain(
+                    saying: critical ? "Diga confirmo ou cancelar." : "Não entendi. Diga aprovar ou cancelar."
+                )
                 return
             }
         }
@@ -1056,23 +1148,37 @@ final class VoiceEngine: NSObject, ObservableObject {
         return out
     }
 
-    private static func parseVoiceApproval(_ raw: String) -> String? {
-        let low = raw
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
-            .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        let denyPhrases = ["nao aprovar", "cancelar", "negar", "abortar", "parar", "recusar", "nao"]
-        for p in denyPhrases {
-            if low == p || low.hasPrefix(p + " ") || low.hasSuffix(" " + p) {
-                return "deny"
-            }
+    /// The task is stopped until there is an answer: listens a few more times
+    /// before leaving it to the button.
+    private func listenForApprovalAgain(saying text: String?) {
+        stopListeningInternal(clearTranscript: true)
+        isListeningForApproval = false
+        phase = .approval
+        guard approvalRetries < VoiceEngine.maxApprovalRetries else {
+            statusText = "Aguardando sua aprovação"
+            return
         }
-        let allowPhrases = ["sim aprovar", "pode aprovar", "aprovar", "pode gravar", "sim gravar", "confirmar", "sim confirmar", "pode executar", "pode fazer"]
-        for p in allowPhrases {
-            if low == p || low.contains(p) {
-                return "approve"
-            }
+        approvalRetries += 1
+        if let text = text, !isMuted {
+            pendingVoiceApprovalListen = true
+            enqueueSpeech(text)
+        } else {
+            isListeningForApproval = true
+            beginCapture()
         }
-        return nil
+    }
+
+    /// Speech is about to start: an approval being listened for is taken up after it.
+    private func pauseListeningToSpeak() {
+        if isListeningForApproval {
+            isListeningForApproval = false
+            pendingVoiceApprovalListen = true
+        }
+        stopListeningInternal(clearTranscript: false)
+        if !isLiveModeActive {
+            // The Live session already owns the audio; changing it would stop the microphone.
+            try? configureAudioSessionForVoice(preferSpeaker: true)
+        }
     }
 
     private func stopListeningInternal(clearTranscript: Bool, clearHold: Bool = true) {
@@ -1113,6 +1219,10 @@ final class VoiceEngine: NSObject, ObservableObject {
             }
             let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return }
+            if self.isLiveModeActive && self.liveClient.isInterrupted {
+                self.speechAfterCall.append(cleaned)
+                return
+            }
             self.spokenCaption = cleaned
             self.speechQueue.append(cleaned)
             self.pumpSpeechQueue()
@@ -1139,8 +1249,7 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     private func pumpAudioQueue() {
         guard !isPlayingAudio, !isSynthesizing, !audioQueue.isEmpty else { return }
-        stopListeningInternal(clearTranscript: false)
-        try? configureAudioSessionForVoice(preferSpeaker: true)
+        pauseListeningToSpeak()
 
         let data = audioQueue.removeFirst()
         do {
@@ -1172,6 +1281,16 @@ final class VoiceEngine: NSObject, ObservableObject {
             pendingVoiceApprovalListen = false
             isListeningForApproval = true
             beginCapture()
+            return
+        }
+        if isLiveModeActive {
+            // Spoken with the session closed: open it, so the user can answer.
+            if isLiveStandby {
+                liveClient.wakeUp()
+            } else if phase == .speaking {
+                phase = approval == nil ? .listening : .approval
+                statusText = approval == nil ? "Live · Ouvindo..." : "Confirmação necessária"
+            }
             return
         }
         if phase == .speaking {
@@ -1243,8 +1362,7 @@ final class VoiceEngine: NSObject, ObservableObject {
 
     private func pumpSpeechQueue() {
         guard !isSynthesizing, !speechQueue.isEmpty else { return }
-        stopListeningInternal(clearTranscript: false)
-        try? configureAudioSessionForVoice(preferSpeaker: true)
+        pauseListeningToSpeak()
 
         let sentence = speechQueue.removeFirst()
         let utterance = AVSpeechUtterance(string: sentence)
@@ -1302,6 +1420,11 @@ final class VoiceEngine: NSObject, ObservableObject {
                 if let status = status { self.statusText = status }
                 return
             }
+            if self.phase == .listening && !self.isLiveModeActive && (phase == .thinking || phase == .acting) {
+                // The user is adding something to the running task: its steps
+                // must not close the microphone.
+                return
+            }
             if phase != .approval {
                 self.approval = nil
             }
@@ -1338,11 +1461,13 @@ final class VoiceEngine: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.approval = req
             if let req = req {
+                self.approvalShownAt = Date()
+                self.approvalRetries = 0
                 let voiceConfirmAllowed = req.allowVoiceConfirm && !self.isLiveModeActive
                 self.phase = .approval
                 self.statusText = req.allowVoiceConfirm
-                    ? "Confirme (toque ou diga \"aprovar\")"
-                    : "Ação crítica — confirme no botão"
+                    ? (req.critical ? "Ação crítica — diga \"confirmo\"" : "Confirme (toque ou diga \"aprovar\")")
+                    : "Confirme no botão"
                 self.pendingVoiceApprovalListen = voiceConfirmAllowed
                 self.triggerHaptic(.warning)
                 if self.isLiveModeActive {
@@ -1351,14 +1476,18 @@ final class VoiceEngine: NSObject, ObservableObject {
                     let speechText = req.speech.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanSpeech = speechText.isEmpty
                         ? (req.allowVoiceConfirm
-                            ? "Preciso da sua confirmação na tela do iPhone. Diga aprovar, aprovar sempre ou cancelar."
-                            : "Essa ação é crítica. Confirme tocando no botão da tela do iPhone.")
+                            ? "Preciso da sua aprovação. Diga aprovar ou cancelar."
+                            : "Preciso que você aprove na tela.")
                         : speechText.replacingOccurrences(of: "\"", with: "")
                     let cue = "[STATUS FIXO #approval-\(req.approvalId) — leia exatamente o texto abaixo, uma única vez, sem acrescentar, resumir ou repetir: \"\(cleanSpeech)\"]"
                     let fallback = cleanSpeech
                     let targetId = req.approvalId
                     // Wait until the model finishes its current sentence before
                     // injecting the cue (clientContent interrupts generation).
+                    if !self.liveClient.isConnected {
+                        self.enqueueSpeech(fallback)
+                        return
+                    }
                     self.sendLiveCueWhenIdle(cue) { [weak self] in
                         guard let self = self, self.isLiveModeActive, !self.isMuted,
                               self.approval?.approvalId == targetId else { return }

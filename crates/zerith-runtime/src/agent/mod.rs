@@ -755,6 +755,12 @@ fn turn_body(
             };
             if network_mode {
                 sticky.insert("rede");
+            } else if large_registry
+                && !is_root_orchestrator
+                && !crate::verify::root_commands(&cwd).is_empty()
+            {
+                // A code project: who uses a function is asked before changing it.
+                sticky.insert("lsp");
             }
             if large_registry && !is_root_orchestrator {
                 if let Some(d) = decision.as_ref() {

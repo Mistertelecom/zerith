@@ -13,7 +13,7 @@ mod edit;
 mod search;
 
 pub(crate) use edit::reindent_replacement;
-pub(crate) use search::{file_glob, walk_files};
+pub(crate) use search::{file_glob, project_tags, walk_files, FileSyms, Sym};
 
 use edit::{edit_file, multi_edit, replace_files};
 use search::{glob, grep, list_dir, repo_map};

@@ -952,7 +952,7 @@ struct LspTextEdit {
     new_text: String,
 }
 
-fn lsp_pos_to_byte(text: &str, line: usize, character_utf16: usize) -> usize {
+pub(crate) fn lsp_pos_to_byte(text: &str, line: usize, character_utf16: usize) -> usize {
     let mut line_starts = vec![0usize];
     for (idx, b) in text.bytes().enumerate() {
         if b == b'\n' {
@@ -1097,13 +1097,13 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
     vec![Box::new(LspTool {
         spec: ToolSpec {
             name: "lsp".into(),
-            description: "Consulta o Language Server de um arquivo. diagnostics: erros e avisos de tipo/compilação. definition: onde o símbolo na posição foi definido. type_definition: o tipo do símbolo na posição. implementation: implementações do símbolo. references: todos os usos dele. callers/callees: quem chama / o que o símbolo chama. hover: tipo e documentação na posição. symbols: símbolos do arquivo (incluindo aninhados), ou do workspace com `query` (`path` indica a linguagem). rename: renomeia o símbolo em todo o workspace usando `new_name`.".into(),
+            description: "Navega o código pela estrutura, melhor que grep para saber onde algo é definido, quem usa e quem chama. definition/references/callers aceitam só o nome em `query`, sem posição, e com symbols funcionam sem servidor de linguagem instalado (busca por nome). diagnostics: erros e avisos de tipo/compilação. definition: onde o símbolo na posição foi definido. type_definition: o tipo do símbolo na posição. implementation: implementações do símbolo. references: todos os usos dele. callers/callees: quem chama / o que o símbolo chama. hover: tipo e documentação na posição. symbols: símbolos do arquivo (incluindo aninhados), ou do workspace com `query` (`path` indica a linguagem). rename: renomeia o símbolo em todo o workspace usando `new_name`.".into(),
             parameters: json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["diagnostics", "definition", "type_definition", "references", "callers", "callees", "symbols", "hover", "implementation", "rename"]},
                 "path": {"type": "string"},
                 "line": {"type": "integer", "description": "definition/type_definition/references/callers/callees/hover/implementation/rename: linha, 1-based"},
                 "character": {"type": "integer", "description": "definition/type_definition/references/callers/callees/hover/implementation/rename: coluna, 0-based"},
-                "query": {"type": "string", "description": "symbols: busca no workspace"},
+                "query": {"type": "string", "description": "symbols: busca no workspace; definition/references/callers: nome do símbolo, no lugar de line/character"},
                 "new_name": {"type": "string", "description": "rename: novo nome do símbolo"}
             }, "required": ["action", "path"]}),
             returns: "diagnostics por linha/coluna, localizações URI:linha:coluna, hover, símbolos com linha ou resumo do rename",
@@ -1117,7 +1117,26 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
 }
 
 fn run_lsp(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
-    match args["action"].as_str().unwrap_or("") {
+    let action = args["action"].as_str().unwrap_or("");
+    let by_name = matches!(action, "definition" | "references" | "callers" | "symbols");
+    if by_name && action != "symbols" && args["line"].is_null() && opt_str(args, "query").is_some()
+    {
+        return crate::by_name::run(args, ctx, exec, None);
+    }
+    match run_with_server(action, args, ctx, exec) {
+        // No server on this machine, or it broke: the built-in parser answers.
+        Err(ToolError::Failed(why)) if by_name => crate::by_name::run(args, ctx, exec, Some(&why)),
+        out => out,
+    }
+}
+
+fn run_with_server(
+    action: &str,
+    args: &Value,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+) -> Result<String> {
+    match action {
         "diagnostics" => run_lsp_diagnostics(args, ctx, exec),
         "definition" => run_lsp_definition(args, ctx, exec),
         "type_definition" => run_lsp_type_definition(args, ctx, exec),

@@ -1346,17 +1346,17 @@ fn focus_rank_key(shown: &str, focus_norm: &str) -> (u8, usize, u8, String) {
 
 /// Uma linha do mapa; `name: None` é um cabeçalho (`impl`) que contém
 /// definições, mostrado como contexto.
-struct Sym {
-    line: usize,
-    end: usize,
-    name: Option<String>,
-    sig: String,
+pub(crate) struct Sym {
+    pub line: usize,
+    pub end: usize,
+    pub name: Option<String>,
+    pub sig: String,
 }
 
 /// Definições e referências tree-sitter de um arquivo.
-struct FileSyms {
-    syms: Vec<Sym>,
-    refs: BTreeMap<String, usize>,
+pub(crate) struct FileSyms {
+    pub syms: Vec<Sym>,
+    pub refs: BTreeMap<String, usize>,
 }
 
 type Stamp = (u64, Option<SystemTime>);
@@ -1378,9 +1378,13 @@ fn tag_cache_file(base: &Path) -> PathBuf {
     std::fs::canonicalize(base)
         .unwrap_or_else(|_| base.to_path_buf())
         .hash(&mut h);
-    zerith_core::Paths::resolve()
-        .root()
-        .join("cache")
+    // The tests map temporary folders: nothing of theirs goes to the user's data.
+    let root = if cfg!(test) {
+        std::env::temp_dir().join("zerith-tests")
+    } else {
+        zerith_core::Paths::resolve().root().to_path_buf()
+    };
+    root.join("cache")
         .join("repo_map")
         .join(format!("{TAG_CACHE_VERSION}-{:016x}.jsonl", h.finish()))
 }
@@ -1655,44 +1659,17 @@ fn rank<'a>(
     (r, score)
 }
 
-pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
-    let base = ctx.resolve(args["path"].as_str().unwrap_or("."));
-    let filter = args["glob"].as_str();
-    let focus_raw = args["focus"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let focus = focus_raw.map(norm_rel_path).filter(|s| !s.is_empty());
-    let max_chars = args["max_chars"]
-        .as_u64()
-        .map_or(6_000usize, |n| (n as usize).clamp(500, 24_000));
-    let max_per_file = args["max_symbols_per_file"]
-        .as_u64()
-        .map_or(25usize, |n| (n as usize).clamp(3, 100));
-
-    let mut files = Vec::new();
-    for item in walk(&base, exec) {
-        let (rel, entry) = item?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(f) = filter {
-            if !filter_keeps(f, &rel, &name) {
-                continue;
-            }
-        } else if !is_mappable_ext(&rel) {
-            continue;
-        }
-        let shown = if base.is_file() { name } else { rel };
-        files.push((shown, entry.into_path()));
-    }
-
-    if files.is_empty() {
-        return Ok("nenhum arquivo de código ou configuração encontrado para mapear".into());
-    }
-
+/// The tags of each file, from the cache or parsed now, and whether the time
+/// ran out before the last one.
+fn parse_files(
+    base: &Path,
+    files: &[(String, PathBuf)],
+    exec: &Exec<'_>,
+) -> Result<(Vec<Option<Arc<FileSyms>>>, bool)> {
     // Tags até um orçamento de tempo, um arquivo por vez em cada núcleo; o
     // que passar dele entra pelo reconhecimento por linha, sem referências.
     let parse_until = Instant::now() + Duration::from_secs(10);
-    let cache_file = tag_cache_file(&base);
+    let cache_file = tag_cache_file(base);
     let disk = load_tag_cache(&cache_file);
     let partial = std::sync::atomic::AtomicBool::new(false);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1736,19 +1713,88 @@ pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Resu
         .map(|m| m.into_inner().ok().flatten())
         .collect();
     // Grava só quando algo mudou desde o arquivo do disco.
-    let changed = parsed.iter().zip(&files).any(|(p, (_, path))| {
+    let changed = parsed.iter().zip(files).any(|(p, (_, path))| {
         p.as_ref()
             .is_some_and(|(s, _)| disk.get(path).is_none_or(|(d, _)| *d != stamp_json(s)))
     }) || parsed.iter().flatten().count() != disk.len();
     if changed && !partial {
         let rows: Vec<(&Path, &Stamp, &FileSyms)> = parsed
             .iter()
-            .zip(&files)
+            .zip(files)
             .filter_map(|(p, (_, path))| p.as_ref().map(|(s, f)| (path.as_path(), s, &**f)))
             .collect();
         save_tag_cache(&cache_file, &rows);
     }
-    let syms: Vec<Option<Arc<FileSyms>>> = parsed.into_iter().map(|p| p.map(|(_, f)| f)).collect();
+    let syms = parsed.into_iter().map(|p| p.map(|(_, f)| f)).collect();
+    Ok((syms, partial))
+}
+
+/// Every source file under `base` that `keep` takes, with its tags; the
+/// `bool` is `true` when the time ran out first. Shares the map's cache.
+#[allow(clippy::type_complexity)]
+pub(crate) fn project_tags(
+    base: &Path,
+    exec: &Exec<'_>,
+    keep: impl Fn(&Path) -> bool,
+) -> Result<(Vec<(String, PathBuf, Arc<FileSyms>)>, bool)> {
+    let mut files = Vec::new();
+    for item in walk(base, exec) {
+        let (rel, entry) = item?;
+        if crate::syntax::language(entry.path()).is_none() {
+            continue;
+        }
+        let shown = if base.is_file() {
+            entry.file_name().to_string_lossy().into_owned()
+        } else {
+            rel
+        };
+        files.push((shown, entry.into_path()));
+    }
+    let (tags, partial) = parse_files(base, &files, exec)?;
+    let found = files
+        .into_iter()
+        .zip(tags)
+        .filter_map(|((rel, path), f)| Some((rel, path, f?)))
+        .filter(|(_, path, _)| keep(path))
+        .collect();
+    Ok((found, partial))
+}
+
+pub(super) fn repo_map(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let base = ctx.resolve(args["path"].as_str().unwrap_or("."));
+    let filter = args["glob"].as_str();
+    let focus_raw = args["focus"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let focus = focus_raw.map(norm_rel_path).filter(|s| !s.is_empty());
+    let max_chars = args["max_chars"]
+        .as_u64()
+        .map_or(6_000usize, |n| (n as usize).clamp(500, 24_000));
+    let max_per_file = args["max_symbols_per_file"]
+        .as_u64()
+        .map_or(25usize, |n| (n as usize).clamp(3, 100));
+
+    let mut files = Vec::new();
+    for item in walk(&base, exec) {
+        let (rel, entry) = item?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(f) = filter {
+            if !filter_keeps(f, &rel, &name) {
+                continue;
+            }
+        } else if !is_mappable_ext(&rel) {
+            continue;
+        }
+        let shown = if base.is_file() { name } else { rel };
+        files.push((shown, entry.into_path()));
+    }
+
+    if files.is_empty() {
+        return Ok("nenhum arquivo de código ou configuração encontrado para mapear".into());
+    }
+
+    let (syms, partial) = parse_files(&base, &files, exec)?;
 
     // Arquivos que a sessão leu ou gravou semeiam o PageRank; canonicalize
     // só quando o nome bate.

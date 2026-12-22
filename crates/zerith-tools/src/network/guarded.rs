@@ -306,11 +306,12 @@ mod tests {
                 (out, t.elapsed().as_secs_f32())
             };
             // The fictitious router takes Gi0/1 down on any `shutdown`.
-            let (out, with) = run(json!(["interface Gi0/0", "shutdown"]));
+            let (out, first) = run(json!(["interface Gi0/0", "shutdown"]));
             assert!(out.contains("CAIU logo após"), "{out}");
             assert!(out.contains("GigabitEthernet0/1"), "{out}");
             run(json!(["no shutdown"]));
-            let (out, _) = run(json!(["interface Gi0/1", "shutdown"]));
+            // The first one also compiled the templates, once per process.
+            let (out, with) = run(json!(["interface Gi0/1", "shutdown"]));
             assert!(out.contains("nada mais caiu"), "{out}");
             // A read costs nothing more, and neither does a save.
             for cmds in [
@@ -321,7 +322,7 @@ mod tests {
                 assert!(!out.contains("conferência automática"), "{out}");
             }
             let (_, plain) = run(json!(["show clock", "show version"]));
-            println!("MEDIDA conferencia: mudanca={with:.2}s leitura_igual={plain:.2}s");
+            println!("MEDIDA conferencia: primeira={first:.2}s mudanca={with:.2}s leitura_igual={plain:.2}s");
             assert!(with - plain < 2.0, "{with} {plain}");
         });
     }

@@ -185,6 +185,48 @@ pub(crate) fn tags(path: &Path, text: &str) -> Option<Tags> {
     }
 }
 
+/// Where `name` is used in the file, definitions left out: the line (from 1)
+/// and whether it is a call. Strings and comments do not count.
+pub(crate) fn uses(path: &Path, text: &str, name: &str) -> Vec<(usize, bool)> {
+    let Some(l) = lang(path) else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&l.grammar()).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (at, _) in text.match_indices(name) {
+        let end = at + name.len();
+        let Some(n) = tree.root_node().descendant_for_byte_range(at, end) else {
+            continue;
+        };
+        if n.byte_range() != (at..end) || !n.kind().ends_with("identifier") {
+            continue;
+        }
+        // The `name` field of a declaration is the definition itself.
+        let defines = n.parent().is_some_and(|p| {
+            p.child_by_field_name("name") == Some(n)
+                && ["definition", "declaration", "_item", "_spec", "signature"]
+                    .iter()
+                    .any(|k| p.kind().contains(k))
+        });
+        if defines {
+            continue;
+        }
+        let rest = text[end..].trim_start();
+        let call = rest.starts_with('(')
+            || rest.starts_with("::<")
+            || rest.starts_with("!(")
+            || rest.starts_with("?.(");
+        out.push((n.start_position().row + 1, call));
+    }
+    out
+}
+
 /// Linhas (a partir de 1, inclusivas) da definição que `query` nomeia:
 /// `nome`, ou `Pai.nome` / `Pai::nome` para escolher a que fica dentro de
 /// algo cuja primeira linha cita `Pai` (classe, `impl`, receptor de Go).

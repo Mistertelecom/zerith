@@ -603,6 +603,61 @@ fn a_plan_mode_turn_is_told_the_rules_and_delivers_through_exit_plan_mode() {
     assert_eq!(ev.iter().filter(|e| e.kind == "plan/nudge").count(), 1);
 }
 
+/// `lsp` is offered in a code project even when the request does not name a
+/// function or a file, and not in a folder without code.
+#[test]
+fn lsp_is_offered_in_a_code_project() {
+    for (manifest, expected) in [(true, true), (false, false)] {
+        let dir = tmp();
+        if manifest {
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+        }
+        let settings = Settings::default();
+        let offered: Arc<Mutex<Vec<String>>> = Default::default();
+        let seen = offered.clone();
+        let url = serve(move |b| {
+            *seen.lock().unwrap() = b["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect();
+            text("ok")
+        });
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("t", SessionSource::Native).unwrap().id;
+        let policy = Policy::from_settings_with_env(&settings, dir.path(), |_| None).unwrap();
+        let reg = Registry::new();
+        run_agent_turn(
+            &store,
+            &client(&url, None),
+            TurnContext {
+                settings: Some(&settings),
+                no_project_instructions: true,
+                ..TurnContext::default()
+            },
+            AgentOptions {
+                tools: Some(&reg),
+                policy: Some(&policy),
+                ..Default::default()
+            },
+            &sid,
+            "m",
+            "arruma o desconto do carrinho",
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap();
+        let offered = offered.lock().unwrap();
+        assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
+        assert_eq!(offered.iter().any(|n| n == "lsp"), expected, "{offered:?}");
+    }
+}
+
 /// `exit_plan_mode` is offered only where it works: not in the default mode
 /// (a "planeje apenas" there went into it and came back refused), and from
 /// the step after `enter_plan_mode` switches to plan.

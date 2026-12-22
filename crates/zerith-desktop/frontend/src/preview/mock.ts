@@ -967,6 +967,12 @@ export function installMock(theme: string) {
             role_models: { reviewer: "claude-assinatura:claude-opus-5-5" },
             combos: [
               {
+                name: "Rede Rápida",
+                models: ["deepseek-trabalho:deepseek-chat"],
+                subagent_model: "",
+                fast_model: "claude-assinatura:claude-haiku-5-5",
+              },
+              {
                 name: "rapido",
                 models: [
                   "claude-assinatura:claude-haiku-5-5",

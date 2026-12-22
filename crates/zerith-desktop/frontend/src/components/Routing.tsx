@@ -897,7 +897,7 @@ export function RoutingTab(p: {
           onSave={p.onSave}
         />
 
-        {r.combos?.some((c) => c.subagent_model == null) ? (
+        {r.combos?.some((c) => c.subagent_model == null && !c.fast_model) ? (
           <div className="dg-combos">
             <span className="dg-section-title">
               <Layers size={14} strokeWidth={2} /> Combos de fallback
@@ -906,7 +906,7 @@ export function RoutingTab(p: {
               </span>
             </span>
             {r.combos
-              .filter((c) => c.subagent_model == null)
+              .filter((c) => c.subagent_model == null && !c.fast_model)
               .map((c) => (
                 <div key={c.name} className="dg-combo">
                   <span className="dg-combo-name">{c.name}</span>
@@ -1087,7 +1087,9 @@ function Profiles(p: {
   onSave: () => void;
 }) {
   const all = p.routing.combos ?? [];
-  const profiles = all.filter((c) => c.subagent_model != null);
+  const profiles = all.filter(
+    (c) => c.subagent_model != null || c.fast_model,
+  );
   // edits replace in place, so a row never jumps while you type its name
   const put = (old: Combo | null, next: Combo | null) =>
     p.onChange({
@@ -1116,6 +1118,12 @@ function Profiles(p: {
         <div className="dg-agents-note">
           Ex.: Opus orquestrando e DeepSeek programando, salvo como
           “OPUS/DEEPSEEK AGENTE”.
+        </div>
+      ) : null}
+      {!p.routing.decision_model && profiles.some((c) => c.fast_model) ? (
+        <div className="dg-agents-note">
+          Escolha um modelo em Decisão: sem ele, o modelo de Consultas não é
+          usado.
         </div>
       ) : null}
       {profiles.map((c, i) => {
@@ -1152,6 +1160,21 @@ function Profiles(p: {
               show={p.show}
               inherit={{ ...PICK, name: "igual ao orquestrador", sub: "" }}
               onPick={(x) => put(c, { ...c, subagent_model: x })}
+              end
+            />
+            <span
+              className="dg-profile-role"
+              title="Consultas simples vão para este modelo. Alterações, diagnósticos e dúvidas ficam no principal."
+            >
+              <Zap size={14} strokeWidth={2} /> Consultas
+            </span>
+            <Picker
+              label="Modelo rápido para consultas"
+              value={c.fast_model ?? ""}
+              groups={p.groups}
+              show={p.show}
+              inherit={{ ...PICK, name: "igual ao orquestrador", sub: "" }}
+              onPick={(x) => put(c, { ...c, fast_model: x || null })}
               end
             />
             <button

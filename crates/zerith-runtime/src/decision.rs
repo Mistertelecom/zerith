@@ -30,6 +30,7 @@ pub const DECISION_TIMEOUT_MS: u64 = 2_500;
 const EFFORT_OPTIONS: &[&str] = &["low", "medium", "high"];
 const RISK_OPTIONS: &[&str] = &["routine_safe", "caution_change", "lockout_or_destructive"];
 const TOOL_GROUP_OPTIONS: &[&str] = &["general", "rede", "workflows", "browser"];
+const LANE_OPTIONS: &[&str] = &["lookup", "full"];
 const GOAL_OPTIONS: &[&str] = &["done", "continue", "blocked"];
 
 const EFFORT_SYSTEM: &str = "Score the reasoning effort needed to answer the user's request well without losing quality. \
@@ -43,6 +44,10 @@ Reply ONLY with a JSON object mapping each option (\"routine_safe\", \"caution_c
 const TOOL_GROUP_SYSTEM: &str = "Classify whether the user's request clearly needs a specialized tool group not already obvious from keywords. \
 Options: general (default coding/files/shell/chat), rede (network devices, routers, switches, OLTs, SSH/Telnet/SNMP/NOC), workflows (scheduled automations, recurring jobs, channels), browser (web UI interaction, clicking, scraping rendered pages). \
 Reply ONLY with a JSON object mapping each option (\"general\", \"rede\", \"workflows\", \"browser\") to a calibrated probability in [0,1] summing to 1.";
+
+const LANE_SYSTEM: &str = "Decide whether the user's request is a simple lookup a small model can answer. \
+Options: lookup (reads or lists the current state of something already named, or answers one short factual question; nothing is changed), full (changes, approvals or confirmations of something pending, diagnosis of why something fails, comparisons, plans, code, files, reports, several devices, or anything unclear). \
+Reply ONLY with a JSON object mapping each option (\"lookup\", \"full\") to a calibrated probability in [0,1] summing to 1.";
 
 const GOAL_SYSTEM: &str = "Score whether the /goal objective is completely verified as done based strictly on the evidence (commands, exit codes, edits, verification). \
 Options: done (evidence clearly proves full completion), continue (more work or verification needed), blocked (requires user input/credentials or impossible). \
@@ -84,6 +89,8 @@ fn option_hint(option: &str) -> &'static str {
         "rede" => "network devices, routers, switches, OLTs, antennas, links, SSH, Telnet, SNMP, NOC",
         "workflows" => "scheduled automations, recurring jobs, channels",
         "browser" => "web page interaction, clicking, reading rendered pages",
+        "lookup" => "reads or lists the current state of something named, or one short factual question; changes nothing",
+        "full" => "change, authorization, approval of something pending, diagnosis of a fault, comparison, plan, code, report, several devices, or unclear",
         "done" => "the evidence clearly proves full completion",
         "continue" => "more work or verification is needed",
         "blocked" => "needs user input or credentials, or is impossible",
@@ -265,6 +272,19 @@ impl DecisionClient {
         let user = format!("Tool: {tool}{vendor_line}\nCommand:\n{cmd_clip}");
         let scores = self.score_options(RISK_SYSTEM, &user, RISK_OPTIONS, cancel)?;
         risk_from_scores(&scores)
+    }
+
+    /// Whether a small model may answer this turn. Only a confident yes counts:
+    /// no answer, or doubt, means the main model.
+    pub fn is_simple_lookup(&self, prompt: &str, recent: &str, cancel: &Cancel) -> bool {
+        let user = format!(
+            "Recent context:\n{}\n\nRequest:\n{}",
+            clip_chars(recent, 600),
+            clip_chars(prompt, 1_200)
+        );
+        self.score_options(LANE_SYSTEM, &user, LANE_OPTIONS, cancel)
+            .and_then(|s| s.get("lookup").copied())
+            .is_some_and(|p| p >= 0.8)
     }
 
     /// Strictly additive suggestion for unlocking one extra tool group
@@ -1194,6 +1214,7 @@ mod tests {
             EFFORT_OPTIONS,
             RISK_OPTIONS,
             TOOL_GROUP_OPTIONS,
+            LANE_OPTIONS,
             GOAL_OPTIONS,
         ]
         .concat()

@@ -242,7 +242,13 @@ export interface Routing {
   model_effort?: Record<string, string>;
   role_models?: Record<string, string>;
   /** With `subagent_model` set, a combo is a delegation profile the chat can pick. */
-  combos?: { name: string; models: string[]; subagent_model?: string | null }[];
+  combos?: {
+    name: string;
+    models: string[];
+    subagent_model?: string | null;
+    /** Fast mode: simple lookups start on this model. */
+    fast_model?: string | null;
+  }[];
 }
 
 export interface AccountStats {

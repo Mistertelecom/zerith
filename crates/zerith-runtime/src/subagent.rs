@@ -1659,6 +1659,7 @@ fn with_parent_fallback(settings: &mut zerith_core::Settings, child: &str, paren
         name: name.clone(),
         models,
         subagent_model: None,
+        ..Default::default()
     });
     name
 }
@@ -3933,6 +3934,7 @@ mod delegation_tests {
             name: "par".into(),
             models: vec!["a".into(), "b".into()],
             subagent_model: None,
+            ..Default::default()
         });
         assert_eq!(with_parent_fallback(&mut s, "par", "b"), "par");
         assert_eq!(s.routing.combos.len(), 1);

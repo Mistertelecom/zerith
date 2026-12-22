@@ -26,6 +26,7 @@ pub mod cost;
 pub mod decision;
 pub mod events;
 mod fast_apply;
+mod fast_lane;
 pub mod goal;
 pub mod guards;
 mod lang;
@@ -4222,6 +4223,7 @@ mod gateway_tests {
                 "deepseek/deepseek-chat".into(),
             ],
             subagent_model: None,
+            ..Default::default()
         });
 
         let fb = ProviderConfig::new(ProviderKind::OpenAi).with_key("fb-key");

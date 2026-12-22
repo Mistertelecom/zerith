@@ -3643,3 +3643,120 @@ fn a_background_childs_result_reaches_the_parent_without_asking() {
     let events = e.store.events(&e.sid, 0, 1000).unwrap();
     assert!(events.iter().any(|ev| ev.kind == "subagent/delivered"));
 }
+
+// ---- fast mode ---------------------------------------------------------------
+
+/// Runs `prompt` on a fast-mode combo; returns the models asked, in order (the
+/// decision model left out), and the report.
+fn fast_mode_turn(
+    prompt: &str,
+    lookup: f64,
+    reply: impl Fn(&str, usize) -> Reply + Send + Sync + 'static,
+) -> (Vec<String>, zerith_runtime::TurnReport, tempfile::TempDir) {
+    let asked: Arc<Mutex<Vec<String>>> = Default::default();
+    let log = asked.clone();
+    let url = serve(move |b| {
+        let model = b["model"].as_str().unwrap_or("").to_string();
+        if model == "decisor" {
+            let scores = json!({"lookup": lookup, "full": 1.0 - lookup}).to_string();
+            let body = json!({"choices":[{"message":{"role":"assistant","content":scores}}]});
+            let body = body.to_string();
+            return Reply::Whole(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+        }
+        log.lock().unwrap().push(model.clone());
+        reply(&model, tool_msgs(b).len())
+    });
+    let e = env(Mode::AcceptEdits);
+    std::fs::write(e.dir.path().join("a.txt"), "conteúdo").unwrap();
+    let mut settings = zerith_core::Settings {
+        accounts: vec![zerith_core::AccountEntry {
+            id: "conta".into(),
+            provider: "deepseek".into(),
+            base_url: Some(url.clone()),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    settings.routing.decision_model = Some("conta:decisor".into());
+    settings.routing.combos.push(zerith_core::ComboEntry {
+        name: "Rede Rápida".into(),
+        models: vec!["conta:grande".into()],
+        fast_model: Some("conta:pequeno".into()),
+        ..Default::default()
+    });
+    let reg = Registry::new();
+    let report = run_agent_turn(
+        &e.store,
+        &client(&url),
+        TurnContext {
+            settings: Some(&settings),
+            ..TurnContext::default()
+        },
+        AgentOptions {
+            tools: Some(&reg),
+            policy: Some(&e.policy),
+            ..AgentOptions::default()
+        },
+        &e.sid,
+        "Rede Rápida",
+        prompt,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    let models = asked.lock().unwrap().clone();
+    (models, report, e.dir)
+}
+
+#[test]
+fn fast_mode_answers_a_lookup_on_the_small_model() {
+    let (models, report, _d) = fast_mode_turn("qual o conteúdo de a.txt?", 0.95, |_, results| {
+        if results == 0 {
+            calls(&[("c1", "read_file", json!({"path": "a.txt"}))])
+        } else {
+            text("é isto")
+        }
+    });
+    assert_eq!(models, ["pequeno", "pequeno"]);
+    assert_eq!(report.model_used.as_deref(), Some("pequeno"));
+}
+
+#[test]
+fn fast_mode_leaves_doubt_to_the_main_model() {
+    let (models, _, _d) = fast_mode_turn("veja a.txt", 0.6, |_, _| text("ok"));
+    assert_eq!(models, ["grande"]);
+}
+
+#[test]
+fn in_fast_mode_only_the_main_model_changes_anything() {
+    let (models, report, dir) = fast_mode_turn("veja a.txt", 0.95, |model, results| {
+        if results == 0 {
+            let path = format!("{model}.txt");
+            calls(&[("c1", "write_file", json!({"path": path, "content": "x"}))])
+        } else {
+            text("feito")
+        }
+    });
+    // The small model asked to write: dropped, and the main one keeps the turn.
+    assert_eq!(models, ["pequeno", "grande", "grande"]);
+    assert!(!dir.path().join("pequeno.txt").exists());
+    assert!(dir.path().join("grande.txt").exists());
+    assert_eq!(report.text, "feito");
+}
+
+#[test]
+fn a_small_model_that_fails_hands_the_step_over() {
+    let (models, report, _d) = fast_mode_turn("veja a.txt", 0.95, |model, _| {
+        if model == "pequeno" {
+            bad_request()
+        } else {
+            text("respondido")
+        }
+    });
+    assert_eq!(models.last().map(String::as_str), Some("grande"));
+    assert_eq!(report.text, "respondido");
+}

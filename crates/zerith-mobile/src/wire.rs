@@ -658,6 +658,7 @@ mod tests {
             name: "combo-fast".into(),
             models: vec!["deepseek:deepseek-chat".into()],
             subagent_model: None,
+            ..Default::default()
         }];
         s
     }
@@ -731,6 +732,7 @@ mod tests {
             name: "combo-fast".into(),
             models: vec!["x".into()],
             subagent_model: None,
+            ..Default::default()
         }];
         let (models, default) = build_models(&s);
         assert_eq!(default.as_deref(), Some("combo-fast"));

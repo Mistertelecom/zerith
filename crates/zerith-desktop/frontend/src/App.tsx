@@ -313,7 +313,10 @@ export default function App() {
   const loadProfiles = (r: Routing) =>
     setProfiles(
       (r.combos ?? [])
-        .filter((c) => c.subagent_model != null && c.models.length)
+        .filter(
+          (c) =>
+            (c.subagent_model != null || c.fast_model) && c.models.length,
+        )
         .map((c) => c.name),
     );
   const [mode, setModeState] = useState<string>(() => {

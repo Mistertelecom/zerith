@@ -1736,7 +1736,7 @@ fn batch_commands(args: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-fn classify_terminal_call(
+pub(crate) fn classify_terminal_call(
     tool: &str,
     args: &Value,
 ) -> Option<(zerith_tools::network::NetCmdRisk, bool, String)> {

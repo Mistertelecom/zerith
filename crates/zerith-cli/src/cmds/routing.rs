@@ -226,6 +226,9 @@ pub fn format_routing(r: &RoutingSettings) -> String {
                 out.push('\n');
             }
             out.push_str(&format!("  {:<16} -> {}", c.name, c.models.join(", ")));
+            if let Some(fast) = c.fast_model.as_deref().filter(|m| !m.is_empty()) {
+                out.push_str(&format!(" (consultas: {fast})"));
+            }
         }
     }
     out
@@ -265,6 +268,7 @@ pub fn routing_cmd(paths: &Paths, args: &[String]) -> Res {
                 name: name.clone(),
                 models: models.clone(),
                 subagent_model: None,
+                ..Default::default()
             };
             let mut replaced = false;
             Settings::save_user(paths, |s| {

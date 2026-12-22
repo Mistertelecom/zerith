@@ -946,10 +946,45 @@ fn turn_body(
     // makes a turn eligible for extra steps past its budget.
     let mut last_progress_step = 0usize;
 
+    // Fast mode: the main gateway waits here while the small model answers.
+    let mut main_gateway = None;
+    let mut fast_failed = 0usize;
+    if agent.subagents.depth == 0 && !folded_now {
+        if let Some(mut fast) = crate::fast_lane::pick(
+            ctx.settings,
+            model,
+            decision.as_ref(),
+            client.config(),
+            &crate::fast_lane::Request {
+                prompt,
+                recent: &recent_turn_summary(&rows),
+                context: hist.tokens() + schema_tokens,
+                main_sees_images: active_supports_vision,
+            },
+            cancel,
+        ) {
+            fast.final_retry = gateway.final_retry;
+            log.emit(
+                "turn/fast_lane",
+                json!({"model": fast.candidates.first().map(|c| c.model.as_str())}),
+            );
+            main_gateway = Some(std::mem::replace(&mut gateway, fast));
+        }
+    }
+
     let mut step = 0usize;
     while step < max_steps {
         step += 1;
         on_event(RunEvent::Step { n: step });
+        if main_gateway.is_some() && crate::fast_lane::spent(step, fast_failed) {
+            if let Some(main) = main_gateway.take() {
+                log.emit(
+                    "turn/fast_lane_end",
+                    json!({"step": step, "failed": fast_failed, "why": "spent"}),
+                );
+                gateway = main;
+            }
+        }
         crate::renew_gateway_oauth(&mut gateway);
         // What the person said meanwhile joins the conversation as a request
         // like any other: the model takes it in and carries on, with its tools
@@ -1190,6 +1225,45 @@ fn turn_body(
         };
         // A failed or abandoned attempt is evidence, not history: it goes to
         // the log and never to `messages`.
+        for f in failed.drain(..) {
+            log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
+        }
+        // Fast mode: the small model failed, or wants to do more than read.
+        // Nothing of it runs; the main model answers this step and stays.
+        let hand_over = main_gateway.is_some()
+            && match &out {
+                Ok((o, _, _)) => crate::fast_lane::needs_main(&o.calls),
+                Err(RunError::Provider(ProviderError::Cancelled)) => false,
+                Err(_) => painted.is_empty(),
+            };
+        let out = match main_gateway.take_if(|_| hand_over) {
+            Some(main) => {
+                log.emit(
+                    "turn/fast_lane_end",
+                    json!({"step": step, "failed": fast_failed,
+                           "why": if out.is_ok() { "change" } else { "error" }}),
+                );
+                gateway = main;
+                for m in &mut req.messages {
+                    m.thinking_blocks.clear();
+                }
+                request(
+                    store,
+                    &gateway,
+                    ctx,
+                    agent,
+                    session_id,
+                    step,
+                    &req,
+                    cancel,
+                    on_event,
+                    log,
+                    &mut failed,
+                    &mut pending_rtk_tokens,
+                )
+            }
+            None => out,
+        };
         for f in failed {
             log.emit("assistant/attempt", json!({"step": step, "attempt": f}));
         }
@@ -2023,6 +2097,7 @@ fn turn_body(
                     ok: outcome.ok,
                     output_preview: preview,
                 });
+                fast_failed += usize::from(!outcome.ok);
                 context.extend(outcome.context);
             }
             if prepared_len < group.len() {

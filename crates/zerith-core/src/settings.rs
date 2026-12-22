@@ -445,6 +445,10 @@ pub struct ComboEntry {
     /// `models` the orchestrator and this the model its subagents use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_model: Option<String>,
+    /// Set = fast mode: simple lookups start on this model, everything else
+    /// (and every change) stays on `models`. See `zerith_runtime::fast_lane`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2020,6 +2024,7 @@ output_dir = \"C:/Windows/Temp/evil\"
             name: "OPUS/DEEPSEEK AGENTE".into(),
             models: vec!["claude:claude-opus-5-5".into()],
             subagent_model: Some("openrouter:deepseek/deepseek-v4.1-flash-1017".into()),
+            ..Default::default()
         });
         let parent = "OPUS/DEEPSEEK AGENTE";
         assert_eq!(

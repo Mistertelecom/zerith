@@ -116,6 +116,10 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
+/* four cards read as 2x2, not three and a leftover */
+.dg-aux-grid:has(> :nth-child(4)) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .dg-node.dg-aux-node {
   width: 100%;
 }
@@ -623,7 +627,8 @@
 /* ---- narrow column: stack the fan, drop the bus --------------------- */
 
 @container (max-width: 600px) {
-  .dg-aux-grid {
+  .dg-aux-grid,
+  .dg-aux-grid:has(> :nth-child(4)) {
     grid-template-columns: minmax(0, 1fr);
   }
   .dg-fan {

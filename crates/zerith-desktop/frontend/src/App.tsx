@@ -309,15 +309,18 @@ export default function App() {
     });
   }, []);
   // Delegation profiles (combos with a subagent model), offered as models.
-  const [profiles, setProfiles] = useState<string[]>([]);
+  const [profiles, setProfiles] = useState<
+    { value: string; label: string }[]
+  >([]);
   const loadProfiles = (r: Routing) =>
     setProfiles(
       (r.combos ?? [])
-        .filter(
-          (c) =>
-            (c.subagent_model != null || c.fast_model) && c.models.length,
-        )
-        .map((c) => c.name),
+        .filter((c) => c.subagent_model != null && c.models.length)
+        .sort((a, b) => Number(!!b.network) - Number(!!a.network))
+        .map((c) => ({
+          value: c.name,
+          label: c.network ? c.name : "Perfil · " + c.name,
+        })),
     );
   const [mode, setModeState] = useState<string>(() => {
     try {
@@ -1733,10 +1736,7 @@ export default function App() {
   // prefix the core could infer). Then whatever the saved providers list.
   const models = useMemo(() => {
     if (!boot) return [];
-    const out: { value: string; label: string }[] = profiles.map((n) => ({
-      value: n,
-      label: "Perfil · " + n,
-    }));
+    const out: { value: string; label: string }[] = [...profiles];
     for (const { account: a, name } of pickerAccounts(
       accounts,
       (x) => x.label || catalogEntry(x.oauth_tool || x.provider)?.name || x.id,

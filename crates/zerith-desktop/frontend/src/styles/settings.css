@@ -1447,13 +1447,21 @@ button.item-row {
 .dg-profile {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto minmax(0, 1fr);
-  grid-template-areas: "name name name name del" "r1 p1 arrow r2 p2" "r3 p3 p3 p3 p3";
+  grid-template-areas: "name name name name del" "r1 p1 arrow r2 p2";
   align-items: center;
   gap: 8px 10px;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--layer-1);
+}
+.dg-profile.dg-network {
+  grid-template-areas: none;
+}
+.dg-network-hint {
+  grid-column: 1 / -1;
+  color: var(--label-caption);
+  font-size: var(--fs-caption);
 }
 /* ---- Delegação: esforço por modelo --------------------------------- */
 .dg-effort-row {
@@ -1499,7 +1507,10 @@ button.item-row {
 @media (max-width: 760px) {
   .dg-profile {
     grid-template-columns: auto minmax(0, 1fr);
-    grid-template-areas: "name del" "r1 p1" "r2 p2" "r3 p3";
+    grid-template-areas: "name del" "r1 p1" "r2 p2";
+  }
+  .dg-profile.dg-network {
+    grid-template-areas: none;
   }
   .dg-profile .dg-arrow {
     display: none;

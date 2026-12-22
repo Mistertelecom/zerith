@@ -234,6 +234,8 @@ export interface Routing {
   plan_model?: string | null;
   compact_model?: string | null;
   decision_model?: string | null;
+  /** Asked when `decision_model` fails; empty = Jev 1.16 on OpenRouter. */
+  decision_fallback_model?: string | null;
   vision_model?: string | null;
   review_model?: string | null;
   /** Effort of a turn that asks none; `model_effort` wins per model. */
@@ -246,8 +248,8 @@ export interface Routing {
     name: string;
     models: string[];
     subagent_model?: string | null;
-    /** Fast mode: simple lookups start on this model. */
-    fast_model?: string | null;
+    /** Network mode: `models[0]` judges and changes, `subagent_model` reads. */
+    network?: boolean;
   }[];
 }
 

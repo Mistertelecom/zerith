@@ -959,7 +959,7 @@ export function installMock(theme: string) {
             subagent_model: "codex:gpt-5-codex",
             explore_model: "deepseek-trabalho:deepseek-chat",
             plan_model: null,
-            decision_model: null,
+            decision_model: "claude-assinatura:claude-haiku-5-5",
             vision_model: "claude-assinatura:claude-sonnet-5-5",
             review_model: "claude-assinatura:claude-opus-5-5",
             effort: null,
@@ -967,10 +967,10 @@ export function installMock(theme: string) {
             role_models: { reviewer: "claude-assinatura:claude-opus-5-5" },
             combos: [
               {
-                name: "Rede Rápida",
+                name: "Modo Rede",
                 models: ["deepseek-trabalho:deepseek-chat"],
-                subagent_model: "",
-                fast_model: "claude-assinatura:claude-haiku-5-5",
+                subagent_model: "claude-assinatura:claude-haiku-5-5",
+                network: true,
               },
               {
                 name: "rapido",

@@ -17,6 +17,7 @@ import {
   Layers,
   ListChecks,
   MessageSquare,
+  Network,
   Minimize2,
   PenLine,
   Plug,
@@ -54,6 +55,7 @@ type Key =
   | "plan_model"
   | "compact_model"
   | "decision_model"
+  | "decision_fallback_model"
   | "vision_model"
   | "review_model";
 type Opt = { spec: string; model: string; name: string };
@@ -88,6 +90,13 @@ const OFF_DECISION: Shown = {
   icon: Scale,
 };
 
+/** What the core asks when no fallback was picked. */
+const AUTO_FALLBACK: Shown = {
+  name: "Jev 1.16",
+  sub: "automático, pela OpenRouter",
+  logo: null,
+  icon: Scale,
+};
 const OFF_VISION: Shown = {
   name: "desligado",
   sub: "usa a visão do modelo ativo",
@@ -148,12 +157,21 @@ const ROLES: Record<
   },
   decision_model: {
     label: "Decisão",
-    hint: "Classificador rápido para esforço Auto, alerta de risco e /goal. Nunca substitui a resposta principal.",
+    hint: "Classificador rápido: escolhe skills, memórias, esforço Auto e quem responde no Modo Rede. Nunca substitui a resposta principal.",
     icon: Scale,
     from: null,
     optional: true,
     offShown: OFF_DECISION,
     emptyLabel: "Desligado (usa heurística local)",
+  },
+  decision_fallback_model: {
+    label: "Decisão (reserva)",
+    hint: "Assume quando o modelo de Decisão falha ou atinge o limite.",
+    icon: Scale,
+    from: null,
+    optional: true,
+    offShown: AUTO_FALLBACK,
+    emptyLabel: "Automático (Jev 1.16, pela OpenRouter)",
   },
   vision_model: {
     label: "Visão (fallback)",
@@ -650,6 +668,7 @@ export function RoutingTab(p: {
     val(k) ||
     (k === "main_model" ||
     k === "decision_model" ||
+    k === "decision_fallback_model" ||
     k === "vision_model" ||
     k === "review_model"
       ? ""
@@ -876,10 +895,24 @@ export function RoutingTab(p: {
           </span>
           <div className="dg-aux-grid">
             {node("decision_model", "dg-aux-node")}
-            {node("vision_model", "dg-aux-node dg-end-md")}
+            {r.decision_model
+              ? node("decision_fallback_model", "dg-aux-node dg-end-md")
+              : null}
+            {node(
+              "vision_model",
+              r.decision_model ? "dg-aux-node" : "dg-aux-node dg-end-md",
+            )}
             {node("review_model", "dg-aux-node", true)}
           </div>
         </div>
+
+        <NetworkMode
+          routing={r}
+          groups={groups}
+          show={show}
+          onChange={p.onChange}
+          onSave={p.onSave}
+        />
 
         <Profiles
           routing={r}
@@ -897,7 +930,7 @@ export function RoutingTab(p: {
           onSave={p.onSave}
         />
 
-        {r.combos?.some((c) => c.subagent_model == null && !c.fast_model) ? (
+        {r.combos?.some((c) => c.subagent_model == null) ? (
           <div className="dg-combos">
             <span className="dg-section-title">
               <Layers size={14} strokeWidth={2} /> Combos de fallback
@@ -906,7 +939,7 @@ export function RoutingTab(p: {
               </span>
             </span>
             {r.combos
-              .filter((c) => c.subagent_model == null && !c.fast_model)
+              .filter((c) => c.subagent_model == null)
               .map((c) => (
                 <div key={c.name} className="dg-combo">
                   <span className="dg-combo-name">{c.name}</span>
@@ -1077,6 +1110,85 @@ const PICK: Shown = {
   logo: null,
 };
 
+const NETWORK_NAME = "Modo Rede";
+
+/** The one network combo: a judge that reasons and changes, an executor that
+ * only reads. With a judge picked it shows up in the chat's model menu. */
+function NetworkMode(p: {
+  routing: Routing;
+  groups: Group[];
+  show: (v: string) => Shown;
+  onChange: (r: Routing) => void;
+  onSave: () => void;
+}) {
+  const all = p.routing.combos ?? [];
+  const cur = all.find((c) => c.network);
+  const judge = cur?.models[0] ?? "";
+  const executor = cur?.subagent_model ?? "";
+  const set = (j: string, e: string) => {
+    const rest = all.filter((c) => !c.network);
+    const next: Combo = {
+      name: cur?.name ?? NETWORK_NAME,
+      models: j ? [j] : [],
+      subagent_model: e,
+      network: true,
+    };
+    p.onChange({ ...p.routing, combos: j || e ? [next, ...rest] : rest });
+  };
+  const note = !judge
+    ? "Escolha o Julgador para o Modo Rede aparecer no seletor de modelo do chat."
+    : !p.routing.decision_model
+      ? "Sem um modelo em Decisão, até as consultas simples ficam com o Julgador."
+      : null;
+  return (
+    <div className="dg-profiles">
+      <span className="dg-section-title">
+        <Network size={14} strokeWidth={2} /> Modo Rede
+        <span>dois modelos dedicados a redes, no seletor do chat</span>
+      </span>
+      <div className="dg-profile dg-network">
+        <span className="dg-profile-role">
+          <Scale size={14} strokeWidth={2} /> Julgador
+        </span>
+        <Picker
+          label="Julgador do Modo Rede"
+          value={judge}
+          groups={p.groups}
+          show={p.show}
+          inherit={PICK}
+          onPick={(x) => set(x, executor)}
+        />
+        <ArrowRight size={14} strokeWidth={2} className="dg-arrow" />
+        <span className="dg-profile-role">
+          <Zap size={14} strokeWidth={2} /> Executor
+        </span>
+        <Picker
+          label="Executor do Modo Rede"
+          value={executor}
+          groups={p.groups}
+          show={p.show}
+          inherit={{ ...PICK, name: "igual ao julgador", sub: "" }}
+          onPick={(x) => set(judge, x)}
+          end
+        />
+        <span className="dg-network-hint">
+          O Julgador raciocina, decide e altera. O Executor só lê os
+          equipamentos: responde consultas simples e testa várias hipóteses ao
+          mesmo tempo.
+        </span>
+      </div>
+      {note ? <div className="dg-agents-note">{note}</div> : null}
+      {cur ? (
+        <div className="dg-profile-foot">
+          <button className="btn btn-primary btn-sm" onClick={p.onSave}>
+            <Save size={14} strokeWidth={2} /> Salvar Modo Rede
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** Named orchestrator + agent pairs. Each shows up in the chat's model menu;
  * picking it runs the chat on `models[0]` and delegates to `subagent_model`. */
 function Profiles(p: {
@@ -1087,9 +1199,7 @@ function Profiles(p: {
   onSave: () => void;
 }) {
   const all = p.routing.combos ?? [];
-  const profiles = all.filter(
-    (c) => c.subagent_model != null || c.fast_model,
-  );
+  const profiles = all.filter((c) => c.subagent_model != null && !c.network);
   // edits replace in place, so a row never jumps while you type its name
   const put = (old: Combo | null, next: Combo | null) =>
     p.onChange({
@@ -1118,12 +1228,6 @@ function Profiles(p: {
         <div className="dg-agents-note">
           Ex.: Opus orquestrando e DeepSeek programando, salvo como
           “OPUS/DEEPSEEK AGENTE”.
-        </div>
-      ) : null}
-      {!p.routing.decision_model && profiles.some((c) => c.fast_model) ? (
-        <div className="dg-agents-note">
-          Escolha um modelo em Decisão: sem ele, o modelo de Consultas não é
-          usado.
         </div>
       ) : null}
       {profiles.map((c, i) => {
@@ -1160,21 +1264,6 @@ function Profiles(p: {
               show={p.show}
               inherit={{ ...PICK, name: "igual ao orquestrador", sub: "" }}
               onPick={(x) => put(c, { ...c, subagent_model: x })}
-              end
-            />
-            <span
-              className="dg-profile-role"
-              title="Consultas simples vão para este modelo. Alterações, diagnósticos e dúvidas ficam no principal."
-            >
-              <Zap size={14} strokeWidth={2} /> Consultas
-            </span>
-            <Picker
-              label="Modelo rápido para consultas"
-              value={c.fast_model ?? ""}
-              groups={p.groups}
-              show={p.show}
-              inherit={{ ...PICK, name: "igual ao orquestrador", sub: "" }}
-              onPick={(x) => put(c, { ...c, fast_model: x || null })}
               end
             />
             <button

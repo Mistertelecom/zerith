@@ -595,7 +595,7 @@ fn fake_router(prompt: &'static str) -> u16 {
                 if !ok {
                     return;
                 }
-            } else if cmd == "/slow" {
+            } else if cmd.starts_with("/slow") {
                 let mut n = 0;
                 if !wait_for(&mut s, 3, &mut |s| {
                     n += 1;
@@ -1261,7 +1261,7 @@ fn batch_stops_routeros_monitor_and_slow_command_then_moves_on() {
         let out = terminal_batch(
             &json!({"id": id, "commands": [
                 "/ip route check 1.2.6.6",
-                {"cmd": "/slow", "timeout_secs": 2},
+                {"cmd": "/slow print", "timeout_secs": 2},
                 "/system identity print"
             ]}),
             ctx,

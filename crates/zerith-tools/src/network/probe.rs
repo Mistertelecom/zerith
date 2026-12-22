@@ -1295,6 +1295,8 @@ pub(super) fn validate_backup_output(cfg_out: &str) -> Result<()> {
     if cfg_out.contains(terminal::UNSYNCED_NOTE)
         || cfg_out.contains("[tempo esgotado")
         || cfg_out.contains("[sem saída")
+        // Refused because the command before it is still running.
+        || cfg_out.contains("[não enviado pelo Zerith")
     {
         return Err(ToolError::Failed(
             "captura de backup incompleta (timeout/sem prompt); `latest.cfg` preservado".into(),

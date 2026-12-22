@@ -159,6 +159,9 @@ pub(crate) struct Term {
     owner: Option<String>,
     /// Vault values typed here: scrubbed from every read.
     secrets: Vec<String>,
+    /// A command that must not be interrupted and has not come back to the
+    /// prompt: nothing else is typed until it does.
+    pending: Option<String>,
 }
 
 impl Drop for Term {
@@ -436,6 +439,13 @@ pub(crate) fn missing_terminal(id: &str, owner: Option<&str>) -> String {
          net_connect de novo para abrir outra e use o id novo",
         open_list(&lock(), owner)
     )
+}
+
+/// Whether session `id` is open now; [`terminal_meta`] also answers for one
+/// that dropped.
+pub(crate) fn is_open(id: &str) -> bool {
+    reap();
+    lock().contains_key(id)
 }
 
 /// The program a terminal session runs, for the approval rules (a session
@@ -1208,6 +1218,7 @@ fn open_with_spawned(
         buf,
         proc,
         secrets: spec.secrets,
+        pending: None,
     };
     let deadline = exec.deadline.min(Instant::now() + spec.timeout_dur);
     let (text, note) = collect(
@@ -1342,6 +1353,28 @@ pub(crate) fn send_session_command_with(
         }
         t
     };
+    let mut late = None;
+    if let Some(running) = t.pending.clone() {
+        let typed = input_str.is_some() || secret_val.is_some();
+        if back_at_rest(&t) {
+            t.pending = None;
+            // The rest of that command's output goes out ahead of the new
+            // one; a plain read picks it up by itself.
+            if typed {
+                late = Some((running, drain_output(&t)));
+            }
+        } else if typed && !input_str.is_some_and(is_single_key) {
+            let alive = t.proc.alive() && t.meta.alive.load(Ordering::SeqCst);
+            lock().insert(id.to_string(), t);
+            return Ok((
+                format!(
+                    "[não enviado pelo Zerith: `{running}` ainda está em execução neste \
+                     equipamento; acompanhe com terminal_send sem input até o prompt voltar]"
+                ),
+                alive,
+            ));
+        }
+    }
     t.meta.busy.store(true, Ordering::SeqCst);
     notify_changed();
     let mut data = String::new();
@@ -1371,15 +1404,39 @@ pub(crate) fn send_session_command_with(
     let (mut text, mut note) = collect(
         tool_name, &t, re, deadline, auto_page, typed_cmd, batch, exec,
     );
+    let held = note
+        .as_deref()
+        .is_some_and(|n| n.starts_with(STILL_RUNNING_NOTE));
+    let hold = typed_cmd.is_some_and(|c| must_finish(&t, c));
+    if held {
+        let running = t.pending.take().or_else(|| typed_cmd.map(shown_command));
+        t.pending = Some(running.unwrap_or_default());
+    } else {
+        t.pending = None;
+    }
     if batch {
         let prompt = session_prompt(&t);
+        // Whether the prompt is already in what was read.
+        let back = text.lines().last().is_some_and(|l| {
+            prompt
+                .as_ref()
+                .map_or(looks_like_prompt(&text), |re| re.is_match(l.trim()))
+        });
         text = without_echo(&without_prompt_tail(&text, prompt.as_ref()), typed_cmd);
         // The program asks something (`Password:`, `[y/N]?`): no marker.
         let asking = text
             .lines()
             .last()
             .is_some_and(|l| l.trim_end().ends_with([':', '?']));
-        if let Some((late, synced)) = sync_end(&t, note.is_some(), asking, deadline, exec) {
+        // No marker is typed at a command that is still running, nor into
+        // the program it left open (`python3`, `mysql`): a command that had
+        // to finish ended on a prompt, and not on this device's.
+        let synced = if held || hold && !back {
+            None
+        } else {
+            sync_end(&t, note.is_some(), back, asking, hold, deadline, exec)
+        };
+        if let Some((late, synced)) = synced {
             let late = without_prompt_tail(&late, prompt.as_ref());
             if !late.is_empty() {
                 if !text.is_empty() {
@@ -1401,7 +1458,13 @@ pub(crate) fn send_session_command_with(
             }
         }
     }
-    let text = with_note(text, note);
+    let mut text = with_note(text, note);
+    if let Some((running, earlier)) = late.filter(|(_, out)| !out.trim().is_empty()) {
+        text = format!(
+            "[saída de `{running}` que chegou depois]\n{}\n{text}",
+            earlier.trim_end()
+        );
+    }
     t.meta.busy.store(false, Ordering::SeqCst);
     if let Ok(mut u) = t.meta.last_used.lock() {
         *u = Instant::now();
@@ -1530,6 +1593,11 @@ fn collect(
     // command got typed into the pager. No echo seen: a prompt needs 600 ms
     // of quiet. Idea from Hermes Agent's `terminal_tool.py` (MIT), which
     // waits on a known prompt instead of a fixed sleep.
+    // Only a read may be cut short or taken as finished on silence alone: a
+    // save or an upgrade goes quiet for longer than any pause, and what is
+    // typed or interrupted then lands on a busy device.
+    let hold = t.pending.is_some() || cmd.is_some_and(|c| must_finish(t, c));
+    let (mut question, mut percent, mut waiting) = (false, false, false);
     let echo = cmd.map(echo_tail).filter(|e| !e.is_empty());
     let mut echo_seen = echo.is_none();
     let strict = session_prompt(t);
@@ -1617,6 +1685,13 @@ fn collect(
             });
             has_newline = tail_clean.contains('\n');
             prompt_like = looks_like_prompt(&tail_clean);
+            let last_line = tail_clean.lines().rev().find(|l| !l.trim().is_empty());
+            question = last_line.is_some_and(is_question);
+            percent = last_line.is_some_and(is_progress);
+            // `>>> `, `mysql> `, `postgres=# `: a cursor left after a prompt.
+            waiting = [&b"> "[..], b"# ", b"$ "]
+                .iter()
+                .any(|end| tail_bytes.ends_with(end));
             expect_hit = expect.is_some_and(|re| re.is_match(&tail_clean));
             monitor = monitor_key(&tail_clean);
             repeating_hit = !prompt_like && repeating_tail(&tail_clean).is_some();
@@ -1641,6 +1716,22 @@ fn collect(
         let done = !pager_waiting
             && match expect {
                 Some(_) => expect_hit,
+                None if hold => {
+                    // A prompt the pattern misses (a new hostname) is
+                    // accepted only after a long silence.
+                    let unsure = if strict.is_some() {
+                        HOLD_SETTLE
+                    } else {
+                        prompt_settle
+                    };
+                    now > 0
+                        && (at_vendor_prompt
+                            // Alone on the last line, the echo not found.
+                            || strict_hit == Some(true) && quiet >= Duration::from_millis(600)
+                            || question && quiet >= Duration::from_millis(600)
+                            || waiting && quiet >= Duration::from_secs(1)
+                            || prompt_like && !percent && quiet >= unsure)
+                }
                 None => {
                     now > 0
                         && (at_vendor_prompt
@@ -1660,7 +1751,8 @@ fn collect(
                 break Some(Err(stop_continuous(t, monitor, Stop::Monitor)));
             }
         }
-        if repeating_hit {
+        // Progress lines of an upgrade repeat too.
+        if repeating_hit && !hold {
             break Some(Err(stop_continuous(t, monitor, Stop::Monitor)));
         }
         if now >= MAX_CMD_BYTES {
@@ -1673,10 +1765,22 @@ fn collect(
             std::thread::sleep(Duration::from_millis(200));
             break Some(Ok("[o programa encerrou]".to_string()));
         }
+        let at_rest = strict_hit == Some(true)
+            || question
+            || waiting
+            || strict.is_none() && prompt_like && !percent;
+        let unfinished = hold && !at_rest;
         if exec.cancel.is_cancelled() {
-            break Some(Ok("[cancelado; a sessão continua aberta]".into()));
+            break Some(Ok(if unfinished {
+                still_running(t, cmd, started)
+            } else {
+                "[cancelado; a sessão continua aberta]".into()
+            }));
         }
         if Instant::now() >= deadline {
+            if unfinished {
+                break Some(Ok(still_running(t, cmd, started)));
+            }
             if interrupt_on_timeout && now > 0 {
                 break Some(Err(stop_continuous(t, monitor, Stop::Timeout(started))));
             }
@@ -1724,6 +1828,92 @@ fn collect(
         (p, n) => p.or(n),
     };
     (text, note)
+}
+
+/// Start of the note for a command left running past its deadline. It opens
+/// like the other timeout notes so a half-read backup is refused too.
+pub(crate) const STILL_RUNNING_NOTE: &str = "[tempo esgotado, ainda em execução:";
+/// Silence after which a prompt-like line the vendor pattern does not match
+/// still ends a command that must finish.
+const HOLD_SETTLE: Duration = Duration::from_secs(5);
+
+/// Whether `cmd` on this session has to run to its end: a device session and
+/// a command not known to only read.
+fn must_finish(t: &Term, cmd: &str) -> bool {
+    !cmd.trim().is_empty()
+        && t.meta
+            .vendor
+            .as_deref()
+            .and_then(crate::network::Vendor::parse)
+            .is_some_and(|v| !crate::network::interruptible(v, cmd))
+}
+
+/// The last line asks for something, so the next move is the operator's.
+fn is_question(line: &str) -> bool {
+    let l = line.trim_end().to_ascii_lowercase();
+    l.ends_with([':', '?'])
+        || ["y/n", "yes/no", "<return>", "press any key"]
+            .iter()
+            .any(|q| l.contains(q))
+}
+
+/// `40%` ends like a prompt; Huawei's `%%` is one.
+fn is_progress(line: &str) -> bool {
+    let l = line.trim_end();
+    l.ends_with('%') && !l.ends_with("%%")
+}
+
+/// One key (`q`, `y`, space) or control characters: answering or stopping
+/// what runs, not a new command.
+fn is_single_key(input: &str) -> bool {
+    input.chars().count() == 1 || !input.is_empty() && input.chars().all(char::is_control)
+}
+
+/// Whether the command left running has come back to a prompt or a question.
+fn back_at_rest(t: &Term) -> bool {
+    let tail: Vec<u8> = t
+        .buf
+        .lock()
+        .map(|b| b.range(b.len().saturating_sub(512)..).copied().collect())
+        .unwrap_or_default();
+    let text = clean(&tail);
+    let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    session_prompt(t).is_some_and(|re| re.is_match(last))
+        || is_question(last)
+        || looks_like_prompt(&text) && !is_progress(last)
+}
+
+/// Output waiting in the session, without the closing prompt.
+fn drain_output(t: &Term) -> String {
+    let raw: Vec<u8> = t
+        .buf
+        .lock()
+        .map(|mut b| b.drain(..).collect())
+        .unwrap_or_default();
+    let mut text = clean(&raw);
+    for s in &t.secrets {
+        text = text.replace(s.as_str(), "[segredo]");
+    }
+    without_prompt_tail(&text, session_prompt(t).as_ref())
+}
+
+fn shown_command(cmd: &str) -> String {
+    zerith_security::redact(cmd.trim())
+}
+
+fn still_running(t: &Term, cmd: Option<&str>, started: Instant) -> String {
+    let running = t
+        .pending
+        .clone()
+        .or_else(|| cmd.map(shown_command))
+        .unwrap_or_default();
+    format!(
+        "{STILL_RUNNING_NOTE} `{running}` não voltou ao prompt em {}s e não foi interrompido; \
+         não envie outro comando, acompanhe com terminal_send sem input]",
+        started.elapsed().as_secs()
+    )
 }
 
 /// Output with the reader's note (`[tempo esgotado…]`) on its own last line.
@@ -1777,7 +1967,9 @@ fn end_marker(vendor: &str, n: u64) -> Option<(String, String)> {
 fn sync_end(
     t: &Term,
     stopped: bool,
+    back: bool,
     asking: bool,
+    hold: bool,
     deadline: Instant,
     exec: &Exec<'_>,
 ) -> Option<(String, Synced)> {
@@ -1818,7 +2010,7 @@ fn sync_end(
     };
     let prompt = session_prompt(t);
     if end_marker(vendor, 0).is_none() {
-        if !stopped {
+        if !stopped || back {
             return None;
         }
         let until = Instant::now() + Duration::from_secs(3);
@@ -1830,17 +2022,21 @@ fn sync_end(
                 .as_ref()
                 .map_or(looks_like_prompt(&s), |re| re.is_match(last))
             {
-                break;
+                return Some((take(None), Synced::Clean));
             }
         }
-        return Some((take(None), Synced::Clean));
+        // No prompt after the stop: the next command would be typed blind.
+        let how = if alive() { Synced::Lost } else { Synced::Clean };
+        return Some((take(None), how));
     }
     let first_wait = if stopped {
         Instant::now() + Duration::from_secs(3)
     } else {
         deadline.max(Instant::now() + Duration::from_secs(2))
     };
-    for round in 0..2 {
+    // The second round types `q` and Ctrl+C: never at a command that must
+    // finish.
+    for round in 0..if hold { 1 } else { 2 } {
         if round == 1 {
             if !alive() {
                 break;

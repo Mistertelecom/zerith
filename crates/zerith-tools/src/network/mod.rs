@@ -2216,6 +2216,28 @@ fn classify_single_segment(vendor: Vendor, seg: &str) -> NetCmdRisk {
     }
 }
 
+/// Whether the Zerith may stop `cmd` on its own (`q`/Ctrl+C): only what is
+/// known to read. A change, a save, an upgrade or anything unknown cut in the
+/// middle can leave the device half-configured.
+pub(crate) fn interruptible(vendor: Vendor, cmd: &str) -> bool {
+    if classify_network_command(vendor, cmd) == NetCmdRisk::ReadOnly {
+        return true;
+    }
+    let shell = matches!(
+        vendor,
+        Vendor::Linux | Vendor::Proxmox | Vendor::UbiquitiAirOs | Vendor::UbiquitiUnifi
+    );
+    if !shell {
+        return false;
+    }
+    // `tail -f` never ends by itself.
+    let mut words = cmd.split_whitespace().skip_while(|w| *w == "sudo");
+    let follows = matches!(words.next(), Some("tail" | "journalctl"))
+        && !cmd.contains([';', '&', '|', '>'])
+        && words.any(|w| w == "-f" || w.starts_with("--follow"));
+    follows || zerith_core::shellparse::all_read_only_in(cmd, zerith_core::shellparse::Dialect::Sh)
+}
+
 /// Classifies one or more CLI commands for a network device by worst-case risk.
 pub fn classify_network_command(vendor: Vendor, cmd: &str) -> NetCmdRisk {
     let mut worst = NetCmdRisk::ReadOnly;
@@ -2255,10 +2277,22 @@ fn slow_command_secs(vendor: Vendor, cmd: &str) -> Option<u64> {
     if vendor == Vendor::MikrotikRouterOs && conntrack {
         return Some(120);
     }
-    // A commit on a big Junos/XR/ConfD box takes well over the 20 s default;
-    // cutting it off would count a running commit as failed (or, before,
-    // as done).
-    (words.first() == Some(&"commit")).then_some(180)
+    // A commit on a big Junos/XR/ConfD box, a save or a copy takes well over
+    // the 20 s default.
+    match words.first().copied() {
+        Some("commit" | "save" | "write" | "wr" | "copy" | "upgrade") => return Some(180),
+        Some("ping" | "traceroute" | "tracert" | "mtr") => return Some(90),
+        _ => {}
+    }
+    if words.windows(2).any(|w| w == ["backup", "save"]) {
+        return Some(180);
+    }
+    // A whole configuration, or a diagnostic typed behind a menu path.
+    words.iter().find_map(|w| match *w {
+        "running-config" | "current-configuration" | "startup-config" | "export" => Some(120),
+        "ping" | "traceroute" => Some(90),
+        _ => None,
+    })
 }
 
 pub fn prepare_network_command(
@@ -4172,6 +4206,15 @@ fn run_change_commands(
             (out.contains("[tempo esgotado") || out.contains(terminal::UNSYNCED_NOTE))
                 .then(|| format!("sem resposta dentro de {secs}s"))
         });
+        // Nothing else goes out behind a command still running: no next step,
+        // no confirm and no rollback.
+        if out.contains(terminal::STILL_RUNNING_NOTE) {
+            return Err(ToolError::Failed(format!(
+                "`{cmd}` ainda está em execução depois de {secs}s: o Zerith não o interrompeu \
+                 nem enviou mais nada. Acompanhe com terminal_send sem input e confira o estado \
+                 antes de continuar (um commit confirmed sem confirmação volta sozinho).\n{out}"
+            )));
+        }
         rows.push((cmd.clone(), out.clone()));
         if !alive {
             return Ok((rows, Some(format!("sessão encerrou durante `{cmd}`"))));
@@ -4300,6 +4343,26 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     } else {
         (Vec::new(), None)
     };
+
+    // The session dropped with the change half sent: log in again and read,
+    // never resend.
+    if !terminal::is_open(id) {
+        let back = matches!(reopen_if_dropped(id, ctx, exec), Ok(Some(_)));
+        let state = if back {
+            run_change_commands(id, vendor, &plan.post_checks, per_cmd_secs, false, exec)?.0
+        } else {
+            Vec::new()
+        };
+        return serde_json::to_string_pretty(&json!({
+            "status": "session_lost",
+            "reasons": [apply_err.or(post_err)],
+            "reconnected": back,
+            "note": "nenhum comando foi reenviado e nenhum rollback foi tentado: confira o estado do equipamento antes de continuar",
+            "apply_outputs": apply_out,
+            "state": state,
+        }))
+        .map_err(|e| ToolError::Failed(e.to_string()));
+    }
 
     let apply_ok = apply_err.is_none();
     let mut fail_reasons = Vec::new();
@@ -6467,7 +6530,21 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
         };
         sections.push(format!("### {sent}\n{note}{shown}"));
         if !alive {
-            sections.push("[sessão encerrou durante o lote]".into());
+            sections.push(if interruptible(vendor, &sent) {
+                "[sessão encerrou durante o lote]".into()
+            } else {
+                "[sessão encerrou durante o lote; não reenvie às cegas: reconecte e leia o \
+                 estado antes]"
+                    .to_string()
+            });
+            break;
+        }
+        if out.contains(terminal::STILL_RUNNING_NOTE) {
+            sections.push(format!(
+                "[lote interrompido no comando {}/{}: ele ainda está em execução]",
+                idx + 1,
+                cmds.len()
+            ));
             break;
         }
         // Output still pending: the next command would get it.
@@ -6524,6 +6601,8 @@ pub mod live;
 mod path;
 pub mod pcap;
 mod probe;
+#[cfg(test)]
+mod sim;
 pub mod ssh_native;
 pub mod state;
 #[cfg(test)]

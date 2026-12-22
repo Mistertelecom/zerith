@@ -213,10 +213,12 @@ fn a_background_job_returns_at_once_and_streams_new_lines_only() {
     let p = policy(dir.path());
     let r = bound("s-bg");
     let cmd = if cfg!(windows) {
-        "echo primeiro&& powershell -NoProfile -Command Start-Sleep 1&& echo segundo"
+        "echo primeiro&& powershell -NoProfile -Command Start-Sleep 4&& echo segundo"
     } else {
-        "echo primeiro; sleep 1; echo segundo"
+        "echo primeiro; sleep 4; echo segundo"
     };
+    // Well under the 4 s the command takes; opening a job alone can pass 1 s
+    // on a busy Windows machine.
     let t = Instant::now();
     let started = call(
         &r,
@@ -226,7 +228,7 @@ fn a_background_job_returns_at_once_and_streams_new_lines_only() {
     )
     .unwrap();
     assert!(
-        t.elapsed() < Duration::from_secs(1),
+        t.elapsed() < Duration::from_secs(3),
         "did not return at once"
     );
     let id = job_id(&started);

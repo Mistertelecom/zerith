@@ -3071,7 +3071,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "id": {"type": "string", "description": "ID do terminal aberto via net_connect (ex.: term-1); opcional em dry_run"},
                 "vendor": {"type": "string", "description": "vendor explícito opcional (senão usa o do terminal)"},
                 "pre_checks": {"type": "array", "items": {"type": "string"}, "description": "comandos read-only de referência antes da mudança"},
-                "config_commands": {"type": "array", "items": {"type": "string"}, "description": "comandos de configuração a aplicar na transação"},
+                "config_commands": {"type": "array", "items": {"type": "string"}, "description": "comandos de configuração a aplicar na transação; o Zerith entra e sai do modo de configuração sozinho (não mande `configure terminal`/`end`)"},
                 "post_checks": {"type": "array", "items": {"type": "string"}, "description": "comandos de verificação pós-mudança"},
                 "expect_patterns": {"type": "array", "items": {"type": "string"}, "description": "trechos obrigatórios nas saídas de post_checks (senão faz rollback)"},
                 "forbid_patterns": {"type": "array", "items": {"type": "string"}, "description": "trechos proibidos nas saídas de post_checks (ex.: Idle, Active, DOWN; disparam rollback)"},
@@ -3084,7 +3084,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "snapshot_commands": {"type": "array", "items": {"type": "string"}, "description": "read-only shows for the snapshot instead of the vendor's defaults"},
                 "snapshot_guard": {"type": "boolean", "description": "implies snapshot; roll back when a row is gone or a field changed (a new row alone does not count)"}
             }, "required": ["config_commands"]}),
-            "JSON com status (`dry_run`, `committed` ou `rolled_back`), plano, pré/pós-checks e motivos",
+            "JSON com status (`dry_run`, `committed`, `rolled_back` ou `not_applied` = nada mudou), plano, pré/pós-checks e motivos",
             Permission::Shell,
             600,
             false,
@@ -4089,6 +4089,18 @@ struct VendorTxPlan {
     commit_step: Option<usize>,
 }
 
+/// How a change is undone, and so how its commands are typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxMode {
+    /// The vendor's own timer or confirmed commit.
+    Native,
+    /// `rollback_commands`, typed in the configuration mode.
+    Explicit,
+    /// `rollback_commands`, in a session the caller left inside the
+    /// configuration: typed as given, right where it is.
+    AsIs,
+}
+
 fn build_tx_plan(
     vendor: Vendor,
     pre_checks: Vec<String>,
@@ -4096,7 +4108,7 @@ fn build_tx_plan(
     post_checks: Vec<String>,
     explicit_rollback: Vec<String>,
     revert_secs: u64,
-    use_vendor_rollback: bool,
+    mode: TxMode,
 ) -> VendorTxPlan {
     let revert_secs = revert_secs.clamp(60, 600);
     let revert_mins = revert_secs.div_ceil(60).max(1);
@@ -4104,12 +4116,22 @@ fn build_tx_plan(
     let mut commit_step = None;
     let mut abandon: Vec<String> = Vec::new();
     let (rollback_mode, apply_sequence, confirm_sequence, rollback_sequence) =
-        if !use_vendor_rollback {
+        if mode == TxMode::AsIs {
             (
                 "explicit_rollback",
                 config_commands,
                 Vec::new(),
                 explicit_rollback,
+            )
+        } else if mode == TxMode::Explicit {
+            let apply = config_mode::wrap(vendor, config_commands);
+            commit_step = apply.commit_step;
+            abandon = apply.abandon;
+            (
+                "explicit_rollback",
+                apply.commands,
+                Vec::new(),
+                config_mode::wrap(vendor, explicit_rollback).commands,
             )
         } else {
             match vendor {
@@ -4117,55 +4139,46 @@ fn build_tx_plan(
                     let mut seq = Vec::with_capacity(config_commands.len() + 2);
                     seq.push(format!("configure terminal revert timer {revert_mins}"));
                     seq.extend(config_commands);
-                    seq.push("end".into());
-                    // A stop mid-apply leaves the session in config mode,
-                    // where `configure revert now` (exec) is refused.
-                    let mut rb = vec!["end".to_string(), "configure revert now".to_string()];
-                    rb.extend(explicit_rollback);
                     (
                         "iosxe_revert_timer",
                         seq,
                         vec!["configure confirm".to_string()],
-                        rb,
+                        vec!["configure revert now".to_string()],
                     )
                 }
                 Vendor::CiscoXr => {
-                    let mut seq = Vec::with_capacity(config_commands.len() + 3);
+                    let mut seq = Vec::with_capacity(config_commands.len() + 2);
                     seq.push("configure".into());
                     seq.extend(config_commands);
                     seq.push(format!("commit confirmed {revert_secs}"));
-                    seq.push("end".into());
-                    let mut rb = vec!["rollback configuration last 1".to_string()];
-                    rb.extend(explicit_rollback);
-                    commit_step = Some(seq.len() - 2);
+                    commit_step = Some(seq.len() - 1);
                     // Uncommitted target config: drop it, or the next
                     // `commit` would push it.
                     abandon = vec!["abort".into()];
                     (
                         "iosxr_commit_confirmed",
                         seq,
-                        vec!["commit".to_string()],
-                        rb,
+                        // The apply ends at exec, where `commit` is refused.
+                        vec!["configure".into(), "commit".into(), "end".into()],
+                        vec!["rollback configuration last 1".to_string()],
                     )
                 }
                 Vendor::DatacomDmos | Vendor::Datacom => {
-                    let mut seq = Vec::with_capacity(config_commands.len() + 3);
+                    let mut seq = Vec::with_capacity(config_commands.len() + 2);
                     seq.push("config".into());
                     seq.extend(config_commands);
                     // DmOS (ConfD) takes the timeout in minutes (Command
                     // Reference: "Sets the timeout (in minutes) to undo the
                     // commit", default 10). Seconds here meant 180 = 3 hours.
                     seq.push(format!("commit confirmed {revert_mins}"));
-                    seq.push("exit".into());
                     // The pending confirmed commit is undone with `commit
                     // abort` ("Aborts a pending confirmed commit", Command
                     // Reference); a bare `rollback` is not a DmOS command,
                     // and `rollback configuration` needs its own commit.
-                    let mut rb = vec!["commit abort".to_string()];
-                    rb.extend(explicit_rollback);
-                    commit_step = Some(seq.len() - 2);
+                    let rb = vec!["commit abort".to_string()];
+                    commit_step = Some(seq.len() - 1);
                     abandon = vec!["abort".into()];
-                    // The apply ends with `exit`; a plain `commit` confirms
+                    // The apply ends at exec; a plain `commit` confirms
                     // only in config mode (exec answers "Invalid input").
                     (
                         "dmos_commit_confirmed",
@@ -4175,19 +4188,17 @@ fn build_tx_plan(
                     )
                 }
                 Vendor::JuniperJunos => {
-                    let mut seq = Vec::with_capacity(config_commands.len() + 3);
+                    let mut seq = Vec::with_capacity(config_commands.len() + 2);
                     seq.push("configure".into());
                     seq.extend(config_commands);
                     seq.push(format!("commit confirmed {revert_mins}"));
-                    seq.push("exit".into());
-                    let mut rb = vec![
+                    let rb = vec![
                         "configure".into(),
                         "rollback 1".into(),
                         "commit".into(),
                         "exit".into(),
                     ];
-                    rb.extend(explicit_rollback);
-                    commit_step = Some(seq.len() - 2);
+                    commit_step = Some(seq.len() - 1);
                     // Still in configure mode, nothing committed: discard the
                     // candidate (`rollback 0`) and leave.
                     abandon = vec!["rollback 0".into(), "exit configuration-mode".into()];
@@ -4198,12 +4209,8 @@ fn build_tx_plan(
                         rb,
                     )
                 }
-                _ => (
-                    "explicit_rollback",
-                    config_commands,
-                    Vec::new(),
-                    explicit_rollback,
-                ),
+                // No native rollback: the caller is given `Explicit`.
+                _ => unreachable!("no native rollback for {vendor:?}"),
             }
         };
 
@@ -4278,6 +4285,19 @@ fn evaluate_post_checks(
     } else {
         Err(reasons)
     }
+}
+
+/// Vendors whose own timer or confirmed commit undoes a change.
+fn has_native_rollback(vendor: Vendor) -> bool {
+    matches!(
+        vendor,
+        Vendor::CiscoIosXe
+            | Vendor::CiscoIos
+            | Vendor::CiscoXr
+            | Vendor::DatacomDmos
+            | Vendor::Datacom
+            | Vendor::JuniperJunos
+    )
 }
 
 type ChangeBatchResult = (Vec<(String, String)>, Option<String>);
@@ -4364,15 +4384,27 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         })
         .unwrap_or_default();
 
-    let plan = build_tx_plan(
-        vendor,
-        pre_checks,
-        config_commands,
-        post_checks,
-        explicit_rollback,
-        revert_secs,
-        use_vendor_rollback,
-    );
+    let mode = if use_vendor_rollback && has_native_rollback(vendor) {
+        TxMode::Native
+    } else if id.is_some_and(|id| {
+        terminal::is_open(id) && config_mode::in_config(vendor, &terminal::last_line(id))
+    }) {
+        TxMode::AsIs
+    } else {
+        TxMode::Explicit
+    };
+    let build = |mode| {
+        build_tx_plan(
+            vendor,
+            pre_checks.clone(),
+            config_commands.clone(),
+            post_checks.clone(),
+            explicit_rollback.clone(),
+            revert_secs,
+            mode,
+        )
+    };
+    let mut plan = build(mode);
 
     // No native rollback and no rollback_commands: a failed check would leave
     // the change in place while the result said "rolled_back".
@@ -4423,6 +4455,14 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     })?;
     let reopened = reopen_if_dropped(id, ctx, exec)?;
 
+    let leave = |discard: bool| match mode {
+        TxMode::AsIs => Ok(()),
+        _ => config_mode::leave(id, vendor, discard, exec),
+    };
+    // The native plan starts at exec; a session left in the configuration
+    // would refuse its first step.
+    leave(true)?;
+
     let (pre_out, pre_err) =
         run_change_commands(id, vendor, &plan.pre_checks, per_cmd_secs, false, exec)?;
     if let Some(why) = pre_err {
@@ -4442,8 +4482,37 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         crate::snapshot::take(vendor.as_str(), &out)
     };
 
-    let (apply_out, apply_err) =
+    // The way in and the first command: refused there, nothing was changed.
+    // Only on line-based CLIs: one RouterOS or shell line can do half its work.
+    let nothing_went_in = |plan: &VendorTxPlan, out: &[(String, String)]| {
+        config_mode::config_mode(vendor).is_some()
+            && mode != TxMode::AsIs
+            && out.last().is_some_and(|(_, o)| has_cli_error(o).is_some())
+            && out.len() <= config_mode::entry_len(vendor, &plan.apply_sequence) + 1
+    };
+    let mut note = None;
+    let (mut apply_out, mut apply_err) =
         run_change_commands(id, vendor, &plan.apply_sequence, per_cmd_secs, true, exec)?;
+    if apply_err.is_some()
+        && terminal::is_open(id)
+        && plan.rollback_mode == "iosxe_revert_timer"
+        && nothing_went_in(&plan, &apply_out)
+        && !config_mode::in_config(vendor, &terminal::last_line(id))
+    {
+        // The router did not open the configuration with a timer (it needs
+        // `archive`).
+        if explicit_rollback.is_empty() {
+            note = Some("o equipamento recusou `configure terminal revert timer` (precisa de `archive` configurado); envie `rollback_commands` para aplicar com retorno explícito");
+        } else {
+            note = Some("o equipamento recusou `configure terminal revert timer` (precisa de `archive` configurado): apliquei com o retorno explícito de `rollback_commands`, sem temporizador");
+            plan = build(TxMode::Explicit);
+            (apply_out, apply_err) =
+                run_change_commands(id, vendor, &plan.apply_sequence, per_cmd_secs, true, exec)?;
+        }
+    }
+    if apply_err.is_none() {
+        leave(false)?;
+    }
     // The revert timer starts at the commit (end of apply), not here; this
     // is when it was armed, give or take the last step.
     let armed_at = std::time::Instant::now();
@@ -4539,6 +4608,7 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
         }
         return serde_json::to_string_pretty(&json!({
             "status": "committed",
+            "note": note,
             "reopened": reopened,
             "plan": plan,
             "pre_outputs": pre_out,
@@ -4556,12 +4626,43 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     // The failing command is the last row, so the commit step went through
     // only when a row follows it (or the whole apply had no error).
     let committed = apply_ok || plan.commit_step.is_none_or(|i| apply_out.len() > i + 1);
-    let undo = if committed || plan.abandon_sequence.is_empty() {
+    let refused = !apply_ok && nothing_went_in(&plan, &apply_out);
+    let timer_open = plan.rollback_mode == "iosxe_revert_timer"
+        && config_mode::in_config(vendor, &terminal::last_line(id));
+    let undo = if refused && !timer_open {
+        &Vec::new()
+    } else if committed || plan.abandon_sequence.is_empty() {
         &plan.rollback_sequence
     } else {
         &plan.abandon_sequence
     };
-    let (rb_out, rb_err) = run_change_commands(id, vendor, undo, per_cmd_secs, false, exec)?;
+    // The abandon is typed inside the configuration, the rollback at exec.
+    let abandoning = !committed && !plan.abandon_sequence.is_empty();
+    if !abandoning {
+        leave(true)?;
+    }
+    let (mut rb_out, mut rb_err) =
+        run_change_commands(id, vendor, undo, per_cmd_secs, false, exec)?;
+    leave(true)?;
+    // The native rollback was refused: the caller's own takes over.
+    if !abandoning
+        && !refused
+        && plan.rollback_mode != "explicit_rollback"
+        && !explicit_rollback.is_empty()
+        && (rb_err.is_some() || rb_out.iter().any(|(_, o)| has_cli_error(o).is_some()))
+        && terminal::is_open(id)
+    {
+        note = Some("o retorno nativo falhou; usei `rollback_commands`");
+        (rb_out, rb_err) = run_change_commands(
+            id,
+            vendor,
+            &build(TxMode::Explicit).rollback_sequence,
+            per_cmd_secs,
+            false,
+            exec,
+        )?;
+        leave(true)?;
+    }
     // The rollback runs to the end (stop_on_error=false), so a refused step
     // shows only in its output: read it, or "rolled_back" may be a lie.
     let rb_err = rb_err.or_else(|| {
@@ -4577,8 +4678,9 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     }
 
     serde_json::to_string_pretty(&json!({
-        "status": "rolled_back",
+        "status": if refused { "not_applied" } else { "rolled_back" },
         "reasons": fail_reasons,
+        "note": note.or(refused.then_some("o primeiro comando foi recusado: nada mudou no equipamento")),
         "reopened": reopened,
         "plan": plan,
         "pre_outputs": pre_out,
@@ -6774,6 +6876,7 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
     })
 }
 
+mod config_mode;
 mod diff;
 pub mod dns;
 pub mod impact;

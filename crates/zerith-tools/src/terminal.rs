@@ -448,6 +448,16 @@ pub(crate) fn is_open(id: &str) -> bool {
     lock().contains_key(id)
 }
 
+/// The last line session `id` showed: its prompt, once a command is done.
+/// Empty when unknown.
+pub(crate) fn last_line(id: &str) -> String {
+    meta_table()
+        .lock()
+        .ok()
+        .and_then(|m| Some(m.get(id)?.last_line.lock().ok()?.clone()))
+        .unwrap_or_default()
+}
+
 /// The program a terminal session runs, for the approval rules (a session
 /// on `ssh` is remote access; every input to it is approved on its own).
 /// A terminal that closed on its own still answers: the next call may

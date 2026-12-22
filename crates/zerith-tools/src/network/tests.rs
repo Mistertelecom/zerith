@@ -3130,12 +3130,12 @@ fn net_change_builds_vendor_tx_plans_evaluates_checks_and_respects_dry_run() {
         vec!["show ip bgp summary".into()],
         vec![],
         180,
-        true,
+        TxMode::Native,
     );
     assert_eq!(xe.rollback_mode, "iosxe_revert_timer");
     assert_eq!(xe.apply_sequence[0], "configure terminal revert timer 3");
     assert_eq!(xe.confirm_sequence, vec!["configure confirm"]);
-    assert_eq!(xe.rollback_sequence, vec!["end", "configure revert now"]);
+    assert_eq!(xe.rollback_sequence, vec!["configure revert now"]);
     assert_eq!(xe.commit_step, None);
 
     // Junos: a failure before `commit confirmed` must discard the
@@ -3147,7 +3147,7 @@ fn net_change_builds_vendor_tx_plans_evaluates_checks_and_respects_dry_run() {
         vec![],
         vec![],
         180,
-        true,
+        TxMode::Native,
     );
     let at = junos.commit_step.unwrap();
     assert!(junos.apply_sequence[at].starts_with("commit confirmed"));
@@ -3161,7 +3161,7 @@ fn net_change_builds_vendor_tx_plans_evaluates_checks_and_respects_dry_run() {
         vec![],
         vec![],
         120,
-        true,
+        TxMode::Native,
     );
     assert_eq!(dmos.rollback_mode, "dmos_commit_confirmed");
     assert!(dmos.apply_sequence.contains(&"commit confirmed 2".into()));
@@ -3177,7 +3177,7 @@ fn net_change_builds_vendor_tx_plans_evaluates_checks_and_respects_dry_run() {
         vec![],
         vec![],
         120,
-        true,
+        TxMode::Explicit,
     );
     assert!(mt.rollback_sequence.is_empty());
     let ws = std::env::current_dir().unwrap();

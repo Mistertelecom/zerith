@@ -176,6 +176,16 @@ fn with_device(
     f: impl FnOnce(&str, &CallCtx<'_>, &Exec<'_>, &dyn Fn() -> Seen),
 ) {
     let (port, seen) = fake_device(prompt);
+    // Give the device a moment to see everything typed at it.
+    let snapshot = move || {
+        std::thread::sleep(Duration::from_millis(200));
+        seen.lock().unwrap().clone()
+    };
+    with_server(vendor, port, |id, ctx, exec| f(id, ctx, exec, &snapshot));
+}
+
+/// Opens the device listening on `port` as a session and runs `f` on it.
+pub(super) fn with_server(vendor: &str, port: u16, f: impl FnOnce(&str, &CallCtx<'_>, &Exec<'_>)) {
     let ws = std::env::current_dir().unwrap();
     let policy = zerith_security::Policy::new(
         zerith_security::preset("workspace-write").unwrap(),
@@ -219,12 +229,7 @@ fn with_device(
     )
     .unwrap();
     assert!(alive);
-    // Give the device a moment to see everything typed at it.
-    let snapshot = move || {
-        std::thread::sleep(Duration::from_millis(200));
-        seen.lock().unwrap().clone()
-    };
-    f(&id, &ctx, &exec, &snapshot);
+    f(&id, &ctx, &exec);
     let _ = terminal::close_terminal(&id);
 }
 

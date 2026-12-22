@@ -3012,6 +3012,7 @@ fn topology_from_devices(
     if let Some(o) = built.as_object_mut() {
         o.insert("collected_in_secs".into(), json!(got.secs));
         o.insert("sem_resposta".into(), json!(got.silent));
+        o.insert("sem_ligacao_conhecida".into(), json!(got.loose));
         o.insert("links_kept_from_last_map".into(), json!(kept));
     }
     Ok(built)

@@ -1201,6 +1201,9 @@ fn open_with_spawned(
             notify_changed();
         }
     });
+    if spec.vendor.is_some() {
+        crate::textfsm::warm();
+    }
     // Loads `terminals.json` first, so `NEXT_TERM` starts past its ids.
     drop(remembered());
     let id = format!("term-{}", NEXT_TERM.fetch_add(1, Ordering::Relaxed));

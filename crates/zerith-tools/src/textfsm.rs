@@ -75,6 +75,15 @@ fn user_template(root: &Path, vendor: &str, cmd: &str) -> Option<(String, Vec<St
     })
 }
 
+/// Reads the template index in the background, once: the first `parse` or
+/// change check paid for it otherwise.
+pub(crate) fn warm() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| builtin("cisco_ios", "show version"));
+    });
+}
+
 /// The compiled-in ntc-templates for this vendor and command, by the index.
 fn builtin(vendor: &str, cmd: &str) -> Option<(String, Vec<String>)> {
     static IDX: OnceLock<Index> = OnceLock::new();

@@ -160,6 +160,8 @@ mod tests {
     struct Ios {
         /// `archive` configured: `configure terminal revert timer` works.
         archive: bool,
+        /// Whether `archive` / `path flash:...` is accepted.
+        flash: bool,
         /// Neighbour that goes down with `shutdown` anywhere.
         running: Vec<String>,
         closed_by_exit: bool,
@@ -169,11 +171,12 @@ mod tests {
 
     /// An IOS that is strict about modes: configuration at exec and exec in
     /// configuration are `% Invalid input`, and `exit` at exec hangs up.
-    fn fake_ios(archive: bool) -> (u16, Arc<Mutex<Ios>>) {
+    fn fake_ios(archive: bool, flash: bool) -> (u16, Arc<Mutex<Ios>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(Ios {
             archive,
+            flash,
             ..Ios::default()
         }));
         let st = state.clone();
@@ -247,6 +250,18 @@ mod tests {
                         String::new()
                     }
                     (_, c) if c.starts_with("show") || c.contains("wrong") => BAD.into(),
+                    (_, "archive") => {
+                        mode = 2;
+                        String::new()
+                    }
+                    (_, c) if c.trim_start_matches("no ").starts_with("path ") => {
+                        if st.flash {
+                            st.archive = !c.starts_with("no ");
+                            String::new()
+                        } else {
+                            BAD.into()
+                        }
+                    }
                     (_, c) => {
                         match c.strip_prefix("no ") {
                             Some(old) => st.running.retain(|r| r != old),
@@ -268,7 +283,11 @@ mod tests {
     }
 
     fn change(archive: bool, args: Value, check: impl FnOnce(&Value, &Ios)) {
-        let (port, state) = fake_ios(archive);
+        change_on(archive, false, args, check);
+    }
+
+    fn change_on(archive: bool, flash: bool, args: Value, check: impl FnOnce(&Value, &Ios)) {
+        let (port, state) = fake_ios(archive, flash);
         with_server("cisco_iosxe", port, |id, ctx, exec| {
             let mut args = args;
             args["id"] = json!(id);
@@ -369,6 +388,49 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// Without `archive` the router gets a path for the change, so its own
+    /// timer guards the access, and loses it at the end.
+    #[test]
+    fn a_router_without_archive_still_guards_the_change_by_itself() {
+        let cfg = json!({
+            "config_commands": ["interface Gi0/1", "description noc"],
+            "forbid_patterns": [],
+        });
+        change_on(false, true, cfg.clone(), |v, st| {
+            assert_eq!(v["status"], "committed", "{v}");
+            assert_eq!(v["plan"]["rollback_mode"], "iosxe_revert_timer");
+            assert!(
+                v["note"].as_str().unwrap().contains("retirei no fim"),
+                "{v}"
+            );
+            assert_eq!(st.running, ["interface Gi0/1", "description noc"]);
+            assert!(st.timer.is_none() && !st.archive, "{:?}", st.log);
+        });
+        // A failed check: the router goes back and the path goes away too.
+        let mut bad = cfg;
+        bad["config_commands"] = json!(["interface Gi0/1", "shutdown"]);
+        bad["post_checks"] = json!(["show ip bgp summary"]);
+        bad["forbid_patterns"] = json!(["Idle"]);
+        change_on(false, true, bad, |v, st| {
+            assert_eq!(v["status"], "rolled_back", "{v}");
+            assert!(st.running.is_empty() && !st.archive, "{:?}", st.log);
+        });
+        // The owner's `archive` is used as it is.
+        change_on(
+            true,
+            true,
+            json!({"config_commands": ["interface Gi0/1", "description x"]}),
+            |v, st| {
+                assert_eq!(v["status"], "committed", "{v}");
+                assert!(
+                    st.archive && !st.log.iter().any(|c| c.contains("path")),
+                    "{:?}",
+                    st.log
+                );
+            },
+        );
     }
 
     #[test]

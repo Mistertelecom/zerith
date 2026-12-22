@@ -202,7 +202,7 @@ fn user_home_dir() -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(super) fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim().trim_matches(['"', '\'']);
     if let Some(rest) = trimmed
         .strip_prefix("~/")

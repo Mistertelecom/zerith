@@ -247,6 +247,9 @@ pub struct DeviceNeighborsResult {
     pub vendor: String,
     pub collected_ms: u64,
     pub neighbors: Vec<LiveNeighbor>,
+    /// What the device calls itself, which is what its neighbors announce.
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub raw_excerpt: String,
 }
 
@@ -1366,6 +1369,15 @@ fn tcp_reachable_quickly(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
+/// Closes the local forward a telnet session went through.
+struct ForwardGuard(String);
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        let _ = super::ssh_native::close_local_tunnel(&self.0);
+    }
+}
+
 struct EphemeralSshSession<'a> {
     id: String,
     vendor: Vendor,
@@ -1373,6 +1385,7 @@ struct EphemeralSshSession<'a> {
     exec: Exec<'a>,
     alive: bool,
     _guard: EphemeralSessionGuard,
+    _forward: Option<ForwardGuard>,
 }
 
 impl<'a> EphemeralSshSession<'a> {
@@ -1525,7 +1538,19 @@ fn open_ephemeral_ro_ssh<'a>(
     };
 
     let re = Regex::new(LOGIN_EXPECT).ok();
-    let open_cmd = build_connect_command(&work_dev).map_err(|e| format!("SSH live: {e}"))?;
+    // Closed with the session: these reads are short and many.
+    let forward = if work_dev.transport == DeviceTransport::Telnet && has_jump {
+        let jump_pw = super::resolve_jump_password(&work_dev, &root, &client_profiles, cwd);
+        super::telnet_forward(&work_dev, jump_pw.as_deref(), open_timeout)
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let open_cmd = match &forward {
+        Some(f) => format!("telnet://{}", f.local_addr),
+        None => build_connect_command(&work_dev).map_err(|e| format!("SSH live: {e}"))?,
+    };
+    let forward = forward.map(|f| ForwardGuard(f.id));
 
     let open_ephemeral = |cmd: &str,
                           d: &DeviceEntry,
@@ -1744,6 +1769,7 @@ fn open_ephemeral_ro_ssh<'a>(
         exec,
         alive,
         _guard: guard,
+        _forward: forward,
     })
 }
 
@@ -2239,6 +2265,24 @@ fn extract_kv_value(line: &str, key: &str) -> Option<String> {
     };
     let clean = val.trim();
     (!clean.is_empty()).then(|| clean.to_string())
+}
+
+/// Like [`extract_kv_value`], for an unquoted value with spaces in it
+/// (`interface=VLAN OSPF /30 address=...`): up to the next `key=`.
+fn extract_kv_spaced(line: &str, key: &str) -> Option<String> {
+    let rest = &line[line.find(key)? + key.len()..];
+    if rest.starts_with('"') {
+        return extract_kv_value(line, key);
+    }
+    let is_key = |w: &str| {
+        w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    };
+    let words: Vec<&str> = rest.split_whitespace().take_while(|w| !is_key(w)).collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 fn normalize_iface_key(name: &str) -> String {
@@ -3687,7 +3731,7 @@ pub(crate) fn parse_neighbors(vendor: Vendor, output: &str) -> Vec<LiveNeighbor>
             if !flat.contains("interface=") {
                 continue;
             }
-            let lif = extract_kv_value(&flat, "interface=").unwrap_or_else(|| "—".into());
+            let lif = extract_kv_spaced(&flat, "interface=").unwrap_or_else(|| "—".into());
             let ip = extract_kv_value(&flat, "address=")
                 .or_else(|| extract_kv_value(&flat, "address4="));
             let identity = extract_kv_value(&flat, "identity=");
@@ -3827,7 +3871,10 @@ pub fn collect_device_neighbors(
                 }
             }
             let raw_excerpt = raw.lines().take(60).collect::<Vec<_>>().join("\n");
+            let hostname =
+                extract_hostname_from_output(&terminal::last_line(&sess.id), sess.vendor);
             Ok(DeviceNeighborsResult {
+                hostname,
                 device_name: dev.name.clone(),
                 host: cand.host.clone(),
                 vendor: cand.vendor.as_str().to_string(),
@@ -3837,6 +3884,151 @@ pub fn collect_device_neighbors(
             })
         },
     )
+}
+
+/// Where `dev` sees each of `ips`: the port its MAC is learned on when the
+/// device can tell, else the interface of its ARP entry. For equipment that
+/// announces no neighbors (most OLTs).
+pub(super) fn locate_hosts(
+    dev: &DeviceEntry,
+    client_profile: Option<&ClientProfile>,
+    cwd: &Path,
+    cancel: &Cancel,
+    ips: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    with_failover_ro_ssh(
+        dev,
+        client_profile,
+        cwd,
+        cancel,
+        Duration::from_secs(16),
+        |sess, _| {
+            let mut found = Vec::new();
+            for ip in ips {
+                let Some(cmd) = arp_cmd(sess.vendor, ip) else {
+                    break;
+                };
+                let out = sess.run_ro(&cmd, 4).unwrap_or_default();
+                let Some((port, mac)) = arp_entry(sess.vendor, &out, ip) else {
+                    continue;
+                };
+                // A bridge says nothing about the cable: ask for the port.
+                let physical = (sess.vendor == Vendor::MikrotikRouterOs)
+                    .then(|| {
+                        let q = format!(
+                            "/interface bridge host print terse without-paging where mac-address={mac}"
+                        );
+                        let host = sess.run_ro(&q, 4)?;
+                        terse_field(&host, "on-interface")
+                            .or_else(|| terse_field(&host, "interface"))
+                    })
+                    .flatten();
+                found.push((ip.clone(), physical.unwrap_or(port)));
+            }
+            Ok(found)
+        },
+    )
+}
+
+fn arp_cmd(vendor: Vendor, ip: &str) -> Option<String> {
+    Some(match vendor {
+        Vendor::MikrotikRouterOs => {
+            format!("/ip arp print terse without-paging where address={ip}")
+        }
+        Vendor::CiscoIos | Vendor::CiscoIosXe | Vendor::CiscoNxos | Vendor::AristaEos => {
+            format!("show ip arp {ip}")
+        }
+        Vendor::HuaweiVrp => format!("display arp | include {ip}"),
+        Vendor::Linux | Vendor::Proxmox => format!("ip neigh show {ip}"),
+        _ => return None,
+    })
+}
+
+/// `key=value` of a RouterOS terse row; a value may be quoted or have spaces.
+fn terse_field(out: &str, key: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| extract_kv_spaced(&format!(" {l}"), &format!(" {key}=")))
+}
+
+/// The interface and MAC of `ip` in an ARP answer; `None` when it is not
+/// there or did not resolve.
+fn arp_entry(vendor: Vendor, out: &str, ip: &str) -> Option<(String, String)> {
+    if vendor == Vendor::MikrotikRouterOs {
+        return Some((
+            terse_field(out, "interface")?,
+            terse_field(out, "mac-address")?,
+        ));
+    }
+    let row = out
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|w| w.contains(&ip) && w.iter().any(|x| is_mac(x)))?;
+    let mac = row.iter().find(|x| is_mac(x))?.to_string();
+    let port = if matches!(vendor, Vendor::Linux | Vendor::Proxmox) {
+        row.get(row.iter().position(|w| *w == "dev")? + 1)?
+    } else {
+        // The interface follows the MAC, after the age, type or VLAN.
+        row.iter().skip_while(|x| !is_mac(x)).skip(1).find(|w| {
+            w.contains(|c: char| c.is_ascii_digit())
+                && w.starts_with(|c: char| c.is_ascii_alphabetic())
+                && **w != "ARPA"
+                && !w.starts_with("D-")
+        })?
+    };
+    Some((port.to_string(), mac))
+}
+
+fn is_mac(w: &str) -> bool {
+    let hex = w.bytes().filter(u8::is_ascii_hexdigit).count();
+    hex == 12
+        && w.len() > 12
+        && w.bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'-'))
+}
+
+#[cfg(test)]
+#[test]
+fn an_arp_answer_gives_the_port() {
+    let ip = "192.0.2.9";
+    for (vendor, out, port) in [
+        (
+            Vendor::MikrotikRouterOs,
+            " 0 DC address=192.0.2.9 mac-address=02:00:00:00:00:09 interface=bridge gerencia published=no",
+            "bridge gerencia",
+        ),
+        (
+            Vendor::MikrotikRouterOs,
+            " 0 DC address=192.0.2.9 mac-address=02:00:00:00:00:09 interface=\"vlan 10\" published=no",
+            "vlan 10",
+        ),
+        (
+            Vendor::CiscoIos,
+            "Protocol  Address  Age (min)  Hardware Addr   Type   Interface\nInternet  192.0.2.9  12   0200.0000.0009  ARPA   Vlan10",
+            "Vlan10",
+        ),
+        (
+            Vendor::HuaweiVrp,
+            "192.0.2.9       0200-0000-0009  18        D-0         GE0/0/2",
+            "GE0/0/2",
+        ),
+        (
+            Vendor::Linux,
+            "192.0.2.9 dev eth0 lladdr 02:00:00:00:00:09 REACHABLE",
+            "eth0",
+        ),
+    ] {
+        assert_eq!(arp_entry(vendor, out, ip).unwrap().0, port, "{out}");
+    }
+    assert!(arp_entry(Vendor::Linux, "192.0.2.9 dev eth0 FAILED", ip).is_none());
+    assert!(arp_entry(Vendor::CiscoIos, "Internet 192.0.2.9 0 Incomplete ARPA", ip).is_none());
+    assert_eq!(
+        terse_field(
+            " 0 D mac-address=02:00:00:00:00:09 on-interface=sfp1 bridge=b",
+            "on-interface"
+        )
+        .as_deref(),
+        Some("sfp1")
+    );
 }
 
 pub fn device_backup_dir(backups_root: &Path, dev: &DeviceEntry) -> std::path::PathBuf {

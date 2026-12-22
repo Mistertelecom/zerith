@@ -1800,6 +1800,15 @@ fn telnet_through_password_jump(
     jump_password: Option<&str>,
     timeout: Duration,
 ) -> Result<Option<String>> {
+    Ok(telnet_forward(dev, jump_password, timeout)?.map(|f| format!("telnet://{}", f.local_addr)))
+}
+
+/// The forward itself, for a caller that closes it after a short read.
+fn telnet_forward(
+    dev: &DeviceEntry,
+    jump_password: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<ssh_native::LocalTunnelInfo>> {
     if dev.transport != DeviceTransport::Telnet {
         return Ok(None);
     }
@@ -1816,7 +1825,7 @@ fn telnet_through_password_jump(
         password: Some(password.to_string()),
         identity_file: None,
     };
-    let forward = ssh_native::open_local_port_forward(
+    ssh_native::open_local_port_forward(
         Some(&hops.join(",")),
         None,
         dev.user.trim(),
@@ -1826,8 +1835,8 @@ fn telnet_through_password_jump(
         0,
         timeout,
     )
-    .map_err(|e| ToolError::Failed(format!("salto SSH até o telnet: {e}")))?;
-    Ok(Some(format!("telnet://{}", forward.local_addr)))
+    .map(Some)
+    .map_err(|e| ToolError::Failed(format!("salto SSH até o telnet: {e}")))
 }
 
 /// The note for an ssh refused because the device's host key changed: what
@@ -2906,10 +2915,10 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         ),
         make_with(
             "remote_project",
-            "Projeto que mora em um servidor (Linux por SSH), trabalhado em uma cópia local: `pull` traz os arquivos de uma vez \
-             (depois só o que mudou), `status` compara os dois lados, `push` envia só os arquivos editados com cópia de retorno e \
-             `undo` restaura o último envio. Use sempre que for ler ou alterar código em servidor, no lugar de `cat`/`sed`/`grep` \
-             pelo terminal: a cópia fica em uma pasta deste computador e grep, repo_map, read_file, edit_file e os testes funcionam nela. \
+            "Projeto que mora em um servidor (Linux por SSH), trabalhado em uma cópia neste computador: `pull` traz os arquivos \
+             (depois só o que mudou), `status` compara os dois lados, `push` envia os editados com cópia de retorno e `undo` restaura \
+             o último envio. Use para ler ou alterar código em servidor, no lugar de `cat`/`sed`/`grep` pelo terminal: grep, repo_map, \
+             lsp, read_file e edit_file funcionam na cópia (projeto Go só para Linux: confira com `GOOS=linux go vet`). \
              Logs, banco, build e reinício continuam pelo terminal.",
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["pull", "status", "push", "undo"]},
@@ -2918,6 +2927,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
                 "host": {"type": "string"},
                 "port": {"type": "integer", "description": "padrão 22"},
                 "user": {"type": "string"},
+                "identity_file": {"type": "string", "description": "chave SSH de um servidor fora do inventário (a do `ssh -i`)"},
                 "path": {"type": "string", "description": "pasta do projeto no servidor, absoluta (ex.: /opt/meu-app)"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "push: só estes arquivos ou pastas (padrão: todos os alterados)"}
             }, "required": ["action", "path"]}),
@@ -4382,6 +4392,46 @@ fn run_change_commands(
 }
 
 fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
+    let lent = std::cell::Cell::new(None);
+    let out = net_change_with(args, ctx, exec, &lent)?;
+    // The archive was only there for the timer: the configuration goes back
+    // to what it was plus the change. After an error nothing else is typed.
+    // Nor with the session lost: the router may still be about to go back.
+    if let (Some(vendor), Some(id), false) = (
+        lent.get(),
+        opt_str(args, "id"),
+        out.contains("\"session_lost\""),
+    ) {
+        if terminal::is_open(id) && !config_mode::in_config(vendor, &terminal::last_line(id)) {
+            let _ = lend_archive(id, vendor, false, exec);
+        }
+    }
+    Ok(out)
+}
+
+/// `configure terminal revert timer` needs an `archive` path. Without one
+/// the router itself could not undo a change that cuts the access, so a path
+/// is set for the change (`on`) and taken away after it. Only the path: the
+/// block may hold logging settings of the owner. `true`: it was accepted.
+fn lend_archive(id: &str, vendor: Vendor, on: bool, exec: &Exec<'_>) -> Result<bool> {
+    let path = if on { "path" } else { "no path" };
+    let cmds = [
+        "configure terminal".to_string(),
+        "archive".into(),
+        format!("{path} flash:zerith-retorno"),
+        "end".into(),
+    ];
+    let (_, err) = run_change_commands(id, vendor, &cmds, 10, true, exec)?;
+    config_mode::leave(id, vendor, true, exec)?;
+    Ok(err.is_none())
+}
+
+fn net_change_with(
+    args: &Value,
+    ctx: &CallCtx<'_>,
+    exec: &Exec<'_>,
+    lent: &std::cell::Cell<Option<Vendor>>,
+) -> Result<String> {
     let config_commands = str_list(args, "config_commands");
     if config_commands.is_empty() {
         return Err(ToolError::BadArguments(
@@ -4517,12 +4567,24 @@ fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String
     let mut note = None;
     let (mut apply_out, mut apply_err) =
         run_change_commands(id, vendor, &plan.apply_sequence, per_cmd_secs, true, exec)?;
-    if apply_err.is_some()
-        && terminal::is_open(id)
-        && plan.rollback_mode == "iosxe_revert_timer"
-        && nothing_went_in(&plan, &apply_out)
-        && !config_mode::in_config(vendor, &terminal::last_line(id))
+    // Refused at the door: with the timer accepted, a wrong first command
+    // would leave the session inside the configuration.
+    let timer_refused = |err: &Option<String>, out: &[(String, String)]| {
+        err.is_some()
+            && terminal::is_open(id)
+            && nothing_went_in(&plan, out)
+            && !config_mode::in_config(vendor, &terminal::last_line(id))
+    };
+    if plan.rollback_mode == "iosxe_revert_timer"
+        && timer_refused(&apply_err, &apply_out)
+        && lend_archive(id, vendor, true, exec)?
     {
+        lent.set(Some(vendor));
+        note = Some("o equipamento não tinha `archive`: usei `path flash:zerith-retorno` só durante a mudança, para ele voltar sozinho se o acesso caísse, e retirei no fim (o arquivo de retorno fica na flash)");
+        (apply_out, apply_err) =
+            run_change_commands(id, vendor, &plan.apply_sequence, per_cmd_secs, true, exec)?;
+    }
+    if plan.rollback_mode == "iosxe_revert_timer" && timer_refused(&apply_err, &apply_out) {
         // The router did not open the configuration with a timer (it needs
         // `archive`).
         if explicit_rollback.is_empty() {

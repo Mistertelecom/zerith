@@ -564,7 +564,7 @@ pub(super) fn ssh_target(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+                .map(ssh_native::expand_tilde),
         },
     };
     Ok((dev, target, note))

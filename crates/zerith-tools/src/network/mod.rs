@@ -1004,6 +1004,32 @@ struct InventoryFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     clients: Vec<ClientProfile>,
     devices: Vec<DeviceEntry>,
+    /// Kept as read, so that saving a device does not drop them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    redundancy: Vec<RedundancyGroup>,
+}
+
+/// Links that stand in for each other (`members` as `device:interface`):
+/// taking a second one down asks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RedundancyGroup {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+/// The `[[redundancy]]` groups of the global and the folder's inventory.
+pub fn load_redundancy(workspace: &Path, global_root: Option<&Path>) -> Vec<RedundancyGroup> {
+    global_root
+        .map(|r| r.join("inventory.toml"))
+        .into_iter()
+        .chain([workspace.join(".zerith").join("inventory.toml")])
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .filter_map(|raw| toml::from_str::<InventoryFile>(&raw).ok())
+        .flat_map(|f| f.redundancy)
+        .collect()
 }
 
 static INVENTORY_LOCK: Mutex<()> = Mutex::new(());
@@ -1223,7 +1249,14 @@ fn read_inventory_file(inventory_path: &Path) -> std::result::Result<InventoryFi
     let raw = std::fs::read_to_string(inventory_path)
         .map_err(|e| format!("erro lendo {}: {e}", inventory_path.display()))?;
     let (clients, devices) = parse_inventory_file(&raw)?;
-    Ok(InventoryFile { clients, devices })
+    let redundancy = toml::from_str::<InventoryFile>(&raw)
+        .map_err(|e| format!("inventory.toml inválido: {e}"))?
+        .redundancy;
+    Ok(InventoryFile {
+        clients,
+        devices,
+        redundancy,
+    })
 }
 
 fn write_inventory_file(
@@ -2223,6 +2256,23 @@ pub(crate) fn interruptible(vendor: Vendor, cmd: &str) -> bool {
     if classify_network_command(vendor, cmd) == NetCmdRisk::ReadOnly {
         return true;
     }
+    // Live views end only when stopped: there is nothing to corrupt.
+    if vendor == Vendor::MikrotikRouterOs {
+        let low = cmd.to_ascii_lowercase();
+        return [
+            "monitor",
+            "torch",
+            "sniffer quick",
+            "tool profile",
+            "bandwidth-test",
+        ]
+        .iter()
+        .any(|w| low.contains(w))
+            && !low.contains([';', '\n'])
+            && ![" add ", " set ", " remove "]
+                .iter()
+                .any(|w| low.contains(w));
+    }
     let shell = matches!(
         vendor,
         Vendor::Linux | Vendor::Proxmox | Vendor::UbiquitiAirOs | Vendor::UbiquitiUnifi
@@ -2235,7 +2285,13 @@ pub(crate) fn interruptible(vendor: Vendor, cmd: &str) -> bool {
     let follows = matches!(words.next(), Some("tail" | "journalctl"))
         && !cmd.contains([';', '&', '|', '>'])
         && words.any(|w| w == "-f" || w.starts_with("--follow"));
-    follows || zerith_core::shellparse::all_read_only_in(cmd, zerith_core::shellparse::Dialect::Sh)
+    let live = matches!(
+        cmd.split_whitespace().find(|w| *w != "sudo"),
+        Some("top" | "htop" | "tcpdump" | "watch" | "iftop" | "nload")
+    ) && !cmd.contains([';', '&', '|']);
+    follows
+        || live
+        || zerith_core::shellparse::all_read_only_in(cmd, zerith_core::shellparse::Dialect::Sh)
 }
 
 /// Classifies one or more CLI commands for a network device by worst-case risk.
@@ -6596,6 +6652,7 @@ fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<St
 
 mod diff;
 pub mod dns;
+pub mod impact;
 pub mod intel;
 pub mod live;
 mod path;

@@ -498,17 +498,39 @@ impl Pipeline<'_> {
                 }
             }
         }
-        // Even in Bypass mode, dangerous network commands require explicit forced approval.
+        // Even in Bypass mode, dangerous network commands require explicit
+        // forced approval, and so does a change shown to cross the session's
+        // own way in or to take both sides of a redundancy down.
         if need.is_none() {
-            if let Some((zerith_tools::network::NetCmdRisk::Dangerous, _, grant_override)) =
-                classify_terminal_call(&inv.name, &inv.args)
-            {
+            let dangerous = match classify_terminal_call(&inv.name, &inv.args) {
+                Some((zerith_tools::network::NetCmdRisk::Dangerous, _, grant)) => Some(grant),
+                _ => None,
+            };
+            let impact = zerith_tools::network::impact::check(&inv.name, &inv.args, &inv.cwd);
+            if dangerous.is_some() || impact.is_some() {
+                let grant_override = dangerous.unwrap_or_else(|| {
+                    format!(
+                        "terminal_net:impact:{}",
+                        inv.args["id"].as_str().unwrap_or("")
+                    )
+                });
                 let summary = inv
                     .args
                     .get("input")
                     .or_else(|| inv.args.get("command"))
                     .and_then(Value::as_str)
                     .map(str::to_string)
+                    .or_else(|| {
+                        inv.args
+                            .get("config_commands")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                    })
                     .or_else(|| {
                         inv.args.get("commands").and_then(Value::as_array).map(|a| {
                             a.iter()
@@ -518,7 +540,13 @@ impl Pipeline<'_> {
                         })
                     })
                     .unwrap_or_else(|| inv.name.clone());
-                need = Some((format!("⚠️ COMANDO DESTRUTIVO DE REDE: {summary}"), true));
+                need = Some((
+                    match impact {
+                        Some(why) => format!("⚠️ {why}\n{summary}"),
+                        None => format!("⚠️ COMANDO DESTRUTIVO DE REDE: {summary}"),
+                    },
+                    true,
+                ));
                 if let Some((why, forced)) = need {
                     let why = self.maybe_prepend_risk_advisory(&inv, &grant_override, forced, why);
                     if let Err(refusal) = self.approve(

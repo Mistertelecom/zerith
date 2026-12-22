@@ -1458,6 +1458,16 @@ pub(crate) fn send_session_command_with(
             }
         }
     }
+    // Where the management address lives and what went down, for the
+    // approval of the next change.
+    crate::network::impact::observe(
+        id,
+        t.meta.vendor.as_deref(),
+        t.meta.host.as_deref(),
+        t.meta.device.as_deref(),
+        typed_cmd.filter(|_| !held),
+        &text,
+    );
     let mut text = with_note(text, note);
     if let Some((running, earlier)) = late.filter(|(_, out)| !out.trim().is_empty()) {
         text = format!(
@@ -1911,7 +1921,8 @@ fn still_running(t: &Term, cmd: Option<&str>, started: Instant) -> String {
         .unwrap_or_default();
     format!(
         "{STILL_RUNNING_NOTE} `{running}` não voltou ao prompt em {}s e não foi interrompido; \
-         não envie outro comando, acompanhe com terminal_send sem input]",
+         não envie outro comando, acompanhe com terminal_send sem input; para encerrar de \
+         propósito, mande só Ctrl+C (input \"\\u0003\")]",
         started.elapsed().as_secs()
     )
 }

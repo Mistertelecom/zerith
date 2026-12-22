@@ -43,6 +43,12 @@ Antes de mexer em interface, VLAN, ACL, firewall, rota ou bridge, descubra **qua
 2. Siga o caminho inteiro: interface e VLAN, **rota de volta** até a sua origem, regras de entrada (`input`, `vty`, ACL de gerência), usuário e AAA em uso, e o equipamento de salto (`jump_host`).
 3. Se a mudança toca esse caminho, ela é **de risco de perda de acesso**: pergunte antes (seção 0). Se não der para determinar o caminho e o comando for desse tipo, isso é dúvida real.
 4. Em equipamento com balance ou redundância (bonding, ECMP, 2 operadoras, VRRP), antes de mexer em um membro confirme que o outro está ativo **e com tráfego**.
+5. Declare os links redundantes no `inventory.toml` para o Zerith perguntar antes de derrubar o segundo (ele lembra o que ele mesmo desativou; o estado real do outro link continua sendo conferido por você):
+```toml
+[[redundancy]]
+name = "balance-principal"
+members = ["borda:sfp1", "borda:sfp2"]   # equipamento:interface
+```
 
 ## 3. Garanta um segundo acesso antes da mudança de risco
 Antes de alterar o caminho da gerência, confirme que existe **outro jeito de entrar** e teste-o:

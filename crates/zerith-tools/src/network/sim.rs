@@ -137,6 +137,10 @@ fn fake_device(prompt: &'static str) -> (u16, Arc<Mutex<Seen>>) {
             } else if cmd == "firmware upgrade" {
                 let _ = s.write_all(b"Writing image... 40%");
                 start("\r\nupgrade done", false, WORK);
+            } else if cmd.starts_with("/ip address print") {
+                let _ = s.write_all(
+                    format!(" 0   127.0.0.1/8    127.0.0.0    ether1\r\n{prompt}").as_bytes(),
+                );
             } else if cmd == "show slow" {
                 start("end of table", true, Duration::from_secs(30));
             } else if cmd == "erase config" {
@@ -194,8 +198,8 @@ fn with_device(
             auto_page: true,
             secrets: Vec::new(),
             vendor: Some(vendor.into()),
-            device: None,
-            host: None,
+            device: Some("sim".into()),
+            host: Some("127.0.0.1".into()),
             role: None,
             client: None,
             vpn: None,
@@ -484,4 +488,50 @@ fn approval_corpus() {
         dangerous.len()
     );
     assert_eq!((needless, missed.len()), (0, 0));
+}
+
+/// The whole path on a real session: the access interface is learned from a
+/// listing and the side already down is remembered.
+#[test]
+fn a_change_asks_only_when_it_crosses_the_way_in_or_the_redundancy() {
+    let ws = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/impact-sim");
+    std::fs::create_dir_all(ws.join(".zerith")).unwrap();
+    std::fs::write(
+        ws.join(".zerith/inventory.toml"),
+        "[[redundancy]]\nname = \"balance\"\nmembers = [\"sim:sfp1\", \"sim:sfp2\"]\n",
+    )
+    .unwrap();
+    with_device("mikrotik", "[admin@sim] > ", |id, ctx, exec, _| {
+        let ask = |cmd: &str| impact::check("terminal_send", &json!({"id": id, "input": cmd}), &ws);
+        assert_eq!(
+            ask("/interface disable ether1"),
+            None,
+            "nothing learned yet"
+        );
+        batch(id, ctx, exec, json!(["/ip address print"]));
+        assert!(ask("/interface disable ether1").is_some());
+        assert_eq!(ask("/interface disable ether5"), None);
+        assert_eq!(ask("/interface disable sfp2"), None);
+        batch(id, ctx, exec, json!(["/interface disable sfp1"]));
+        let why = ask("/interface disable sfp2").unwrap();
+        assert!(why.contains("balance"), "{why}");
+        let broadcast = impact::check(
+            "net_broadcast",
+            &json!({"ids": [id], "command": "/interface disable ether1"}),
+            &ws,
+        );
+        assert!(broadcast.is_some());
+        println!("MEDIDA impacto: gerencia=pergunta outra_porta=segue segundo_link=pergunta");
+    });
+    // Saving something else in the inventory keeps the groups.
+    let file = ws.join(".zerith/inventory.toml");
+    upsert_client_profile(
+        &file,
+        ClientProfile {
+            name: "exemplo".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(load_redundancy(&ws, None)[0].members.len(), 2);
 }

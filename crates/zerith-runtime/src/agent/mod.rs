@@ -65,6 +65,9 @@ pub struct AgentOptions<'a> {
     /// Past messages replayed to the model. The execution profile sets it
     /// (`Profile::limits().history_window`); the default is `HISTORY_LIMIT`.
     pub history: usize,
+    /// Hard limit of replayed user turns, whatever the model's window is.
+    /// `history` grows with the window; a voice turn must not.
+    pub history_cap: Option<usize>,
     /// Run around every tool call, in order. The host puts hooks and
     /// permission rules here (see [`Middleware`]).
     pub middleware: Vec<Box<dyn Middleware + Send + Sync>>,
@@ -136,6 +139,7 @@ impl Default for AgentOptions<'_> {
             approvals: None,
             max_steps: DEFAULT_MAX_STEPS,
             history: HISTORY_LIMIT,
+            history_cap: None,
             middleware: Vec::new(),
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
             spill_dir: None,
@@ -581,6 +585,9 @@ fn turn_body(
     } else {
         agent.history.max(1) * (window / crate::compact::DEFAULT_CONTEXT).clamp(1, 8)
     };
+    let replay = agent
+        .history_cap
+        .map_or(replay, |cap| replay.min(cap.max(1)));
     // The newest rows, which include the prompt just appended.
     let rows = replay_floor(
         store,

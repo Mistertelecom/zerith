@@ -661,6 +661,29 @@ fn cached_mcp_registry(
     built
 }
 
+/// Spoken turns older than this belong to another subject.
+const VOICE_RECENT_MS: i64 = 3 * 60 * 60 * 1000;
+const VOICE_MAX_TURNS: usize = 8;
+
+/// User turns a voice request replays, this one included. The Voice session
+/// never ends, so without a cut every request carries days of old subjects.
+fn voice_history_turns(store: &Store, session_id: &str) -> usize {
+    let spoken = store.recent_messages(session_id, 400).unwrap_or_default();
+    turns_to_replay(
+        crate::util::now_ms(),
+        spoken
+            .iter()
+            .filter(|m| m.role == zerith_sessions::Role::User && m.raw.is_none())
+            .map(|m| m.created_at),
+    )
+}
+
+fn turns_to_replay(now: i64, spoken_at: impl Iterator<Item = i64>) -> usize {
+    let recent = spoken_at.filter(|at| now - at <= VOICE_RECENT_MS).count();
+    // The last exchange always goes: "e a outra?" must make sense.
+    (recent + 1).clamp(2, VOICE_MAX_TURNS)
+}
+
 /// Whether a session should run with the lean Voice profile. Covers both the
 /// tagged singleton (`source_profile = "voice"`) and the legacy untagged
 /// `"Voz"` session that old iOS builds reused by title without tagging it.
@@ -836,11 +859,8 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
     }
 
     let limits = settings.profile.limits();
-    let history = if is_voice_session {
-        limits.history_window.min(24)
-    } else {
-        limits.history_window
-    };
+    let history = limits.history_window;
+    let history_cap = is_voice_session.then(|| voice_history_turns(&store, &job.session_id));
     let scope = zerith_memory::Scope::workspace(&workspace);
     let contrib = zerith_plugins::Library::open(&job.root.join("plugins"))
         .and_then(|l| l.contributions())
@@ -949,6 +969,8 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
             "se precisar abrir túnel e digitar a senha com `terminal_send secret`, faça isso direto em AutoSafe. ",
             "Responda em português natural, curto e direto (normalmente 1 a 3 frases objetivas) apenas ao finalizar, ",
             "pronto para ser lido em voz alta: evite tabelas, listas longas, blocos de código e URLs cruas. ",
+            "A conversa de voz antiga não vem junto: se o usuário citar algo que não aparece aqui, procure na memória antes de perguntar. ",
+            "Ele costuma estar de fone, sem olhar a tela: diga só o resultado e o que depende dele, sem narrar etapas nem oferecer ajuda extra. ",
             "Só encerre o turno depois de executar a ação pedida (ou quando precisar de aprovação/confirmação do usuário); não pare no meio só porque já existe um arquivo, aba ou configuração. ",
             "Use normalmente a memória persistente (incluindo fichas `client-*`), skills e ferramentas para entender comandos curtos ",
             "(ex.: \"grave a ONT disponível para Amauri\"). ",
@@ -996,6 +1018,7 @@ fn run_runtime_turn(job: &TurnJob, io: &TurnIo, emit: &mut dyn FnMut(&str, Value
                 .collect(),
             spill_dir: Some(job.root.join("spill")),
             history,
+            history_cap,
             max_steps: limits.max_steps,
             inbox: io.inbox.as_ref(),
             reasoning_effort: io_reasoning(job),
@@ -1357,6 +1380,22 @@ mod tests {
         let mut imported = make("Voz", Some("legacy-id"), None);
         imported.source = zerith_sessions::SessionSource::Hermes;
         assert!(!session_is_voice(&imported));
+    }
+
+    #[test]
+    fn a_voice_request_replays_only_the_subject_at_hand() {
+        let now = 10 * VOICE_RECENT_MS;
+        let hour = 60 * 60 * 1000;
+        // Days of old requests: only the last exchange goes along.
+        let old = (1..50).map(|h| now - (3 + h) * hour);
+        assert_eq!(turns_to_replay(now, old), 2);
+        // A conversation going on: its turns and this one.
+        assert_eq!(turns_to_replay(now, (0..4).map(|m| now - m * 60_000)), 5);
+        // A long one stops at the limit.
+        assert_eq!(
+            turns_to_replay(now, (0..40).map(|m| now - m * 60_000)),
+            VOICE_MAX_TURNS
+        );
     }
 
     #[test]

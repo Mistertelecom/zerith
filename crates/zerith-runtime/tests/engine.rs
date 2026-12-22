@@ -1131,6 +1131,43 @@ fn the_comfort_cap_follows_the_prompt_tokens_the_provider_reports() {
     assert_eq!(summarizer.seen.lock().unwrap().len(), 1);
 }
 
+/// The window multiplies `history` on a 1M model; the cap holds anyway.
+#[test]
+fn the_history_cap_holds_on_a_model_with_a_large_window() {
+    let sent = |history_cap: Option<usize>| {
+        let fake = serve(vec![text("ok")]);
+        let store = Store::open_in_memory().unwrap();
+        let sid = session(&store);
+        for i in 0..60 {
+            store
+                .append(&sid, &NewMessage::new(Role::User, format!("fala {i}")))
+                .unwrap();
+        }
+        run_agent_turn(
+            &store,
+            &client(&fake.url, Some(1_000_000)),
+            quiet(),
+            AgentOptions {
+                history: 24,
+                history_cap,
+                ..Default::default()
+            },
+            &sid,
+            "m",
+            "agora",
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap();
+        let seen = fake.seen.lock().unwrap();
+        (0..60)
+            .filter(|i| seen[0].to_string().contains(&format!("\"fala {i}\"")))
+            .count()
+    };
+    assert_eq!(sent(None), 60, "24 grows with the window");
+    assert_eq!(sent(Some(3)), 2, "two old turns and the prompt");
+}
+
 #[test]
 fn pressure_summarizes_the_oldest_span_and_replay_shows_the_summary() {
     let fake = serve(vec![text("um"), text("dois")]);

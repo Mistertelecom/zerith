@@ -28,6 +28,7 @@ import {
   MessageCircleQuestionMark,
   Minimize2,
   Paperclip,
+  Repeat2,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
@@ -114,6 +115,7 @@ export const COMMANDS = [
   ["resume", "Abrir o histórico"],
   ["agents", "Ver os agentes"],
   ["skills", "Ver as skills"],
+  ["routines", "Ver as rotinas"],
   ["memory", "Ver a memória"],
 ] as const;
 
@@ -132,6 +134,7 @@ const COMMAND_ICONS: Record<CommandName, LucideIcon> = {
   resume: History,
   agents: Bot,
   skills: Sparkles,
+  routines: Repeat2,
   memory: Brain,
 };
 

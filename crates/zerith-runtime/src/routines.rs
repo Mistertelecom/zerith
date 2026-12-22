@@ -218,6 +218,91 @@ pub fn list(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// A routine as a screen shows it.
+pub struct Routine {
+    pub name: String,
+    pub description: String,
+    /// `(name, optional)` of each arg.
+    pub params: Vec<(String, bool)>,
+    pub code: String,
+    pub path: PathBuf,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Every routine with its script, by name.
+pub fn details(dir: &Path) -> Vec<Routine> {
+    list(dir)
+        .into_iter()
+        .filter_map(|(name, description)| {
+            let path = dir.join(format!("{name}.py"));
+            let code = std::fs::read_to_string(&path).ok()?;
+            Some(Routine {
+                params: params(&description, &code),
+                modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+                name,
+                description,
+                code,
+                path,
+            })
+        })
+        .collect()
+}
+
+/// The args a routine takes: what its description declares (`args: olt,
+/// serial?`), then any `ARGS` key the script reads that it left out.
+fn params(description: &str, code: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut add = |name: &str, optional: bool| {
+        let ident = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if ident && out.iter().all(|p| p.0 != name) {
+            out.push((name.to_string(), optional));
+        }
+    };
+    if let Some((_, declared)) = description.split_once("args:") {
+        // The declaration ends with its sentence; "(gpon1/1)" is an example.
+        let declared = declared.split(['.', ';']).next().unwrap_or("");
+        let mut plain = String::new();
+        let mut depth = 0;
+        for c in declared.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if depth == 0 => plain.push(c),
+                _ => {}
+            }
+        }
+        for piece in plain.split(',') {
+            let either = piece.contains(" e/ou ");
+            for part in piece.split(" e/ou ").flat_map(|p| p.split(" e ")) {
+                if let Some(word) = part.split_whitespace().next() {
+                    add(word.trim_end_matches('?'), either || word.ends_with('?'));
+                }
+            }
+        }
+    }
+    for (opening, optional) in [("ARGS[", false), ("ARGS.get(", true)] {
+        for rest in original(code).split(opening).skip(1) {
+            let mut chars = rest.chars();
+            if let Some(quote @ ('"' | '\'')) = chars.next() {
+                add(chars.as_str().split(quote).next().unwrap_or(""), optional);
+            }
+        }
+    }
+    out
+}
+
+/// Takes `name` off the list. The script stays beside it as `.bak`.
+pub fn remove(dir: &Path, name: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(format!("nome de rotina inválido: `{name}`"));
+    }
+    std::fs::rename(
+        dir.join(format!("{name}.py")),
+        dir.join(format!("{name}.py.bak")),
+    )
+    .map_err(|e| format!("erro excluindo a rotina `{name}`: {e}"))
+}
+
 /// The list for the turn's reminder; empty when there is none.
 pub fn prompt_block(dir: &Path) -> String {
     let routines = list(dir);
@@ -281,6 +366,39 @@ mod tests {
             "# zerith-routine: ONTs pendentes; args: olt\nprint(ARGS['olt'])"
         );
         assert!(dir.join("ont-pendentes.py.bak").is_file());
+    }
+
+    #[test]
+    fn a_screen_gets_the_args_to_ask_for_and_can_remove_a_routine() {
+        let dir = scratch("details");
+        save(
+            &dir,
+            "ont-sinal",
+            "Sinal; args: olt, serial e/ou pon (gpon1/1), aplicar?. Só leitura",
+            "print(ARGS['olt'], ARGS.get(\"porta\"), ARGS[0])",
+        )
+        .unwrap();
+        let found = details(&dir);
+        let args: Vec<(&str, bool)> = found[0]
+            .params
+            .iter()
+            .map(|p| (p.0.as_str(), p.1))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                ("olt", false),
+                ("serial", true),
+                ("pon", true),
+                ("aplicar", true),
+                ("porta", true)
+            ]
+        );
+
+        assert!(remove(&dir, "../fora").is_err());
+        remove(&dir, "ont-sinal").unwrap();
+        assert!(details(&dir).is_empty());
+        assert!(dir.join("ont-sinal.py.bak").is_file());
     }
 
     /// What makes the model reuse one: it is told, in the turn's reminder.

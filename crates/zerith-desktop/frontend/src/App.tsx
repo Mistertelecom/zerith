@@ -1677,6 +1677,7 @@ export default function App() {
       if (name === "resume") return setSettings("Histórico");
       if (name === "agents") return setSettings("Agentes");
       if (name === "skills") return setSettings("Skills");
+      if (name === "routines") return setSettings("Rotinas");
       if (name === "memory") return setSettings("Memória");
     },
     [selected, model, mode, note, bumpSessionEpoch, lang],
@@ -3151,6 +3152,11 @@ export default function App() {
                 label: "Abrir Skills",
                 hint: "Ajustes",
                 run: () => setSettings("Skills"),
+              },
+              {
+                label: "Abrir Rotinas",
+                hint: "Ajustes",
+                run: () => setSettings("Rotinas"),
               },
               {
                 label: "Abrir MCP",

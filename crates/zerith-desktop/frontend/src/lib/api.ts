@@ -820,6 +820,17 @@ export interface InstalledSkill {
   previous_dir: string | null;
 }
 
+/** A saved script, as `zerith_runtime::routines` describes it. */
+export interface RoutineView {
+  name: string;
+  description: string;
+  params: { name: string; optional: boolean }[];
+  code: string;
+  path: string;
+  /** Unix ms; 0 when the file system would not say. */
+  updatedAt: number;
+}
+
 export interface SkillView {
   installed: InstalledSkill;
   findings: Finding[];
@@ -1354,6 +1365,8 @@ export const api = {
     }),
   memoryPageDelete: (id: number) => invoke<void>("memory_page_delete", { id }),
   skillsList: () => invoke<SkillView[]>("skills_list"),
+  routinesList: () => invoke<RoutineView[]>("routines_list"),
+  routineRemove: (name: string) => invoke<RoutineView[]>("routine_remove", { name }),
   slashSkills: () => invoke<[string, string][]>("slash_skills"),
   skillsCatalog: (force = false) =>
     invoke<Catalogue>("skills_catalog", { force }),

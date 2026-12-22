@@ -255,40 +255,6 @@ button.pn-item {
   opacity: 0.55;
 }
 
-/* A severity mark in a list row: colour plus a tooltip. */
-.pn-sev {
-  flex: none;
-  color: var(--warn);
-}
-.pn-sev.danger {
-  color: var(--danger);
-}
-
-/* ---- master / detail inside one card -------------------------------- */
-
-.pn-split {
-  display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
-}
-.pn-split-list {
-  display: grid;
-  align-content: start;
-  gap: 2px;
-  padding: 8px;
-  border-right: 1px solid var(--line);
-  min-width: 0;
-}
-.pn-split-list .list-row {
-  min-height: 48px;
-  padding: 8px;
-}
-.pn-split-detail {
-  display: grid;
-  align-content: start;
-  gap: 16px;
-  padding: 20px 24px 24px;
-  min-width: 0;
-}
 .pn-detail-head {
   display: flex;
   align-items: flex-start;
@@ -554,14 +520,6 @@ button.md-card.on:hover {
   font-size: var(--fs-caption);
   color: var(--label-tertiary);
 }
-.pn-code .pn-md-h {
-  color: var(--label-primary);
-  font-weight: 600;
-}
-.pn-code .pn-md-mark {
-  color: var(--label-caption);
-  font-weight: 400;
-}
 .pn-code pre {
   margin: 0;
   max-height: 280px;
@@ -607,7 +565,7 @@ button.md-card.on:hover {
   display: grid;
   gap: 16px;
 }
-.pn-row2 {
+  .pn-row2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px 16px;
@@ -643,12 +601,6 @@ button.md-card.on:hover {
 /* ---- skills: defaults banner, grouped list, catalogue ---------------- */
 
 /* `.pn >` outranks the dialog rule that strips card padding. */
-.pn > .card.pn-banner {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 14px 16px;
-}
 
 /* Caps label over a group of rows or tiles ("Padrão do Zerith"). */
 .pn-group-label {
@@ -675,28 +627,6 @@ button.md-card.on:hover {
   background: var(--active);
   letter-spacing: 0;
   font-variant-numeric: tabular-nums;
-}
-
-.pn-split.wide-list {
-  grid-template-columns: 300px minmax(0, 1fr);
-}
-/* A selectable row that also carries its own switch. */
-.pn-skill-row {
-  padding: 0 8px 0 0;
-  min-height: 48px;
-}
-.pn-row-main {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 0;
-  padding: 8px;
-  color: inherit;
-  text-align: left;
-}
-.pn-skill-row.dim .switch {
-  opacity: 1;
 }
 
 .pn > .card.pn-repo-head {
@@ -728,14 +658,8 @@ button.pn-tile:hover .pn-tile-cta {
 }
 
 @media (max-width: 900px) {
-  .pn-row2,
-  .pn-split,
-  .pn-split.wide-list {
+  .pn-row2 {
     grid-template-columns: 1fr;
-  }
-  .pn-split-list {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
   }
   .mono-path {
     max-width: 100%;

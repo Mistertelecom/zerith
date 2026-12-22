@@ -1,0 +1,210 @@
+/* Card grid and full-width detail: Skills and Routines (components/Library.tsx). */
+
+.lib-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: -4px;
+}
+.lib-group h4 {
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--label-primary);
+}
+.lib-group > span {
+  font-size: var(--fs-small);
+  color: var(--label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.lib-group > .btn {
+  margin-left: auto;
+}
+
+.lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.lib-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--layer-1);
+  transition: border-color var(--t-base) var(--ease), background var(--t-base) var(--ease);
+}
+.lib-card:hover {
+  border-color: var(--line-strong);
+  background: var(--layer-2);
+}
+.lib-card:has(.lib-open:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.lib-card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.lib-ico {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.lib-ico.lg {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-md);
+}
+/* Off: the icon steps back; the text stays fully readable. */
+.lib-card.off .lib-ico {
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+  color: var(--label-tertiary);
+}
+
+/* The title is the button, stretched over the whole card. */
+.lib-open {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--label-primary);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.lib-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-md);
+}
+/* The ring is drawn on the card instead (above). */
+.lib-open:focus-visible {
+  outline: none;
+}
+.lib-control {
+  position: relative;
+  z-index: 1;
+  flex: none;
+}
+
+.lib-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0;
+  font-size: var(--fs-small);
+  line-height: 1.55;
+  color: var(--label-secondary);
+}
+.lib-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: auto;
+  font-size: var(--fs-caption);
+  color: var(--label-tertiary);
+}
+.lib-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lib-warn {
+  color: var(--warn-text);
+}
+.lib-danger {
+  color: var(--danger-text);
+}
+
+/* ---- detail ---------------------------------------------------------- */
+
+.lib-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.lib-back {
+  justify-self: start;
+  margin-left: -8px;
+}
+.lib-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+.lib-head-text {
+  flex: 1;
+  min-width: 0;
+}
+.lib-head h3 {
+  font-size: var(--fs-h2);
+  font-weight: 600;
+  color: var(--label-primary);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.lib-head p {
+  margin-top: 4px;
+  font-size: var(--fs-ui);
+  line-height: 1.55;
+  color: var(--label-secondary);
+}
+.lib-head > :not(.lib-ico, .lib-head-text) {
+  flex: none;
+}
+
+/* A document read in settings: the chat palette stays in the transcript. */
+.lib-doc {
+  min-width: 0;
+  padding: 20px 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--layer-1);
+  --chat-accent: var(--label-primary);
+  --chat-heading: var(--label-primary);
+  --chat-link: var(--label-primary);
+  --chat-code: var(--label-primary);
+  --chat-code-bg: var(--layer-3);
+  --chat-marker: var(--label-tertiary);
+  --chat-quote: var(--line-strong);
+}
+
+.lib-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+}
+.lib-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--label-tertiary);
+  font-family: var(--mono);
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
+}
+.lib-path > svg {
+  flex: none;
+}

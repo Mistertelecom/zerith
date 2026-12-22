@@ -373,6 +373,22 @@ const allSkills: ReturnType<typeof skillView>[] = [
   ),
   ...(skills as unknown as ReturnType<typeof skillView>[]),
 ];
+let routines = [
+  ["olt-ont-pendentes", "ONTs pendentes com sinal; args: olt", "olt"],
+  ["olt-ont-autorizar", "Autoriza uma ONT pendente; args: olt, serial?, alias?, aplicar?", "olt serial? alias? aplicar?"],
+  ["pppoe-contar", "Clientes PPPoE online por concentrador; args: cliente", "cliente"],
+  ["backup-borda", "Exporta a configuração da borda e compara com a anterior", ""],
+].map(([name, description, params], i) => ({
+  name,
+  description,
+  params: params
+    .split(" ")
+    .filter(Boolean)
+    .map((p) => ({ name: p.replace("?", ""), optional: p.endsWith("?") })),
+  code: `# zerith-routine: ${description}\nimport zerith\n\nolt = ARGS["olt"]\nprint(zerith.net_connect(device=olt))\n`,
+  path: `C:/Users/Joao/AppData/Roaming/Zerith/routines/${name}.py`,
+  updatedAt: (now - i * 86400) * 1000,
+}));
 const remoteSkills = [
   [
     "skills/algorithmic-art",
@@ -1119,6 +1135,11 @@ export function installMock(theme: string) {
           return [1, 3];
         case "skills_list":
           return allSkills;
+        case "routines_list":
+          return routines;
+        case "routine_remove":
+          routines = routines.filter((r) => r.name !== a.name);
+          return routines;
         case "skills_remote":
           return {
             repo: a.repo,

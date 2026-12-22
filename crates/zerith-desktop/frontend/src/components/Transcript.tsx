@@ -1234,7 +1234,7 @@ const StableMarkdown = memo(function StableMarkdown({ text }: { text: string }) 
   );
 });
 
-function Markdown({ text, streaming, className }: { text: string; streaming: boolean; className?: string }) {
+export function Markdown({ text, streaming, className }: { text: string; streaming: boolean; className?: string }) {
   const { stable, tail } = useMemo(
     () => (streaming ? splitStableMarkdown(text) : { stable: text, tail: "" }),
     [text, streaming],

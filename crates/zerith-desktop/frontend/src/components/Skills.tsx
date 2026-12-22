@@ -8,7 +8,6 @@ import {
   CircleCheck,
   Download,
   ExternalLink,
-  FileText,
   FolderInput,
   FolderOpen,
   GitBranch,
@@ -46,9 +45,14 @@ import {
 } from "../lib/api";
 import { askConfirm } from "./ConfirmDialog";
 import { Card, EmptyState, Logo, Switch } from "./ui";
+import { LibraryCard, LibraryDetail, kindIcon } from "./Library";
+import { Markdown } from "./Transcript";
 
 const TABS = ["Instaladas", "Catálogo", "Plugins"] as const;
 type Tab = (typeof TABS)[number];
+
+const FILTERS = ["Todas", "Ativas", "Desligadas"] as const;
+type Filter = (typeof FILTERS)[number];
 
 const bundled = (source: string) => source.startsWith("bundled:");
 
@@ -59,9 +63,15 @@ const ownerLogo = (repo: string) => {
   return OWNER_LOGO[owner] ?? owner;
 };
 
+const origin = (source: string) =>
+  source.startsWith("github:") ? source.slice(7).split("/").slice(0, 2).join("/") : "";
+
 const sourceOf = (repo: string, path: string) => `github:${repo}${path ? "/" + path : ""}`;
 
 const matches = (q: string, ...fields: string[]) => fields.some((f) => f.toLowerCase().includes(q));
+
+// ponytail: a very long SKILL.md is cut; "open the folder" covers the rest.
+const DOC_LIMIT = 20000;
 
 const middleTruncate = (value: string, max = 42) => {
   if (value.length <= max) return value;
@@ -118,7 +128,9 @@ export function SkillsTab() {
   const [pluginsFailed, setPluginsFailed] = useState(false);
   const [pluginBusy, setPluginBusy] = useState<string | null>(null);
   const [marketSrc, setMarketSrc] = useState("");
-  const [selected, setSelected] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+  const [filter, setFilter] = useState<Filter>("Todas");
+  const [find, setFind] = useState("");
   const [from, setFrom] = useState("");
   const [showFolder, setShowFolder] = useState(false);
   const [showHermes, setShowHermes] = useState(false);
@@ -244,8 +256,18 @@ export function SkillsTab() {
 
   const defaults = skills?.filter((s) => bundled(s.installed.source)) ?? [];
   const mine = skills?.filter((s) => !bundled(s.installed.source)) ?? [];
-  const ordered = [...defaults, ...mine];
-  const current = ordered.find((s) => s.installed.name === selected) ?? ordered[0] ?? null;
+  const detail = tab === "Instaladas" ? (skills?.find((s) => s.installed.name === opened) ?? null) : null;
+  const needle = find.trim().toLowerCase();
+  const visible = (s: SkillView) =>
+    (filter === "Todas" || (filter === "Ativas") === (s.installed.status === "enabled")) &&
+    (!needle || matches(needle, s.installed.name, s.installed.description));
+  // What the person installed comes first: it is what they look for.
+  const groups = (
+    [
+      ["Instaladas por você", mine.filter(visible)],
+      ["Padrão do Zerith", defaults.filter(visible)],
+    ] as const
+  ).filter(([, list]) => list.length);
   const offDefaults = defaults.filter((s) => s.installed.status !== "enabled");
   const counts: Record<Tab, number | undefined> = {
     Instaladas: skills?.length,
@@ -272,6 +294,40 @@ export function SkillsTab() {
   const q = query.trim().toLowerCase();
   const open = repo ? catalog?.entries.find((e) => e.repo === repo) : undefined;
   const openList = repo ? remote[repo] : undefined;
+
+  if (detail) {
+    return (
+      <div className="page pn">
+        {error ? (
+          <div className="toast bad" role="alert">
+            <CircleAlert size={16} strokeWidth={1.75} />
+            <span>{error}</span>
+          </div>
+        ) : null}
+        <SkillDetail
+          skill={detail}
+          busy={busy}
+          onBack={() => setOpened(null)}
+          onToggle={(v) => void act(() => api.skillToggle(detail.installed.name, v))}
+          onRemove={() => {
+            void askConfirm({
+              title: "Remover skill",
+              message: `Remover a skill ${detail.installed.name}?`,
+              confirmLabel: "Remover",
+              danger: true,
+            }).then((ok) => {
+              if (!ok) return;
+              void act(async () => {
+                const list = await api.skillRemove(detail.installed.name);
+                setOpened(null);
+                return list;
+              });
+            });
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="page pn">
@@ -357,40 +413,35 @@ export function SkillsTab() {
             </Card>
           ) : null}
 
-          {defaults.length ? (
-            <section className="card pn-banner">
-              <span className="pn-ico accent lg">
-                <Sparkles size={18} strokeWidth={1.75} />
-              </span>
-              <span className="pn-body">
-                <span className="pn-title">Skills padrão do Zerith</span>
-                <span className="pn-hint">
-                  {defaults.length} já vêm instaladas com o app · {defaults.length - offDefaults.length}{" "}
-                  {defaults.length - offDefaults.length === 1 ? "ativa" : "ativas"}.
-                  {offDefaults.length ? " Ative as que quiser usar; nenhuma roda sem estar ativa." : ""}
+          {skills?.length ? (
+            <div className="pn-toolbar">
+              <label className="pn-affix">
+                <span className="pn-affix-icon">
+                  <Search size={16} strokeWidth={1.75} />
                 </span>
-              </span>
-              {offDefaults.length ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={busy}
-                  onClick={() =>
-                    void act(async () => {
-                      let list = skills ?? [];
-                      for (const s of offDefaults) list = await api.skillToggle(s.installed.name, true);
-                      return list;
-                    })
-                  }
-                >
-                  <Power size={14} strokeWidth={2} /> Ativar todas
-                </button>
-              ) : (
-                <span className="badge ok">
-                  <Check size={12} strokeWidth={2} /> Todas ativas
-                </span>
-              )}
-            </section>
+                <input
+                  className="input"
+                  type="search"
+                  value={find}
+                  placeholder="Buscar nas instaladas"
+                  aria-label="Buscar nas instaladas"
+                  onChange={(e) => setFind(e.target.value)}
+                />
+              </label>
+              <div className="segmented" role="group" aria-label="Filtrar skills">
+                {FILTERS.map((f) => (
+                  <button
+                    type="button"
+                    key={f}
+                    className={"seg" + (f === filter ? " on" : "")}
+                    aria-pressed={f === filter}
+                    onClick={() => setFilter(f)}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            </div>
           ) : null}
 
           {skills === null ? <Loading text="Lendo as skills…" /> : null}
@@ -403,81 +454,81 @@ export function SkillsTab() {
               </EmptyState>
             </div>
           ) : null}
-          {current ? (
-            <section className="card pn-split wide-list">
-              <nav className="pn-split-list" aria-label="Skills instaladas">
-                {(
-                  [
-                    ["Padrão do Zerith", defaults],
-                    ["Instaladas por você", mine],
-                  ] as const
-                ).map(([label, list]) =>
-                  list.length ? (
-                    <Fragment key={label}>
-                      <div className="pn-group-label">
-                        {label} <span className="pn-count">{list.length}</span>
-                      </div>
-                      {list.map((s) => {
-                        const name = s.installed.name;
-                        const on = s.installed.status === "enabled";
-                        const w = worst(s);
-                        const here = current.installed.name === name;
-                        return (
-                          <div key={name} className={"list-row pn-skill-row" + (here ? " on" : "") + (on ? "" : " dim")}>
-                            <button
-                              type="button"
-                              className="pn-row-main"
-                              aria-current={here ? "true" : undefined}
-                              onClick={() => setSelected(name)}
-                            >
-                              <span className="pn-ico">
-                                <Puzzle size={16} strokeWidth={1.75} />
-                              </span>
-                              <span className="pn-body">
-                                <span className="pn-title">{name}</span>
-                                <span className="pn-sub">{s.installed.description}</span>
-                              </span>
-                              {w === "high" || w === "warn" ? (
-                                <span title={WORST[w][0]} className={"pn-sev" + (w === "high" ? " danger" : "")}>
-                                  <AlertTriangle size={14} strokeWidth={2} aria-label={WORST[w][0]} />
-                                </span>
-                              ) : null}
-                            </button>
-                            <Switch
-                              label={`Ativar ${name}`}
-                              checked={on}
-                              disabled={busy}
-                              onChange={(v) => void act(() => api.skillToggle(name, v))}
-                            />
-                          </div>
-                        );
-                      })}
-                    </Fragment>
-                  ) : null,
-                )}
-              </nav>
-              <SkillDetail
-                skill={current}
-                busy={busy}
-                onToggle={(v) => void act(() => api.skillToggle(current.installed.name, v))}
-                onRemove={() => {
-                  void askConfirm({
-                    title: "Remover skill",
-                    message: `Remover a skill ${current.installed.name}?`,
-                    confirmLabel: "Remover",
-                    danger: true,
-                  }).then((ok) => {
-                    if (!ok) return;
-                    void act(async () => {
-                      const list = await api.skillRemove(current.installed.name);
-                      setSelected(null);
-                      return list;
-                    });
-                  });
-                }}
-              />
-            </section>
+          {skills?.length && !groups.length ? (
+            <div className="card">
+              <EmptyState icon={Search} title="Nada encontrado" text="Tente outro termo ou filtro." />
+            </div>
           ) : null}
+
+          {groups.map(([label, list]) => (
+            <Fragment key={label}>
+              <div className="lib-group">
+                <h4>{label}</h4>
+                <span>{list.length}</span>
+                {label === "Padrão do Zerith" && offDefaults.length ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={busy}
+                    title="Nenhuma skill roda sem estar ativa"
+                    onClick={() =>
+                      void act(async () => {
+                        let next = skills ?? [];
+                        for (const s of offDefaults) next = await api.skillToggle(s.installed.name, true);
+                        return next;
+                      })
+                    }
+                  >
+                    <Power size={14} strokeWidth={2} /> Ativar todas
+                  </button>
+                ) : null}
+              </div>
+              <div className="lib-grid">
+                {list.map((s) => {
+                  const name = s.installed.name;
+                  const on = s.installed.status === "enabled";
+                  const w = worst(s);
+                  const risk = w === "high" || w === "warn";
+                  const from = origin(s.installed.source);
+                  return (
+                    <LibraryCard
+                      key={name}
+                      icon={kindIcon(name, s.installed.description)}
+                      title={name}
+                      description={s.installed.description}
+                      off={!on}
+                      onOpen={() => setOpened(name)}
+                      control={
+                        <Switch
+                          label={`Ativar ${name}`}
+                          checked={on}
+                          disabled={busy}
+                          onChange={(v) => void act(() => api.skillToggle(name, v))}
+                        />
+                      }
+                      meta={
+                        risk || from || s.scripts.length ? (
+                          <>
+                            {risk ? (
+                              <span className={w === "high" ? "lib-danger" : "lib-warn"}>
+                                <AlertTriangle size={12} strokeWidth={2} /> {WORST[w][0]}
+                              </span>
+                            ) : null}
+                            {s.scripts.length ? (
+                              <span>
+                                {s.scripts.length} {s.scripts.length === 1 ? "script" : "scripts"}
+                              </span>
+                            ) : null}
+                            {from ? <span className="mono">{from}</span> : null}
+                          </>
+                        ) : null
+                      }
+                    />
+                  );
+                })}
+              </div>
+            </Fragment>
+          ))}
         </>
       ) : null}
 
@@ -1162,6 +1213,7 @@ function SkillTile(props: {
 function SkillDetail(props: {
   skill: SkillView;
   busy: boolean;
+  onBack: () => void;
   onToggle: (v: boolean) => void;
   onRemove: () => void;
 }) {
@@ -1169,19 +1221,21 @@ function SkillDetail(props: {
   const on = s.installed.status === "enabled";
   const w = worst(s);
   const [label, tone] = WORST[w];
+  const body = preview(s.body, s.installed.description);
   return (
-    <div className="pn-split-detail">
-      <div className="pn-detail-head">
-        <div className="pn-body">
-          <h3 className="pn-h">{s.installed.name}</h3>
-          <p className="pn-hint">{s.installed.description}</p>
-        </div>
+    <LibraryDetail
+      back="Skills"
+      onBack={props.onBack}
+      icon={kindIcon(s.installed.name, s.installed.description)}
+      title={s.installed.name}
+      description={s.installed.description}
+      action={
         <label className="pn-inline">
           <span className="pn-hint">{on ? "Ativa" : "Desligada"}</span>
           <Switch label={`Ativar ${s.installed.name}`} checked={on} disabled={busy} onChange={props.onToggle} />
         </label>
-      </div>
-
+      }
+    >
       {w !== "none" || bundled(s.installed.source) || s.scripts.length ? (
         <div className="pn-inline wrap">
           {w === "none" ? null : (
@@ -1219,47 +1273,29 @@ function SkillDetail(props: {
         <dt>Origem</dt>
         <dd>
           <span className="mono-path" title={s.installed.source}>
-            {middleTruncate(s.installed.source, 42)}
+            {middleTruncate(s.installed.source, 64)}
           </span>
         </dd>
         <dt>Pasta</dt>
         <dd>
           <span className="mono-path" title={s.installed.dir}>
-            {middleTruncate(s.installed.dir, 42)}
+            {middleTruncate(s.installed.dir, 64)}
           </span>
         </dd>
         <dt>Licença</dt>
         <dd>{s.installed.license || "—"}</dd>
       </dl>
 
-      <div className="pn-code">
-        <div className="pn-code-head">
-          <FileText size={12} strokeWidth={2} /> SKILL.md
-        </div>
-        <pre>
-          {/* Source, not rendered: headings only get weight so the file reads deliberately. */}
-          {preview(s.body, s.installed.description)
-            .slice(0, 4000)
-            .split("\n")
-            .map((line, i) => {
-              const h = /^(#{1,6})\s(.*)$/.exec(line);
-              return h ? (
-                <span key={i} className="pn-md-h">
-                  <span className="pn-md-mark">{h[1]} </span>
-                  {h[2] + "\n"}
-                </span>
-              ) : (
-                <span key={i}>{line + "\n"}</span>
-              );
-            })}
-        </pre>
-      </div>
+      <section className="lib-doc" aria-label="SKILL.md">
+        <Markdown text={body.slice(0, DOC_LIMIT)} streaming={false} />
+        {body.length > DOC_LIMIT ? <p className="pn-hint">O restante está no SKILL.md, na pasta acima.</p> : null}
+      </section>
 
       <div className="pn-detail-foot">
         <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={props.onRemove}>
           <Trash2 size={14} strokeWidth={2} /> Remover
         </button>
       </div>
-    </div>
+    </LibraryDetail>
   );
 }

@@ -32,6 +32,7 @@ import {
   Plug,
   Plus,
   Puzzle,
+  Repeat2,
   Route,
   Save,
   Server,
@@ -53,6 +54,7 @@ const MediaTab = lazy(() => import("./Media").then((m) => ({ default: m.MediaTab
 const MemoryTab = lazy(() => import("./Memory").then((m) => ({ default: m.MemoryTab })));
 const InventoryTab = lazy(() => import("./Inventory").then((m) => ({ default: m.InventoryTab })));
 const SkillsTab = lazy(() => import("./Skills").then((m) => ({ default: m.SkillsTab })));
+const RoutinesTab = lazy(() => import("./Routines").then((m) => ({ default: m.RoutinesTab })));
 const McpTab = lazy(() => import("./Mcp").then((m) => ({ default: m.McpTab })));
 const RoutingTab = lazy(() => import("./Routing").then((m) => ({ default: m.RoutingTab })));
 const AccountsTab = lazy(() => import("./SettingsAccounts").then((m) => ({ default: m.AccountsTab })));
@@ -70,6 +72,7 @@ const TABS = [
   "Memória",
   "Inventário",
   "Skills",
+  "Rotinas",
   "MCP",
   "Mídia",
   "Agentes",
@@ -149,6 +152,11 @@ const NAV: {
   {
     group: "Automações",
     items: [
+      {
+        tab: "Rotinas",
+        icon: Repeat2,
+        hint: "Scripts que já resolveram uma tarefa e rodam de novo sem refazer o passo a passo.",
+      },
       {
         tab: "Servidores",
         icon: HardDrive,
@@ -654,6 +662,7 @@ export function Settings({
               ) : null}
               {tab === "Inventário" ? <InventoryTab onOpenInChat={onOpenInChat} /> : null}
               {tab === "Skills" ? <SkillsTab /> : null}
+              {tab === "Rotinas" ? <RoutinesTab onOpenInChat={onOpenInChat} /> : null}
               {tab === "MCP" ? <McpTab /> : null}
               {tab === "Mídia" ? <MediaTab /> : null}
               {tab === "Agentes" ? <AgentsTab /> : null}

@@ -20,6 +20,7 @@ pub mod mobile;
 pub mod notify;
 pub mod prefs;
 pub mod providers;
+mod routines;
 pub mod servers;
 pub mod skills;
 pub mod state;
@@ -335,6 +336,8 @@ pub fn run() {
             memory::memory_page_save,
             memory::memory_page_refresh,
             memory::memory_page_delete,
+            routines::routines_list,
+            routines::routine_remove,
             skills::skills_list,
             skills::slash_skills,
             skills::skills_catalog,

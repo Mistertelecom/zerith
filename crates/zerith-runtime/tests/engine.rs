@@ -1756,6 +1756,61 @@ fn gateway_failover_switches_accounts_records_usage_and_skips_cooled_down_accoun
     assert_eq!(fake2_turn2.seen.lock().unwrap().len(), 1);
 }
 
+/// Two accounts waiting out an earlier error: the request goes out anyway.
+/// Refused unsent, it blamed a limit nobody had hit. The quota still holds.
+#[test]
+fn a_request_goes_out_when_every_account_is_waiting() {
+    let fake = serve(vec![text("voltou")]);
+    let account = |id: &str, priority| zerith_core::AccountEntry {
+        id: id.into(),
+        provider: "openai".into(),
+        base_url: Some(fake.url.clone()),
+        priority,
+        enabled: true,
+        ..Default::default()
+    };
+    let mut settings = zerith_core::Settings {
+        accounts: vec![account("a", 1), account("b", 2)],
+        ..Default::default()
+    };
+    let mut cfg = ProviderConfig::new(ProviderKind::OpenAi).with_key("test-key");
+    cfg.base_url = fake.url.clone();
+    cfg.timeout_ms = 5_000;
+    let fb = Client::new(cfg).unwrap().with_retry(RetryPolicy::none());
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let soon = i64::MAX / 2;
+    for id in ["a", "b"] {
+        store
+            .set_account_cooldown(id, soon, Some("http 403"))
+            .unwrap();
+    }
+    let turn = |settings: &zerith_core::Settings| {
+        run_agent_turn(
+            &store,
+            &fb,
+            TurnContext {
+                settings: Some(settings),
+                ..quiet()
+            },
+            AgentOptions::default(),
+            &sid,
+            "gpt-4o",
+            "oi",
+            &Cancel::default(),
+            |_| {},
+        )
+    };
+    assert_eq!(turn(&settings).unwrap().text, "voltou");
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
+
+    for a in &mut settings.accounts {
+        a.quota_requests = Some(0);
+    }
+    assert!(turn(&settings).is_err());
+    assert_eq!(fake.seen.lock().unwrap().len(), 1, "over quota: not sent");
+}
+
 /// With one account there is nowhere to fail over to: a failed request must
 /// not cool the account down, or every later turn is refused unsent with a
 /// "rate limit" that never happened.

@@ -3850,6 +3850,16 @@ fn apply_stream_event(
     }
 }
 
+/// The account reached the quota the user set for it.
+fn over_quota(store: &Store, cand: &RouteCandidate) -> bool {
+    store
+        .account_window_stats(&cand.account_id, cand.window_hours)
+        .is_ok_and(|s| {
+            cand.quota_tokens.is_some_and(|q| s.total_tokens >= q)
+                || cand.quota_requests.is_some_and(|q| s.requests >= q)
+        })
+}
+
 /// Runs a single candidate preserving detailed `assistant/attempt` diagnostics
 /// when streaming falls back to blocking `complete` on HTTP 400.
 /// The only account is never cooled down (cooldown 0 below): with nothing to
@@ -3872,13 +3882,7 @@ fn request_single(
     // The only account: a cooldown would refuse the request without sending
     // it, and blame a rate limit that may never have happened. Only the quota
     // the user set still holds; the real error of each attempt is shown.
-    let over_quota = store
-        .account_window_stats(&cand.account_id, cand.window_hours)
-        .is_ok_and(|s| {
-            cand.quota_tokens.is_some_and(|q| s.total_tokens >= q)
-                || cand.quota_requests.is_some_and(|q| s.requests >= q)
-        });
-    if over_quota {
+    if over_quota(store, cand) {
         return Err(ProviderError::RateLimited {
             retry_after_ms: None,
             body: format!(
@@ -4062,19 +4066,24 @@ fn request(
     } else {
         let mut out = StepOut::default();
         let mut painted = false;
+        let ready = |cand: &RouteCandidate| {
+            store
+                .is_account_available(
+                    &cand.account_id,
+                    cand.window_hours,
+                    cand.quota_tokens,
+                    cand.quota_requests,
+                )
+                .unwrap_or(true)
+        };
+        // Every account waiting out an earlier error: refusing the request
+        // unsent blamed a limit nobody had hit. Try them anyway, so it works
+        // or shows the real error; only the quota the user set still holds.
+        let all_waiting = !gateway.candidates.iter().any(&ready);
         let gw_outcome = gateway.stream_with(
             req,
             cancel,
-            |cand| {
-                store
-                    .is_account_available(
-                        &cand.account_id,
-                        cand.window_hours,
-                        cand.quota_tokens,
-                        cand.quota_requests,
-                    )
-                    .unwrap_or(true)
-            },
+            |cand| ready(cand) || (all_waiting && !over_quota(store, cand)),
             |cand, err, cooldown_ms| {
                 record_failover(store, session_id, role_kind, cand, err, cooldown_ms, failed);
             },

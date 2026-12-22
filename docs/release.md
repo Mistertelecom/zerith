@@ -33,6 +33,17 @@ O workflow `.github/workflows/zerith-release.yml` roda, na matriz
 Windows constrói e assina o instalador NSIS do `zerith-desktop`. Numa tag
 `zerith-v*`, um job final cria um **rascunho** de release no GitHub com os
 arquivos e as limitações conhecidas; uma execução manual só gera artefatos.
+A release sai mesmo sem o macOS (o GitHub nem sempre entrega a máquina): os
+arquivos de Windows e Linux são obrigatórios, e `gh run rerun <id> --failed`
+anexa os do macOS depois.
+
+O IPA vem do workflow `ios.yml` (`gh workflow run ios.yml --ref main`, depois
+`gh run download <id> -n zerith-ios-ipa`). Para anexá-lo à release e atualizar
+`apps/ios/source.json`:
+
+```bash
+node scripts/publish-ios.mjs zerith-vX.Y.Z caminho/Zerith-vX-Y-Z-unsigned.ipa "o que mudou"
+```
 
 ## Instalação
 

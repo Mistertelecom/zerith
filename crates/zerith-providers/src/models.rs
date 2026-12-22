@@ -39,6 +39,9 @@ impl ModelCatalog {
     /// `{ "<provider>": { "models": { "<model_id>": { "limit": { "context": N }, "modalities": { "input": [...] }, "reasoning": bool } } } }`.
     pub fn from_models_dev_json(v: &Value) -> Self {
         let mut by_id = HashMap::new();
+        // Every window listed under each bare id, and the `provider/model` keys.
+        let mut listed: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut exact = std::collections::HashSet::new();
         let Some(providers) = v.as_object() else {
             return Self::default();
         };
@@ -79,15 +82,15 @@ impl ModelCatalog {
                     continue;
                 }
                 let full_key = format!("{prov_l}/{id_l}");
+                exact.insert(full_key.clone());
                 by_id.entry(full_key).or_insert(meta);
-                // Bare model id: keep the conservative (smaller) context window on collision.
+                if let Some(n) = meta.context_window {
+                    listed.entry(id_l.clone()).or_default().push(n);
+                }
                 by_id
                     .entry(id_l.clone())
                     .and_modify(|cur| {
-                        cur.context_window = match (cur.context_window, meta.context_window) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (a, b) => a.or(b),
-                        };
+                        cur.context_window = cur.context_window.or(meta.context_window);
                         if cur.supports_vision.is_none() {
                             cur.supports_vision = meta.supports_vision;
                         }
@@ -96,6 +99,20 @@ impl ModelCatalog {
                         }
                     })
                     .or_insert(meta);
+            }
+        }
+        // A bare model id is listed by dozens of resellers, some with a cap of
+        // their own: the smallest one (32k for a 1M model) made every turn
+        // compact and cut answers. The median, leaning low, ignores outliers.
+        for (id, mut windows) in listed {
+            // `vendor/model` as one reseller's id is that vendor's own key.
+            if exact.contains(&id) {
+                continue;
+            }
+            windows.sort_unstable();
+            if let Some(meta) = by_id.get_mut(&id) {
+                let meta: &mut ModelMeta = meta;
+                meta.context_window = Some(windows[(windows.len() - 1) / 2]);
             }
         }
         Self { by_id }
@@ -412,5 +429,28 @@ mod tests {
         assert_eq!(gem.context_window, Some(1_048_576));
         assert_eq!(gem.supports_vision, Some(true));
         assert_eq!(gem.reasoning, Some(true));
+    }
+
+    #[test]
+    fn one_reseller_with_a_small_cap_does_not_shrink_the_model() {
+        let entry = |n: u32| serde_json::json!({"models": {"m-flash": {"limit": {"context": n}}}});
+        let cat = super::ModelCatalog::from_models_dev_json(&serde_json::json!({
+            "a": entry(1_000_000), "b": entry(32_768), "c": entry(1_000_000),
+            "d": entry(750_000), "e": entry(1_000_000),
+        }));
+        assert_eq!(
+            cat.lookup("conta:m-flash").unwrap().context_window,
+            Some(1_000_000)
+        );
+        // The provider asked for by name keeps its own cap.
+        assert_eq!(
+            cat.lookup("b/m-flash").unwrap().context_window,
+            Some(32_768)
+        );
+        // Two listings: still the careful one.
+        let two = super::ModelCatalog::from_models_dev_json(&serde_json::json!({
+            "a": entry(200_000), "b": entry(128_000),
+        }));
+        assert_eq!(two.lookup("m-flash").unwrap().context_window, Some(128_000));
     }
 }

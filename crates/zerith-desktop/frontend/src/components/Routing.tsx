@@ -1123,6 +1123,8 @@ function NetworkMode(p: {
 }) {
   const all = p.routing.combos ?? [];
   const cur = all.find((c) => c.network);
+  // Saving with no judge only makes sense to remove a mode that existed.
+  const had = useRef(Boolean(cur));
   const judge = cur?.models[0] ?? "";
   const executor = cur?.subagent_model ?? "";
   const set = (j: string, e: string) => {
@@ -1136,12 +1138,12 @@ function NetworkMode(p: {
     p.onChange({ ...p.routing, combos: j || e ? [next, ...rest] : rest });
   };
   const note = !judge
-    ? "Escolha o Julgador para o Modo Rede aparecer no seletor de modelo do chat."
+    ? "Escolha o Julgador e salve para usar o Modo Rede no chat."
     : !p.routing.decision_model
       ? "Sem um modelo em Decisão, até as consultas simples ficam com o Julgador."
       : null;
   return (
-    <div className="dg-profiles">
+    <div id="network-mode" className="dg-profiles">
       <span className="dg-section-title">
         <Network size={14} strokeWidth={2} /> Modo Rede
         <span>dois modelos dedicados a redes, no seletor do chat</span>
@@ -1178,13 +1180,15 @@ function NetworkMode(p: {
         </span>
       </div>
       {note ? <div className="dg-agents-note">{note}</div> : null}
-      {cur ? (
-        <div className="dg-profile-foot">
-          <button className="btn btn-primary btn-sm" onClick={p.onSave}>
-            <Save size={14} strokeWidth={2} /> Salvar Modo Rede
-          </button>
-        </div>
-      ) : null}
+      <div className="dg-profile-foot">
+        <button
+          className="btn btn-primary btn-sm"
+          onClick={p.onSave}
+          disabled={!judge && (!!executor || !had.current)}
+        >
+          <Save size={14} strokeWidth={2} /> Salvar Modo Rede
+        </button>
+      </div>
     </div>
   );
 }

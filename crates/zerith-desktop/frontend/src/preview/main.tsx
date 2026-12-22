@@ -93,7 +93,12 @@ async function drive() {
     }
     return;
   }
-  if (scene === "empty") return;
+  if (scene === "empty") {
+    // &menu=1 opens the model menu (with &nonet=1: network mode not set up).
+    if (q.get("menu")) (await until(() => document.querySelector<HTMLElement>(".pill-model button, button.pill-model")))?.click();
+    if (q.get("pick")) (await until(() => [...document.querySelectorAll<HTMLElement>("[role=option], [role=menuitemradio], .menu button")].find((b) => b.innerText.startsWith(q.get("pick")!)) ?? null))?.click();
+    return;
+  }
   // Automações: ?scene=channels abre o modal de canais e lista os grupos da
   // Evolution; &alert=1 fica no editor (seção "Alerta de falha").
   if (scene === "channels") {

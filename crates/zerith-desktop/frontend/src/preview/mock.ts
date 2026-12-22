@@ -974,13 +974,14 @@ export function installMock(theme: string) {
               },
               {
                 name: "rapido",
+                network: false,
                 models: [
                   "claude-assinatura:claude-haiku-5-5",
                   "deepseek-trabalho:deepseek-chat",
                   "codex:gpt-5-codex",
                 ],
               },
-            ],
+            ].filter((c) => !c.network || !location.search.includes("nonet")),
           };
         case "usage":
           return usage;

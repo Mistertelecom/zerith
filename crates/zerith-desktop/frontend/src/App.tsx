@@ -126,6 +126,8 @@ function estimateContextWindow(model: string): number {
 
 // Models the user took out of the chat menu (`account:model` values).
 const HIDDEN_KEY = "zerith.hiddenModels";
+/** The model menu's entry for a network mode that is not set up yet. */
+const NETWORK_SETUP = { value: "network-setup", label: "Modo Rede (configurar)" };
 
 // Same four as Claude Code: `Bypass` is the one that asks nothing at all.
 const MODES = [
@@ -314,7 +316,22 @@ export default function App() {
   const [profiles, setProfiles] = useState<
     { value: string; label: string }[]
   >([]);
-  const loadProfiles = (r: Routing) =>
+  // Until its two models are picked, the network mode is offered as a way to
+  // set it up: hidden, nobody found where it was.
+  const [networkReady, setNetworkReady] = useState(true);
+  const openNetworkSetup = () => {
+    setSettings("Delegação");
+    // The card is far down the page and comes with the routing data.
+    let tries = 20;
+    const show = () => {
+      const card = document.getElementById("network-mode");
+      if (card) card.scrollIntoView({ block: "center" });
+      else if (tries-- > 0) setTimeout(show, 100);
+    };
+    setTimeout(show, 100);
+  };
+  const loadProfiles = (r: Routing) => {
+    setNetworkReady((r.combos ?? []).some((c) => c.network && c.models.length));
     setProfiles(
       (r.combos ?? [])
         .filter((c) => c.subagent_model != null && c.models.length)
@@ -324,6 +341,7 @@ export default function App() {
           label: c.network ? c.name : "Perfil · " + c.name,
         })),
     );
+  };
   const [mode, setModeState] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(MODE_KEY);
@@ -1155,6 +1173,11 @@ export default function App() {
       turnsRef.current = { ...turnsRef.current, [id]: busyTurn };
       updateTurn(id, () => busyTurn);
     });
+    const notice = onTurnNotice((id, text) => {
+      bumpSessionEpoch(id);
+      if (id !== selectedRef.current) return;
+      setMessages((prev) => [...prev, { kind: "note", text: noticeText(text) ?? text }]);
+    });
     // Typed while the turn ran, never read (stop came first): back in the
     // box, ahead of anything typed since, to be sent as a normal message.
     const unread = onTurnUnread((id, texts) => {
@@ -1162,11 +1185,6 @@ export default function App() {
       if (!back) return;
       updateTurn(id, dropQueued);
       setDrafts((d) => {
-    const notice = onTurnNotice((id, text) => {
-      bumpSessionEpoch(id);
-      if (id !== selectedRef.current) return;
-      setMessages((prev) => [...prev, { kind: "note", text: noticeText(text) ?? text }]);
-    });
         const now = (d[id] ?? "").trim();
         return { ...d, [id]: now ? `${back}\n\n${now}` : back };
       });
@@ -1186,6 +1204,7 @@ export default function App() {
       void done.then((u) => u());
       void learned.then((u) => u());
       void wake.then((u) => u());
+      void notice.then((u) => u());
       void unread.then((u) => u());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1193,7 +1212,6 @@ export default function App() {
 
   const send = useCallback(async (overridePrompt?: string) => {
     const typed = (overridePrompt ?? draft).trim();
-      void notice.then((u) => u());
     // `/goal <objetivo>`: o objetivo vira o prompt e o backend roda o laço.
     const goalMatch = /^\/goal(?:\s+([\s\S]*))?$/.exec(typed);
     const prompt = goalMatch ? (goalMatch[1] ?? "").trim() : typed;
@@ -2818,8 +2836,10 @@ export default function App() {
                 subagents={selected ? turn.subagents : undefined}
                 onDetails={openDetails}
                 model={model}
-                models={models}
-                onModel={setModel}
+                models={networkReady ? models : [NETWORK_SETUP, ...models]}
+                onModel={(v) =>
+                  v === NETWORK_SETUP.value ? openNetworkSetup() : setModel(v)
+                }
                 orchestrator={orchestrator}
                 onToggleOrchestrator={toggleOrchestrator}
                 executorModel={executorModel || model}

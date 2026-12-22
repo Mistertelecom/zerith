@@ -524,6 +524,54 @@ impl Client {
         parse_completion(&text)
     }
 
+    /// Asks a decisions model (OpenRouter's `/decisions`) to pick one of
+    /// `criteria` (option -> meaning) for `state`. Returns each option's
+    /// probability. These models answer no chat request at all.
+    pub fn decide(
+        &self,
+        model: &str,
+        instructions: &str,
+        criteria: &[(&str, &str)],
+        state: &str,
+        cancel: &Cancel,
+    ) -> Result<HashMap<String, f64>> {
+        self.ensure_key()?;
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        let criteria: BTreeMap<&str, &str> = criteria.iter().copied().collect();
+        let body = json!({
+            "model": model,
+            "state": state,
+            "questions": {"q": {
+                "type": "choice",
+                "instructions": instructions,
+                "criteria": criteria,
+            }},
+        });
+        let text = self
+            .post("decisions", &body, cancel)?
+            .into_string()
+            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| ProviderError::Transport(e.to_string()))?;
+        let answer = &v["answers"]["q"];
+        if let Some(probs) = answer["probabilities"].as_object() {
+            return Ok(probs
+                .iter()
+                .filter_map(|(k, p)| Some((k.clone(), p.as_f64()?)))
+                .collect());
+        }
+        // `probabilities` is optional: the winner alone, with its confidence.
+        match answer["choice"].as_str() {
+            Some(c) => Ok(HashMap::from([(
+                c.to_string(),
+                answer["confidence"].as_f64().unwrap_or(1.0),
+            )])),
+            None => Err(ProviderError::Transport("decisão sem resposta".into())),
+        }
+    }
+
     /// Streams a completion, calling `on_event` per chunk. Cancellation is
     /// checked between chunks; the response is dropped, which closes the socket.
     ///

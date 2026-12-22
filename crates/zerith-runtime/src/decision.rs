@@ -14,11 +14,14 @@
 //!   deterministic keywords/sticky groups already unlocked, NEVER hard-block a
 //!   command, and NEVER switch the main conversation model mid-session.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use serde_json::Value;
 use zerith_core::Settings;
-use zerith_providers::{Cancel, ChatMessage, ChatRequest, Client, ProviderConfig, RetryPolicy};
+use zerith_providers::{
+    Cancel, ChatMessage, ChatRequest, Client, ProviderConfig, ProviderError, RetryPolicy,
+};
 
 /// Upper bound on every auxiliary decision call so a slow or dead endpoint
 /// can never stall a turn.
@@ -45,6 +48,54 @@ const GOAL_SYSTEM: &str = "Score whether the /goal objective is completely verif
 Options: done (evidence clearly proves full completion), continue (more work or verification needed), blocked (requires user input/credentials or impossible). \
 Reply ONLY with a JSON object mapping each option (\"done\", \"continue\", \"blocked\") to a calibrated probability in [0,1] summing to 1.";
 
+/// OpenRouter models that answered a chat request: they are not asked through
+/// `/decisions` first again.
+static CHAT_MODELS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn is_chat_model(model: &str) -> bool {
+    CHAT_MODELS.lock().is_ok_and(|m| m.contains(model))
+}
+
+/// Said once per run: a decision model that never answers looked exactly like
+/// one that works, because every caller falls back in silence.
+fn note_failure(model: &str, error: &ProviderError) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !matches!(error, ProviderError::Cancelled) {
+        SAID.call_once(|| {
+            let why: String = error.to_string().chars().take(200).collect();
+            eprintln!(
+                "zerith: modelo de decisão {model} não respondeu, usando regras fixas: {why}"
+            );
+        });
+    }
+}
+
+/// What each option means, for a decisions model (it takes one text per
+/// option instead of a prompt that lists them).
+fn option_hint(option: &str) -> &'static str {
+    match option {
+        "low" => "trivial greeting, simple fact or short edit",
+        "medium" => "normal coding or operations task",
+        "high" => "debugging, architecture, network configuration or diagnosis, security, multi-step analysis",
+        "routine_safe" => "benign state check or low-impact routine",
+        "caution_change" => "state or configuration change that needs review",
+        "lockout_or_destructive" => "management lockout, reboot or reload, wipe or format, mass delete, firewall or routing cut",
+        "general" => "coding, files, shell or chat",
+        "rede" => "network devices, routers, switches, OLTs, antennas, links, SSH, Telnet, SNMP, NOC",
+        "workflows" => "scheduled automations, recurring jobs, channels",
+        "browser" => "web page interaction, clicking, reading rendered pages",
+        "done" => "the evidence clearly proves full completion",
+        "continue" => "more work or verification is needed",
+        "blocked" => "needs user input or credentials, or is impossible",
+        _ => "",
+    }
+}
+
+/// The question itself, without the reply format a chat model needs.
+fn instructions(system: &str) -> &str {
+    system.split("Reply ONLY").next().unwrap_or(system).trim()
+}
+
 /// Informative risk banner shown alongside an approval prompt. Purely advisory:
 /// never blocks execution or changes the policy verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +118,9 @@ impl RiskAdvisory {
 pub struct DecisionClient {
     client: Client,
     model: String,
+    /// The endpoint has `/decisions` (OpenRouter): decision models answer only
+    /// there, and refuse a chat request.
+    decisions: bool,
 }
 
 impl DecisionClient {
@@ -93,12 +147,14 @@ impl DecisionClient {
         } else {
             cand.config.timeout_ms.min(DECISION_TIMEOUT_MS)
         };
+        let decisions = cand.config.base_url.contains("openrouter.ai");
         let client = Client::new(cand.config)
             .ok()?
             .with_retry(RetryPolicy::none());
         Some(Self {
             client,
             model: cand.model,
+            decisions,
         })
     }
 
@@ -107,6 +163,7 @@ impl DecisionClient {
         Self {
             client: client.with_retry(RetryPolicy::none()),
             model: model.into(),
+            decisions: false,
         }
     }
 
@@ -124,6 +181,23 @@ impl DecisionClient {
         if cancel.is_cancelled() {
             return None;
         }
+        if self.decisions && !is_chat_model(&self.model) {
+            let criteria: Vec<(&str, &str)> =
+                options.iter().map(|o| (*o, option_hint(o))).collect();
+            match self
+                .client
+                .decide(&self.model, instructions(system), &criteria, user, cancel)
+            {
+                Ok(scores) => return Some(scores),
+                // Refused as asked: maybe a chat model. Anything else (limit,
+                // timeout) would fail there too and only cost time.
+                Err(ProviderError::Http { status, .. }) if (400..500).contains(&status) => {}
+                Err(e) => {
+                    note_failure(&self.model, &e);
+                    return None;
+                }
+            }
+        }
         let req = ChatRequest::new(
             &self.model,
             vec![
@@ -133,7 +207,18 @@ impl DecisionClient {
         )
         .max_tokens(128)
         .temperature(0.0);
-        let comp = self.client.complete(&req, cancel).ok()?;
+        let comp = match self.client.complete(&req, cancel) {
+            Ok(c) => c,
+            Err(e) => {
+                note_failure(&self.model, &e);
+                return None;
+            }
+        };
+        if self.decisions {
+            if let Ok(mut chat) = CHAT_MODELS.lock() {
+                chat.insert(self.model.clone());
+            }
+        }
         parse_scores(&comp.text, options)
     }
 
@@ -1013,5 +1098,107 @@ mod tests {
         );
         assert_eq!(dc_err.suggest_extra_tool_group("oi", &cancel), None);
         assert_eq!(hits_err.load(Ordering::SeqCst), 2);
+    }
+
+    /// Answers each connection with the next reply and returns the paths asked.
+    fn paths_server(
+        replies: Vec<(u16, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (status, body) in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                paths.push(line.split(' ').nth(1).unwrap_or("").to_string());
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; len];
+                reader.read_exact(&mut buf).unwrap();
+                write!(
+                    sock,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            paths
+        });
+        (url, handle)
+    }
+
+    fn decisions_client(url: String, model: &str) -> DecisionClient {
+        let mut cfg = ProviderConfig::new(ProviderKind::OpenAi);
+        cfg.base_url = url;
+        cfg.api_key = Some("sk-test".into());
+        cfg.timeout_ms = 2_000;
+        let mut dc = DecisionClient::from_client(Client::new(cfg).unwrap(), model);
+        dc.decisions = true;
+        dc
+    }
+
+    #[test]
+    fn a_decisions_model_is_asked_through_its_own_endpoint() {
+        let (url, server) = paths_server(vec![(
+            200,
+            r#"{"answers":{"q":{"type":"choice","choice":"rede","probabilities":{"rede":0.98,"general":0.02}}}}"#,
+        )]);
+        let dc = decisions_client(url, "teste/decisor");
+        let got = dc.suggest_extra_tool_group("a antena parou", &Cancel::default());
+        assert_eq!(got, Some("rede"));
+        assert_eq!(server.join().unwrap(), ["/v1/decisions"]);
+    }
+
+    #[test]
+    fn a_chat_model_falls_back_once_and_is_remembered() {
+        let chat = r#"{"choices":[{"message":{"role":"assistant","content":"{\"general\":0.05,\"rede\":0.95}"}}]}"#;
+        let (url, server) = paths_server(vec![(400, "{}"), (200, chat), (200, chat)]);
+        let dc = decisions_client(url, "teste/chat-lembrado");
+        for _ in 0..2 {
+            let got = dc.suggest_extra_tool_group("a antena parou", &Cancel::default());
+            assert_eq!(got, Some("rede"));
+        }
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "/v1/decisions",
+                "/v1/chat/completions",
+                "/v1/chat/completions"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rate_limited_decision_does_not_try_again_by_chat() {
+        let (url, server) = paths_server(vec![(429, "{}")]);
+        let dc = decisions_client(url, "teste/limitado");
+        assert_eq!(dc.suggest_extra_tool_group("oi", &Cancel::default()), None);
+        assert_eq!(server.join().unwrap(), ["/v1/decisions"]);
+    }
+
+    #[test]
+    fn every_option_has_a_meaning() {
+        for o in [
+            EFFORT_OPTIONS,
+            RISK_OPTIONS,
+            TOOL_GROUP_OPTIONS,
+            GOAL_OPTIONS,
+        ]
+        .concat()
+        {
+            assert!(!option_hint(o).is_empty(), "{o}");
+        }
     }
 }

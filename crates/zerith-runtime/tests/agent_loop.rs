@@ -1564,3 +1564,41 @@ fn a_context_overflow_shrinks_the_request_and_tries_again() {
     // The person's latest message is never cut.
     assert!(seen[1].1["messages"].to_string().contains("continue"));
 }
+
+#[test]
+fn a_shell_sleep_ends_when_the_background_job_does() {
+    if zerith_core::shellparse::Dialect::NATIVE() != zerith_core::shellparse::Dialect::Sh {
+        return;
+    }
+    let fake = serve(vec![
+        calls(&[(
+            "j",
+            "shell",
+            json!({"command": "sleep 1; echo pronto", "run_in_background": true}),
+        )]),
+        calls(&[("w", "shell", json!({"command": "sleep 60; echo depois"}))]),
+        text("feito"),
+    ]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let ws = workspace();
+    let policy = Policy::new(preset("workspace-write").unwrap(), Mode::Bypass, ws.path());
+    let started = std::time::Instant::now();
+    turn(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        &policy,
+        &sid,
+        |_| {},
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "woke on the job"
+    );
+    let waited = rows(&store, &sid)
+        .into_iter()
+        .find(|(_, c)| c.contains("depois") && c.contains("[zerith: esperou"))
+        .expect("the wait is reported with the rest of the command");
+    assert!(waited.1.contains("um job terminou"), "{}", waited.1);
+}

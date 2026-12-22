@@ -104,6 +104,27 @@ mod shrink_tests {
 mod approval_grant_tests {
     use super::super::*;
 
+    #[test]
+    fn a_leading_sleep_is_split_from_what_follows_it() {
+        assert_eq!(
+            leading_sleep("sleep 60; tail x.log"),
+            Some((60, "tail x.log"))
+        );
+        assert_eq!(leading_sleep(" sleep 5s && ls\n"), Some((5, "ls")));
+        assert_eq!(leading_sleep("sleep 9\ncat a; ls"), Some((9, "cat a; ls")));
+        assert_eq!(leading_sleep("sleep 30"), Some((30, "")));
+        for other in [
+            "sleep 1.5; ls",
+            "sleep 5 || ls",
+            "sleep 5 & ls",
+            "sleep 2>x",
+            "sleep $N; ls",
+            "ls; sleep 5",
+        ] {
+            assert_eq!(leading_sleep(other), None, "{other}");
+        }
+    }
+
     /// A message wakes `sleep` early and is not lost: the next drain still
     /// returns it, in order.
     #[test]

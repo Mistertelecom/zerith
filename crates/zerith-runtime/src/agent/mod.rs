@@ -1698,6 +1698,11 @@ fn turn_body(
                     let text = sleep_until_woken(secs, session_id, agent, cancel);
                     p.settled = Some(crate::pipeline::ToolOutcome::new(true, text));
                 }
+                // `sleep N; tail log` while a job runs: wait here, where the
+                // job's end wakes it, and hand the shell only what follows.
+                if p.settled.is_none() && p.inv.name == "shell" {
+                    wait_out_leading_sleep(&mut p.inv.args, session_id, agent, cancel);
+                }
                 // A script's tool calls go through this same pipeline (and may
                 // ask the person): it runs here, on the turn's thread.
                 if p.settled.is_none() && p.inv.name == "execute_code" && pipe.core.is_some() {
@@ -3034,9 +3039,68 @@ fn verify_nudge(files: &[String], affected: &[String]) -> String {
 /// Longest a `sleep` may wait.
 pub const SLEEP_MAX_SECS: u64 = 3600;
 
+/// Whether this session has a background job still running.
+fn has_running_job(session_id: &str) -> bool {
+    zerith_tools::background_jobs()
+        .iter()
+        .any(|j| j.session.as_deref() == Some(session_id))
+}
+
+/// `sleep N; rest` (or `&&`, or a new line): the wait and what follows it,
+/// empty for a bare `sleep N`.
+fn leading_sleep(cmd: &str) -> Option<(u64, &str)> {
+    let cmd = cmd.trim_start().strip_prefix("sleep ")?.trim_start();
+    let digits = cmd.find(|c: char| !c.is_ascii_digit()).unwrap_or(cmd.len());
+    let secs = cmd[..digits].parse().ok()?;
+    let rest = &cmd[digits..];
+    let rest = rest
+        .strip_prefix('s')
+        .unwrap_or(rest)
+        .trim_start_matches([' ', '\t', '\r']);
+    if rest.is_empty() {
+        return Some((secs, ""));
+    }
+    let rest = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix(';'))
+        .or_else(|| rest.strip_prefix('\n'))?;
+    Some((secs, rest.trim()))
+}
+
+/// A shell `sleep` does not notice that the job it waits for has ended (about
+/// 14 minutes of one turn went into that). With a job running, the loop does
+/// the waiting itself and the command keeps only what comes after.
+fn wait_out_leading_sleep(
+    args: &mut serde_json::Value,
+    session_id: &str,
+    agent: &AgentOptions<'_>,
+    cancel: &Cancel,
+) {
+    use zerith_core::shellparse::Dialect;
+    if Dialect::NATIVE() != Dialect::Sh || args["run_in_background"].as_bool() == Some(true) {
+        return;
+    }
+    let Some((secs, rest)) = args["command"].as_str().and_then(leading_sleep) else {
+        return;
+    };
+    if !has_running_job(session_id) {
+        return;
+    }
+    let rest = rest.to_string();
+    let waited = sleep_until_woken(secs, session_id, agent, cancel);
+    // The note is printed by the command itself, so the model sees why the
+    // wait was shorter than asked. It carries no quote character of its own.
+    let note = format!("echo '[zerith: {waited}]'").replace('\n', " ");
+    args["command"] = if rest.is_empty() {
+        note.into()
+    } else {
+        format!("{note}\n{rest}").into()
+    };
+}
+
 /// `sleep`: waits without spending model turns, and wakes early when the
-/// person writes, a monitor prints, a background subagent finishes, or the
-/// turn is stopped. Concept after Codex `sleep` (Apache-2.0) and Claude
+/// person writes, a monitor prints, a background job or subagent finishes, or
+/// the turn is stopped. Concept after Codex `sleep` (Apache-2.0) and Claude
 /// Code's wake-up idea; no code copied.
 fn sleep_until_woken(
     secs: u64,
@@ -3054,8 +3118,9 @@ fn sleep_until_woken(
         if agent.inbox.is_some_and(|i| i.has_pending()) {
             break "chegou mensagem do usuário";
         }
+        // A background job that ended is news on this channel too.
         if agent.tools.is_some_and(|r| r.host().monitors_have_news()) {
-            break "um monitor tem linhas novas";
+            break "um monitor tem linhas novas ou um job terminou";
         }
         if subagent::background_finished(session_id) {
             break "um subagente em segundo plano terminou; o resultado chega sozinho, como mensagem, neste passo";

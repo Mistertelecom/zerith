@@ -502,12 +502,29 @@ pub struct StartTurnInput {
     pub model: Option<String>,
     pub mode: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Set by the app: the same id in the same session is the same turn.
+    pub client_request_id: Option<String>,
+}
+
+/// The `202` body of a started turn.
+fn started_body(turn_id: &str, session_id: &str, request_id: Option<&str>) -> Value {
+    let mut body = json!({
+        "turnId": turn_id,
+        "sessionId": session_id,
+        "userMessageId": Value::Null,
+    });
+    if let Some(id) = request_id {
+        body["clientRequestId"] = json!(id);
+    }
+    body
 }
 
 struct TurnsMap {
     by_id: HashMap<String, Arc<TurnRecord>>,
     active: HashMap<String, String>,
     order: VecDeque<String>,
+    /// `(session, clientRequestId)` to the turn it started.
+    requests: HashMap<(String, String), String>,
 }
 
 /// The shared backend state: paths, config, executor and every live turn.
@@ -549,6 +566,7 @@ impl MobileHub {
                 by_id: HashMap::new(),
                 active: HashMap::new(),
                 order: VecDeque::new(),
+                requests: HashMap::new(),
             })),
             observer: None,
             started_at_ms: now_ms(),
@@ -592,6 +610,10 @@ impl MobileHub {
             return Err(ApiError::bad_request(
                 "text excede o limite de 100 000 caracteres.",
             ));
+        }
+        let request_id = input.client_request_id.filter(|id| !id.is_empty());
+        if request_id.as_ref().is_some_and(|id| id.len() > 128) {
+            return Err(ApiError::bad_request("clientRequestId longo demais."));
         }
         let reasoning_effort = validate_reasoning_effort(input.reasoning_effort.as_deref())
             .map_err(ApiError::bad_request)?;
@@ -646,6 +668,16 @@ impl MobileHub {
         ));
         {
             let mut map = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            // The app lost the answer and asked again: same turn, running or
+            // already over.
+            let key = request_id
+                .as_ref()
+                .map(|id| (session_id.to_string(), id.clone()));
+            if let Some(known) = key.as_ref().and_then(|k| map.requests.get(k)) {
+                if map.by_id.contains_key(known) {
+                    return Ok(started_body(known, session_id, request_id.as_deref()));
+                }
+            }
             if let Some(active) = map.active.get(session_id) {
                 return Err(ApiError::new(
                     409,
@@ -681,6 +713,9 @@ impl MobileHub {
             map.active.insert(session_id.to_string(), turn_id.clone());
             map.by_id.insert(turn_id.clone(), record.clone());
             map.order.push_back(turn_id.clone());
+            if let Some(key) = key {
+                map.requests.insert(key, turn_id.clone());
+            }
         }
         // Keeps the cross-device lease alive until the turn thread exits (or
         // releases it immediately if spawning fails).
@@ -727,11 +762,7 @@ impl MobileHub {
             return Err(ApiError::new(500, "internal_error", msg));
         }
 
-        Ok(json!({
-            "turnId": turn_id,
-            "sessionId": session_id,
-            "userMessageId": Value::Null,
-        }))
+        Ok(started_body(&turn_id, session_id, request_id.as_deref()))
     }
 
     /// Body of the turn thread: run the executor, guarantee exactly one
@@ -855,6 +886,10 @@ impl MobileHub {
             map.order.retain(|id| id != &victim);
             map.by_id.remove(&victim);
         }
+        let TurnsMap {
+            requests, by_id, ..
+        } = &mut *map;
+        requests.retain(|_, turn| by_id.contains_key(turn));
     }
 
     /// A turn by id (running or retained terminal).

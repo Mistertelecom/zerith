@@ -863,6 +863,43 @@ fn one_active_turn_per_session_conflicts_and_recovery() {
     assert_eq!((s, ok), (200, json!({"ok": true})));
 }
 
+#[test]
+fn a_repeated_client_request_id_runs_a_single_turn() {
+    let gate = Gate::new();
+    let g = gate.clone();
+    let exec = mock(move |job, _io, _emit| {
+        g.wait("a liberação do turno");
+        ExecOutcome::Done(report(job, "pronto", 1, None))
+    });
+    let env = TestEnv::start(exec);
+    let session = env.create_session(json!({}));
+    let sid = session["id"].as_str().unwrap().to_string();
+    let ask = |text: &str, id: &str| {
+        env.post(
+            &format!("/v1/sessions/{sid}/turns"),
+            json!({"text": text, "clientRequestId": id}),
+        )
+    };
+
+    let (s, first) = ask("liberar ONT", "r1");
+    assert_eq!(s, 202, "{first}");
+    assert_eq!(first["clientRequestId"], "r1");
+    // Asked again while it runs: the same turn, not a 409 and not a second run.
+    let (s, again) = ask("liberar ONT", "r1");
+    assert_eq!((s, &again["turnId"]), (202, &first["turnId"]), "{again}");
+    // Another request is still refused while the first runs.
+    let (s, e) = ask("outra coisa", "r2");
+    assert_error(s, &e, 409, "turn_in_progress");
+
+    gate.release();
+    let tid = first["turnId"].as_str().unwrap();
+    env.wait_done(tid);
+    // And after it finished.
+    let (s, late) = ask("liberar ONT", "r1");
+    assert_eq!((s, &late["turnId"]), (202, &first["turnId"]), "{late}");
+    assert_eq!(env.hub.started_turns(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Cross-device active turn lease (Desktop window + mobile connector)
 // ---------------------------------------------------------------------------

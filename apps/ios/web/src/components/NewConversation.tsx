@@ -19,6 +19,7 @@ import { friendlyError, GatewayError } from '../lib/errors';
 import { MODEL_HINTS } from '../lib/demoData';
 import { basename, formatNumber, modelLabelFor, providerLabel } from '../lib/format';
 import { getTurnMode } from '../lib/storage';
+import { startTurnOnce } from '../lib/startTurnOnce';
 import type { Bootstrap, ModelInfo, SessionSummary, StartTurnInput, StartTurnResponse, WorkspaceInfo } from '../lib/types';
 
 const SUGGESTIONS: Array<{ label: string; prompt: string }> = [
@@ -149,7 +150,7 @@ export function NewConversation() {
       if (model) payload.model = model;
       let turn: StartTurnResponse;
       try {
-        turn = await client.startTurn(session.id, payload);
+        turn = await startTurnOnce((id, body) => client.startTurn(id, body), session.id, payload);
       } catch (err) {
         if (err instanceof GatewayError && err.code === 'turn_in_progress' && err.activeTurnId) {
           turn = { turnId: err.activeTurnId, sessionId: session.id, userMessageId: null };

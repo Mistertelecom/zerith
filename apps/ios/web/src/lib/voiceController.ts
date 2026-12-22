@@ -31,7 +31,16 @@ import {
   type VoiceNarrationMode,
 } from './voiceNarration';
 import { bumpVoiceDiagnostic, recordVoiceDiagnostic } from './voiceDiagnostics';
-import type { ApprovalEventData, ZerithClient } from './types';
+import type { ApprovalEventData, StartTurnInput, ZerithClient } from './types';
+import { mayHaveStarted, startTurnOnce } from './startTurnOnce';
+
+// What to say when a task did not start, or may have.
+function startFailure(err: unknown): string {
+  const msg = friendlyError(err);
+  if (mayHaveStarted(err)) return `${msg} A tarefa pode ter começado: confira a conversa antes de pedir de novo.`;
+  if ((err as { code?: unknown } | null)?.code === 'turn_in_progress') return `${msg} Este pedido não foi iniciado.`;
+  return msg;
+}
 
 export interface VoiceControllerDeps {
   client: ZerithClient;
@@ -444,6 +453,18 @@ export class VoiceController {
     }
   }
 
+  private startVoiceTurn(sessionId: string, input: StartTurnInput) {
+    return startTurnOnce(
+      (id, body) => this.deps.client.startTurn(id, body),
+      sessionId,
+      input,
+      () => {
+        this.clearVoiceSessionId();
+        return this.ensureSession();
+      },
+    );
+  }
+
   private async handleLiveToolCall(callId: string, pedido: string): Promise<void> {
     const cleanPedido = pedido.trim();
     if (!cleanPedido) {
@@ -529,18 +550,11 @@ export class VoiceController {
     const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
-    } catch {
-      this.clearVoiceSessionId();
-      try {
-        sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text: cleanPedido, mode });
-      } catch (err2) {
-        release();
-        const msg = friendlyError(err2);
-        nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${msg}`);
-        return;
-      }
+      started = await this.startVoiceTurn(sessionId, { text: cleanPedido, mode });
+    } catch (err) {
+      release();
+      nativeVoiceLiveToolResult(callId, `Erro ao iniciar tarefa no Zerith: ${startFailure(err)}`);
+      return;
     }
 
     const turnId = started.turnId;
@@ -1252,17 +1266,10 @@ export class VoiceController {
     const mode = getTurnMode();
     let started: { turnId: string };
     try {
-      started = await this.deps.client.startTurn(sessionId, { text, mode });
-    } catch {
-      // Se a sessão antiga foi removida no PC, limpa o cache e tenta uma vez.
-      this.clearVoiceSessionId();
-      try {
-        sessionId = await this.ensureSession();
-        started = await this.deps.client.startTurn(sessionId, { text, mode });
-      } catch (err2) {
-        nativeVoiceSetState('error', { status: 'Erro ao enviar', error: friendlyError(err2) });
-        return;
-      }
+      started = await this.startVoiceTurn(sessionId, { text, mode });
+    } catch (err) {
+      nativeVoiceSetState('error', { status: 'Erro ao enviar', error: startFailure(err) });
+      return;
     }
 
     const turnId = started.turnId;

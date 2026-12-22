@@ -313,6 +313,7 @@ export class GatewayClient implements ZerithClient {
     if (input.model) body.model = input.model;
     if (input.mode) body.mode = input.mode;
     if (input.reasoningEffort) body.reasoningEffort = input.reasoningEffort;
+    if (input.clientRequestId) body.clientRequestId = input.clientRequestId;
     if (hasAttachments) body.attachments = input.attachments;
     return this.request<StartTurnResponse>(`/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: 'POST',

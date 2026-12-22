@@ -906,6 +906,7 @@ fn start_turn(hub: &MobileHub, session_id: &str, req: &Request) -> Result<RouteO
         model: opt_string(&map, "model")?,
         mode: opt_string(&map, "mode")?,
         reasoning_effort: opt_string(&map, "reasoningEffort")?,
+        client_request_id: opt_string(&map, "clientRequestId")?,
     };
     let body = hub.start_turn(session_id, input)?;
     Ok(RouteOutcome::accepted(body))

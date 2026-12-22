@@ -38,6 +38,7 @@ import {
   onNativeLifecycle,
 } from '../lib/bridge';
 import { cleanForSpeech } from '../lib/voiceSentences';
+import { startTurnOnce } from '../lib/startTurnOnce';
 import { BrandMark, ProviderDot } from './Brand';
 import { Markdown } from './Markdown';
 import { BottomSheet } from './Sheet';
@@ -740,7 +741,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
           };
           const model = session?.model;
           if (model) payload.model = model;
-          turn = await client.startTurn(sessionId, payload);
+          turn = await startTurnOnce((id, body) => client.startTurn(id, body), sessionId, payload);
         } catch (err) {
           if (err instanceof GatewayError && err.code === 'turn_in_progress' && err.activeTurnId) {
             setMessages((prev) => prev.filter((m) => m.id !== localId));
@@ -809,7 +810,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       try {
         const payload: StartTurnInput = { text, mode: getTurnMode() };
         if (session?.model) payload.model = session.model;
-        turn = await client.startTurn(sessionId, payload);
+        turn = await startTurnOnce((id, body) => client.startTurn(id, body), sessionId, payload);
       } catch (err) {
         if (err instanceof GatewayError && err.code === 'turn_in_progress' && err.activeTurnId) {
           attachLive(err.activeTurnId, { startedAt: Date.now() });

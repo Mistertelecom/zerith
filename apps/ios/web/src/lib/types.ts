@@ -139,9 +139,13 @@ export interface StartTurnInput {
   mode?: TurnMode;
   reasoningEffort?: ReasoningEffort;
   attachments?: TurnAttachmentInput[];
+  /** The same id in the same session never starts a second turn. */
+  clientRequestId?: string;
 }
 
 export interface StartTurnResponse {
+  /** Echoed by a PC that recognises a repeated request. */
+  clientRequestId?: string;
   turnId: string;
   sessionId: string;
   userMessageId: number | null;

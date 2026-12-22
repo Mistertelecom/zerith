@@ -67,6 +67,7 @@ const ALLOWED: &[&str] = &[
     "net_backup",
     "net_broadcast",
     "net_transfer",
+    "remote_project",
     "net_tunnel",
     "net_snmp",
     "net_api",

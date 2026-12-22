@@ -25,6 +25,7 @@ category: networking
 
 ## Conectar pelo Zerith
 - `net_inventory` acha o servidor (cliente, IP, usuário, chave, salto). `net_connect` abre o terminal; `terminal_batch` manda vários comandos de uma vez; `net_transfer` envia arquivo (confira o `sha256sum` dos dois lados).
+- Código ou configuração de um projeto no servidor (`/opt/app`, um repositório): `remote_project pull` traz a pasta de uma vez; leia, edite e teste na cópia local e envie com `remote_project push`, que guarda a versão anterior (`undo`) e não sobrescreve o que mudou no servidor. Não leia um projeto por `cat`/`sed` no terminal.
 - VM atrás de um Proxmox: entre no host e, de lá, `ssh -i <chave> <usuario>@<ip-da-vm>`; ou `qm guest exec <vmid> -- <cmd>` se a VM tem o qemu-guest-agent.
 - Uma chave só: `ssh -o IdentitiesOnly=yes -o BatchMode=yes -i <chave> ...`.
 - Achou a chave, o usuário e o `sudo`/`doas` que funcionam: escreva numa frase na resposta ou na tarefa. Um resumo da conversa pode apagar o passo em que você descobriu.

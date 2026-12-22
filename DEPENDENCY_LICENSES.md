@@ -4,46 +4,52 @@ Gerado por `python scripts/dependency-licenses.py` a partir de
 `cargo metadata --format-version 1` (grafo resolvido, todos os alvos).
 Não edite à mão: rode o script de novo depois de mudar `Cargo.lock`.
 
-Total: 543 pacotes de terceiros.
+Total: 765 pacotes de terceiros.
 
 ## Resumo por licença
 
 | Licença | Pacotes |
 | --- | --- |
-| `MIT OR Apache-2.0` | 252 |
-| `MIT` | 129 |
-| `Apache-2.0 OR MIT` | 37 |
-| `MIT/Apache-2.0` | 19 |
+| `MIT OR Apache-2.0` | 366 |
+| `MIT` | 147 |
+| `Apache-2.0 OR MIT` | 79 |
+| `MIT/Apache-2.0` | 36 |
 | `Unicode-3.0` | 18 |
 | `Zlib OR Apache-2.0 OR MIT` | 17 |
-| `Unlicense OR MIT` | 12 |
-| `MPL-2.0` | 7 |
+| `Apache-2.0` | 16 |
+| `Unlicense OR MIT` | 15 |
+| `MPL-2.0` | 8 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 5 |
-| `Apache-2.0/MIT` | 4 |
-| `MIT OR Apache-2.0 OR Zlib` | 4 |
+| `Apache-2.0/MIT` | 5 |
+| `BSD-3-Clause` | 5 |
+| `MIT OR Apache-2.0 OR Zlib` | 5 |
+| `ISC` | 4 |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 3 |
-| `Apache-2.0` | 3 |
-| `BSD-3-Clause` | 3 |
-| `ISC` | 3 |
+| `Apache-2.0 OR ISC OR MIT` | 2 |
+| `Apache-2.0 OR MIT OR Zlib` | 2 |
 | `BSD-2-Clause OR Apache-2.0 OR MIT` | 2 |
 | `BSD-3-Clause OR Apache-2.0` | 2 |
 | `BSD-3-Clause OR MIT OR Apache-2.0` | 2 |
+| `CC0-1.0 OR MIT-0 OR Apache-2.0` | 2 |
 | `CDLA-Permissive-2.0` | 2 |
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 2 |
 | `MIT OR Zlib OR Apache-2.0` | 2 |
 | `Unlicense/MIT` | 2 |
 | `Zlib` | 2 |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 |
+| `(MIT OR Apache-2.0) AND Apache-2.0` | 1 |
 | `0BSD OR MIT OR Apache-2.0` | 1 |
 | `Apache-2.0 / MIT` | 1 |
 | `Apache-2.0 AND ISC` | 1 |
 | `Apache-2.0 AND MIT` | 1 |
-| `Apache-2.0 OR ISC OR MIT` | 1 |
+| `Apache-2.0 OR BSL-1.0` | 1 |
 | `Apache-2.0 WITH LLVM-exception` | 1 |
 | `BSD-3-Clause AND MIT` | 1 |
 | `BSD-3-Clause/MIT` | 1 |
-| `CC0-1.0 OR MIT-0 OR Apache-2.0` | 1 |
+| `ISC AND (Apache-2.0 OR ISC)` | 1 |
+| `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` | 1 |
 | `MIT / Apache-2.0` | 1 |
+| `MIT OR Apache-2.0 OR BSD-1-Clause` | 1 |
 
 ## Pacotes
 
@@ -51,32 +57,55 @@ Total: 543 pacotes de terceiros.
 | --- | --- | --- |
 | adler2 | 2.0.1 | `0BSD OR MIT OR Apache-2.0` |
 | adobe-cmap-parser | 0.4.1 | `MIT` |
+| aead | 0.6.1 | `MIT OR Apache-2.0` |
 | aes | 0.8.4 | `MIT OR Apache-2.0` |
+| aes | 0.9.4 | `MIT OR Apache-2.0` |
+| aes-gcm | 0.11.1 | `Apache-2.0 OR MIT` |
 | ahash | 0.8.12 | `MIT OR Apache-2.0` |
 | aho-corasick | 1.1.5 | `Unlicense OR MIT` |
 | alloc-no-stdlib | 3.0.0 | `BSD-3-Clause` |
 | alloc-stdlib | 0.3.0 | `BSD-3-Clause` |
+| allocator-api2 | 0.2.22 | `MIT OR Apache-2.0` |
 | android_system_properties | 0.1.6 | `MIT OR Apache-2.0` |
 | anyhow | 1.0.104 | `MIT OR Apache-2.0` |
+| argon2 | 0.6.0 | `MIT OR Apache-2.0` |
+| array-const-fn-init | 0.1.1 | `MIT/Apache-2.0` |
+| arrayvec | 0.7.9 | `MIT OR Apache-2.0` |
+| asn1-rs | 0.6.2 | `MIT OR Apache-2.0` |
+| asn1-rs | 0.7.2 | `MIT OR Apache-2.0` |
+| asn1-rs-derive | 0.5.1 | `MIT OR Apache-2.0` |
+| asn1-rs-derive | 0.6.0 | `MIT OR Apache-2.0` |
+| asn1-rs-impl | 0.2.0 | `MIT/Apache-2.0` |
 | ast-grep-core | 0.51.3 | `MIT` |
 | ast-grep-language | 0.51.3 | `MIT` |
+| async-trait | 0.1.92 | `MIT OR Apache-2.0` |
 | atk | 0.18.2 | `MIT` |
 | atk-sys | 0.18.2 | `MIT` |
+| atoi_simd | 0.18.1 | `MIT OR Apache-2.0` |
 | atomic-waker | 1.1.2 | `Apache-2.0 OR MIT` |
 | autocfg | 1.5.1 | `Apache-2.0 OR MIT` |
+| aws-lc-rs | 1.20.0 | `ISC AND (Apache-2.0 OR ISC)` |
+| aws-lc-sys | 0.48.0 | `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` |
+| base16ct | 1.0.0 | `Apache-2.0 OR MIT` |
+| base64 | 0.13.1 | `MIT/Apache-2.0` |
 | base64 | 0.21.7 | `MIT OR Apache-2.0` |
 | base64 | 0.22.1 | `MIT OR Apache-2.0` |
 | base64 | 0.23.1 | `MIT OR Apache-2.0` |
+| base64ct | 1.8.3 | `Apache-2.0 OR MIT` |
+| bcrypt-pbkdf | 0.11.0 | `MIT OR Apache-2.0` |
 | bit-set | 0.11.1 | `Apache-2.0 OR MIT` |
 | bit-set | 0.8.0 | `Apache-2.0 OR MIT` |
 | bit-vec | 0.10.2 | `Apache-2.0 OR MIT` |
 | bit-vec | 0.8.0 | `Apache-2.0 OR MIT` |
 | bitflags | 1.3.2 | `MIT/Apache-2.0` |
 | bitflags | 2.13.2 | `MIT OR Apache-2.0` |
+| blake2 | 0.11.0 | `MIT OR Apache-2.0` |
 | block-buffer | 0.10.4 | `MIT OR Apache-2.0` |
 | block-buffer | 0.12.1 | `MIT OR Apache-2.0` |
 | block-padding | 0.3.3 | `MIT OR Apache-2.0` |
+| block-padding | 0.4.2 | `MIT OR Apache-2.0` |
 | block2 | 0.6.2 | `MIT` |
+| blowfish | 0.10.0 | `MIT OR Apache-2.0` |
 | borsh | 1.8.1 | `MIT OR Apache-2.0` |
 | borsh-derive | 1.8.1 | `Apache-2.0` |
 | brotli | 9.1.3 | `BSD-3-Clause AND MIT` |
@@ -90,14 +119,19 @@ Total: 543 pacotes de terceiros.
 | bytes | 1.12.1 | `MIT` |
 | cairo-rs | 0.18.5 | `MIT` |
 | cairo-sys-rs | 0.18.2 | `MIT` |
+| calamine | 0.40.0 | `MIT` |
 | camino | 1.2.6 | `MIT OR Apache-2.0` |
 | cargo-platform | 0.1.9 | `MIT OR Apache-2.0` |
 | cargo_metadata | 0.19.2 | `MIT` |
 | cargo_toml | 1.0.1 | `Apache-2.0 OR MIT` |
+| castaway | 0.2.4 | `MIT` |
 | cbc | 0.1.2 | `MIT OR Apache-2.0` |
+| cbc | 0.2.1 | `MIT OR Apache-2.0` |
 | cc | 1.11.2 | `MIT OR Apache-2.0` |
 | cesu8 | 1.1.0 | `Apache-2.0/MIT` |
 | cfb | 0.14.0 | `MIT` |
+| cfb | 0.17.0 | `MIT` |
+| cfb-mode | 0.8.2 | `MIT OR Apache-2.0` |
 | cff-parser | 0.2.0 | `MIT OR Apache-2.0` |
 | cfg-expr | 0.15.8 | `MIT OR Apache-2.0` |
 | cfg-if | 1.0.5 | `MIT OR Apache-2.0` |
@@ -105,44 +139,79 @@ Total: 543 pacotes de terceiros.
 | chacha20 | 0.10.2 | `MIT OR Apache-2.0` |
 | chrono | 0.4.45 | `MIT OR Apache-2.0` |
 | cipher | 0.4.4 | `MIT OR Apache-2.0` |
+| cipher | 0.5.2 | `MIT OR Apache-2.0` |
+| circular | 0.3.0 | `MIT` |
+| cmake | 0.1.58 | `MIT OR Apache-2.0` |
+| cmov | 0.5.4 | `Apache-2.0 OR MIT` |
+| codepage | 0.1.3 | `Apache-2.0 OR MIT` |
 | color_quant | 1.1.0 | `MIT` |
 | combine | 4.6.9 | `MIT` |
+| compact_str | 0.9.1 | `MIT` |
+| console | 0.16.8 | `MIT` |
 | const-oid | 0.10.3 | `Apache-2.0 OR MIT` |
+| constant_time_eq | 0.6.2 | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
 | cookie | 0.18.2 | `MIT OR Apache-2.0` |
+| cookie_store | 0.22.1 | `MIT OR Apache-2.0` |
 | core-foundation | 0.10.1 | `MIT OR Apache-2.0` |
 | core-foundation | 0.9.4 | `MIT OR Apache-2.0` |
 | core-foundation-sys | 0.8.7 | `MIT OR Apache-2.0` |
 | core-graphics | 0.25.0 | `MIT OR Apache-2.0` |
 | core-graphics-types | 0.2.0 | `MIT OR Apache-2.0` |
 | core_detect | 1.0.0 | `MIT/Apache-2.0` |
+| cpubits | 0.1.1 | `MIT OR Apache-2.0` |
 | cpufeatures | 0.2.17 | `MIT OR Apache-2.0` |
 | cpufeatures | 0.3.1 | `MIT OR Apache-2.0` |
 | crc32fast | 1.5.5 | `MIT OR Apache-2.0` |
+| critical-section | 1.2.0 | `MIT OR Apache-2.0` |
 | crossbeam-channel | 0.5.17 | `MIT OR Apache-2.0` |
 | crossbeam-deque | 0.8.8 | `MIT OR Apache-2.0` |
 | crossbeam-epoch | 0.9.21 | `MIT OR Apache-2.0` |
 | crossbeam-utils | 0.8.23 | `MIT OR Apache-2.0` |
+| crypto-bigint | 0.7.12 | `Apache-2.0 OR MIT` |
 | crypto-common | 0.1.7 | `MIT OR Apache-2.0` |
 | crypto-common | 0.2.2 | `MIT OR Apache-2.0` |
+| crypto-primes | 0.7.2 | `Apache-2.0 OR MIT` |
 | cssparser | 0.37.0 | `MPL-2.0` |
 | cssparser | 0.38.0 | `MPL-2.0` |
 | cssparser-macros | 0.7.1 | `MPL-2.0` |
 | ctor | 1.0.14 | `Apache-2.0 OR MIT` |
+| ctr | 0.10.1 | `MIT OR Apache-2.0` |
+| ctutils | 0.4.9 | `Apache-2.0 OR MIT` |
+| curve25519-dalek | 5.1.0 | `BSD-3-Clause` |
+| curve25519-dalek-derive | 0.1.1 | `MIT/Apache-2.0` |
+| daachorse | 3.0.3 | `MIT OR Apache-2.0` |
+| darling | 0.20.11 | `MIT` |
 | darling | 0.24.1 | `MIT` |
+| darling_core | 0.20.11 | `MIT` |
 | darling_core | 0.24.1 | `MIT` |
+| darling_macro | 0.20.11 | `MIT` |
 | darling_macro | 0.24.1 | `MIT` |
+| dary_heap | 0.3.9 | `MIT OR Apache-2.0` |
+| dashmap | 6.2.1 | `MIT` |
+| data-encoding | 2.11.1 | `MIT` |
 | dbus | 0.9.12 | `Apache-2.0/MIT` |
+| debug_unsafe | 0.1.4 | `MIT OR Apache-2.0` |
+| delegate | 0.13.5 | `MIT OR Apache-2.0` |
+| der | 0.8.3 | `Apache-2.0 OR MIT` |
+| der-parser | 10.0.0 | `MIT OR Apache-2.0` |
 | deranged | 0.5.9 | `MIT OR Apache-2.0` |
+| derive_builder | 0.20.2 | `MIT OR Apache-2.0` |
+| derive_builder_core | 0.20.2 | `MIT OR Apache-2.0` |
+| derive_builder_macro | 0.20.2 | `MIT OR Apache-2.0` |
 | derive_more | 2.1.1 | `MIT` |
 | derive_more-impl | 2.1.1 | `MIT` |
+| des | 0.8.1 | `MIT OR Apache-2.0` |
+| des | 0.9.0 | `MIT OR Apache-2.0` |
 | digest | 0.10.7 | `MIT OR Apache-2.0` |
 | digest | 0.11.3 | `MIT OR Apache-2.0` |
+| dirs | 6.0.0 | `MIT OR Apache-2.0` |
 | dirs | 7.0.0 | `MIT OR Apache-2.0` |
 | dirs-sys | 0.5.0 | `MIT OR Apache-2.0` |
 | dispatch2 | 0.3.1 | `Zlib OR Apache-2.0 OR MIT` |
 | displaydoc | 0.2.7 | `MIT OR Apache-2.0` |
 | dlopen2 | 0.8.2 | `MIT` |
 | dlopen2_derive | 0.4.3 | `MIT` |
+| document-features | 0.2.12 | `MIT OR Apache-2.0` |
 | dom_query | 0.28.0 | `MIT` |
 | dom_query | 0.29.0 | `MIT` |
 | dpi | 0.1.2 | `Apache-2.0 AND MIT` |
@@ -151,20 +220,34 @@ Total: 543 pacotes de terceiros.
 | dunce | 1.0.5 | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
 | dyn-clone | 1.0.20 | `MIT OR Apache-2.0` |
 | ecb | 0.1.2 | `MIT` |
+| ecdsa | 0.17.1 | `Apache-2.0 OR MIT` |
+| ed25519 | 3.0.0 | `Apache-2.0 OR MIT` |
 | ed25519-compact | 2.6.1 | `MIT` |
+| ed25519-dalek | 3.0.0 | `BSD-3-Clause` |
+| either | 1.19.0 | `MIT OR Apache-2.0` |
+| elliptic-curve | 0.14.3 | `Apache-2.0 OR MIT` |
 | embed-resource | 3.0.12 | `MIT` |
 | embed_plist | 1.2.2 | `MIT OR Apache-2.0` |
+| encode_unicode | 1.0.0 | `Apache-2.0 OR MIT` |
 | encoding_rs | 0.8.44 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` |
+| enum_dispatch | 0.3.13 | `MIT OR Apache-2.0` |
 | equivalent | 1.0.3 | `Apache-2.0 OR MIT` |
 | erased-serde | 0.4.11 | `MIT OR Apache-2.0` |
 | errno | 0.3.15 | `MIT OR Apache-2.0` |
+| esaxx-rs | 0.1.10 | `Apache-2.0` |
+| etherparse | 0.21.1 | `MIT OR Apache-2.0` |
 | euclid | 0.20.14 | `MIT / Apache-2.0` |
 | fallible-iterator | 0.3.0 | `MIT/Apache-2.0` |
 | fallible-streaming-iterator | 0.1.9 | `MIT/Apache-2.0` |
 | fancy-regex | 0.17.0 | `MIT` |
+| fast-float2 | 0.2.4 | `MIT OR Apache-2.0` |
+| fastembed | 7.8.2 | `Apache-2.0` |
 | fastrand | 2.5.0 | `Apache-2.0 OR MIT` |
 | fdeflate | 0.3.7 | `MIT OR Apache-2.0` |
+| ff | 0.14.0 | `MIT/Apache-2.0` |
+| fiat-crypto | 0.3.0 | `MIT OR Apache-2.0 OR BSD-1-Clause` |
 | field-offset | 0.3.6 | `MIT OR Apache-2.0` |
+| filetime | 0.2.30 | `MIT/Apache-2.0` |
 | find-msvc-tools | 0.1.15 | `MIT OR Apache-2.0` |
 | flate2 | 1.1.11 | `MIT OR Apache-2.0` |
 | fnv | 1.0.7 | `Apache-2.0 / MIT` |
@@ -173,6 +256,7 @@ Total: 543 pacotes de terceiros.
 | foreign-types-macros | 0.2.4 | `MIT/Apache-2.0` |
 | foreign-types-shared | 0.3.1 | `MIT/Apache-2.0` |
 | form_urlencoded | 1.2.2 | `MIT OR Apache-2.0` |
+| futures | 0.3.34 | `MIT OR Apache-2.0` |
 | futures-channel | 0.3.34 | `MIT OR Apache-2.0` |
 | futures-core | 0.3.34 | `MIT OR Apache-2.0` |
 | futures-executor | 0.3.34 | `MIT OR Apache-2.0` |
@@ -192,6 +276,7 @@ Total: 543 pacotes de terceiros.
 | getrandom | 0.2.17 | `MIT OR Apache-2.0` |
 | getrandom | 0.3.4 | `MIT OR Apache-2.0` |
 | getrandom | 0.4.3 | `MIT OR Apache-2.0` |
+| ghash | 0.6.0 | `Apache-2.0 OR MIT` |
 | gif | 0.14.2 | `MIT OR Apache-2.0` |
 | gio | 0.18.4 | `MIT` |
 | gio-sys | 0.18.1 | `MIT` |
@@ -200,17 +285,30 @@ Total: 543 pacotes de terceiros.
 | glib-sys | 0.18.1 | `MIT` |
 | glob | 0.3.4 | `MIT OR Apache-2.0` |
 | globset | 0.4.22 | `Unlicense OR MIT` |
+| gloo-timers | 0.4.1 | `MIT OR Apache-2.0` |
 | gobject-sys | 0.18.0 | `MIT` |
+| group | 0.14.0 | `MIT/Apache-2.0` |
 | gtk | 0.18.2 | `MIT` |
 | gtk-sys | 0.18.2 | `MIT` |
 | gtk3-macros | 0.18.2 | `MIT` |
+| h2 | 0.4.21 | `MIT` |
 | hashbrown | 0.12.3 | `MIT OR Apache-2.0` |
 | hashbrown | 0.14.5 | `MIT OR Apache-2.0` |
+| hashbrown | 0.16.1 | `MIT OR Apache-2.0` |
 | hashbrown | 0.17.1 | `MIT OR Apache-2.0` |
 | hashlink | 0.9.1 | `MIT OR Apache-2.0` |
 | heck | 0.4.1 | `MIT OR Apache-2.0` |
 | heck | 0.5.0 | `MIT OR Apache-2.0` |
 | hex | 0.4.3 | `MIT OR Apache-2.0` |
+| hex-literal | 1.1.0 | `MIT OR Apache-2.0` |
+| hf-hub | 0.5.0 | `Apache-2.0` |
+| hickory-net | 0.26.4 | `MIT OR Apache-2.0` |
+| hickory-proto | 0.26.4 | `MIT OR Apache-2.0` |
+| hickory-resolver | 0.26.4 | `MIT OR Apache-2.0` |
+| hkdf | 0.13.0 | `MIT OR Apache-2.0` |
+| hmac | 0.12.1 | `MIT OR Apache-2.0` |
+| hmac | 0.13.0 | `MIT OR Apache-2.0` |
+| hmac-sha256 | 1.1.16 | `ISC` |
 | html5ever | 0.39.0 | `MIT OR Apache-2.0` |
 | html5ever | 0.40.1 | `MIT OR Apache-2.0` |
 | http | 1.5.0 | `MIT OR Apache-2.0` |
@@ -219,6 +317,7 @@ Total: 543 pacotes de terceiros.
 | httparse | 1.10.1 | `MIT OR Apache-2.0` |
 | hybrid-array | 0.4.15 | `MIT OR Apache-2.0` |
 | hyper | 1.12.0 | `MIT` |
+| hyper-rustls | 0.27.11 | `Apache-2.0 OR ISC OR MIT` |
 | hyper-util | 0.1.21 | `MIT` |
 | iana-time-zone | 0.1.65 | `MIT OR Apache-2.0` |
 | iana-time-zone-haiku | 0.1.2 | `MIT OR Apache-2.0` |
@@ -238,26 +337,38 @@ Total: 543 pacotes de terceiros.
 | image-webp | 0.2.4 | `MIT OR Apache-2.0` |
 | indexmap | 1.9.3 | `Apache-2.0 OR MIT` |
 | indexmap | 2.14.2 | `Apache-2.0 OR MIT` |
+| indicatif | 0.18.6 | `MIT` |
 | infer | 0.22.0 | `MIT` |
 | inout | 0.1.4 | `MIT OR Apache-2.0` |
+| inout | 0.2.6 | `MIT OR Apache-2.0` |
+| ipconfig | 0.3.5 | `MIT OR Apache-2.0` |
 | ipnet | 2.12.2 | `MIT OR Apache-2.0` |
+| itertools | 0.14.0 | `MIT OR Apache-2.0` |
 | itoa | 1.0.19 | `MIT OR Apache-2.0` |
 | javascriptcore-rs | 1.1.2 | `MIT` |
 | javascriptcore-rs-sys | 1.1.1 | `MIT` |
 | jiff | 0.2.46 | `Unlicense OR MIT` |
+| jiff | 1.1.1 | `Unlicense OR MIT` |
 | jiff-core | 0.1.8 | `Unlicense OR MIT` |
+| jiff-core | 1.1.1 | `Unlicense OR MIT` |
 | jiff-static | 0.2.46 | `Unlicense OR MIT` |
+| jiff-static | 1.1.1 | `Unlicense OR MIT` |
 | jiff-tzdb | 0.1.10 | `Unlicense OR MIT` |
 | jiff-tzdb-platform | 0.1.3 | `Unlicense OR MIT` |
 | jni | 0.21.1 | `MIT/Apache-2.0` |
+| jni | 0.22.5 | `MIT OR Apache-2.0` |
+| jni-macros | 0.22.5 | `MIT OR Apache-2.0` |
 | jni-sys | 0.3.1 | `MIT OR Apache-2.0` |
 | jni-sys | 0.4.1 | `MIT OR Apache-2.0` |
 | jni-sys-macros | 0.4.1 | `MIT OR Apache-2.0` |
+| jobserver | 0.1.36 | `MIT OR Apache-2.0` |
 | js-sys | 0.3.107 | `MIT OR Apache-2.0` |
 | json-patch | 4.2.0 | `MIT/Apache-2.0` |
 | jsonptr | 0.7.1 | `MIT OR Apache-2.0` |
+| keccak | 0.2.2 | `Apache-2.0 OR MIT` |
 | keyboard-types | 0.8.3 | `MIT OR Apache-2.0` |
 | keyring | 3.6.3 | `MIT OR Apache-2.0` |
+| lazy_static | 1.5.1 | `MIT OR Apache-2.0` |
 | libappindicator | 0.9.0 | `Apache-2.0 OR MIT` |
 | libappindicator-sys | 0.9.0 | `Apache-2.0 OR MIT` |
 | libc | 0.2.191 | `MIT OR Apache-2.0` |
@@ -269,27 +380,48 @@ Total: 543 pacotes de terceiros.
 | linux-keyutils | 0.2.5 | `Apache-2.0 OR MIT` |
 | linux-raw-sys | 0.12.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | litemap | 0.8.3 | `Unicode-3.0` |
+| litrs | 1.1.0 | `MIT OR Apache-2.0` |
 | lock_api | 0.4.14 | `MIT OR Apache-2.0` |
 | log | 0.4.35 | `MIT OR Apache-2.0` |
 | lopdf | 0.42.0 | `MIT` |
+| lru-slab | 0.1.3 | `MIT OR Apache-2.0 OR Zlib` |
+| lzma-rust2 | 0.15.8 | `Apache-2.0` |
+| macro_rules_attribute | 0.2.3 | `Apache-2.0 OR MIT OR Zlib` |
+| macro_rules_attribute-proc_macro | 0.2.3 | `Apache-2.0 OR MIT OR Zlib` |
 | markup5ever | 0.39.0 | `MIT OR Apache-2.0` |
 | markup5ever | 0.40.0 | `MIT OR Apache-2.0` |
+| matrixmultiply | 0.3.11 | `MIT/Apache-2.0` |
 | md-5 | 0.10.6 | `MIT OR Apache-2.0` |
+| md5 | 0.8.1 | `Apache-2.0 OR MIT` |
 | memchr | 2.8.3 | `Unlicense OR MIT` |
 | memoffset | 0.9.1 | `MIT` |
 | mime | 0.3.18 | `MIT OR Apache-2.0` |
+| minimal-lexical | 0.2.1 | `MIT/Apache-2.0` |
 | miniz_oxide | 0.8.9 | `MIT OR Zlib OR Apache-2.0` |
 | miniz_oxide | 0.9.1 | `MIT OR Zlib OR Apache-2.0` |
 | mio | 1.2.5 | `MIT` |
+| ml-dsa | 0.1.3 | `Apache-2.0 OR MIT` |
+| module-lattice | 0.2.7 | `Apache-2.0 OR MIT` |
+| moka | 0.12.16 | `(MIT OR Apache-2.0) AND Apache-2.0` |
+| monostate | 0.1.18 | `MIT OR Apache-2.0` |
+| monostate-impl | 0.1.18 | `MIT OR Apache-2.0` |
 | moxcms | 0.8.1 | `BSD-3-Clause OR Apache-2.0` |
 | muda | 0.20.0 | `Apache-2.0 OR MIT` |
 | multiversion_no_op | 1.0.0 | `Apache-2.0 OR MIT` |
+| ndarray | 0.17.2 | `MIT OR Apache-2.0` |
 | ndk | 0.9.0 | `MIT OR Apache-2.0` |
 | ndk-context | 0.1.1 | `MIT OR Apache-2.0` |
 | ndk-sys | 0.6.0+11769913 | `MIT OR Apache-2.0` |
 | new_debug_unreachable | 1.0.6 | `MIT` |
+| nix | 0.31.4 | `MIT` |
+| nom | 7.1.3 | `MIT` |
 | nom | 8.0.0 | `MIT` |
+| nucleo-matcher | 0.3.1 | `MPL-2.0` |
+| num-bigint | 0.4.8 | `MIT OR Apache-2.0` |
+| num-bigint | 0.5.1 | `MIT OR Apache-2.0` |
+| num-complex | 0.4.6 | `MIT OR Apache-2.0` |
 | num-conv | 0.2.2 | `MIT OR Apache-2.0` |
+| num-integer | 0.1.47 | `MIT OR Apache-2.0` |
 | num-traits | 0.2.19 | `MIT OR Apache-2.0` |
 | num_enum | 0.7.6 | `BSD-3-Clause OR MIT OR Apache-2.0` |
 | num_enum_derive | 0.7.6 | `BSD-3-Clause OR MIT OR Apache-2.0` |
@@ -310,14 +442,28 @@ Total: 543 pacotes de terceiros.
 | objc2-ui-kit | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` |
 | objc2-user-notifications | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` |
 | objc2-web-kit | 0.3.2 | `Zlib OR Apache-2.0 OR MIT` |
+| oid-registry | 0.8.1 | `MIT OR Apache-2.0` |
 | once_cell | 1.21.4 | `MIT OR Apache-2.0` |
 | option-ext | 0.2.0 | `MPL-2.0` |
+| ort | 2.0.0-rc.15 | `MIT OR Apache-2.0` |
+| ort-sys | 2.0.0-rc.15 | `MIT OR Apache-2.0` |
+| p256 | 0.14.0 | `Apache-2.0 OR MIT` |
+| p384 | 0.14.0 | `Apache-2.0 OR MIT` |
+| p521 | 0.14.1 | `Apache-2.0 OR MIT` |
+| pageant | 0.2.5 | `Apache-2.0` |
 | pango | 0.18.3 | `MIT` |
 | pango-sys | 0.18.0 | `MIT` |
 | parking_lot | 0.12.5 | `MIT OR Apache-2.0` |
 | parking_lot_core | 0.9.12 | `MIT OR Apache-2.0` |
+| password-hash | 0.6.1 | `MIT OR Apache-2.0` |
+| paste | 1.0.15 | `MIT OR Apache-2.0` |
+| pastey | 0.2.3 | `MIT OR Apache-2.0` |
+| pbkdf2 | 0.13.0 | `MIT OR Apache-2.0` |
+| pcap-parser | 0.17.0 | `MIT/Apache-2.0` |
 | pdf-extract | 0.12.1 | `MIT` |
+| pem-rfc7468 | 1.0.0 | `Apache-2.0 OR MIT` |
 | percent-encoding | 2.3.2 | `MIT OR Apache-2.0` |
+| phc | 0.6.1 | `Apache-2.0 OR MIT` |
 | phf | 0.13.1 | `MIT` |
 | phf | 0.14.0 | `MIT` |
 | phf_codegen | 0.13.1 | `MIT` |
@@ -329,16 +475,25 @@ Total: 543 pacotes de terceiros.
 | phf_shared | 0.13.1 | `MIT` |
 | phf_shared | 0.14.0 | `MIT` |
 | pin-project-lite | 0.2.17 | `Apache-2.0 OR MIT` |
+| pkcs1 | 0.8.0 | `Apache-2.0 OR MIT` |
+| pkcs5 | 0.8.1 | `Apache-2.0 OR MIT` |
+| pkcs8 | 0.11.0 | `Apache-2.0 OR MIT` |
 | pkg-config | 0.3.34 | `MIT OR Apache-2.0` |
 | plist | 1.10.4 | `MIT` |
 | png | 0.18.1 | `MIT OR Apache-2.0` |
+| poly1305 | 0.9.1 | `Apache-2.0 OR MIT` |
+| polyval | 0.7.3 | `Apache-2.0 OR MIT` |
 | pom | 1.1.0 | `MIT` |
 | portable-atomic | 1.15.0 | `Apache-2.0 OR MIT` |
 | portable-atomic-util | 0.2.8 | `Apache-2.0 OR MIT` |
 | postscript | 0.14.1 | `Apache-2.0/MIT` |
 | potential_utf | 0.1.6 | `Unicode-3.0` |
 | powerfmt | 0.2.1 | `MIT OR Apache-2.0` |
+| ppv-lite86 | 0.2.21 | `MIT OR Apache-2.0` |
 | precomputed-hash | 0.1.1 | `MIT` |
+| prefix-trie | 0.10.2 | `MIT OR Apache-2.0` |
+| primefield | 0.14.0 | `Apache-2.0 OR MIT` |
+| primeorder | 0.14.0 | `Apache-2.0 OR MIT` |
 | proc-macro-crate | 1.3.1 | `MIT OR Apache-2.0` |
 | proc-macro-crate | 2.0.2 | `MIT OR Apache-2.0` |
 | proc-macro-crate | 3.5.0 | `MIT OR Apache-2.0` |
@@ -346,15 +501,27 @@ Total: 543 pacotes de terceiros.
 | proc-macro-error-attr | 1.0.4 | `MIT OR Apache-2.0` |
 | proc-macro2 | 1.0.107 | `MIT OR Apache-2.0` |
 | pxfm | 0.1.30 | `BSD-3-Clause OR Apache-2.0` |
+| qrcode | 0.15.0 | `MIT OR Apache-2.0` |
 | quick-error | 2.0.1 | `MIT/Apache-2.0` |
 | quick-xml | 0.42.0 | `MIT` |
+| quinn | 0.11.12 | `MIT OR Apache-2.0` |
+| quinn-proto | 0.11.19 | `MIT OR Apache-2.0` |
+| quinn-udp | 0.5.16 | `MIT OR Apache-2.0` |
 | quote | 1.0.47 | `MIT OR Apache-2.0` |
 | r-efi | 5.3.0 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
 | r-efi | 6.0.0 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
 | rand | 0.10.4 | `MIT OR Apache-2.0` |
+| rand | 0.9.5 | `MIT OR Apache-2.0` |
+| rand_chacha | 0.9.0 | `MIT OR Apache-2.0` |
 | rand_core | 0.10.1 | `MIT OR Apache-2.0` |
+| rand_core | 0.9.5 | `MIT OR Apache-2.0` |
+| rand_pcg | 0.10.3 | `MIT OR Apache-2.0` |
 | rangemap | 1.8.0 | `MIT/Apache-2.0` |
 | raw-window-handle | 0.6.2 | `MIT OR Apache-2.0 OR Zlib` |
+| rawpointer | 0.2.1 | `MIT/Apache-2.0` |
+| rayon | 1.12.0 | `MIT OR Apache-2.0` |
+| rayon-cond | 0.4.0 | `Apache-2.0/MIT` |
+| rayon-core | 1.13.0 | `MIT OR Apache-2.0` |
 | redox_syscall | 0.5.18 | `MIT` |
 | redox_users | 0.5.3 | `MIT` |
 | ref-cast | 1.0.27 | `MIT OR Apache-2.0` |
@@ -362,22 +529,37 @@ Total: 543 pacotes de terceiros.
 | regex | 1.13.1 | `MIT OR Apache-2.0` |
 | regex-automata | 0.4.18 | `MIT OR Apache-2.0` |
 | regex-syntax | 0.8.11 | `MIT OR Apache-2.0` |
+| reqwest | 0.12.28 | `MIT OR Apache-2.0` |
 | reqwest | 0.13.5 | `MIT OR Apache-2.0` |
+| resolv-conf | 0.7.6 | `MIT OR Apache-2.0` |
+| rfc6979 | 0.6.0 | `Apache-2.0 OR MIT` |
 | ring | 0.17.14 | `Apache-2.0 AND ISC` |
+| rsa | 0.10.0 | `MIT OR Apache-2.0` |
 | rusqlite | 0.32.1 | `MIT` |
+| russh | 0.66.2 | `Apache-2.0` |
+| russh-cryptovec | 0.66.2 | `Apache-2.0` |
+| russh-sftp | 4.0.0 | `Apache-2.0` |
+| russh-util | 0.66.0 | `Apache-2.0` |
 | rustc-hash | 2.1.3 | `Apache-2.0 OR MIT` |
 | rustc_version | 0.4.1 | `MIT OR Apache-2.0` |
+| rusticata-macros | 4.1.0 | `MIT/Apache-2.0` |
+| rusticata-macros | 5.0.0 | `MIT/Apache-2.0` |
 | rustix | 1.1.6 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
-| rustls | 0.23.46 | `Apache-2.0 OR ISC OR MIT` |
+| rustls | 0.23.49 | `Apache-2.0 OR ISC OR MIT` |
 | rustls-pki-types | 1.16.0 | `MIT OR Apache-2.0` |
 | rustls-webpki | 0.103.17 | `ISC` |
 | rustversion | 1.0.23 | `MIT OR Apache-2.0` |
+| ryu | 1.0.23 | `Apache-2.0 OR BSL-1.0` |
+| safetensors | 0.8.0 | `Apache-2.0` |
+| salsa20 | 0.11.0 | `MIT OR Apache-2.0` |
 | same-file | 1.0.6 | `Unlicense/MIT` |
 | schemars | 0.8.22 | `MIT` |
 | schemars | 0.9.0 | `MIT` |
 | schemars | 1.2.3 | `MIT` |
 | schemars_derive | 0.8.22 | `MIT` |
 | scopeguard | 1.2.0 | `MIT OR Apache-2.0` |
+| scrypt | 0.12.0 | `MIT OR Apache-2.0` |
+| sec1 | 0.8.1 | `Apache-2.0 OR MIT` |
 | security-framework | 2.11.1 | `MIT OR Apache-2.0` |
 | security-framework | 3.7.0 | `MIT OR Apache-2.0` |
 | security-framework-sys | 2.17.0 | `MIT OR Apache-2.0` |
@@ -386,6 +568,7 @@ Total: 543 pacotes de terceiros.
 | semver | 1.0.28 | `MIT OR Apache-2.0` |
 | serde | 1.0.229 | `MIT OR Apache-2.0` |
 | serde-untagged | 0.1.9 | `MIT OR Apache-2.0` |
+| serde_bytes | 0.11.19 | `MIT OR Apache-2.0` |
 | serde_core | 1.0.229 | `MIT OR Apache-2.0` |
 | serde_derive | 1.0.229 | `MIT OR Apache-2.0` |
 | serde_derive_internals | 0.29.1 | `MIT OR Apache-2.0` |
@@ -393,25 +576,42 @@ Total: 543 pacotes de terceiros.
 | serde_repr | 0.1.21 | `MIT OR Apache-2.0` |
 | serde_spanned | 0.6.9 | `MIT OR Apache-2.0` |
 | serde_spanned | 1.1.3 | `MIT OR Apache-2.0` |
+| serde_urlencoded | 0.7.1 | `MIT/Apache-2.0` |
 | serde_with | 3.24.0 | `MIT OR Apache-2.0` |
 | serde_with_macros | 3.24.0 | `MIT OR Apache-2.0` |
+| serdect | 0.4.3 | `Apache-2.0 OR MIT` |
 | serialize-to-javascript | 0.1.2 | `MIT OR Apache-2.0` |
 | serialize-to-javascript-impl | 0.1.2 | `MIT OR Apache-2.0` |
 | servo_arc | 0.4.3 | `MIT OR Apache-2.0` |
 | servo_arc | 0.5.0 | `MIT OR Apache-2.0` |
+| sha1 | 0.10.7 | `MIT OR Apache-2.0` |
+| sha1 | 0.11.0 | `MIT OR Apache-2.0` |
 | sha2 | 0.10.9 | `MIT OR Apache-2.0` |
 | sha2 | 0.11.1 | `MIT OR Apache-2.0` |
+| shake | 0.1.0 | `MIT OR Apache-2.0` |
 | shlex | 2.0.1 | `MIT OR Apache-2.0` |
+| signature | 3.0.0 | `Apache-2.0 OR MIT` |
 | simd-adler32 | 0.3.10 | `MIT` |
+| simd_cesu8 | 1.2.1 | `Apache-2.0 OR MIT` |
 | simdutf8 | 0.1.5 | `MIT OR Apache-2.0` |
 | siphasher | 1.0.4 | `MIT OR Apache-2.0` |
 | slab | 0.4.12 | `MIT` |
 | smallvec | 1.16.5 | `MIT OR Apache-2.0` |
+| snmp2 | 0.5.3 | `MIT OR Apache-2.0` |
 | socket2 | 0.6.5 | `MIT OR Apache-2.0` |
 | softbuffer | 0.4.8 | `MIT OR Apache-2.0` |
 | soup3 | 0.5.0 | `MIT` |
 | soup3-sys | 0.5.0 | `MIT` |
+| spki | 0.8.1 | `Apache-2.0 OR MIT` |
+| spm_precompiled | 0.1.4 | `Apache-2.0` |
+| sponge-cursor | 0.1.0 | `MIT OR Apache-2.0` |
+| sqlite-vec | 0.1.9 | `MIT/Apache-2.0` |
+| ssh-cipher | 0.4.0 | `Apache-2.0 OR MIT` |
+| ssh-derive | 0.4.1 | `Apache-2.0 OR MIT` |
+| ssh-encoding | 0.4.1 | `Apache-2.0 OR MIT` |
+| ssh-key | 0.7.0 | `Apache-2.0 OR MIT` |
 | stable_deref_trait | 1.2.1 | `MIT OR Apache-2.0` |
+| static_assertions | 1.1.0 | `MIT OR Apache-2.0` |
 | static_vcruntime | 3.0.0 | `MIT OR Apache-2.0 OR Zlib` |
 | streaming-iterator | 0.1.9 | `MIT OR Apache-2.0` |
 | string_cache | 0.11.0 | `MIT OR Apache-2.0` |
@@ -426,10 +626,15 @@ Total: 543 pacotes de terceiros.
 | syn | 2.0.119 | `MIT OR Apache-2.0` |
 | syn | 3.0.10 | `MIT OR Apache-2.0` |
 | sync_wrapper | 1.0.2 | `Apache-2.0` |
+| synstructure | 0.13.2 | `MIT` |
 | synstructure | 0.14.0 | `MIT` |
+| system-configuration | 0.8.0 | `MIT OR Apache-2.0` |
+| system-configuration-sys | 0.6.0 | `MIT OR Apache-2.0` |
 | system-deps | 6.2.2 | `MIT OR Apache-2.0` |
+| tagptr | 0.2.0 | `MIT/Apache-2.0` |
 | tao | 0.37.2 | `Apache-2.0` |
 | tao-macros | 0.1.4 | `MIT OR Apache-2.0` |
+| tar | 0.4.47 | `MIT OR Apache-2.0` |
 | target-lexicon | 0.12.16 | `Apache-2.0 WITH LLVM-exception` |
 | tauri | 2.12.6 | `Apache-2.0 OR MIT` |
 | tauri-build | 2.7.5 | `Apache-2.0 OR MIT` |
@@ -451,8 +656,10 @@ Total: 543 pacotes de terceiros.
 | time-macros | 0.2.32 | `MIT OR Apache-2.0` |
 | tinystr | 0.8.5 | `Unicode-3.0` |
 | tinyvec | 1.13.3 | `Zlib OR Apache-2.0 OR MIT` |
+| tokenizers | 0.23.2 | `Apache-2.0` |
 | tokio | 1.54.1 | `MIT` |
 | tokio-macros | 2.7.2 | `MIT` |
+| tokio-rustls | 0.26.6 | `MIT OR Apache-2.0` |
 | tokio-util | 0.7.20 | `MIT` |
 | toml | 0.8.2 | `MIT OR Apache-2.0` |
 | toml | 1.1.8+spec-1.1.0 | `MIT OR Apache-2.0` |
@@ -482,17 +689,26 @@ Total: 543 pacotes de terceiros.
 | try-lock | 0.2.5 | `MIT` |
 | ttf-parser | 0.25.1 | `MIT OR Apache-2.0` |
 | type1-encoding-parser | 0.1.1 | `MIT` |
+| typed-path | 0.13.0 | `MIT OR Apache-2.0` |
 | typeid | 1.0.3 | `MIT OR Apache-2.0` |
 | typenum | 1.20.1 | `MIT OR Apache-2.0` |
 | unicode-bidi | 0.3.18 | `MIT OR Apache-2.0` |
 | unicode-ident | 1.0.27 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | unicode-normalization | 0.1.26 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
+| unicode-normalization-alignments | 0.1.12 | `MIT/Apache-2.0` |
 | unicode-properties | 0.1.5 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | unicode-segmentation | 1.13.3 | `MIT OR Apache-2.0` |
+| unicode-width | 0.2.3 | `MIT OR Apache-2.0` |
+| unicode_categories | 0.1.1 | `MIT OR Apache-2.0` |
+| unit-prefix | 0.5.2 | `MIT` |
+| universal-hash | 0.6.1 | `MIT OR Apache-2.0` |
 | untrusted | 0.9.0 | `ISC` |
 | ureq | 2.12.1 | `MIT OR Apache-2.0` |
+| ureq | 3.6.0 | `MIT OR Apache-2.0` |
+| ureq-proto | 0.7.2 | `MIT OR Apache-2.0` |
 | url | 2.5.8 | `MIT OR Apache-2.0` |
 | urlpattern | 0.6.0 | `MIT` |
+| utf8-zero | 0.8.1 | `MIT OR Apache-2.0` |
 | utf8_iter | 1.1.0 | `Apache-2.0 OR MIT` |
 | utf_types | 1.0.0 | `Apache-2.0 OR MIT` |
 | uuid | 1.29.2 | `Apache-2.0 OR MIT` |
@@ -510,6 +726,7 @@ Total: 543 pacotes de terceiros.
 | wasm-bindgen-macro | 0.2.130 | `MIT OR Apache-2.0` |
 | wasm-bindgen-macro-support | 0.2.130 | `MIT OR Apache-2.0` |
 | wasm-bindgen-shared | 0.2.130 | `MIT OR Apache-2.0` |
+| wasm-streams | 0.4.2 | `MIT OR Apache-2.0` |
 | wasm-streams | 0.5.0 | `MIT OR Apache-2.0` |
 | web-sys | 0.3.107 | `MIT OR Apache-2.0` |
 | web-time | 1.1.0 | `MIT OR Apache-2.0` |
@@ -523,6 +740,7 @@ Total: 543 pacotes de terceiros.
 | webview2-com-macros | 0.8.1 | `MIT` |
 | webview2-com-sys | 0.39.1 | `MIT` |
 | weezl | 0.1.12 | `MIT OR Apache-2.0` |
+| widestring | 1.2.1 | `MIT OR Apache-2.0` |
 | winapi | 0.3.9 | `MIT/Apache-2.0` |
 | winapi-i686-pc-windows-gnu | 0.4.0 | `MIT/Apache-2.0` |
 | winapi-util | 0.1.11 | `Unlicense OR MIT` |
@@ -534,9 +752,14 @@ Total: 543 pacotes de terceiros.
 | windows-future | 0.3.2 | `MIT OR Apache-2.0` |
 | windows-implement | 0.60.2 | `MIT OR Apache-2.0` |
 | windows-interface | 0.59.3 | `MIT OR Apache-2.0` |
+| windows-link | 0.100.0 | `MIT OR Apache-2.0` |
+| windows-link | 0.101.0 | `MIT OR Apache-2.0` |
 | windows-link | 0.2.1 | `MIT OR Apache-2.0` |
 | windows-numerics | 0.3.1 | `MIT OR Apache-2.0` |
+| windows-registry | 0.101.0 | `MIT OR Apache-2.0` |
+| windows-result | 0.101.0 | `MIT OR Apache-2.0` |
 | windows-result | 0.4.1 | `MIT OR Apache-2.0` |
+| windows-strings | 0.101.0 | `MIT OR Apache-2.0` |
 | windows-strings | 0.5.1 | `MIT OR Apache-2.0` |
 | windows-sys | 0.45.0 | `MIT OR Apache-2.0` |
 | windows-sys | 0.52.0 | `MIT OR Apache-2.0` |
@@ -574,10 +797,12 @@ Total: 543 pacotes de terceiros.
 | winnow | 1.0.5 | `MIT` |
 | winreg | 0.56.0 | `MIT` |
 | wit-bindgen | 0.57.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
+| wnaf | 0.14.1 | `Apache-2.0 OR MIT` |
 | writeable | 0.6.4 | `Unicode-3.0` |
 | wry | 0.57.2 | `Apache-2.0 OR MIT` |
 | x11 | 2.21.0 | `MIT` |
 | x11-dl | 2.21.0 | `MIT` |
+| x509-parser | 0.18.1 | `MIT OR Apache-2.0` |
 | yoke | 0.8.4 | `Unicode-3.0` |
 | yoke-derive | 0.8.4 | `Unicode-3.0` |
 | zerocopy | 0.8.63 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
@@ -585,10 +810,13 @@ Total: 543 pacotes de terceiros.
 | zerofrom | 0.1.8 | `Unicode-3.0` |
 | zerofrom-derive | 0.1.8 | `Unicode-3.0` |
 | zeroize | 1.9.1 | `Apache-2.0 OR MIT` |
+| zeroize_derive | 1.5.0 | `Apache-2.0 OR MIT` |
 | zerotrie | 0.2.5 | `Unicode-3.0` |
 | zerovec | 0.11.9 | `Unicode-3.0` |
 | zerovec-derive | 0.11.7 | `Unicode-3.0` |
+| zip | 9.9.0 | `MIT` |
 | zlib-rs | 0.6.8 | `Zlib` |
 | zmij | 1.0.23 | `MIT` |
+| zopfli | 0.8.4 | `Apache-2.0` |
 | zune-core | 0.5.3 | `MIT OR Apache-2.0 OR Zlib` |
 | zune-jpeg | 0.5.15 | `MIT OR Apache-2.0 OR Zlib` |

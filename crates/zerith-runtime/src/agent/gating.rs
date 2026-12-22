@@ -98,7 +98,10 @@ pub(crate) fn child_always_tool(name: &str) -> bool {
 /// The filtered group a tool belongs to (see [`should_include_tool_schema`]);
 /// `None` for tools offered on every turn.
 pub(crate) fn tool_group(name: &str) -> Option<&'static str> {
-    if name.starts_with("net_") || name.starts_with("terminal_") || name == "serial_ports" {
+    if name.starts_with("net_")
+        || name.starts_with("terminal_")
+        || matches!(name, "serial_ports" | "remote_project")
+    {
         Some("rede")
     } else if name == "blender" {
         Some("blender")
@@ -260,7 +263,10 @@ pub(super) fn inventory_mentioned(
 pub(crate) fn should_include_tool_schema(name: &str, context_lower: &str) -> bool {
     // Network/terminal tools: ~3.8k tokens of schema, useless while coding.
     // Any sign of a device, a client network or a live session brings them.
-    if name.starts_with("net_") || name.starts_with("terminal_") || name == "serial_ports" {
+    if name.starts_with("net_")
+        || name.starts_with("terminal_")
+        || matches!(name, "serial_ports" | "remote_project")
+    {
         return [
             "ssh",
             "telnet",

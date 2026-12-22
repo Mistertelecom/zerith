@@ -124,6 +124,7 @@ fn step_progress_tool(name: &str) -> bool {
             | "shell"
             | "execute_code"
             | "agent"
+            | "remote_project"
     ) || name.starts_with("terminal_")
         || name.starts_with("net_")
 }

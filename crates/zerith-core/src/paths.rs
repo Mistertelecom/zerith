@@ -24,6 +24,22 @@ impl Paths {
         }
     }
 
+    /// Local copies of projects that live on servers (`remote_project`):
+    /// `ZERITH_REMOTE_DIR`, or `Documents/Zerith/remoto`.
+    pub fn remote_projects() -> PathBuf {
+        if let Some(dir) = std::env::var_os("ZERITH_REMOTE_DIR") {
+            return PathBuf::from(dir);
+        }
+        if let Some(home) = std::env::var_os("ZERITH_HOME") {
+            return PathBuf::from(home).join("remoto");
+        }
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map_or_else(home, PathBuf::from);
+        let docs = home.join("Documents");
+        let base = if docs.is_dir() { docs } else { home };
+        base.join("Zerith").join("remoto")
+    }
+
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }

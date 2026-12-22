@@ -2905,6 +2905,30 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             net_transfer,
         ),
         make_with(
+            "remote_project",
+            "Projeto que mora em um servidor (Linux por SSH), trabalhado em uma cópia local: `pull` traz os arquivos de uma vez \
+             (depois só o que mudou), `status` compara os dois lados, `push` envia só os arquivos editados com cópia de retorno e \
+             `undo` restaura o último envio. Use sempre que for ler ou alterar código em servidor, no lugar de `cat`/`sed`/`grep` \
+             pelo terminal: a cópia fica em uma pasta deste computador e grep, repo_map, read_file, edit_file e os testes funcionam nela. \
+             Logs, banco, build e reinício continuam pelo terminal.",
+            json!({"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["pull", "status", "push", "undo"]},
+                "device": {"type": "string", "description": "servidor no inventário (ex.: vps-01 ou Cliente/vps-01)"},
+                "client": {"type": "string"},
+                "host": {"type": "string"},
+                "port": {"type": "integer", "description": "padrão 22"},
+                "user": {"type": "string"},
+                "path": {"type": "string", "description": "pasta do projeto no servidor, absoluta (ex.: /opt/meu-app)"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "push: só estes arquivos ou pastas (padrão: todos os alterados)"}
+            }, "required": ["action", "path"]}),
+            "pasta local da cópia, arquivos trazidos ou enviados e conflitos com a diferença",
+            Permission::Shell,
+            300,
+            false,
+            |args, _| Ok(remote_project::action(args)),
+            remote_project::remote_project,
+        ),
+        make_with(
             "net_tunnel",
             "Abre, lista ou encerra túneis SSH port-forwarding local (`-L` nativo via russh, com suporte a jump_host e VPN) \
              para acessar interfaces WebUI, Grafana, Proxmox, Winbox, IPMI ou bancos internos atrás de roteadores/firewalls sem expor portas na internet.",
@@ -6885,6 +6909,7 @@ pub mod live;
 mod path;
 pub mod pcap;
 mod probe;
+mod remote_project;
 #[cfg(test)]
 mod sim;
 pub mod ssh_native;

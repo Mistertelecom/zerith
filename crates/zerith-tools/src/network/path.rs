@@ -531,6 +531,45 @@ pub(super) fn human_bytes(n: u64) -> String {
     }
 }
 
+/// The device of `args`, how to reach it over SSH (its VPN already up) and
+/// what to tell about the VPN.
+pub(super) fn ssh_target(
+    args: &Value,
+    ctx: &CallCtx<'_>,
+) -> Result<(DeviceEntry, ssh_native::SshTarget, String)> {
+    let dev = resolve_connect_device(args, ctx)?;
+    let root = zerith_core::Paths::resolve().root().to_path_buf();
+    let mut note = String::new();
+    if let Some(vpn) = dev.vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+        let profiles = super::list_wireguard_profiles(ctx.workspace, Some(&root));
+        let tunnels = super::system_wireguard_tunnels();
+        if super::endpoint_needs_vpn(&dev, &profiles, &tunnels).0 {
+            let msg = ensure_exclusive_wireguard_vpn(vpn, ctx.workspace, &root)
+                .map_err(ToolError::Failed)?;
+            note = format!("[VPN: {msg}]\n");
+        }
+    }
+    let clients = load_client_profiles(ctx.workspace, Some(&root)).unwrap_or_default();
+    let ConnectPasswords { password, .. } = resolve_connect_passwords(args, &dev, &clients)?;
+    let target = ssh_native::SshTarget {
+        jump_host: dev.jump_host.clone(),
+        jump_password: resolve_jump_password(&dev, &root, &clients, ctx.workspace),
+        hop: ssh_native::SshHop {
+            host: dev.host.trim().to_string(),
+            port: if dev.port == 0 { 22 } else { dev.port },
+            user: login_user(&dev, dev.user.trim()),
+            password,
+            identity_file: dev
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        },
+    };
+    Ok((dev, target, note))
+}
+
 pub(super) fn net_transfer(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let direction = str_arg(args, "direction")?;
     let local_raw = str_arg(args, "local_path")?;

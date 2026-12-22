@@ -855,7 +855,7 @@ fn prune_ssh_pool(map: &mut HashMap<PoolKey, PooledChain>, now: Instant) {
 async fn acquire_pooled_hop_chain(
     hops: &[SshHop],
     connect_timeout: Duration,
-) -> std::result::Result<(Arc<Vec<Handle<ZerithSshHandler>>>, Option<String>, bool), SshOpenError> {
+) -> std::result::Result<(Chain, Option<String>, bool), SshOpenError> {
     let key = make_pool_key(hops);
     let now = Instant::now();
     {
@@ -1181,6 +1181,142 @@ pub fn open_interactive_shell(
     })
 }
 
+/// The connections of a hop chain; dropping the last holder closes them.
+type Chain = Arc<Vec<Handle<ZerithSshHandler>>>;
+
+/// A session channel at the end of `hops`, on the pooled connection when it
+/// still answers. The caller holds the chain while it uses the channel.
+async fn open_session(
+    hops: &[SshHop],
+    connect_timeout: Duration,
+) -> std::result::Result<(Chain, russh::Channel<client::Msg>), SshOpenError> {
+    let (mut handles, _, mut reused) = acquire_pooled_hop_chain(hops, connect_timeout).await?;
+    loop {
+        let target_handle = handles
+            .last()
+            .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
+        match timeout(
+            Duration::from_secs(10),
+            target_handle.channel_open_session(),
+        )
+        .await
+        {
+            Ok(Ok(ch)) => return Ok((handles, ch)),
+            Ok(Err(_)) | Err(_) if reused => {
+                evict_pooled_hop_chain(hops);
+                reused = false;
+                let (h, _, _) = acquire_pooled_hop_chain(hops, connect_timeout).await?;
+                handles = h;
+            }
+            Ok(Err(e)) => {
+                return Err(SshOpenError::ConnectFailed(format!(
+                    "falha abrindo canal SSH: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(SshOpenError::ConnectFailed(
+                    "timeout abrindo canal SSH".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Everything needed to reach a device over SSH.
+#[derive(Clone)]
+pub struct SshTarget {
+    pub jump_host: Option<String>,
+    pub jump_password: Option<String>,
+    pub hop: SshHop,
+}
+
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub exit: Option<u32>,
+}
+
+/// Runs `command` with no terminal, `stdin` as its input, and returns its raw
+/// output: how whole archives travel both ways in one stream.
+pub fn exec_stream(
+    target: &SshTarget,
+    command: &str,
+    stdin: Vec<u8>,
+    max_stdout: usize,
+    limit: Duration,
+    cancel: &Cancel,
+) -> std::result::Result<ExecOutput, SshOpenError> {
+    let failed = |e: String| SshOpenError::ConnectFailed(e);
+    let id = target
+        .hop
+        .identity_file
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let hops = build_hop_chain(
+        target.jump_host.as_deref(),
+        target.jump_password.clone(),
+        &target.hop.user,
+        id.as_deref(),
+        Some(target.hop.clone()),
+    )?;
+    let deadline = Instant::now() + limit;
+    ssh_rt().block_on(async move {
+        let (_chain, channel) = open_session(&hops, Duration::from_secs(30)).await?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| failed(format!("exec: {e}")))?;
+        let (mut rx, tx) = channel.split();
+        // Both ways at once: a server that answers before reading it all
+        // would otherwise block on a full window.
+        let writer = tokio::spawn(async move {
+            // A command that ends early closes its input; its exit says why.
+            let _ = tx.data(stdin.as_slice()).await;
+            let _ = tx.eof().await;
+            tx
+        });
+        let (mut stdout, mut stderr, mut exit) = (Vec::new(), Vec::new(), None);
+        let end = loop {
+            if cancel.is_cancelled() {
+                break Err(failed("cancelado pelo usuário".into()));
+            }
+            if Instant::now() >= deadline {
+                break Err(failed(format!("sem resposta em {}s", limit.as_secs())));
+            }
+            match timeout(Duration::from_millis(200), rx.wait()).await {
+                Err(_) => {}
+                Ok(None) => break Ok(()),
+                Ok(Some(ChannelMsg::Data { data })) => {
+                    if stdout.len() + data.len() > max_stdout {
+                        break Err(failed("resposta grande demais".into()));
+                    }
+                    stdout.extend_from_slice(&data);
+                }
+                Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                    if stderr.len() < 16 * 1024 {
+                        stderr.extend_from_slice(&data);
+                    }
+                }
+                Ok(Some(ChannelMsg::ExitStatus { exit_status })) => exit = Some(exit_status),
+                Ok(Some(ChannelMsg::Failure)) => {
+                    break Err(failed("o servidor recusou executar comandos (exec)".into()));
+                }
+                Ok(Some(_)) => {}
+            }
+        };
+        if end.is_err() {
+            writer.abort();
+        } else if let Ok(tx) = writer.await {
+            let _ = tx.close().await;
+        }
+        end.map(|()| ExecOutput {
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit,
+        })
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SftpTransferReport {
     pub bytes: u64,
@@ -1244,36 +1380,7 @@ pub fn sftp_transfer(
     let started = Instant::now();
 
     ssh_rt().block_on(async move {
-        let (mut handles, _, mut reused) = acquire_pooled_hop_chain(&hops, connect_timeout).await?;
-        let channel = loop {
-            let target_handle = handles
-                .last()
-                .ok_or_else(|| SshOpenError::ConnectFailed("nenhuma sessão SSH aberta".into()))?;
-            match timeout(
-                Duration::from_secs(10),
-                target_handle.channel_open_session(),
-            )
-            .await
-            {
-                Ok(Ok(ch)) => break ch,
-                Ok(Err(_)) | Err(_) if reused => {
-                    evict_pooled_hop_chain(&hops);
-                    reused = false;
-                    let (h, _, _) = acquire_pooled_hop_chain(&hops, connect_timeout).await?;
-                    handles = h;
-                }
-                Ok(Err(e)) => {
-                    return Err(SshOpenError::ConnectFailed(format!(
-                        "falha abrindo canal SFTP: {e}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(SshOpenError::ConnectFailed(
-                        "timeout abrindo canal SFTP".into(),
-                    ));
-                }
-            }
-        };
+        let (handles, channel) = open_session(&hops, connect_timeout).await?;
 
         match timeout(
             Duration::from_secs(10),
@@ -1570,7 +1677,7 @@ pub fn close_local_tunnel(id: &str) -> std::result::Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::HashMap;
     use tokio::io::AsyncWriteExt;
@@ -1742,6 +1849,9 @@ Host *
         }
     }
 
+    /// Commands waiting for the end of their input.
+    type Execs = Arc<TokioMutex<HashMap<russh::ChannelId, (String, Vec<u8>)>>>;
+
     #[derive(Clone)]
     struct MockSshServer {
         expected_user: String,
@@ -1752,6 +1862,9 @@ Host *
         session_channels:
             Arc<TokioMutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
         sftp_state: Arc<TokioMutex<MockSftpState>>,
+        execs: Execs,
+        /// `HOME` of the commands it runs.
+        home: PathBuf,
     }
 
     impl russh::server::Handler for MockSshServer {
@@ -1810,6 +1923,58 @@ Host *
             Ok(())
         }
 
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            let cmd = String::from_utf8_lossy(data).into_owned();
+            self.execs.lock().await.insert(channel, (cmd, Vec::new()));
+            session.channel_success(channel)
+        }
+
+        /// The whole input is in: runs the command on this computer's `sh`.
+        async fn channel_eof(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            let Some((cmd, input)) = self.execs.lock().await.remove(&channel) else {
+                return Ok(());
+            };
+            let home = self.home.clone();
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let out = tokio::task::spawn_blocking(move || {
+                    let mut child = std::process::Command::new("sh")
+                        .args(["-c", &cmd])
+                        .env("HOME", home)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let mut stdin = child.stdin.take().unwrap();
+                    let feed = std::thread::spawn(move || {
+                        let _ = stdin.write_all(&input);
+                    });
+                    let out = child.wait_with_output().unwrap();
+                    feed.join().unwrap();
+                    out
+                })
+                .await
+                .unwrap();
+                let _ = handle.data(channel, out.stdout).await;
+                let _ = handle.extended_data(channel, 1, out.stderr).await;
+                let code = out.status.code().unwrap_or(255) as u32;
+                let _ = handle.exit_status_request(channel, code).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            Ok(())
+        }
+
         async fn subsystem_request(
             &mut self,
             channel: russh::ChannelId,
@@ -1839,6 +2004,10 @@ Host *
             data: &[u8],
             session: &mut russh::server::Session,
         ) -> std::result::Result<(), Self::Error> {
+            if let Some((_, input)) = self.execs.lock().await.get_mut(&channel) {
+                input.extend_from_slice(data);
+                return Ok(());
+            }
             if !self.shell_channels.lock().await.contains(&channel) {
                 return Ok(());
             }
@@ -1940,6 +2109,8 @@ Host *
                 shell_channels: Arc::default(),
                 session_channels: Arc::default(),
                 sftp_state: Arc::default(),
+                execs: Arc::default(),
+                home: PathBuf::new(),
             })
             .await
         });
@@ -1985,6 +2156,8 @@ Host *
                 shell_channels: Arc::default(),
                 session_channels: Arc::default(),
                 sftp_state: Arc::default(),
+                execs: Arc::default(),
+                home: PathBuf::new(),
             })
             .await;
 
@@ -2010,6 +2183,8 @@ Host *
                 shell_channels: Arc::default(),
                 session_channels: Arc::default(),
                 sftp_state: Arc::default(),
+                execs: Arc::default(),
+                home: PathBuf::new(),
             })
             .await;
 
@@ -2100,6 +2275,8 @@ Host *
                 shell_channels: Arc::default(),
                 session_channels: Arc::default(),
                 sftp_state: Arc::default(),
+                execs: Arc::default(),
+                home: PathBuf::new(),
             })
             .await
         });
@@ -2172,6 +2349,8 @@ Host *
                 shell_channels: Arc::default(),
                 session_channels: Arc::default(),
                 sftp_state: Arc::default(),
+                execs: Arc::default(),
+                home: PathBuf::new(),
             })
             .await
         });
@@ -2250,6 +2429,8 @@ Host *
                     shell_channels: Arc::default(),
                     session_channels: Arc::default(),
                     sftp_state: Arc::default(),
+                    execs: Arc::default(),
+                    home: PathBuf::new(),
                 };
                 tokio::spawn(async move {
                     while let Ok((stream, _)) = listener.accept().await {
@@ -2332,5 +2513,31 @@ Host *
             1,
             "probes + SFTP upload + SFTP download all multiplexed over 1 SSH connection"
         );
+    }
+
+    /// A server on this computer that runs commands with its `sh`.
+    pub(in crate::network) fn exec_server(home: &Path) -> SshTarget {
+        let port = ssh_rt().block_on(spawn_mock_ssh(MockSshServer {
+            expected_user: "dev".into(),
+            expected_password: "dev-pw".into(),
+            prompt: "$ ".into(),
+            forward_targets: Arc::default(),
+            shell_channels: Arc::default(),
+            session_channels: Arc::default(),
+            sftp_state: Arc::default(),
+            execs: Arc::default(),
+            home: home.to_path_buf(),
+        }));
+        SshTarget {
+            jump_host: None,
+            jump_password: None,
+            hop: SshHop {
+                host: "127.0.0.1".into(),
+                port,
+                user: "dev".into(),
+                password: Some("dev-pw".into()),
+                identity_file: None,
+            },
+        }
     }
 }

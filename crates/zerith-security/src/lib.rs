@@ -1242,7 +1242,11 @@ impl Policy {
             return false;
         };
         let (resolved, ok) = self.resolve_hops(path, 0);
-        ok && resolved.starts_with(&base)
+        ok && (resolved.starts_with(&base)
+            // The local copies of server projects are work folders too.
+            || zerith_core::Paths::remote_projects()
+                .canonicalize()
+                .is_ok_and(|copies| resolved.starts_with(copies)))
     }
 
     /// Files that decide the agent's own limits: the project's `.zerith/`

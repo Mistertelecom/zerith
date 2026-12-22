@@ -2615,16 +2615,14 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         make_with(
             "net_inventory",
             "Inventário de equipamentos, servidores e VMs por cliente (`.zerith/inventory.toml` e o global). \
-             `action`: `list` (padrão, com filtros), \
+             `action`: `list` (padrão; filtros `client`, `site`, `vpn`, `tag`, `vendor`, `role`, `query`), \
              `upsert` (cadastra ou atualiza; `password` vai para o cofre de segredos), \
              `upsert_client` (define usuário, jump_host, VPN e senha padrão no cofre para todo o cliente), \
-             `remove`, `save_vpn` (grava o `.conf` WireGuard em `~/.zerith/vpn/<vpn>.conf`), \
-             `card` (ficha: `text` grava, sem ele mostra). \
-             Mantenha o `name` do usuário (não troque pelo `hostname_real`). \
-             Use para achar host, usuário e VPN.",
+             `remove`, `save_vpn` (grava o `.conf` WireGuard em `~/.zerith/vpn/<vpn>.conf`). \
+             Sempre respeite o `name` escolhido pelo usuário (não troque pelo `hostname_real`). \
+             Use antes de conectar, para achar host, usuário e VPN.",
             json!({"type": "object", "properties": {
-                "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn | card"},
-                "text": {"type": "string", "description": "card: comandos, PONs, VLANs, perfis, como salvar; só o confirmado e duradouro (até 1500 caracteres, sem senha)"},
+                "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn"},
                 "name": {"type": "string", "description": "nome do equipamento/VM (ex.: core-01, pve-01, olt-centro)"},
                 "client": {"type": "string", "description": "nome do cliente/empresa (ex.: TelecomSul, HospitalVida)"},
                 "site": {"type": "string", "description": "POP / Datacenter / Filial (ex.: DC-Curitiba, POP-Norte)"},
@@ -4642,37 +4640,6 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
         .to_ascii_lowercase();
 
     match action.as_str() {
-        "card" => {
-            let name = str_arg(args, "name")?;
-            let client = opt_str(args, "client");
-            let devices = load_inventory(ctx.workspace, Some(&root)).map_err(ToolError::Failed)?;
-            let found: Vec<&DeviceEntry> = devices
-                .iter()
-                .filter(|d| {
-                    d.name.eq_ignore_ascii_case(name)
-                        && client.is_none_or(|c| {
-                            d.client
-                                .as_deref()
-                                .is_some_and(|x| x.eq_ignore_ascii_case(c))
-                        })
-                })
-                .collect();
-            let [device] = found[..] else {
-                return Err(ToolError::BadArguments(format!(
-                    "{} equipamentos com o nome `{name}` no inventário; a ficha pede um: informe \
-                     `client`, ou cadastre antes com upsert",
-                    found.len()
-                )));
-            };
-            return match opt_str(args, "text") {
-                Some(text) => {
-                    let refused = refused_commands(device.vendor.as_str());
-                    cards::save(&root, device, text, &refused).map_err(ToolError::Failed)
-                }
-                None => Ok(cards::read(&root, device)
-                    .unwrap_or_else(|| "esse equipamento ainda não tem ficha".into())),
-            };
-        }
         "save_vpn" => {
             let vpn_name = opt_str(args, "vpn")
                 .or_else(|| opt_str(args, "name"))
@@ -6217,22 +6184,6 @@ fn connect_single_candidate(
 }
 
 fn net_connect(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
-    let mut out = connect_device(args, ctx, exec)?;
-    if !out.contains("— sessão encerrou") {
-        let resolved = resolve_connect_target(args, ctx)?;
-        if resolved.from_inventory {
-            let root = zerith_core::Paths::resolve().root().to_path_buf();
-            let device = resolved
-                .original_inventory
-                .as_ref()
-                .unwrap_or(&resolved.dev);
-            out.push_str(&cards::on_connect(&root, device));
-        }
-    }
-    Ok(out)
-}
-
-fn connect_device(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let resolved = resolve_connect_target(args, ctx)?;
     let root = zerith_core::Paths::resolve().root().to_path_buf();
     let new_session = args["new_session"].as_bool().unwrap_or(false);
@@ -6630,21 +6581,6 @@ fn refused_scope(id: &str) -> String {
         .unwrap_or_else(|| format!("session:{id}"))
 }
 
-/// Every command a device of this vendor has refused.
-fn refused_commands(vendor: &str) -> Vec<String> {
-    let Ok(mut guard) = REFUSED.lock() else {
-        return Vec::new();
-    };
-    let map = guard.get_or_insert_with(|| {
-        let mut m = HashMap::new();
-        refused_load(&mut m);
-        m
-    });
-    map.get(&format!("vendor:{vendor}"))
-        .map(|cmds| cmds.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
 /// Why a device of this session's vendor already refused `cmd`, if one did.
 pub(crate) fn refused_before(id: &str, cmd: &str) -> Option<&'static str> {
     let mut guard = REFUSED.lock().ok()?;
@@ -6838,7 +6774,6 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
     })
 }
 
-pub mod cards;
 mod diff;
 pub mod dns;
 pub mod impact;

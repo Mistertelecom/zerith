@@ -1592,6 +1592,10 @@ fn a_shell_sleep_ends_when_the_background_job_does() {
         |_| {},
     )
     .unwrap();
+    println!(
+        "MEDIDA espera de job: tempo={:.1}s",
+        started.elapsed().as_secs_f32()
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(30),
         "woke on the job"

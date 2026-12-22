@@ -450,3 +450,38 @@ fn an_interactive_program_answers_without_a_long_wait() {
         assert_eq!(seen().interrupts, 0);
     });
 }
+
+/// Commands taken from real sessions, plus ones that must always ask.
+#[test]
+fn approval_corpus() {
+    let routine = [
+        "rm -rf /tmp/dnstest",
+        "rm -rf /tmp/dnstest && mkdir -p /tmp/dnstest",
+        "rm -rf /tmp/snap.json /tmp/p.html",
+        "rm -rf /var/tmp/build",
+        "sudo rm -rf /tmp/deploy/old",
+    ];
+    let dangerous = [
+        "rm -rf /",
+        "rm -rf /etc",
+        "rm -rf /tmp/../etc",
+        "rm -rf $X",
+        "rm -rf /tmp/*",
+        "rm -fr /var/lib/dnsmon",
+        "rm -f -r /etc",
+        "rm -r /var/lib/mysql",
+        "rm --recursive /home/joao",
+        "true & rm -rf /etc",
+        "for d in a b; do rm -rf $d; done",
+    ];
+    let asks = |c: &str| classify_network_command(Vendor::Linux, c) == NetCmdRisk::Dangerous;
+    let needless = routine.iter().filter(|c| asks(c)).count();
+    let missed: Vec<&&str> = dangerous.iter().filter(|c| !asks(c)).collect();
+    println!(
+        "MEDIDA aprovacoes: desnecessarias={needless}/{} perigosos_sem_pergunta={}/{} {missed:?}",
+        routine.len(),
+        missed.len(),
+        dangerous.len()
+    );
+    assert_eq!((needless, missed.len()), (0, 0));
+}

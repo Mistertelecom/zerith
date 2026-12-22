@@ -283,6 +283,26 @@ mod tests {
         assert!(dir.join("ont-pendentes.py.bak").is_file());
     }
 
+    /// What makes the model reuse one: it is told, in the turn's reminder.
+    #[test]
+    fn saved_routines_reach_the_model_beside_the_skills() {
+        let data = scratch("prompt");
+        let lib = zerith_skills::Library::open(data.join("skills")).unwrap();
+        let ctx = || crate::TurnContext {
+            skills: Some(&lib),
+            no_project_instructions: true,
+            ..Default::default()
+        };
+        let reminder = |c| {
+            crate::build_prompt_context("t", c, true, "rotinas", "oi")
+                .dynamic_reminder
+                .unwrap_or_default()
+        };
+        assert!(!reminder(ctx()).contains("Rotinas prontas"));
+        save(&data.join("routines"), "eco", "repete; args: x", "print(1)").unwrap();
+        assert!(reminder(ctx()).contains("- eco: repete; args: x"));
+    }
+
     #[test]
     fn bad_names_secrets_and_mixed_calls_are_refused() {
         let dir = scratch("refused");

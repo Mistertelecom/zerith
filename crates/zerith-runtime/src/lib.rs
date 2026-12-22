@@ -909,8 +909,13 @@ pub fn build_prompt_context_with_skill_query(
         }
     }
 
-    if skill_tool {
-        let routines = routines::prompt_block(&routines::dir());
+    // Routines live beside the skills, in the same data folder.
+    if let Some(data) = ctx
+        .skills
+        .and_then(|l| l.root().parent())
+        .filter(|_| skill_tool)
+    {
+        let routines = routines::prompt_block(&data.join("routines"));
         if !routines.is_empty() {
             dyn_parts.push(routines);
         }

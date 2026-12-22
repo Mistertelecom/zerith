@@ -191,6 +191,12 @@ fn read_manifest(dir: &Path) -> Result<Manifest> {
     }
 }
 
+/// Shrinks the workspace snapshots on disk, keeping every turn that can still
+/// be undone. Slow (minutes on a big store): call it from its own thread.
+pub fn compact(data_root: &Path) {
+    shadow::compact(data_root);
+}
+
 /// The turn number the next checkpoint of `session` should use.
 pub fn next_turn(store: &Store, session: &str) -> Result<i64> {
     Ok(store.conn().query_row(

@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use zerith_sessions::checkpoints::{
-    list, next_turn, purge_superseded, restore, Checkpoint, CheckpointError, Mode, KEEP_TURNS,
-    MAX_FILE_BYTES,
+    compact, list, next_turn, purge_superseded, restore, Checkpoint, CheckpointError, Mode,
+    KEEP_TURNS, MAX_FILE_BYTES,
 };
 use zerith_sessions::{NewMessage, Role, SessionSource, Store};
 
@@ -373,4 +373,84 @@ fn the_home_folder_is_never_snapshotted_and_restore_says_so() {
         "{:?}",
         r.notes
     );
+}
+
+/// Compaction drops what no turn points at once it is old, packs the rest,
+/// and every kept turn can still be undone, new snapshots included.
+#[test]
+fn compaction_drops_the_dead_and_keeps_every_turn_restorable() {
+    let dir = scratch("compact");
+    let (root, work) = (dir.join("data"), dir.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    let st = Store::open_in_memory().unwrap();
+    let s = st.create_session("t", SessionSource::Native).unwrap().id;
+    let file = work.join("a.txt");
+    for turn in 1..=3 {
+        std::fs::write(&file, format!("v{turn} ").repeat(2000)).unwrap();
+        let cp = Checkpoint::begin(&st, &root, &s, turn).unwrap();
+        cp.snapshot(&work);
+    }
+    // Turn 1 is gone, like one past KEEP_TURNS; turn 2 and 3 are kept.
+    std::fs::remove_dir_all(turn_dir(&root, &s, 1)).unwrap();
+    let shadow = std::fs::read_dir(root.join("checkpoints/.shadow"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // A piece a killed git left behind, and everything two months old.
+    let pack = shadow.join("objects/pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("tmp_pack_morto"), "x").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+    let mut stack = vec![shadow.join("objects")];
+    let mut loose = 0;
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+                continue;
+            }
+            loose += 1;
+            // git writes its objects read-only.
+            let mut perm = e.metadata().unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            std::fs::set_permissions(e.path(), perm).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(e.path())
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    assert_eq!(loose, 7, "a blob and a tree per turn, and the leftover");
+
+    compact(&root);
+    assert!(shadow.join("compacted").exists(), "it went to the end");
+    assert!(!pack.join("tmp_pack_morto").exists());
+    let count = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&shadow)
+        .args(["count-objects", "-v"])
+        .output()
+        .unwrap();
+    let count = String::from_utf8_lossy(&count.stdout).into_owned();
+    assert!(count.contains("count: 0\n"), "{count}");
+    assert!(count.contains("in-pack: 4\n"), "turn 1 is gone: {count}");
+
+    std::fs::write(&file, "v4").unwrap();
+    Checkpoint::begin(&st, &root, &s, 4)
+        .unwrap()
+        .snapshot(&work);
+    std::fs::write(&file, "v5").unwrap();
+    for (turn, text) in [
+        (4, "v4".to_string()),
+        (3, "v3 ".repeat(2000)),
+        (2, "v2 ".repeat(2000)),
+    ] {
+        restore(&st, &root, &s, turn, Mode::Code).unwrap();
+        assert_eq!(read(&file), text, "turn {turn}");
+    }
 }

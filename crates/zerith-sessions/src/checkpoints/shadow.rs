@@ -50,6 +50,17 @@ const WALK_BUDGET: Duration = Duration::from_secs(4);
 /// A background first copy whose `index.lock` is older than this died.
 const BASELINE_STALE: Duration = Duration::from_secs(30 * 60);
 
+/// How long [`compact`] keeps what no turn points at: the state a restore
+/// replaced, and what another process is writing right now.
+const KEEP_LOOSE: &str = "30.days.ago";
+/// The same for a repository whose first copy never finished: it has no
+/// snapshot, so nothing in it can be restored.
+const KEEP_UNFINISHED: &str = "1.day.ago";
+const COMPACT_EVERY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Stamp of the last compaction, inside the repository.
+const COMPACTED: &str = "compacted";
+
 /// Per-workspace lock so concurrent turns in different workspaces never wait
 /// for each other's shadow git snapshot or restore.
 fn workspace_lock(work: &Path) -> Arc<Mutex<()>> {
@@ -117,6 +128,80 @@ pub(super) fn restore(data_root: &Path, snap: &Snap, apply: bool) -> Result<Outc
     let out = repo.restore(&snap.tree, apply);
     let _ = std::fs::remove_file(&repo.index);
     out
+}
+
+/// Drops from every shadow repository what no turn can restore any more and
+/// packs the rest, at most once a week each and at low priority.
+///
+/// No lock: git lets snapshots run meanwhile, and an object written (or
+/// written again) by one is too new to be dropped.
+pub(super) fn compact(data_root: &Path) {
+    let root = data_root.join("checkpoints");
+    let Ok(repos) = std::fs::read_dir(root.join(".shadow")) else {
+        return;
+    };
+    // `None`: a folder could not be read, so nobody knows what is in use.
+    let Some(live) = live_trees(&root) else {
+        return;
+    };
+    for repo in repos.flatten() {
+        let git_dir = plain(repo.path());
+        let stamp = git_dir.join(COMPACTED);
+        let recent = std::fs::metadata(&stamp)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() < COMPACT_EVERY);
+        if recent || !git_dir.join("HEAD").is_file() {
+            continue;
+        }
+        let repo = Repo {
+            index: git_dir.join("index"),
+            // The workspace may be gone, and nothing here reads it.
+            work: git_dir.clone(),
+            git_dir,
+            timeout: COMPACT_TIMEOUT,
+            deadline: Instant::now() + COMPACT_TIMEOUT,
+            exclude_base: String::new(),
+        };
+        // A first copy still running has no index yet: leave it alone.
+        if repo.baseline_running().is_some() {
+            continue;
+        }
+        match repo.compact(&live) {
+            Ok(()) => drop(std::fs::write(&stamp, "")),
+            Err(e) => eprintln!("zerith: compactação dos snapshots: {e}"),
+        }
+    }
+}
+
+/// The trees the kept turns point at.
+fn live_trees(checkpoints: &Path) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for session in std::fs::read_dir(checkpoints).ok()? {
+        let session = session.ok()?;
+        if session.file_name() == ".shadow" || !session.file_type().ok()?.is_dir() {
+            continue;
+        }
+        for turn in std::fs::read_dir(session.path()).ok()? {
+            let file = turn.ok()?.path().join(TREE);
+            match std::fs::read_to_string(&file) {
+                Ok(t) => {
+                    // One that does not parse cannot be restored either.
+                    if let Ok(snap) = serde_json::from_str::<Snap>(&t) {
+                        out.push(snap.tree);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
 }
 
 /// Why `work` must not be snapshotted, if it must not.
@@ -402,7 +487,10 @@ impl Repo {
     /// Runs git on the shadow repository: `(exit code, stdout, stderr)`.
     /// Killed at the deadline.
     fn run(&self, args: &[&str]) -> Result<(i32, String, String), String> {
-        let mut c = self.command(args);
+        self.run_cmd(self.command(args), args)
+    }
+
+    fn run_cmd(&self, mut c: Command, args: &[&str]) -> Result<(i32, String, String), String> {
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "git não encontrado no PATH".to_string(),
@@ -444,6 +532,80 @@ impl Repo {
             err.join().unwrap_or_default(),
         );
         Ok((status.code().unwrap_or(-1), out, err))
+    }
+
+    /// [`Repo::run`] at low priority with `input` on stdin, an error unless
+    /// git exits 0.
+    fn git_low(&self, args: &[&str], input: &str) -> Result<String, String> {
+        let mut c = self.command(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_4000); // CREATE_NO_WINDOW | BELOW_NORMAL
+        }
+        // A file, not a pipe: git answers while it reads, and a pipe filled
+        // on both sides would stop the two of them.
+        let file = self.git_dir.join(format!("stdin.{}", std::process::id()));
+        std::fs::write(&file, input).map_err(|e| e.to_string())?;
+        let out = std::fs::File::open(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                c.stdin(f);
+                self.run_cmd(c, args)
+            });
+        let _ = std::fs::remove_file(&file);
+        match out? {
+            (0, out, _) => Ok(out),
+            (_, _, err) => Err(format!("git {}: {}", args[0], err.trim())),
+        }
+    }
+
+    /// Keeps `live` (the trees this repository has) and the index, drops the
+    /// rest once it is old, and packs what stays.
+    fn compact(&self, live: &[String]) -> Result<(), String> {
+        let asked = live.join("\n") + "\n";
+        let found = self.git_low(&["cat-file", "--batch-check"], &asked)?;
+        let here: Vec<&str> = found
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(_, rest)| rest.starts_with("tree "))
+            .map(|(id, _)| id)
+            .collect();
+        // git keeps what a ref points at: one per tree, and none left over
+        // from a turn that is gone.
+        let refs = self.git(&["for-each-ref", "--format=%(objectname)", "refs/keep/"])?;
+        let had: Vec<&str> = refs.lines().collect();
+        let mut plan = String::new();
+        for t in here.iter().filter(|t| !had.contains(t)) {
+            plan.push_str(&format!("create refs/keep/{t} {t}\n"));
+        }
+        for t in had.iter().filter(|t| !here.contains(t)) {
+            plan.push_str(&format!("delete refs/keep/{t}\n"));
+        }
+        self.git_low(&["update-ref", "--stdin"], &plan)?;
+
+        let unfinished = here.is_empty() && !self.index.exists();
+        let keep = if unfinished {
+            KEEP_UNFINISHED
+        } else {
+            KEEP_LOOSE
+        };
+        self.git_low(&["prune", &format!("--expire={keep}")], "")?;
+        self.git_low(
+            &[
+                "-c",
+                "pack.threads=2",
+                "-c",
+                "pack.windowMemory=128m",
+                "repack",
+                "-A",
+                "-d",
+                "-q",
+                &format!("--unpack-unreachable={keep}"),
+            ],
+            "",
+        )?;
+        Ok(())
     }
 
     /// [`Repo::run`], an error unless git exits 0.
@@ -494,8 +656,8 @@ impl Repo {
                 undo: None,
             });
         }
-        // Later work the restore overwrites stays reachable: the shadow
-        // repository never collects garbage.
+        // Later work the restore overwrites stays there: [`compact`] keeps
+        // what no turn points at for [`KEEP_LOOSE`].
         let now = self.git(&["write-tree"])?;
         self.git(&["read-tree", "--reset", "-u", tree])?;
         Ok(Outcome {

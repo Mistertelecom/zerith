@@ -213,6 +213,13 @@ pub fn run() {
                 eprintln!("zerith-desktop: bandeja do sistema falhou: {e}");
                 boot_log(&format!("tray falhou: {e}"));
             }
+            let disk_root = data_root();
+            std::thread::spawn(move || {
+                // Away from the start of the app, which already reads a lot.
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                zerith_update::prune_installers(&disk_root);
+                zerith_sessions::checkpoints::compact(&disk_root);
+            });
             let mobile_root = data_root();
             if tray::load_prefs(&mobile_root).auto_start_mobile {
                 std::thread::spawn(move || {

@@ -543,6 +543,32 @@ pub fn download_verified(
     Ok(path)
 }
 
+/// See [`prune_installers`].
+const KEEP_INSTALLERS: usize = 2;
+
+/// Deletes the downloaded installers but the [`KEEP_INSTALLERS`] newest: the
+/// one just installed and the one before it, to go back by hand. Only files
+/// named like ours; anything else in the folder stays.
+pub fn prune_installers(root: &Path) {
+    let Ok(rd) = std::fs::read_dir(root.join("updates")) else {
+        return;
+    };
+    let mut ours: Vec<_> = rd
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("Zerith_") && name.ends_with("_x64-setup.exe")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    ours.sort();
+    let drop = ours.len().saturating_sub(KEEP_INSTALLERS);
+    for (_, path) in &ours[..drop] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Starts the installer detached. Switches, read from Tauri's generated
 /// `installer.nsi` (target/release/nsis/x64):
 ///   /P       passive: progress bar only, no pages, closes itself; also lets
@@ -583,6 +609,43 @@ pub fn launch_installer(_: &Path, _relaunch: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_two_newest_installers_stay() {
+        let d = scratch();
+        let dir = d.path().join("updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        // 0.5.9 is newer than 0.5.28 by name, not by date.
+        for (i, name) in [
+            "Zerith_0.5.9_x64-setup.exe",
+            "Zerith_0.5.27_x64-setup.exe",
+            "Zerith_0.5.28_x64-setup.exe",
+            "minhas-notas.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(1000 - i as u64))
+                .unwrap();
+        }
+        prune_installers(d.path());
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "Zerith_0.5.27_x64-setup.exe",
+                "Zerith_0.5.28_x64-setup.exe",
+                "minhas-notas.txt"
+            ]
+        );
+    }
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::collections::HashMap;

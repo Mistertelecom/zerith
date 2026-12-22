@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/Mistertelecom/zerith/main/apps/ios/Zerith/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#4CC9F0",
       "category": "developer",
-      "version": "2.2.1",
+      "version": "2.3.0",
       "versionDate": "2026-12-22",
-      "versionDescription": "Voz e chat: se a resposta do PC se perder no caminho, a mesma tarefa não começa duas vezes. Acompanha o Zerith 0.5.26 no computador, que não interrompe gravações em equipamentos, pede menos aprovações e pergunta quando uma mudança pode cortar o próprio acesso.",
-      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.26/Zerith-v2-2-1-unsigned.ipa",
-      "size": 2973319,
+      "versionDescription": "Biblioteca com rotinas e skills, informações da conversa, histórico de ferramentas e tela inicial mais limpa.",
+      "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.28/Zerith-v2-3-0-unsigned.ipa",
+      "size": 2982265,
       "versions": [
+        {
+          "version": "2.3.0",
+          "buildVersion": "30",
+          "date": "2026-12-22",
+          "localizedDescription": "Biblioteca com rotinas e skills, informações da conversa, histórico de ferramentas e tela inicial mais limpa.",
+          "downloadURL": "https://github.com/Mistertelecom/zerith/releases/download/zerith-v0.5.28/Zerith-v2-3-0-unsigned.ipa",
+          "size": 2982265,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "2.2.1",
           "buildVersion": "29",

@@ -1970,6 +1970,12 @@ function toolActionLabel(name: string, lang: Lang): string {
       return tr(lang, "VPN", "VPN");
     case "net_transfer":
       return tr(lang, "Transferiu", "Transferred");
+    case "remote_project":
+      return tr(lang, "Projeto no servidor", "Server project");
+    case "net_change":
+      return tr(lang, "Mudou com retorno", "Guarded change");
+    case "net_audit":
+      return tr(lang, "Topologia e auditoria", "Topology and audit");
     case "net_backup":
       return tr(lang, "Backup", "Backed up");
     case "net_diff":

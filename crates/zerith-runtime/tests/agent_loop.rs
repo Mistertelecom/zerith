@@ -1623,3 +1623,24 @@ fn a_shell_sleep_ends_when_the_background_job_does() {
         .expect("the wait is reported with the rest of the command");
     assert!(waited.1.contains("um job terminou"), "{}", waited.1);
 }
+
+#[test]
+fn the_learning_review_leaves_room_for_a_reasoning_model_to_answer() {
+    use zerith_runtime::learn::{ClientReviewer, Reviewer};
+    let reply =
+        json!({"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}).to_string();
+    let fake = serve(vec![format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    )]);
+    let c = client(&fake.url, Protocol::OpenAi);
+    let reviewer = ClientReviewer {
+        client: &c,
+        model: "deepseek-v4.1-flash",
+        record: None,
+    };
+    assert_eq!(reviewer.review("s", "d", &Cancel::default()).unwrap(), "{}");
+    let body = fake.seen.lock().unwrap()[0].1.clone();
+    assert_eq!(body["max_tokens"], 8000, "{body}");
+    assert_eq!(body["reasoning_effort"], "low", "{body}");
+}

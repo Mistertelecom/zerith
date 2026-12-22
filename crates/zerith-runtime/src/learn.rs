@@ -246,7 +246,10 @@ impl Reviewer for ClientReviewer<'_> {
             self.model,
             vec![ChatMessage::system(system), ChatMessage::user(digest)],
         )
-        .max_tokens(2000)
+        // Reasoning models spend the same budget before the answer: with 2000
+        // the JSON came out cut and nothing was learned.
+        .reasoning_effort("low")
+        .max_tokens(8000)
         .temperature(0.0);
         let t0 = std::time::Instant::now();
         let res = self.client.complete(&req, cancel);

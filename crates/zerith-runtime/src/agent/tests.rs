@@ -991,3 +991,46 @@ mod turn_effort_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::super::*;
+
+    #[test]
+    fn a_screen_edit_is_unseen_until_a_capture_after_it() {
+        let mut unseen = Vec::new();
+        let edit = |p: &str| serde_json::json!({"path": p});
+        track_visual("edit_file", &edit("src/App.tsx"), &mut unseen);
+        track_visual("write_file", &edit("src/lib/util.ts"), &mut unseen);
+        track_visual("write_file", &edit("src/App.test.tsx"), &mut unseen);
+        assert_eq!(unseen, ["src/App.tsx"]);
+        track_visual(
+            "browser",
+            &serde_json::json!({"action": "batch", "steps": [{"action": "screenshot"}]}),
+            &mut unseen,
+        );
+        assert!(unseen.is_empty());
+        // Edited again after the capture: unseen again.
+        track_visual(
+            "apply_patch",
+            &serde_json::json!({"patch": "*** Update File: web/style.css\n+a{}"}),
+            &mut unseen,
+        );
+        assert_eq!(unseen, ["web/style.css"]);
+        track_visual(
+            "browser",
+            &serde_json::json!({"action": "snapshot"}),
+            &mut unseen,
+        );
+        assert_eq!(unseen.len(), 1, "text is not a look");
+        assert!(look_nudge(&unseen).contains("web/style.css"));
+    }
+
+    #[test]
+    fn only_a_long_turn_is_told_to_deliver() {
+        let s = std::time::Duration::from_secs;
+        assert!(delivery_note(5, s(60)).is_none());
+        assert!(delivery_note(DELIVER_STEPS, s(60)).is_some());
+        assert!(delivery_note(3, s(601)).is_some());
+    }
+}

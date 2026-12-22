@@ -925,6 +925,13 @@ fn turn_body(
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
     let mut verify_nudged = false;
+    // Screen files edited since the last look, and whether the turn was
+    // already sent back once to look at them.
+    let mut unseen: Vec<String> = Vec::new();
+    let mut look_nudged = false;
+    // When the turn began, and whether it was already told to deliver.
+    let turn_started = std::time::Instant::now();
+    let mut delivery_noted = false;
     // Plan mode: whether this turn handed a plan to `exit_plan_mode`, and
     // whether it was already sent back once to do so.
     let mut plan_offered = false;
@@ -1491,6 +1498,7 @@ fn turn_body(
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
                 retain_existing_unverified(&cwd, &mut unverified);
+                retain_existing_unverified(&cwd, &mut unseen);
             }
             // An answer that asks the person (a question, "espero seu OK")
             // ends the turn: the note woke the model up and it went on
@@ -1507,17 +1515,27 @@ fn turn_body(
                     text: unverified_notice(&unverified),
                 });
             }
+            // One note for both gaps, so they cost one extra request.
+            let check = !verify_nudged && !unverified.is_empty();
+            let look = !look_nudged && !unseen.is_empty();
             if step < max_steps
-                && !verify_nudged
                 && !asked
-                && !unverified.is_empty()
+                && (check || look)
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
-                verify_nudged = true;
-                let msg = verify_nudge(
-                    &unverified,
-                    &crate::verify::affected_tests(&cwd, &unverified),
-                );
+                let mut parts = Vec::new();
+                if check {
+                    verify_nudged = true;
+                    parts.push(verify_nudge(
+                        &unverified,
+                        &crate::verify::affected_tests(&cwd, &unverified),
+                    ));
+                }
+                if look {
+                    look_nudged = true;
+                    parts.push(look_nudge(&unseen));
+                }
+                let msg = parts.join("\n\n");
                 let id = store.append(
                     session_id,
                     &NewMessage {
@@ -1527,7 +1545,7 @@ fn turn_body(
                 )?;
                 log.emit(
                     "verify/nudge",
-                    json!({"message_id": id, "files": unverified.len()}),
+                    json!({"message_id": id, "files": unverified.len(), "unseen": unseen.len()}),
                 );
                 hist.push(ChatMessage::synthetic_user(msg), id);
                 continue;
@@ -1912,6 +1930,9 @@ fn turn_body(
                         &mut unverified,
                     );
                 }
+                if outcome.ok && !is_root_orchestrator {
+                    track_visual(&call.name, &p_args(&call.arguments), &mut unseen);
+                }
                 // What the model wants to check in the capture: a model that
                 // cannot see gets an answer to it, not a generic description.
                 let question = p_args(&call.arguments)["question"]
@@ -2036,6 +2057,12 @@ fn turn_body(
             context.push(format!(
                 "[Orçamento] Resta 1 passo de {max_steps}. Se o trabalho estiver pronto, entregue a resposta agora; se ainda houver progresso real (edição ou execução recente), continue — o orçamento é estendido enquanto o trabalho avança. Sem progresso recente, a próxima resposta vem sem ferramentas: escreva nela o resumo final (o que fez, o que achou, o que falta). Não recomece o que já fez."
             ));
+        }
+        if !delivery_noted && agent.subagents.depth == 0 {
+            if let Some(note) = delivery_note(step + 1, turn_started.elapsed()) {
+                delivery_noted = true;
+                context.push(note);
+            }
         }
         // Extra context comes after every result of the step: a user message
         // between two tool results would break their pairing. Marked as a
@@ -3025,6 +3052,80 @@ fn retain_existing_unverified(cwd: &Path, unverified: &mut Vec<String>) {
         };
         resolved.exists()
     });
+}
+
+/// A file that draws part of a screen.
+fn is_visual(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    !low.contains(".test.")
+        && !low.contains(".spec.")
+        && [
+            ".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".less", ".html",
+        ]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+/// Screen files edited and not looked at yet: a capture of the screen (or of
+/// an image the model opened) clears the list.
+fn track_visual(tool: &str, args: &Value, unseen: &mut Vec<String>) {
+    let captured = match tool {
+        "view_image" => true,
+        "browser" | "desktop_inspect" => {
+            args["action"] == "screenshot"
+                || args["steps"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|s| s["action"] == "screenshot"))
+        }
+        _ => false,
+    };
+    if captured {
+        unseen.clear();
+        return;
+    }
+    let edited: Vec<&str> = match tool {
+        "write_file" | "edit_file" | "multi_edit" => args["path"].as_str().into_iter().collect(),
+        "apply_patch" => args["patch"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| {
+                ["*** Add File: ", "*** Update File: ", "*** Move to: "]
+                    .iter()
+                    .find_map(|h| l.strip_prefix(h))
+                    .map(str::trim)
+            })
+            .collect(),
+        _ => return,
+    };
+    for p in edited.into_iter().filter(|p| is_visual(p)) {
+        if !unseen.iter().any(|u| u == p) {
+            unseen.push(p.to_string());
+        }
+    }
+}
+
+/// What sends the model back to look at the screen it changed.
+fn look_nudge(files: &[String]) -> String {
+    let list: Vec<String> = files.iter().take(8).map(|f| format!("- `{f}`")).collect();
+    format!(
+        "[Tela] Você mudou a interface e não olhou o resultado depois da última edição:\n{}\nAbra a tela (`browser` com `batch`: navigate + viewport + screenshot, ou `desktop_inspect` no app nativo), nas larguras que importam (1440 e 390 px, ou só as da plataforma). Confira texto cortado, itens sobrepostos, alinhamento, contraste e se o que foi pedido mudou mesmo; corrija, olhe de novo e mostre a captura na entrega. Se não der para abrir a tela, diga o motivo. Sua próxima resposta substitui a anterior: repita o relatório completo.\n[aviso automático do Zerith, não escrito pelo usuário]",
+        list.join("\n")
+    )
+}
+
+/// Steps and minutes after which a turn is asked to hand over what works.
+const DELIVER_STEPS: usize = 40;
+const DELIVER_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Told once to a long turn. It stops nothing.
+fn delivery_note(step: usize, elapsed: std::time::Duration) -> Option<String> {
+    (step >= DELIVER_STEPS || elapsed >= DELIVER_AFTER).then(|| {
+        format!(
+            "[Entrega] Este pedido já leva {step} passos e {} min. Se já há algo que funciona, diga agora em uma ou duas frases o que está pronto e onde, e então continue. Se o objetivo é aberto (\"o melhor possível\"), fixe um critério de parada. Antes de repetir muitas vezes uma operação lenta, meça uma e procure modo em lote, cache ou paralelo. Se o trabalho repetiu um procedimento que vai voltar, salve-o como rotina (`execute_code` com `save_as`).",
+            elapsed.as_secs() / 60
+        )
+    })
 }
 
 /// What sends the model back to verify. Shown once per turn.

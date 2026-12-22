@@ -1615,6 +1615,7 @@ fn collect(
     // typed or interrupted then lands on a busy device.
     let hold = t.pending.is_some() || cmd.is_some_and(|c| must_finish(t, c));
     let (mut question, mut percent, mut waiting) = (false, false, false);
+    let mut saving = false;
     let echo = cmd.map(echo_tail).filter(|e| !e.is_empty());
     let mut echo_seen = echo.is_none();
     let strict = session_prompt(t);
@@ -1705,6 +1706,7 @@ fn collect(
             let last_line = tail_clean.lines().rev().find(|l| !l.trim().is_empty());
             question = last_line.is_some_and(is_question);
             percent = last_line.is_some_and(is_progress);
+            saving = hold && save_running(&tail_clean);
             // `>>> `, `mysql> `, `postgres=# `: a cursor left after a prompt.
             waiting = [&b"> "[..], b"# ", b"$ "]
                 .iter()
@@ -1742,6 +1744,7 @@ fn collect(
                         prompt_settle
                     };
                     now > 0
+                        && !saving
                         && (at_vendor_prompt
                             // Alone on the last line, the echo not found.
                             || strict_hit == Some(true) && quiet >= Duration::from_millis(600)
@@ -1782,10 +1785,11 @@ fn collect(
             std::thread::sleep(Duration::from_millis(200));
             break Some(Ok("[o programa encerrou]".to_string()));
         }
-        let at_rest = strict_hit == Some(true)
-            || question
-            || waiting
-            || strict.is_none() && prompt_like && !percent;
+        let at_rest = !saving
+            && (strict_hit == Some(true)
+                || question
+                || waiting
+                || strict.is_none() && prompt_like && !percent);
         let unfinished = hold && !at_rest;
         if exec.cancel.is_cancelled() {
             break Some(Ok(if unfinished {
@@ -1876,6 +1880,13 @@ fn is_question(line: &str) -> bool {
             .any(|q| l.contains(q))
 }
 
+/// Parks prints its prompt before the save is over: `Building Configuration`
+/// comes, the prompt returns, and `Configuration saved` only seconds later.
+fn save_running(text: &str) -> bool {
+    text.rfind("%SYS-6-BUILDCFG")
+        .is_some_and(|i| !text[i..].contains("Configuration saved"))
+}
+
 /// `40%` ends like a prompt; Huawei's `%%` is one.
 fn is_progress(line: &str) -> bool {
     let l = line.trim_end();
@@ -1899,9 +1910,10 @@ fn back_at_rest(t: &Term) -> bool {
     let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) else {
         return false;
     };
-    session_prompt(t).is_some_and(|re| re.is_match(last))
-        || is_question(last)
-        || looks_like_prompt(&text) && !is_progress(last)
+    !save_running(&text)
+        && (session_prompt(t).is_some_and(|re| re.is_match(last))
+            || is_question(last)
+            || looks_like_prompt(&text) && !is_progress(last))
 }
 
 /// Output waiting in the session, without the closing prompt.

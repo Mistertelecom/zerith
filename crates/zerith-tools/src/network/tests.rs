@@ -1710,6 +1710,56 @@ fn clearing_a_half_typed_line_does_not_lock_the_session() {
     });
 }
 
+/// A Parks OLT shows its prompt while it is still writing the configuration.
+#[test]
+fn a_parks_save_is_only_over_when_the_olt_says_saved() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let _ = s.write_all(b"PARKS# ");
+        let mut b = [0u8; 1];
+        let mut line = Vec::new();
+        while let Ok(1) = s.read(&mut b) {
+            if b[0] != b'\r' {
+                line.push(b[0]);
+                continue;
+            }
+            let _ = s.write_all(&line);
+            if line.windows(4).any(|w| w == b"copy") {
+                let _ = s.write_all(b"\r\n%SYS-6-BUILDCFG: Building Configuration.\r\nPARKS# ");
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = s.write_all(b"\r\n%SYS-5: Configuration saved.\r\n\r\nPARKS# ");
+            } else {
+                let _ = s.write_all(b"\r\nPARKS# ");
+            }
+            line.clear();
+        }
+    });
+    with_env(|ctx, exec| {
+        let args = json!({"transport": "telnet", "host": "127.0.0.1", "port": port,
+                          "vendor": "parks_olt", "remember": false, "disable_paging": false});
+        let out = net_connect(&args, ctx, exec).unwrap();
+        let id = out.split_whitespace().next().unwrap();
+        let saved = terminal::send_session_command(
+            "terminal_send",
+            id,
+            Some("copy running-config startup-config"),
+            None,
+            true,
+            None,
+            Duration::from_secs(20),
+            true,
+            exec,
+        )
+        .unwrap()
+        .0;
+        assert!(saved.contains("Configuration saved"), "{saved}");
+        let _ = terminal::close_terminal(id);
+    });
+}
+
 #[test]
 fn the_login_regex_stops_on_prompts_and_questions_not_on_banners() {
     let re = Regex::new(LOGIN_EXPECT).unwrap();

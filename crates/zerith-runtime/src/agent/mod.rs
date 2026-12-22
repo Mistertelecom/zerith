@@ -1818,7 +1818,16 @@ fn turn_body(
                 }
                 if p.settled.is_none() && p.inv.name == "sleep" {
                     let secs = p.inv.args["seconds"].as_u64().unwrap_or(60);
-                    let text = sleep_until_woken(secs, session_id, agent, cancel);
+                    // The third wait in a row on the same job: wait for the
+                    // job itself, not for one more slice of it.
+                    let text = if secs >= JOB_WAIT_FROM
+                        && stuck.waiting_again()
+                        && has_running_job(session_id)
+                    {
+                        wait_on_job(secs, JOB_SILENCE, session_id, agent, cancel).1
+                    } else {
+                        sleep_until_woken(secs, session_id, agent, cancel)
+                    };
                     p.settled = Some(crate::pipeline::ToolOutcome::new(true, text));
                 }
                 // `sleep N; tail log` while a job runs: wait here, where the
@@ -2297,15 +2306,32 @@ fn turn_body(
         // The model ignored every "this is a loop" warning: stop turning the
         // crank. The person gets a clear stopping point and can say "continue"
         // with direction, instead of waiting an hour for no new result.
-        if let Some(why) = stuck.give_up() {
-            let note = format!(
-                "[parado: {why}. Interrompi para não repetir o mesmo ciclo sem resultado; diga como quer continuar ou o que mudar.]"
-            );
+        let mut give_up = stuck.give_up();
+        // Waiting on a job that is still working is not a loop.
+        let on_job = give_up.is_some() && stuck.polled_out() && has_running_job(session_id);
+        if on_job && stuck.waited_for_real() {
+            let (moved, _) = wait_on_job(0, JOB_SILENCE, session_id, agent, cancel);
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled.into());
+            }
+            if moved {
+                stuck.wait_paid_off();
+                give_up = None;
+            }
+        }
+        if let Some(why) = give_up {
+            let note = if on_job {
+                "[aguardando: o comando em segundo plano ainda está rodando e não foi interrompido. O resultado entra nesta conversa quando ele terminar.]".to_string()
+            } else {
+                format!(
+                    "[parado: {why}. Interrompi para não repetir o mesmo ciclo sem resultado; diga como quer continuar ou o que mudar.]"
+                )
+            };
             on_event(RunEvent::Delta(note.clone()));
             let id = store.append(session_id, &NewMessage::new(Role::Assistant, note.clone()))?;
             log.emit("turn/stuck", json!({"note": note}));
             last = (id, note, None);
-            reason = "stuck";
+            reason = if on_job { "waiting" } else { "stuck" };
             break;
         }
         if step == max_steps {
@@ -3274,6 +3300,68 @@ fn has_running_job(session_id: &str) -> bool {
         .any(|j| j.session.as_deref() == Some(session_id))
 }
 
+/// A `sleep` this long is a wait for something slow, not a pause before a
+/// look at a server that is starting.
+const JOB_WAIT_FROM: u64 = 60;
+/// A job that prints nothing for this long may be hung: back to the model.
+const JOB_SILENCE: Duration = Duration::from_secs(20 * 60);
+
+/// Waits for the session's job without spending model steps: a deploy of 20
+/// minutes took one step per slice of `sleep`, and was then cut as a loop.
+/// Ends when the job does (or anything else wakes a `sleep`), or once it has
+/// been silent for `silence` and at least `secs` have passed. True when
+/// something happened, false when only time did.
+fn wait_on_job(
+    secs: u64,
+    silence: Duration,
+    session_id: &str,
+    agent: &AgentOptions<'_>,
+    cancel: &Cancel,
+) -> (bool, String) {
+    let tails = || -> Vec<Option<String>> {
+        zerith_tools::background_jobs()
+            .iter()
+            .filter(|j| j.session.as_deref() == Some(session_id))
+            .map(|j| zerith_tools::background_job_tail(&j.id, 3))
+            .collect()
+    };
+    let start = Instant::now();
+    let least = start + Duration::from_secs(secs.min(SLEEP_MAX_SECS));
+    let most = start + Duration::from_secs(SLEEP_MAX_SECS);
+    let (mut seen, mut printed) = (tails(), start);
+    let mut moved = false;
+    let slice = silence.as_secs().clamp(1, 5);
+    let why = loop {
+        let text = sleep_until_woken(slice, session_id, agent, cancel);
+        if !text.contains(SLEPT_THROUGH) {
+            moved = true;
+            break text
+                .split_once('(')
+                .map_or("acordou", |(_, w)| w.trim_end_matches(')'))
+                .to_string();
+        }
+        let now = tails();
+        if now != seen {
+            (seen, printed, moved) = (now, Instant::now(), true);
+        }
+        let t = Instant::now();
+        if t >= most || (t >= least && (seen.is_empty() || printed.elapsed() >= silence)) {
+            break if seen.is_empty() {
+                "nenhum job em execução".into()
+            } else {
+                format!(
+                    "o job segue rodando, sem saída nova há {}s",
+                    printed.elapsed().as_secs()
+                )
+            };
+        }
+    };
+    (
+        moved,
+        format!("esperou {}s pelo job ({why})", start.elapsed().as_secs()),
+    )
+}
+
 /// `sleep N; rest` (or `&&`, or a new line): the wait and what follows it,
 /// empty for a bare `sleep N`.
 fn leading_sleep(cmd: &str) -> Option<(u64, &str)> {
@@ -3326,6 +3414,9 @@ fn wait_out_leading_sleep(
     };
 }
 
+/// How [`sleep_until_woken`] says nothing woke it.
+const SLEPT_THROUGH: &str = "tempo cumprido";
+
 /// `sleep`: waits without spending model turns, and wakes early when the
 /// person writes, a monitor prints, a background job or subagent finishes, or
 /// the turn is stopped. Concept after Codex `sleep` (Apache-2.0) and Claude
@@ -3354,7 +3445,7 @@ fn sleep_until_woken(
             break "um subagente em segundo plano terminou; o resultado chega sozinho, como mensagem, neste passo";
         }
         if Instant::now() >= end {
-            break "tempo cumprido";
+            break SLEPT_THROUGH;
         }
         std::thread::sleep(Duration::from_millis(200));
     };

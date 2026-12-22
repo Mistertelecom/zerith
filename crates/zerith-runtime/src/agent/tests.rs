@@ -153,6 +153,86 @@ mod approval_grant_tests {
         assert!(sleep_until_woken(30, "s", &quiet, &c).contains("cancelado"));
     }
 
+    struct NoServices;
+
+    impl zerith_tools::Services for NoServices {
+        fn agent(
+            &self,
+            _: &str,
+            _: zerith_tools::AgentRequest,
+            _: &zerith_providers::Cancel,
+            _: Instant,
+            _: zerith_tools::EventSink,
+        ) -> std::result::Result<String, String> {
+            Err("unused".into())
+        }
+        fn agent_result(
+            &self,
+            _: &str,
+            _: &str,
+            _: &zerith_providers::Cancel,
+            _: Instant,
+        ) -> std::result::Result<String, String> {
+            Err("unused".into())
+        }
+        fn tasks(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> std::result::Result<String, String> {
+            Err("unused".into())
+        }
+        fn skill(&self, _: &str) -> std::result::Result<zerith_tools::SkillLoad, String> {
+            Err("unused".into())
+        }
+    }
+
+    /// The wait on a job ends with the job, or when it goes silent for too
+    /// long: a server left running never holds the turn for good.
+    #[test]
+    fn a_wait_on_a_job_ends_with_it_or_with_its_silence() {
+        if zerith_core::shellparse::Dialect::NATIVE() != zerith_core::shellparse::Dialect::Sh {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let policy = Policy::new(
+            zerith_security::preset("workspace-write").unwrap(),
+            zerith_security::Mode::Bypass,
+            ws.path(),
+        );
+        let sid = format!("wait-job-{}", std::process::id());
+        let reg = zerith_tools::Registry::new();
+        reg.host().bind(&sid, Arc::new(NoServices));
+        let ctx = zerith_tools::CallCtx {
+            workspace: ws.path(),
+            policy: &policy,
+            memory: None,
+            scope: None,
+        };
+        let agent = AgentOptions {
+            tools: Some(&reg),
+            ..AgentOptions::default()
+        };
+        let run = |cmd: &str| {
+            reg.call(
+                "shell",
+                &json!({"command": cmd, "run_in_background": true}),
+                &ctx,
+            )
+            .unwrap()
+        };
+        run("sleep 9");
+        let t = Instant::now();
+        let (moved, why) = wait_on_job(1, Duration::from_secs(2), &sid, &agent, &Cancel::default());
+        assert!(!moved && why.contains("sem saída nova"), "{why}");
+        assert!(t.elapsed() < Duration::from_secs(6), "{why}");
+        let (moved, why) =
+            wait_on_job(1, Duration::from_secs(60), &sid, &agent, &Cancel::default());
+        assert!(moved && why.contains("terminou"), "{why}");
+        assert!(t.elapsed() < Duration::from_secs(25), "{why}");
+    }
+
     /// Only the exact line `view_image` writes becomes an attaching message.
     #[test]
     fn only_the_view_image_line_becomes_an_image_message() {

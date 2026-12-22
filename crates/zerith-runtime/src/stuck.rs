@@ -186,6 +186,10 @@ pub(crate) struct Stuck {
     /// Consecutive poll/wait calls (`sleep`, `process`, `shell_output`) without
     /// productive work in between (Hermes `process_registry_wait_policy`).
     poll_streak: u8,
+    /// Seconds the `sleep`s of that streak asked for: a turn that waited
+    /// minutes is following something slow, one that polled eight times in a
+    /// row is spinning.
+    poll_secs: u64,
     /// Calls this turn, and whether a checklist exists or was written in it.
     /// A long turn that never externalizes its plan re-derives it every step.
     plan_calls: u32,
@@ -538,6 +542,27 @@ impl Stuck {
         })
     }
 
+    /// The turn is about to wait once more after two waits in a row.
+    pub fn waiting_again(&self) -> bool {
+        self.poll_streak >= 2
+    }
+
+    /// The give-up is for waiting (and not for a repeated cycle).
+    pub fn polled_out(&self) -> bool {
+        self.cycle_warns < GIVE_UP_CYCLES && self.poll_streak >= GIVE_UP_POLLS
+    }
+
+    /// The waits of this streak add up to a real wait.
+    pub fn waited_for_real(&self) -> bool {
+        self.poll_secs >= 120
+    }
+
+    /// What was being waited for moved: the waits so far were not in vain.
+    pub fn wait_paid_off(&mut self) {
+        self.poll_streak = 0;
+        self.poll_secs = 0;
+    }
+
     /// O turno já ignorou avisos suficientes de que está repetindo o mesmo
     /// ciclo sem progresso: parar agora entrega ao usuário um ponto claro em
     /// vez de queimar o orçamento. `None`: seguir normalmente.
@@ -604,6 +629,7 @@ impl Stuck {
             self.cycle_warned = 0;
             self.cycle_warns = 0;
             self.poll_streak = 0;
+            self.poll_secs = 0;
             self.passed_tests.clear();
         }
         if ok
@@ -647,6 +673,12 @@ impl Stuck {
         }
         if is_poll(name) {
             self.poll_streak = self.poll_streak.saturating_add(1);
+            if name == "sleep" {
+                let asked = serde_json::from_str::<serde_json::Value>(args)
+                    .ok()
+                    .and_then(|v| v["seconds"].as_u64());
+                self.poll_secs = self.poll_secs.saturating_add(asked.unwrap_or(60));
+            }
             if self.poll_streak >= 3 {
                 let n = self.poll_streak;
                 self.once(
@@ -659,6 +691,7 @@ impl Stuck {
             }
         } else {
             self.poll_streak = 0;
+            self.poll_secs = 0;
         }
         if let Some((key, msg)) = desktop_hostile(name, args) {
             if self.desktop_warned.insert(key) {
@@ -1196,7 +1229,14 @@ mod tests {
         for _ in 0..GIVE_UP_POLLS {
             p.observe("sleep", r#"{"seconds":1}"#, true);
         }
-        assert!(p.give_up().is_some());
+        assert!(p.give_up().is_some() && p.polled_out());
+        assert!(!p.waited_for_real(), "eight seconds is spinning");
+        for _ in 0..2 {
+            p.observe("sleep", r#"{"seconds":240}"#, true);
+        }
+        assert!(p.waited_for_real());
+        p.wait_paid_off();
+        assert!(p.give_up().is_none() && !p.waited_for_real());
 
         // The same answer, step after step: the fifth stops the turn.
         let mut t = Stuck::default();

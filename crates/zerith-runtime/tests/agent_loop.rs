@@ -1624,6 +1624,53 @@ fn a_shell_sleep_ends_when_the_background_job_does() {
     assert!(waited.1.contains("um job terminou"), "{}", waited.1);
 }
 
+/// 22/12: a turn following a 20 min deploy with `sleep` + `process output` was
+/// cut as a loop with the deploy still running. The third wait lasts as long
+/// as the job does.
+#[test]
+fn following_a_long_job_is_not_a_loop() {
+    if zerith_core::shellparse::Dialect::NATIVE() != zerith_core::shellparse::Dialect::Sh {
+        return;
+    }
+    // Two waits that end with the job still running (its new lines come in
+    // `process output`), then one asked for a minute that must outlast them.
+    let fake = serve(vec![
+        calls(&[(
+            "j",
+            "shell",
+            json!({"command": "for i in 1 2 3 4 5 6 7; do echo etapa $i; sleep 1; done; echo publicado", "run_in_background": true}),
+        )]),
+        calls(&[("w1", "sleep", json!({"seconds": 1}))]),
+        calls(&[("w2", "sleep", json!({"seconds": 1}))]),
+        calls(&[("w3", "sleep", json!({"seconds": 60}))]),
+        text("deploy conferido"),
+    ]);
+    let store = Store::open_in_memory().unwrap();
+    let sid = session(&store);
+    let ws = workspace();
+    let policy = Policy::new(preset("workspace-write").unwrap(), Mode::Bypass, ws.path());
+    let started = std::time::Instant::now();
+    let report = turn(
+        &store,
+        &client(&fake.url, Protocol::OpenAi),
+        &policy,
+        &sid,
+        |_| {},
+    )
+    .unwrap();
+    println!(
+        "MEDIDA espera de deploy: passos={} tempo={:.1}s fim={}",
+        fake.seen.lock().unwrap().len(),
+        started.elapsed().as_secs_f32(),
+        report.stop_reason
+    );
+    assert_eq!(report.text, "deploy conferido");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert!(rows(&store, &sid)
+        .iter()
+        .any(|(_, c)| c.contains("pelo job") && c.contains("um job terminou")));
+}
+
 #[test]
 fn the_learning_review_leaves_room_for_a_reasoning_model_to_answer() {
     use zerith_runtime::learn::{ClientReviewer, Reviewer};

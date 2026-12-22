@@ -183,18 +183,55 @@ pub fn spawn_monitor_waker(app: AppHandle) {
                 if notices.is_empty() {
                     continue;
                 }
+                let state = app.state::<AppState>();
+                // Stopped by the person: a session that drops or a job that
+                // ends is told to them and kept for their next message. It
+                // must not start again the work they stopped.
+                match state.with_store(|s| hold_if_stopped(s, &session, &notices)) {
+                    Ok(Some(text)) => {
+                        let _ = app.emit("turn:notice", (&session, &text));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("zerith: não li o fim do último turno: {e}"),
+                }
                 args.goal = false; // o aviso é um turno comum, não um novo objetivo
                 args.prompt = format!(
                     "{}\n[aviso automático do Zerith, não escrito pelo usuário: o monitor seguiu rodando depois da sua última resposta]",
                     notices.join("\n\n")
                 );
                 let _ = app.emit("turn:wake", (&session, &args.prompt));
-                let state = app.state::<AppState>();
                 if let Err(e) = start_turn(app.clone(), &state, &turns, args) {
                     eprintln!("zerith: monitor não conseguiu retomar a conversa: {e}");
                 }
             }
         });
+}
+
+/// Stores `notices` in a conversation the person stopped and returns the text
+/// for the window; `None` when its last turn ended on its own.
+fn hold_if_stopped(
+    store: &zerith_sessions::Store,
+    session: &str,
+    notices: &[String],
+) -> Result<Option<String>, String> {
+    if !store.stopped_by_user(session).map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let text = format!(
+        "{}\n[aviso automático do Zerith, não escrito pelo usuário: chegou depois que o usuário parou a tarefa; não a retome por causa dele]",
+        notices.join("\n\n")
+    );
+    store
+        .append(
+            session,
+            &zerith_sessions::NewMessage {
+                raw: Some(serde_json::json!({"monitor": true})),
+                ..zerith_sessions::NewMessage::new(zerith_sessions::Role::User, text.clone())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(Some(text))
 }
 
 fn start_turn(
@@ -776,6 +813,39 @@ mod tests {
         assert!(!c2.is_cancelled());
         turns.cancel_precompact("s1");
         assert!(c2.is_cancelled());
+    }
+
+    /// 22/12: a stopped task came back on its own when the core hung up, and
+    /// ran for two hours. Now it is told and kept, and nothing starts.
+    #[test]
+    fn a_notice_never_restarts_what_the_person_stopped() {
+        let store = zerith_sessions::Store::open_in_memory().unwrap();
+        let id = store
+            .create_session("t", zerith_sessions::SessionSource::Native)
+            .unwrap()
+            .id;
+        let news = vec!["[Terminal term-4: core] encerrou com erro (exit 255).".to_string()];
+        let end = |p: serde_json::Value| {
+            store.append_event(&id, Some("a"), "turn/end", &p).unwrap();
+        };
+        for (p, held) in [
+            (serde_json::json!({"reason": "done"}), false),
+            (
+                serde_json::json!({"reason": "cancelled", "cause": "time_limit"}),
+                false,
+            ),
+            (
+                serde_json::json!({"reason": "cancelled", "cause": "user"}),
+                true,
+            ),
+        ] {
+            end(p.clone());
+            let got = hold_if_stopped(&store, &id, &news).unwrap();
+            assert_eq!(got.is_some(), held, "{p}");
+        }
+        let kept = store.messages(&id, 10, 0).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].content.contains("não a retome"));
     }
 
     #[test]

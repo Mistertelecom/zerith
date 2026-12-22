@@ -120,6 +120,14 @@ impl Store {
         Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
     }
 
+    /// Whether the last turn of the conversation was stopped by the person:
+    /// nothing but a message of theirs starts it again.
+    pub fn stopped_by_user(&self, session_id: &str) -> Result<bool> {
+        Ok(self
+            .last_event(session_id, "turn/end")?
+            .is_some_and(|p| p["reason"] == "cancelled" && p["cause"] == "user"))
+    }
+
     /// When the newest event of `kind` was written (ms), if any.
     pub fn last_event_at(&self, session_id: &str, kind: &str) -> Result<Option<i64>> {
         Ok(self

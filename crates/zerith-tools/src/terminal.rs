@@ -893,6 +893,22 @@ fn format_terminal_crash_notice(term: &Term, code: i32) -> String {
     out
 }
 
+/// A session on a device (or any `ssh`/`telnet`) that was sitting at its
+/// prompt, with nothing running and nothing half typed.
+fn idle_device(term: &Term) -> bool {
+    let m = &term.meta;
+    let remote = m.device.is_some()
+        || m.vendor.is_some()
+        || matches!(
+            m.command.split_whitespace().next(),
+            Some("ssh" | "ssh.exe" | "telnet")
+        );
+    remote
+        && term.pending.is_none()
+        && !m.busy.load(Ordering::SeqCst)
+        && m.last_line.lock().is_ok_and(|l| at_prompt(&l))
+}
+
 fn capture_terminal_crashes(t: &mut HashMap<String, Term>) {
     let mut queued: Vec<(String, String)> = Vec::new();
     for term in t.values() {
@@ -913,7 +929,9 @@ fn capture_terminal_crashes(t: &mut HashMap<String, Term>) {
         {
             continue;
         }
-        if code != 0 {
+        // A device that hung up on an idle prompt (Cisco's exec timeout) lost
+        // nothing: the next command opens it again.
+        if code != 0 && !idle_device(term) {
             queued.push((
                 session.to_string(),
                 format_terminal_crash_notice(term, code),
@@ -3744,10 +3762,8 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     struct TestServices;
 
-    #[cfg(not(windows))]
     impl crate::host::Services for TestServices {
         fn agent(
             &self,
@@ -3774,6 +3790,70 @@ mod tests {
         fn skill(&self, _: &str) -> std::result::Result<crate::host::SkillLoad, String> {
             Err("unused".into())
         }
+    }
+
+    /// Opens a terminal that shows `last` and drops with exit 255 a moment
+    /// later, and says what the conversation is told.
+    fn notices_after_a_drop(session: &str, vendor: Option<&str>, last: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::Host::default();
+        host.bind(session, Arc::new(TestServices));
+        let cancel = zerith_providers::Cancel::default();
+        let exec = Exec {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(10),
+            timeout: Duration::from_secs(10),
+            host: &host,
+        };
+        let command = if cfg!(windows) {
+            format!("cmd /c \"echo {last}& ping -n 3 127.0.0.1 >nul & exit 255\"")
+        } else {
+            format!("sh -c 'echo \"{last}\"; sleep 1.5; exit 255'")
+        };
+        let expect = Regex::new(&regex::escape(last)).unwrap();
+        let (id, _, _) = open_with_meta(
+            OpenSpec {
+                command: &command,
+                cwd: dir.path(),
+                expect: Some(&expect),
+                timeout_dur: Duration::from_secs(5),
+                auto_page: false,
+                secrets: Vec::new(),
+                vendor: vendor.map(str::to_string),
+                device: vendor.map(|_| "core".to_string()),
+                host: None,
+                role: None,
+                client: None,
+                vpn: None,
+                transport: None,
+                login_key: None,
+                ephemeral: false,
+            },
+            &exec,
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while lock()
+            .get(&id)
+            .is_some_and(|t| t.proc.exit_code().is_none())
+        {
+            assert!(Instant::now() < until, "still open");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        crate::take_monitor_notices(session)
+    }
+
+    #[test]
+    fn a_device_that_hangs_up_on_an_idle_prompt_is_not_news() {
+        let me = std::process::id();
+        let idle = notices_after_a_drop(&format!("idle-{me}"), Some("cisco_iosxe"), "CORE#");
+        assert!(idle.is_empty(), "{idle:?}");
+        // Dropped with something on the screen that is no prompt, and a
+        // plain program: both are still reported.
+        let mid = notices_after_a_drop(&format!("mid-{me}"), Some("cisco_iosxe"), "Building 40");
+        assert_eq!(mid.len(), 1, "{mid:?}");
+        let local = notices_after_a_drop(&format!("local-{me}"), None, "CORE#");
+        assert_eq!(local.len(), 1, "{local:?}");
     }
 
     #[cfg(not(windows))]

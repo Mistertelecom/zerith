@@ -1,7 +1,7 @@
 // node scripts/turn.check.ts — the turn reducer, the stored-chat rebuild and
 // the prompt id borrow.
 import assert from "node:assert";
-import { applyEvent, borrowIds, emptyTurn, exitedNonZero, finishTurn, promptHeadline, queueSteer, toBlocks, toolFailed, type Block, type TurnState } from "../src/lib/turn.ts";
+import { applyEvent, borrowIds, emptyTurn, exitedNonZero, finishTurn, noticeText, promptHeadline, queueSteer, toBlocks, toolFailed, type Block, type TurnState } from "../src/lib/turn.ts";
 import type { ChatMessage } from "../src/lib/api.ts";
 
 const run = (s: TurnState, evs: unknown[]) => evs.reduce<TurnState>((acc, ev) => applyEvent(acc, ev as never), s);
@@ -250,4 +250,10 @@ assert.equal(asst(reopenedTurn[3]).split, true);
 assert.equal(asst(reopenedTurn[5]).cont, true);
 assert.equal(asst(reopenedTurn[5]).text, "Pronto: 10 bugs corrigidos.");
 assert.equal(asst(reopenedTurn[5]).stored, 7);
+// What the app wrote on its own is a note, never the person's bubble.
+const mark = "\n[aviso automático do Zerith, não escrito pelo usuário: x]";
+assert.equal(noticeText("[Monitor job-3: deploy]\nDEPLOY OK" + mark), "Monitor (deploy): DEPLOY OK");
+assert.equal(noticeText("[Terminal term-4: core] encerrou com erro (exit 255). Últimas linhas:\nbye" + mark), "Terminal (core): encerrou com erro (exit 255). Últimas linhas:");
+assert.equal(noticeText("[Terminal] abra o term-4"), null);
+assert.deepEqual(kinds(toBlocks([{ id: 1, role: "user", content: "[Job job-1: make] terminou (exit 0)." + mark, reasoning: null, tool_name: null }] as ChatMessage[])), ["note"]);
 console.log("turn ok");

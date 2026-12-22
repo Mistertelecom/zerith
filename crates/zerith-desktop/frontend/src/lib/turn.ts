@@ -676,6 +676,23 @@ function childNumber(id: string): number {
   return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
 }
 
+const NOTICE_MARK = "\n[aviso automático do Zerith";
+
+/** A notice the app wrote into the conversation (a monitor, a job or a session
+ * that ended), as one line. `null` for anything the person wrote.
+ * "[Monitor job-3: deploy]\nDEPLOY OK..." -> "Monitor (deploy): DEPLOY OK..." */
+export function noticeText(text: string): string | null {
+  if (!text.startsWith("[") || !text.includes(NOTICE_MARK)) return null;
+  const lines = text
+    .slice(0, text.lastIndexOf(NOTICE_MARK))
+    .split("\n")
+    .filter((l) => l.trim());
+  const [, kind, name, rest] = /^\[(\w+) [^:\]]+: (.+?)\]\s*(.*)$/.exec(lines[0] ?? "") ?? [];
+  if (!kind) return lines[0] ?? "";
+  const body = kind === "Monitor" ? (lines.find((l) => !l.startsWith("[Monitor ")) ?? rest) : rest;
+  return `${kind} (${name}): ${body}`;
+}
+
 export function toBlocks(list: ChatMessage[]): Block[] {
   const out: Block[] = [];
   let a: Answer | null = null;
@@ -734,7 +751,9 @@ export function toBlocks(list: ChatMessage[]): Block[] {
       return;
     }
     if (m.role === "user") {
-      out.push({ kind: "user", text: stripAttachments(m.content), id: m.id });
+      const notice = noticeText(m.content);
+      if (notice !== null) out.push({ kind: "note", text: notice });
+      else out.push({ kind: "user", text: stripAttachments(m.content), id: m.id });
       a = null;
       above = null;
       return;

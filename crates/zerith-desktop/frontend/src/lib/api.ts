@@ -1578,6 +1578,14 @@ export function onTurnWake(
   return listen<[string, string]>("turn:wake", (e) => handler(e.payload[0], e.payload[1]));
 }
 
+/** Something ended in a conversation the person had stopped: told, but no turn
+ * starts because of it. */
+export function onTurnNotice(
+  handler: (sessionId: string, text: string) => void,
+): Promise<UnlistenFn> {
+  return listen<[string, string]>("turn:notice", (e) => handler(e.payload[0], e.payload[1]));
+}
+
 /** The authorize link of the login in progress (shown so it can be copied). */
 /** Subscription windows, as the plan reports them (Claude Code). */
 export type QuotaWindow = {

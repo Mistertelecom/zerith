@@ -32,6 +32,7 @@ import {
   onBotWorkflowReport,
   onTurnDone,
   onTurnEvent,
+  onTurnNotice,
   onTurnWake,
   onTurnUnread,
   onTurnLearned,
@@ -53,6 +54,7 @@ import {
   dropQueued,
   emptyTurn,
   finishTurn,
+  noticeText,
   queueSteer,
   toBlocks,
   tokenTotal,
@@ -1143,16 +1145,10 @@ export default function App() {
         const done = prevBlocks.map((b) =>
           b.kind === "assistant" ? { ...b, streaming: false } : b,
         );
-        // "[Monitor job-3: deploy]\nDEPLOY OK..." -> "Monitor (deploy): DEPLOY OK..."
-        const lines = text
-          .split("\n")
-          .filter((l) => l.trim() && !l.startsWith("[aviso automático"));
-        const head = /^\[Monitor [^:]+: (.+)\]/.exec(lines[0] ?? "")?.[1] ?? "monitor";
-        const body = lines.find((l) => !l.startsWith("[Monitor ")) ?? lines[0] ?? "";
         setMessages((prev) => [
           ...prev,
           ...done,
-          { kind: "note", text: `Monitor (${head}): ${body}` },
+          { kind: "note", text: noticeText(text) ?? text },
         ]);
       }
       const busyTurn: TurnState = { ...emptyTurn, busy: true };
@@ -1166,6 +1162,11 @@ export default function App() {
       if (!back) return;
       updateTurn(id, dropQueued);
       setDrafts((d) => {
+    const notice = onTurnNotice((id, text) => {
+      bumpSessionEpoch(id);
+      if (id !== selectedRef.current) return;
+      setMessages((prev) => [...prev, { kind: "note", text: noticeText(text) ?? text }]);
+    });
         const now = (d[id] ?? "").trim();
         return { ...d, [id]: now ? `${back}\n\n${now}` : back };
       });
@@ -1192,6 +1193,7 @@ export default function App() {
 
   const send = useCallback(async (overridePrompt?: string) => {
     const typed = (overridePrompt ?? draft).trim();
+      void notice.then((u) => u());
     // `/goal <objetivo>`: o objetivo vira o prompt e o backend roda o laço.
     const goalMatch = /^\/goal(?:\s+([\s\S]*))?$/.exec(typed);
     const prompt = goalMatch ? (goalMatch[1] ?? "").trim() : typed;

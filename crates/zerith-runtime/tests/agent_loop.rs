@@ -445,14 +445,26 @@ fn approval_turn(answer: Approval) -> (Vec<RunEvent>, bool, Vec<Value>) {
         },
     )
     .unwrap();
-    let waits = store
-        .events(&sid, 0, 1000)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.kind == "approval/wait")
-        .map(|e| e.payload)
-        .collect();
-    (events, dir.path().join("novo.txt").exists(), waits)
+    let logged = store.events(&sid, 0, 1000).unwrap();
+    let of = |kind: &str| {
+        logged
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.payload.clone())
+            .collect::<Vec<Value>>()
+    };
+    assert_eq!(of("turn/start")[0]["mode"], "default");
+    // The time on the person is told apart from the tool's own.
+    assert!(
+        of("tool/result")[0]["approval_ms"].as_u64().unwrap() >= 40,
+        "{:?}",
+        of("tool/result")
+    );
+    (
+        events,
+        dir.path().join("novo.txt").exists(),
+        of("approval/wait"),
+    )
 }
 
 #[test]
@@ -469,6 +481,11 @@ fn an_approved_write_runs() {
     assert_eq!(waits[0]["subagent"], false);
     assert!(waits[0]["waited_ms"].as_u64().unwrap() >= 40, "{waits:?}");
     assert!(waits[0]["asked_ms"].as_i64().unwrap() > 0);
+    assert_eq!(waits[0]["call"], "w");
+    assert!(
+        !waits[0]["reason"].as_str().unwrap().is_empty(),
+        "{waits:?}"
+    );
 }
 
 #[test]

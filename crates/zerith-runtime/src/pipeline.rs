@@ -521,9 +521,15 @@ impl Pipeline<'_> {
                 need = Some((format!("⚠️ COMANDO DESTRUTIVO DE REDE: {summary}"), true));
                 if let Some((why, forced)) = need {
                     let why = self.maybe_prepend_risk_advisory(&inv, &grant_override, forced, why);
-                    if let Err(refusal) =
-                        self.approve(&inv.name, &grant_override, why, forced, None, on_event)
-                    {
+                    if let Err(refusal) = self.approve(
+                        &inv.name,
+                        &grant_override,
+                        why,
+                        forced,
+                        None,
+                        &inv.id,
+                        on_event,
+                    ) {
                         return settle(inv, false, refusal);
                     }
                     return Prepared {
@@ -548,8 +554,9 @@ impl Pipeline<'_> {
             let grant_key =
                 net_grant.unwrap_or_else(|| crate::agent::approval_grant_key(&inv.name, &inv.args));
             let why = self.maybe_prepend_risk_advisory(&inv, &grant_key, forced, why);
-            if let Err(refusal) = self.approve(&inv.name, &grant_key, why, forced, always, on_event)
-            {
+            if let Err(refusal) = self.approve(
+                &inv.name, &grant_key, why, forced, always, &inv.id, on_event,
+            ) {
                 return settle(inv, false, refusal);
             }
         }
@@ -591,6 +598,7 @@ impl Pipeline<'_> {
     /// earlier "allow for the session": the hook asked on purpose. `always`
     /// is the allow rule "sempre neste projeto" would save (`None`: the
     /// choice is not offered).
+    #[allow(clippy::too_many_arguments)]
     fn approve(
         &self,
         tool: &str,
@@ -598,6 +606,7 @@ impl Pipeline<'_> {
         why: String,
         forced: bool,
         always: Option<String>,
+        call_id: &str,
         on_event: &mut dyn FnMut(RunEvent),
     ) -> Result<(), String> {
         let Some(gate) = self.approvals else {
@@ -643,6 +652,8 @@ impl Pipeline<'_> {
         let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
         let asked_ms = zerith_sessions::migrations::now_ms();
         let asked = std::time::Instant::now();
+        // Kept with the wait: why it stopped, to check against the rule.
+        let reason: String = zerith_security::redact(&why).chars().take(200).collect();
         if self.relay {
             on_event(RunEvent::ApprovalNeeded {
                 id,
@@ -671,7 +682,15 @@ impl Pipeline<'_> {
             Approval::Deny if self.cancel.is_cancelled() => "cancelled",
             Approval::Deny => "deny",
         };
-        gate.note_wait(id, tool, asked_ms, asked.elapsed(), label, !self.relay);
+        gate.note_wait(
+            id,
+            tool,
+            asked_ms,
+            asked.elapsed(),
+            label,
+            !self.relay,
+            (call_id, &reason),
+        );
         match answer {
             Approval::AllowOnce => Ok(()),
             Approval::AllowSession => {
@@ -3760,6 +3779,7 @@ mod parallel_panic_tests {
             "regra explícita".into(),
             true,
             None,
+            "",
             &mut |ev| {
                 if let RunEvent::ApprovalNeeded { id, .. } = ev {
                     forced_prompted = true;
@@ -3782,16 +3802,24 @@ mod parallel_panic_tests {
             });
             let held = std::sync::Mutex::new(Some(held));
             let mut seen = false;
-            let got = p_forced.approve("write_file", "k-pump", "w".into(), true, None, &mut |ev| {
-                if let RunEvent::ApprovalNeeded { id, .. } = ev {
-                    if id == 999_999 {
-                        seen = true;
-                        held.lock().unwrap().take(); // child answered: frees the slot
-                    } else {
-                        assert!(tx.answer(id, Approval::AllowOnce));
+            let got = p_forced.approve(
+                "write_file",
+                "k-pump",
+                "w".into(),
+                true,
+                None,
+                "",
+                &mut |ev| {
+                    if let RunEvent::ApprovalNeeded { id, .. } = ev {
+                        if id == 999_999 {
+                            seen = true;
+                            held.lock().unwrap().take(); // child answered: frees the slot
+                        } else {
+                            assert!(tx.answer(id, Approval::AllowOnce));
+                        }
                     }
-                }
-            });
+                },
+            );
             assert!(seen, "relayed child prompt must be pumped while waiting");
             assert!(got.is_ok());
         }

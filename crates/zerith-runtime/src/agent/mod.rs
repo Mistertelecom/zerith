@@ -226,7 +226,8 @@ pub fn run_agent_turn(
     let log = TurnLog::new(store, session_id);
     log.emit(
         "turn/start",
-        json!({"model": model, "prompt_chars": prompt.chars().count()}),
+        json!({"model": model, "prompt_chars": prompt.chars().count(),
+               "mode": agent.policy.map(|p| p.mode().as_str())}),
     );
 
     let result = turn_body(
@@ -1732,6 +1733,7 @@ fn turn_body(
                 pipe.run_group(&prepared, agent.max_parallel_tools.max(1), on_event)
             };
             subagent::flush(store, session_id, agent.tools, on_event);
+            let mut answered = Vec::new();
             // ponytail: a background child's prompt is shown at the next tool
             // group; pump between stream chunks if that wait ever matters.
             if let (0, Some(g)) = (agent.subagents.depth, agent.approvals) {
@@ -1740,8 +1742,9 @@ fn turn_body(
                 }
                 // How long each prompt waited on the person: a slow turn may
                 // be a slow answer, not a slow model.
-                for w in g.take_waits() {
-                    log.emit("approval/wait", w);
+                answered = g.take_waits();
+                for w in &answered {
+                    log.emit("approval/wait", w.clone());
                 }
             }
             // Commit in the model's order, whatever order they finished in.
@@ -1972,9 +1975,16 @@ fn turn_body(
                 );
                 context.extend(stuck.observe_login(&call.name, &call.arguments, &outcome.output));
                 let preview: String = outcome.output.chars().take(PREVIEW_CHARS).collect();
+                // Time on the person, apart from the time the tool ran.
+                let approval_ms: u64 = answered
+                    .iter()
+                    .filter(|w| w["call"] == call.id.as_str())
+                    .filter_map(|w| w["waited_ms"].as_u64())
+                    .sum();
                 log.emit(
                     "tool/result",
                     json!({"id": call.id, "name": call.name, "ok": outcome.ok,
+                           "approval_ms": approval_ms,
                            "chars": outcome.output.chars().count(),
                            "spill": spilled.as_ref().map(|p| p.display().to_string()),
                            "preview": preview}),

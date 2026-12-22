@@ -277,6 +277,7 @@ impl ApprovalGate {
 
     /// Notes one answered prompt: how long the person took and what they
     /// chose. `asked_ms` is the Unix time the prompt went out.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_wait(
         &self,
         id: u64,
@@ -285,6 +286,7 @@ impl ApprovalGate {
         waited: Duration,
         answer: &str,
         subagent: bool,
+        (call, reason): (&str, &str),
     ) {
         if let Ok(mut w) = self.waits.lock() {
             w.push(json!({
@@ -294,6 +296,8 @@ impl ApprovalGate {
                 "waited_ms": waited.as_millis() as u64,
                 "answer": answer,
                 "subagent": subagent,
+                "call": call,
+                "reason": reason,
             }));
         }
     }

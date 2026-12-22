@@ -1098,7 +1098,8 @@ pub fn recursive_rm(part: &str) -> Option<bool> {
             scratch &= arg != "--no-preserve-root";
         } else {
             targets += 1;
-            scratch &= is_scratch_path(&unquote(arg));
+            let path = unquote(arg);
+            scratch &= is_scratch_path(&path) || is_regenerable_path(&path);
         }
     }
     recursive.then_some(scratch && targets > 0)
@@ -1129,6 +1130,32 @@ fn is_scratch_path(path: &str) -> bool {
     })
 }
 
+/// Dependency and cache folders that the next install or run recreates.
+const REGENERABLE: &[&str] = &[
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".turbo",
+];
+
+/// A literal path to one of [`REGENERABLE`], outside the system's own trees
+/// (`/usr/lib/node_modules` is installed software).
+fn is_regenerable_path(path: &str) -> bool {
+    !path.contains([
+        '$', '`', '\\', '{', '}', '~', '*', '?', '[', '"', '\'', '>', '<',
+    ]) && !["/usr/", "/lib/", "/opt/"]
+        .iter()
+        .any(|d| path.starts_with(d))
+        && !path.split('/').any(|name| name == "..")
+        && path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| REGENERABLE.contains(&name))
+}
+
 /// `ln`, `mv` or `mount` whose destination is in scratch: a later `rm` there
 /// could reach what lives outside it.
 fn moves_into_scratch(part: &str) -> bool {
@@ -1148,7 +1175,8 @@ fn moves_into_scratch(part: &str) -> bool {
     }
     let scratch = |a: &str| {
         let a = unquote(a);
-        a.starts_with("/tmp") || a.starts_with("/var/tmp")
+        let name = a.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        a.starts_with("/tmp") || a.starts_with("/var/tmp") || REGENERABLE.contains(&name)
     };
     let targets_dir = args
         .iter()
@@ -1173,6 +1201,8 @@ mod tests {
             "sudo rm -fr -- /tmp/build 2>/dev/null",
             "rm -r \"/tmp/a b\" > /dev/null 2>&1 # limpeza",
             "mv /tmp/new /usr/local/bin/x; rm -Rf /tmp/build",
+            "rm -rf node_modules",
+            "rm -fr /srv/app/.next src/__pycache__",
         ] {
             assert_eq!(recursive_rm_is_scratch_only(ok), Some(true), "{ok}");
         }
@@ -1199,6 +1229,11 @@ mod tests {
             "rm -rf --no-preserve-root /tmp/x",
             "echo $(rm -rf /home)",
             "do rm -rf $x",
+            "rm -rf /usr/lib/node_modules",
+            "rm -rf node_modules/",
+            "rm -rf node_modules /etc",
+            "rm -rf ../node_modules",
+            "mv /etc node_modules; rm -rf node_modules",
             "if true; then rm -rf /; fi",
         ] {
             assert_eq!(recursive_rm_is_scratch_only(bad), Some(false), "{bad}");

@@ -1,3 +1,4 @@
+import { FileLangBadge } from './FileLangIcon';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Bot,
@@ -103,6 +104,12 @@ const TOOL_ICONS = {
   network: Network,
 } as const;
 
+/** The file a tool call works on, when its arguments name one. */
+function argPath(args: string): string {
+  const found = /"(?:path|file_path|file)"\s*:\s*"([^"]+\.[A-Za-z0-9]{1,8})"/.exec(args || '');
+  return found ? found[1] : '';
+}
+
 export function ToolCard({ part }: { part: Extract<ChatPart, { kind: 'tool' }> }) {
   const visual = toolVisual(part.name);
   const Icon = TOOL_ICONS[visual.icon] || Wrench;
@@ -114,6 +121,7 @@ export function ToolCard({ part }: { part: Extract<ChatPart, { kind: 'tool' }> }
   }, [part.status]);
   const summary = summarizeToolArgs(part.name, part.args);
   const argsPretty = prettyArgs(part.args);
+  const filePath = argPath(part.args);
   const liveOutput = (part.progress || '').trim();
   const resultOutput = (part.preview || '').trim();
   const output = running ? liveOutput || resultOutput : resultOutput || liveOutput;
@@ -142,6 +150,7 @@ export function ToolCard({ part }: { part: Extract<ChatPart, { kind: 'tool' }> }
             </span>
           </span>
           <span className="tool-summary" title={summary}>
+            {filePath ? <FileLangBadge path={filePath} /> : null}
             {summary}
           </span>
         </span>

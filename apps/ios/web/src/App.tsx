@@ -16,7 +16,7 @@ import { Chat } from './components/Chat';
 import { NewConversation } from './components/NewConversation';
 import { Settings } from './components/Settings';
 import { Inventory } from './components/Inventory';
-import { Memory } from './components/Memory';
+import { Library } from './components/Library';
 import { Usage } from './components/Usage';
 import { TabBar } from './components/TabBar';
 import { AppLock } from './components/AppLock';
@@ -827,8 +827,8 @@ export function App() {
   }
 
   const showOnboarding = phase === 'onboarding' || route.name === 'onboarding';
-  const rootTab = route.name === 'home' || route.name === 'inventory' || route.name === 'memory' || route.name === 'usage' || route.name === 'settings';
-  const rootScreen = route.name === 'settings' ? <Settings /> : route.name === 'inventory' ? <Inventory /> : route.name === 'memory' ? <Memory /> : route.name === 'usage' ? <Usage /> : <Home />;
+  const rootTab = route.name === 'home' || route.name === 'inventory' || route.name === 'library' || route.name === 'usage' || route.name === 'settings';
+  const rootScreen = route.name === 'settings' ? <Settings /> : route.name === 'inventory' ? <Inventory /> : route.name === 'library' ? <Library /> : route.name === 'usage' ? <Usage /> : <Home />;
   return (
     <AppCtx.Provider value={api}>
       <div className={`app-shell ${mode === 'demo' ? 'app-shell--demo' : ''}`} data-mode={mode} data-theme-effective={effectiveTheme}>
@@ -842,7 +842,7 @@ export function App() {
         ) : rootTab ? (
           <div className="tabbed-shell">
             <div className="tabbed-content">{rootScreen}</div>
-            <TabBar active={route.name as 'home' | 'inventory' | 'memory' | 'usage' | 'settings'} />
+            <TabBar active={route.name as 'home' | 'inventory' | 'library' | 'usage' | 'settings'} />
           </div>
         ) : (
           <Home />

@@ -1,12 +1,12 @@
-import { BarChart3, Boxes, Brain, MessageSquare, Settings } from 'lucide-react';
+import { BarChart3, Boxes, Library, MessageSquare, Settings } from 'lucide-react';
 import { useApp } from '../app-context';
 
-export type TabKey = 'home' | 'inventory' | 'memory' | 'usage' | 'settings';
+export type TabKey = 'home' | 'inventory' | 'library' | 'usage' | 'settings';
 
 const TABS: Array<{ key: TabKey; label: string; path: string; icon: typeof MessageSquare; aria: string }> = [
   { key: 'home', label: 'Conversas', path: '/home', icon: MessageSquare, aria: 'Conversas' },
   { key: 'inventory', label: 'Inventário', path: '/inventory', icon: Boxes, aria: 'Inventário' },
-  { key: 'memory', label: 'Memória', path: '/memory', icon: Brain, aria: 'Memória' },
+  { key: 'library', label: 'Biblioteca', path: '/library', icon: Library, aria: 'Biblioteca' },
   { key: 'usage', label: 'Uso', path: '/usage', icon: BarChart3, aria: 'Uso' },
   { key: 'settings', label: 'Ajustes', path: '/settings', icon: Settings, aria: 'Ajustes' },
 ];

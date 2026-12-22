@@ -13,6 +13,7 @@ use zerith_sessions::{Message, Session, SessionFilter, SessionSource, Store};
 use crate::extensions;
 use crate::http::Request;
 use crate::hub::{replay_after, MobileHub, StartTurnInput};
+use crate::library;
 use crate::types::{ApiError, Event, TurnState, PROTOCOL_VERSION, SERVER_NAME};
 use crate::util::{is_placeholder_title, now_ms, session_preview, truncate_chars};
 use crate::voice;
@@ -100,6 +101,15 @@ impl From<&Message> for MessageView {
             token_count: m.token_count,
         }
     }
+}
+
+/// Tool output can be huge and can quote credentials: the phone gets a short,
+/// redacted copy of it.
+fn for_history(mut m: MessageView) -> MessageView {
+    if m.role == "tool" {
+        m.content = truncate_chars(&extensions::redact_free_text(&m.content), 4_000);
+    }
+    m
 }
 
 fn load_settings(hub: &MobileHub, workspace: &Path) -> Settings {
@@ -349,6 +359,10 @@ pub fn handle(hub: &MobileHub, req: &Request) -> RouteOutcome {
             extensions::usage_from_query(hub, req.query_param("hours")).map(RouteOutcome::ok)
         }
         ("GET", ["v1", "quotas"]) => extensions::quotas(hub).map(RouteOutcome::ok),
+        ("GET", ["v1", "routines"]) => Ok(RouteOutcome::ok(library::routines_view(hub))),
+        ("GET", ["v1", "skills"]) => Ok(RouteOutcome::ok(library::skills_view(hub))),
+        ("GET", ["v1", "skills", name]) => library::skill_detail(hub, name).map(RouteOutcome::ok),
+        ("GET", ["v1", "sessions", id, "insights"]) => insights(hub, id),
         ("GET", ["v1", "voice", "models"]) => Ok(RouteOutcome::ok(voice::models_view(hub))),
         ("POST", ["v1", "voice", "tts"]) => voice_tts(hub, req),
         ("POST", ["v1", "voice", "stt"]) => voice_stt(hub, req),
@@ -398,6 +412,10 @@ fn known_path(seg: &[&str]) -> bool {
             | ["v1", "memory"]
             | ["v1", "usage"]
             | ["v1", "quotas"]
+            | ["v1", "routines"]
+            | ["v1", "skills"]
+            | ["v1", "skills", _]
+            | ["v1", "sessions", _, "insights"]
             | ["v1", "voice", "live-token"]
             | ["v1", "attachments"]
             | ["v1", "pairing"]
@@ -718,11 +736,33 @@ fn get_session(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcome,
         })?
         .iter()
         .map(MessageView::from)
+        .map(for_history)
         .collect();
     let summary = summary_for(hub, &st, &session);
+    // The phone asks every few seconds: when nothing changed, say only that.
+    let rev = format!(
+        "{}.{}.{}.{}",
+        session.updated_at,
+        messages.last().map_or(0, |m| m.id),
+        summary.running,
+        summary.message_count,
+    );
+    if req.query_param("rev").as_deref() == Some(rev.as_str()) {
+        return Ok(RouteOutcome::ok(json!({"unchanged": true, "rev": rev})));
+    }
     Ok(RouteOutcome::ok(
-        json!({"session": summary, "messages": messages}),
+        json!({"session": summary, "messages": messages, "rev": rev}),
     ))
+}
+
+fn insights(hub: &MobileHub, id: &str) -> Result<RouteOutcome, ApiError> {
+    let st = store(hub)?;
+    let session = find_app_session(&st, id)?;
+    let summary = summary_for(hub, &st, &session);
+    let settings = load_settings(hub, &workspace_of(hub, &st, id));
+    let mut out = library::session_insights(hub, &st, &settings, id, summary.model.as_deref())?;
+    out["session"] = json!(summary);
+    Ok(RouteOutcome::ok(out))
 }
 
 fn patch_session(hub: &MobileHub, id: &str, req: &Request) -> Result<RouteOutcome, ApiError> {

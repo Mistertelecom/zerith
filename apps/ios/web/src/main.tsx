@@ -9,6 +9,7 @@ import './styles/chat.css';
 import './styles/new.css';
 import './styles/settings.css';
 import './styles/extensions.css';
+import './styles/library.css';
 
 import { createRoot } from 'react-dom/client';
 import { App } from './App';

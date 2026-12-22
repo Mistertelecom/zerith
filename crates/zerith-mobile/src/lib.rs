@@ -21,6 +21,7 @@ pub mod extensions;
 pub mod gateway;
 pub mod http;
 pub mod hub;
+pub mod library;
 pub mod pairing;
 pub mod server;
 pub mod types;

@@ -1,3 +1,4 @@
+import { langIconMarkup } from '../components/FileLangIcon';
 /**
  * Markdown seguro: marked (GFM: títulos, listas, tabelas, blockquotes, links,
  * código) + DOMPurify com allowlist restritiva. Nada de HTML do modelo passa
@@ -92,7 +93,7 @@ function enhanceCodeBlocks(html: string): string {
     return [
       '<div class="code-card">',
       '<div class="code-head">',
-      `<span class="code-lang"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>${escapeHtml(label)}</span>`,
+      `<span class="code-lang">${langIconMarkup(label)}${escapeHtml(label)}</span>`,
       `<span style="display:inline-flex;align-items:center;gap:6px">${termBtn}<button type="button" class="code-copy" data-copy-code aria-label="Copiar bloco de código"><span class="code-copy-icon" aria-hidden="true"></span><span class="code-copy-label">Copiar</span></button></span>`,
       '</div>',
       `<pre class="code-pre" tabindex="0" aria-label="Bloco de código ${escapeHtml(label)}"><code class="language-${escapeHtml(cleanLang || 'text')}">${highlighted}</code></pre>`,

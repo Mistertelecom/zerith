@@ -1349,3 +1349,55 @@ fn usage_aggregates_real_records_without_leaking_errors_or_creating_a_database()
     // Give Windows a moment so the SQLite handles are released before TempDir cleanup.
     std::thread::sleep(Duration::from_millis(30));
 }
+
+#[test]
+fn routines_skills_and_insights_reach_the_phone_without_secrets() {
+    let env = noop_env();
+    let routines = env.root.join("routines");
+    std::fs::create_dir_all(&routines).unwrap();
+    std::fs::write(
+        routines.join("olt-sinal.py"),
+        "# zerith-routine: Sinal da ONT; args: olt, serial?\nsenha = 'abc123'\n",
+    )
+    .unwrap();
+
+    let (s, view) = env.get("/v1/routines");
+    assert_eq!(s, 200, "{view}");
+    let routine = &view["routines"][0];
+    assert_eq!(routine["name"], "olt-sinal", "{view}");
+    assert_eq!(routine["params"][1]["name"], "serial");
+    assert_eq!(routine["params"][1]["optional"], true);
+    assert!(!view.to_string().contains("abc123"), "{view}");
+
+    let (s, skills) = env.get("/v1/skills");
+    assert_eq!(s, 200, "{skills}");
+    let (s, missing) = env.get("/v1/skills/nao-existe");
+    assert_error(s, &missing, 404, "not_found");
+
+    let store = Store::open(env.root.join("zerith.db")).unwrap();
+    let id = store
+        .create_session("oi", zerith_sessions::SessionSource::Native)
+        .unwrap()
+        .id;
+    store
+        .record_usage(&NewUsageRecord {
+            session_id: Some(id.clone()),
+            role_kind: "main".into(),
+            prompt_tokens: 1234,
+            completion_tokens: 10,
+            status: "ok".into(),
+            ..NewUsageRecord::default()
+        })
+        .unwrap();
+    let (s, info) = env.get(&format!("/v1/sessions/{id}/insights"));
+    assert_eq!(s, 200, "{info}");
+    assert_eq!(info["context"]["used"], 1234, "{info}");
+    assert_eq!(info["usage"]["completionTokens"], 10, "{info}");
+
+    // The same conversation asked again answers that nothing changed.
+    let (_, first) = env.get(&format!("/v1/sessions/{id}"));
+    let rev = first["rev"].as_str().unwrap().to_string();
+    let (_, again) = env.get(&format!("/v1/sessions/{id}?rev={rev}"));
+    assert_eq!(again["unchanged"], true, "{again}");
+    assert!(again.get("messages").is_none(), "{again}");
+}

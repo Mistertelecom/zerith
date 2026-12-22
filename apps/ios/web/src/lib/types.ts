@@ -111,6 +111,43 @@ export interface MessageView {
 export interface SessionDetail {
   session: SessionSummary;
   messages: MessageView[];
+  /** Muda quando a conversa muda; `unchanged` responde a um `rev` igual. */
+  rev?: string;
+  unchanged?: boolean;
+}
+
+export interface RoutineInfo {
+  name: string;
+  description: string;
+  params: Array<{ name: string; optional: boolean }>;
+  code: string;
+  updatedAt: number;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  enabled: boolean;
+  source: string;
+}
+
+export interface SkillDetailInfo extends SkillInfo {
+  body: string;
+}
+
+export interface SessionInsights {
+  session: SessionSummary;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+    savedTokens: number;
+    requests: number;
+  };
+  context: { used: number; window: number | null };
+  /** US$; `null` quando o modelo não tem preço conhecido. */
+  cost: { billed: number; subscription: number } | null;
 }
 
 export interface CreateSessionInput {
@@ -536,7 +573,11 @@ export interface ZerithClient {
   me(): Promise<MeResponse>;
   bootstrap(): Promise<Bootstrap>;
   listSessions(opts?: ListSessionsOptions): Promise<{ sessions: SessionSummary[]; total: number }>;
-  getSession(id: string, limit?: number): Promise<SessionDetail>;
+  getSession(id: string, limit?: number, rev?: string): Promise<SessionDetail>;
+  getRoutines(): Promise<{ routines: RoutineInfo[] }>;
+  getSkills(): Promise<{ skills: SkillInfo[] }>;
+  getSkill(name: string): Promise<SkillDetailInfo>;
+  getInsights(id: string): Promise<SessionInsights>;
   createSession(input: CreateSessionInput): Promise<{ session: SessionSummary }>;
   updateSession(id: string, patch: UpdateSessionInput): Promise<{ session: SessionSummary }>;
   deleteSession(id: string): Promise<{ ok: boolean }>;

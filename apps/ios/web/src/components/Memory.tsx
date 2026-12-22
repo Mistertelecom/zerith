@@ -80,7 +80,7 @@ function longDate(ts: number): string {
  * tipo, confiança/provas/origem/data, texto longo recolhível e páginas em
  * Markdown renderizado pelo pipeline seguro (marked + DOMPurify).
  */
-export function Memory() {
+export function Memory({ top }: { top?: JSX.Element }) {
   const app = useApp();
   const client = app.client;
   const [data, setData] = useState<MemoryResponse | null>(null);
@@ -204,10 +204,12 @@ export function Memory() {
 
         <section className="ext-hero" aria-labelledby="memory-heading">
           <h1 id="memory-heading" className="ext-title">
-            Memória
+            Biblioteca
           </h1>
           <p className="ext-lede">O que o Zerith aprendeu sobre você, seus projetos e sua infraestrutura. Somente leitura.</p>
         </section>
+
+        {top}
 
         {loading && !data ? (
           <div className="mem-skeleton" aria-busy="true" aria-label="Carregando memória">

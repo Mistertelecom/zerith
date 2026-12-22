@@ -29,6 +29,7 @@ import {
   Wifi,
   WifiOff,
   Zap,
+  ChevronDown,
 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BrandMark, Wordmark } from './Brand';
@@ -577,7 +578,6 @@ export function Settings() {
         </section>
 
         {/* ── Aparência ───────────────────────────────────────────────────── */}
-        <VoiceSettingsSection />
 
         <section className="settings-section" aria-labelledby="sec-appearance">
           <div className="settings-section-head">
@@ -665,148 +665,6 @@ export function Settings() {
         </section>
 
         {/* ── Sobre ───────────────────────────────────────────────────────── */}
-        <section className="settings-section" aria-labelledby="sec-about">
-          <div className="settings-section-head">
-            <h2 id="sec-about" className="settings-section-title">
-              Sobre
-            </h2>
-          </div>
-          <div className="settings-card glass">
-            <div className="about-brand">
-              <BrandMark size={32} />
-              <div className="about-brand-text">
-                <strong>Zerith para iPhone</strong>
-                <span>
-                  Versão {appVersion} · build {build}
-                </span>
-              </div>
-            </div>
-            <div className="about-rows">
-              <button
-                type="button"
-                className="about-row"
-                onClick={() => {
-                  app.haptic('light');
-                  void checkAppUpdate();
-                }}
-                disabled={updateInfo.status === 'checking'}
-              >
-                <span className="about-row-icon about-row-icon--sapphire" aria-hidden="true">
-                  <RefreshCw size={16} className={updateInfo.status === 'checking' ? 'spin' : undefined} />
-                </span>
-                <span className="about-row-text">
-                  <strong>
-                    {updateInfo.status === 'checking'
-                      ? 'Verificando atualização…'
-                      : updateInfo.status === 'available'
-                        ? `Atualização disponível: ${updateInfo.latestVersion} (build ${updateInfo.latestBuild})`
-                        : updateInfo.status === 'latest'
-                          ? 'App atualizado'
-                          : updateInfo.status === 'error'
-                            ? 'Fonte do ESign com problema'
-                            : 'Verificar atualização do IPA'}
-                  </strong>
-                  <small>
-                    {updateInfo.status === 'available'
-                      ? 'Abra o AltStore/ESign/Feather para instalar o novo IPA.'
-                      : updateInfo.status === 'latest'
-                        ? `Você está na versão ${appVersion} (build ${build}).`
-                        : updateInfo.status === 'error'
-                          ? updateInfo.message
-                          : 'Consulta a fonte oficial do ESign e compara versão/build instalados.'}
-                  </small>
-                </span>
-                <ChevronRight size={16} className="about-chev" aria-hidden="true" />
-              </button>
-              <button type="button" className="about-row" onClick={() => void shareApp()}>
-                <span className="about-row-icon about-row-icon--sapphire" aria-hidden="true">
-                  <Share2 size={16} />
-                </span>
-                <span className="about-row-text">
-                  <strong>Compartilhar o Zerith</strong>
-                  <small>Convide alguém para usar o Zerith no iPhone.</small>
-                </span>
-                <ChevronRight size={16} className="about-chev" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="about-row"
-                onClick={() => {
-                  app.haptic('light');
-                  void app.openLink(DOCS_URL);
-                }}
-              >
-                <span className="about-row-icon about-row-icon--violet" aria-hidden="true">
-                  <BookOpen size={16} />
-                </span>
-                <span className="about-row-text">
-                  <strong>Documentação</strong>
-                  <small>Como configurar o gateway e o agente no PC.</small>
-                </span>
-                <ExternalLink size={14} className="about-ext" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="about-row"
-                onClick={() => {
-                  app.haptic('light');
-                  void app.openLink(RELEASES_URL);
-                }}
-              >
-                <span className="about-row-icon" aria-hidden="true">
-                  <Megaphone size={16} />
-                </span>
-                <span className="about-row-text">
-                  <strong>Novidades</strong>
-                  <small>O que mudou nas últimas versões.</small>
-                </span>
-                <ExternalLink size={14} className="about-ext" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="about-row"
-                onClick={() => {
-                  app.haptic('light');
-                  void app.openLink(REPO_URL);
-                }}
-              >
-                <span className="about-row-icon" aria-hidden="true">
-                  <Code2 size={16} />
-                </span>
-                <span className="about-row-text">
-                  <strong>Código-fonte</strong>
-                  <small>Zerith é open source (GPL-3.0) no GitHub.</small>
-                </span>
-                <ExternalLink size={14} className="about-ext" aria-hidden="true" />
-              </button>
-            </div>
-
-            {!app.demo ? (
-              <button type="button" className="demo-entry demo-entry--compact" onClick={enterDemo}>
-                <span className="demo-entry-icon" aria-hidden="true">
-                  <MonitorPlay size={17} />
-                </span>
-                <span className="demo-entry-text">
-                  <strong>Explorar demonstração</strong>
-                  <small>Veja o app com um PC de exemplo, sem conectar.</small>
-                </span>
-                <ChevronRight size={17} className="demo-entry-arrow" aria-hidden="true" />
-              </button>
-            ) : (
-              <div className="settings-demo-exit">
-                <div>
-                  <strong>Explorando a demonstração</strong>
-                  <p>Dados fictícios de NOC, código e automação. Nada sai deste dispositivo.</p>
-                </div>
-                <button type="button" className="btn btn--ghost btn--sm" onClick={() => void exitDemo()}>
-                  <LogOut size={14} aria-hidden="true" /> Sair da demo
-                </button>
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* ── Segurança ───────────────────────────────────────────────────── */}
         <section className="settings-section" aria-labelledby="sec-security">
           <div className="settings-section-head">
             <h2 id="sec-security" className="settings-section-title">
@@ -1025,6 +883,157 @@ export function Settings() {
             )}
           </div>
         </section>
+
+        <details className="settings-fold">
+          <summary>
+            <span>Voz, autonomia e aprovações</span>
+            <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
+          </summary>
+          <VoiceSettingsSection />
+        </details>
+
+        <section className="settings-section" aria-labelledby="sec-about">
+          <div className="settings-section-head">
+            <h2 id="sec-about" className="settings-section-title">
+              Sobre
+            </h2>
+          </div>
+          <div className="settings-card glass">
+            <div className="about-brand">
+              <BrandMark size={32} />
+              <div className="about-brand-text">
+                <strong>Zerith para iPhone</strong>
+                <span>
+                  Versão {appVersion} · build {build}
+                </span>
+              </div>
+            </div>
+            <div className="about-rows">
+              <button
+                type="button"
+                className="about-row"
+                onClick={() => {
+                  app.haptic('light');
+                  void checkAppUpdate();
+                }}
+                disabled={updateInfo.status === 'checking'}
+              >
+                <span className="about-row-icon about-row-icon--sapphire" aria-hidden="true">
+                  <RefreshCw size={16} className={updateInfo.status === 'checking' ? 'spin' : undefined} />
+                </span>
+                <span className="about-row-text">
+                  <strong>
+                    {updateInfo.status === 'checking'
+                      ? 'Verificando atualização…'
+                      : updateInfo.status === 'available'
+                        ? `Atualização disponível: ${updateInfo.latestVersion} (build ${updateInfo.latestBuild})`
+                        : updateInfo.status === 'latest'
+                          ? 'App atualizado'
+                          : updateInfo.status === 'error'
+                            ? 'Fonte do ESign com problema'
+                            : 'Verificar atualização do IPA'}
+                  </strong>
+                  <small>
+                    {updateInfo.status === 'available'
+                      ? 'Abra o AltStore/ESign/Feather para instalar o novo IPA.'
+                      : updateInfo.status === 'latest'
+                        ? `Você está na versão ${appVersion} (build ${build}).`
+                        : updateInfo.status === 'error'
+                          ? updateInfo.message
+                          : 'Consulta a fonte oficial do ESign e compara versão/build instalados.'}
+                  </small>
+                </span>
+                <ChevronRight size={16} className="about-chev" aria-hidden="true" />
+              </button>
+              <button type="button" className="about-row" onClick={() => void shareApp()}>
+                <span className="about-row-icon about-row-icon--sapphire" aria-hidden="true">
+                  <Share2 size={16} />
+                </span>
+                <span className="about-row-text">
+                  <strong>Compartilhar o Zerith</strong>
+                  <small>Convide alguém para usar o Zerith no iPhone.</small>
+                </span>
+                <ChevronRight size={16} className="about-chev" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="about-row"
+                onClick={() => {
+                  app.haptic('light');
+                  void app.openLink(DOCS_URL);
+                }}
+              >
+                <span className="about-row-icon about-row-icon--violet" aria-hidden="true">
+                  <BookOpen size={16} />
+                </span>
+                <span className="about-row-text">
+                  <strong>Documentação</strong>
+                  <small>Como configurar o gateway e o agente no PC.</small>
+                </span>
+                <ExternalLink size={14} className="about-ext" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="about-row"
+                onClick={() => {
+                  app.haptic('light');
+                  void app.openLink(RELEASES_URL);
+                }}
+              >
+                <span className="about-row-icon" aria-hidden="true">
+                  <Megaphone size={16} />
+                </span>
+                <span className="about-row-text">
+                  <strong>Novidades</strong>
+                  <small>O que mudou nas últimas versões.</small>
+                </span>
+                <ExternalLink size={14} className="about-ext" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="about-row"
+                onClick={() => {
+                  app.haptic('light');
+                  void app.openLink(REPO_URL);
+                }}
+              >
+                <span className="about-row-icon" aria-hidden="true">
+                  <Code2 size={16} />
+                </span>
+                <span className="about-row-text">
+                  <strong>Código-fonte</strong>
+                  <small>Zerith é open source (GPL-3.0) no GitHub.</small>
+                </span>
+                <ExternalLink size={14} className="about-ext" aria-hidden="true" />
+              </button>
+            </div>
+
+            {!app.demo ? (
+              <button type="button" className="demo-entry demo-entry--compact" onClick={enterDemo}>
+                <span className="demo-entry-icon" aria-hidden="true">
+                  <MonitorPlay size={17} />
+                </span>
+                <span className="demo-entry-text">
+                  <strong>Explorar demonstração</strong>
+                  <small>Veja o app com um PC de exemplo, sem conectar.</small>
+                </span>
+                <ChevronRight size={17} className="demo-entry-arrow" aria-hidden="true" />
+              </button>
+            ) : (
+              <div className="settings-demo-exit">
+                <div>
+                  <strong>Explorando a demonstração</strong>
+                  <p>Dados fictícios de NOC, código e automação. Nada sai deste dispositivo.</p>
+                </div>
+                <button type="button" className="btn btn--ghost btn--sm" onClick={() => void exitDemo()}>
+                  <LogOut size={14} aria-hidden="true" /> Sair da demo
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* ── Segurança ───────────────────────────────────────────────────── */}
 
         <footer className="settings-foot">
           <BrandMark size={26} />

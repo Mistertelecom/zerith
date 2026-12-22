@@ -1,3 +1,4 @@
+import { demoInsights, demoRoutines, demoSkills } from './demoLibrary';
 /**
  * DemoClient — mesma superfície do GatewayClient, 100% local.
  *
@@ -51,6 +52,10 @@ import type {
   RevokeOthersResponse,
   RouteInfo,
   SessionDetail,
+  SessionInsights,
+  RoutineInfo,
+  SkillInfo,
+  SkillDetailInfo,
   SessionSummary,
   StartTurnInput,
   StartTurnResponse,
@@ -451,6 +456,28 @@ export class DemoClient implements ZerithClient {
     if (type !== 'failed' && (content || (type === 'done' && reasoning))) {
       const assistantId = turn.assistantMessageId ?? this.nextMessageId++;
       if (!list.some((m) => m.id === assistantId)) {
+        // Como o PC: as chamadas e os resultados ficam no histórico.
+        const calls = turn.events.filter((e) => e.type === 'tool_call').map((e) => e.data as { id: string; name: string; args: unknown });
+        if (calls.length) {
+          list.push({
+            id: this.nextMessageId++,
+            role: 'assistant',
+            content: '',
+            createdAt: now,
+            toolCalls: calls.map((c) => ({ id: c.id, name: c.name, arguments: typeof c.args === 'string' ? c.args : JSON.stringify(c.args ?? {}) })),
+          });
+          for (const c of calls) {
+            const result = turn.events.find((e) => e.type === 'tool_result' && (e.data as { id?: string }).id === c.id);
+            list.push({
+              id: this.nextMessageId++,
+              role: 'tool',
+              content: String((result?.data as { preview?: unknown } | undefined)?.preview ?? ''),
+              createdAt: now,
+              toolName: c.name,
+              toolCalls: { tool_call_id: c.id },
+            });
+          }
+        }
         list.push({
           id: assistantId,
           role: 'assistant',
@@ -517,12 +544,14 @@ export class DemoClient implements ZerithClient {
     return { sessions: clone(list.slice(offset, offset + limit)), total };
   }
 
-  async getSession(id: string, limit = 200): Promise<SessionDetail> {
+  async getSession(id: string, limit = 200, known?: string): Promise<SessionDetail> {
     await sleep(80);
     if (this.disposed) throw new GatewayError('network_error', 'Demonstração encerrada.', 0);
     const session = this.findSession(id);
     const list = (this.messages[id] || []).slice(-limit);
-    return { session: clone(session), messages: clone(list) };
+    const rev = `${session.updatedAt}.${list.length}.${session.running}`;
+    if (known === rev) return { session: clone(session), messages: [], rev, unchanged: true };
+    return { session: clone(session), messages: clone(list), rev };
   }
 
   async createSession(input: CreateSessionInput): Promise<{ session: SessionSummary }> {
@@ -696,6 +725,28 @@ export class DemoClient implements ZerithClient {
   async getQuotas(): Promise<QuotasResponse> {
     await sleep(140);
     return makeDemoQuotas(Date.now());
+  }
+
+  async getRoutines(): Promise<{ routines: RoutineInfo[] }> {
+    await sleep(140);
+    return { routines: demoRoutines(Date.now()) };
+  }
+
+  async getSkills(): Promise<{ skills: SkillInfo[] }> {
+    await sleep(140);
+    return { skills: demoSkills().map(({ body: _body, ...s }) => s) };
+  }
+
+  async getSkill(name: string): Promise<SkillDetailInfo> {
+    await sleep(120);
+    const found = demoSkills().find((s) => s.name === name);
+    if (!found) throw new Error('Skill não encontrada.');
+    return found;
+  }
+
+  async getInsights(id: string): Promise<SessionInsights> {
+    const { session } = await this.getSession(id);
+    return demoInsights(session);
   }
 
   async getVoiceModels(): Promise<VoiceModelsResponse> {

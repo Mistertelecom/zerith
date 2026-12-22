@@ -724,7 +724,10 @@ export async function createMockGateway({ port = MOCK_PORT, host = '127.0.0.1' }
             json(res, 503, { error: 'Computador offline.', code: 'agent_offline' });
             return;
           }
-          json(res, 200, { session, messages: state.messages[id] || [] });
+          const messages = state.messages[id] || [];
+          const rev = `${session.updatedAt}.${messages.length}.${session.running}`;
+          if (url.searchParams.get('rev') === rev) json(res, 200, { unchanged: true, rev });
+          else json(res, 200, { session, messages, rev });
           return;
         }
         if (method === 'PATCH') {

@@ -4,7 +4,7 @@
  *   #/onboarding · #/home · #/new · #/chat/<id> · #/settings
  */
 
-export type RouteName = 'onboarding' | 'home' | 'chat' | 'new' | 'settings' | 'inventory' | 'memory' | 'usage';
+export type RouteName = 'onboarding' | 'home' | 'chat' | 'new' | 'settings' | 'inventory' | 'library' | 'usage';
 
 export interface Route {
   name: RouteName;
@@ -27,7 +27,7 @@ export function parseHash(hash: string = window.location.hash): Route {
   if (head === 'new') return { name: 'new' };
   if (head === 'settings') return { name: 'settings' };
   if (head === 'inventory') return { name: 'inventory' };
-  if (head === 'memory') return { name: 'memory' };
+  if (head === 'library' || head === 'memory') return { name: 'library' };
   if (head === 'usage') return { name: 'usage' };
   if (head === 'onboarding' || head === 'pair') return { name: 'onboarding' };
   if (head === 'home' || head === '') return { name: 'home' };
@@ -44,8 +44,8 @@ export function routeToHash(route: Route): string {
       return '#/settings';
     case 'inventory':
       return '#/inventory';
-    case 'memory':
-      return '#/memory';
+    case 'library':
+      return '#/library';
     case 'usage':
       return '#/usage';
     case 'chat':

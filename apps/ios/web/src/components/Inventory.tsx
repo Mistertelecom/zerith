@@ -458,7 +458,7 @@ export function Inventory() {
                                 <span className="inv-name">{d.name}</span>
                                 <span className={`inv-state inv-state--${st}`}>
                                   {STATUS_TEXT[st]}
-                                  {st !== 'unknown' && d.lastSeenAt ? <span className="inv-state-sep"> · {seen}</span> : null}
+                                  {d.lastSeenAt ? <span className="inv-state-sep"> · {seen}</span> : null}
                                 </span>
                               </span>
                               <span className="inv-row-sub">
@@ -476,23 +476,18 @@ export function Inventory() {
                                   </>
                                 ) : null}
                               </span>
-                              <span className="inv-row-foot">
-                                <span className="inv-tags">
-                                  {tags.length ? (
-                                    <>
-                                      {tags.slice(0, 3).map((t) => (
-                                        <span className="inv-tag" key={t}>
-                                          {t}
-                                        </span>
-                                      ))}
-                                      {tags.length > 3 ? <span className="inv-tag inv-tag--more">+{tags.length - 3}</span> : null}
-                                    </>
-                                  ) : (
-                                    <span className="inv-notag">sem tags</span>
-                                  )}
+                              {tags.length ? (
+                                <span className="inv-row-foot">
+                                  <span className="inv-tags">
+                                    {tags.slice(0, 3).map((t) => (
+                                      <span className="inv-tag" key={t}>
+                                        {t}
+                                      </span>
+                                    ))}
+                                    {tags.length > 3 ? <span className="inv-tag inv-tag--more">+{tags.length - 3}</span> : null}
+                                  </span>
                                 </span>
-                                <span className="inv-row-seen">{st === 'unknown' && !d.lastSeenAt ? 'nunca observado' : seen}</span>
-                              </span>
+                              ) : null}
                             </span>
                             <ChevronRight size={16} strokeWidth={1.75} className="inv-chev" aria-hidden="true" />
                           </button>

@@ -15,6 +15,10 @@ import type {
   RevokeDeviceResponse,
   RevokeOthersResponse,
   SessionDetail,
+  SessionInsights,
+  RoutineInfo,
+  SkillInfo,
+  SkillDetailInfo,
   SessionSummary,
   StartTurnInput,
   StartTurnResponse,
@@ -265,10 +269,27 @@ export class GatewayClient implements ZerithClient {
     }));
   }
 
-  getSession(id: string, limit = 200): Promise<SessionDetail> {
-    return this.request<SessionDetail>(`/v1/sessions/${encodeURIComponent(id)}?limit=${limit}`, {
+  getSession(id: string, limit = 200, rev?: string): Promise<SessionDetail> {
+    const known = rev ? `&rev=${encodeURIComponent(rev)}` : '';
+    return this.request<SessionDetail>(`/v1/sessions/${encodeURIComponent(id)}?limit=${limit}${known}`, {
       timeoutMs: 25_000,
     });
+  }
+
+  getRoutines(): Promise<{ routines: RoutineInfo[] }> {
+    return this.request<{ routines: RoutineInfo[] }>('/v1/routines', { timeoutMs: 20_000 });
+  }
+
+  getSkills(): Promise<{ skills: SkillInfo[] }> {
+    return this.request<{ skills: SkillInfo[] }>('/v1/skills', { timeoutMs: 20_000 });
+  }
+
+  getSkill(name: string): Promise<SkillDetailInfo> {
+    return this.request<SkillDetailInfo>(`/v1/skills/${encodeURIComponent(name)}`, { timeoutMs: 20_000 });
+  }
+
+  getInsights(id: string): Promise<SessionInsights> {
+    return this.request<SessionInsights>(`/v1/sessions/${encodeURIComponent(id)}/insights`, { timeoutMs: 25_000 });
   }
 
   createSession(input: CreateSessionInput): Promise<{ session: SessionSummary }> {

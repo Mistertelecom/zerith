@@ -11,15 +11,16 @@ import {
   RefreshCw,
   Search,
   SearchX,
-  Settings,
   Sparkles,
   SquarePen,
   TriangleAlert,
   WifiOff,
+  Workflow,
   X,
 } from 'lucide-react';
 import { useApp } from '../app-context';
 import { BrandMark, ProviderDot, Wordmark } from './Brand';
+import { openLibraryAt } from './Library';
 import { friendlyError, GatewayError } from '../lib/errors';
 import {
   basename,
@@ -47,8 +48,9 @@ const FILTERS: Array<{ key: FilterKey; label: string }> = [
 
 const CARD_SKELETONS = [0, 1, 2, 3];
 
-type DateGroupKey = 'today' | 'yesterday' | 'week' | 'older';
+type DateGroupKey = 'live' | 'today' | 'yesterday' | 'week' | 'older';
 const GROUP_ORDER: Array<{ key: DateGroupKey; label: string }> = [
+  { key: 'live', label: 'Em andamento' },
   { key: 'today', label: 'Hoje' },
   { key: 'yesterday', label: 'Ontem' },
   { key: 'week', label: '7 dias' },
@@ -209,7 +211,7 @@ export function Home() {
   const groups = useMemo(() => {
     const buckets = new Map<DateGroupKey, SessionSummary[]>();
     for (const s of filtered) {
-      const key = dateGroup(s.updatedAt || 0, now);
+      const key = s.running ? 'live' : dateGroup(s.updatedAt || 0, now);
       if (!buckets.has(key)) buckets.set(key, []);
       buckets.get(key)!.push(s);
     }
@@ -263,24 +265,11 @@ export function Home() {
             <BrandMark size={26} />
             <Wordmark />
           </div>
-          <div className="home-top-actions">
-            {app.demo ? (
-              <span className="demo-chip" aria-label="Modo demonstração">
-                demo
-              </span>
-            ) : null}
-            <button
-              type="button"
-              className="icon-btn icon-btn--glass"
-              onClick={() => {
-                app.haptic('light');
-                app.navigate('/settings');
-              }}
-              aria-label="Abrir ajustes"
-            >
-              <Settings size={18} strokeWidth={1.75} />
-            </button>
-          </div>
+          {app.demo ? (
+            <span className="demo-chip" aria-label="Modo demonstração">
+              demo
+            </span>
+          ) : null}
         </header>
 
         <section className="home-hero" aria-labelledby="home-greeting">
@@ -327,12 +316,24 @@ export function Home() {
           <ChevronRight size={16} strokeWidth={1.75} className="agent-bar-chevron" aria-hidden="true" />
         </button>
 
-        <button type="button" className="fab" onClick={openNew} aria-label="Nova conversa">
-          <SquarePen size={16} strokeWidth={1.75} aria-hidden="true" />
-          <span className="fab-label">Nova conversa</span>
-          <span className="fab-spacer" aria-hidden="true" />
-          <ChevronRight size={16} strokeWidth={1.75} className="fab-arrow" aria-hidden="true" />
-        </button>
+        <div className="home-actions">
+          <button type="button" className="fab" onClick={openNew} aria-label="Nova conversa">
+            <SquarePen size={16} strokeWidth={1.75} aria-hidden="true" />
+            <span className="fab-label">Nova conversa</span>
+          </button>
+          <button
+            type="button"
+            className="home-routines"
+            onClick={() => {
+              app.haptic('light');
+              openLibraryAt('routines');
+              app.navigate('/library');
+            }}
+          >
+            <Workflow size={16} strokeWidth={1.75} aria-hidden="true" />
+            <span>Rotinas</span>
+          </button>
+        </div>
 
         <div className="home-toolbar">
           <div className="section-head">

@@ -411,6 +411,23 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Prompt size of the conversation's last answer: what its context holds.
+    pub fn last_prompt_tokens(&self, session_id: &str) -> Result<u64> {
+        self.conn()
+            .query_row(
+                "SELECT prompt_tokens FROM usage_records
+                 WHERE session_id = ?1 AND role_kind = 'main' AND prompt_tokens > 0
+                 ORDER BY id DESC LIMIT 1",
+                [session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(from_sql_u64)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(0),
+                e => Err(e.into()),
+            })
+    }
+
     /// Tokens agrupados por dia, sessão, conta e modelo desde `window_hours`
     /// (`0` = tudo). Com `session`, só ela e os subagentes que ela abriu.
     pub fn usage_cost_rows(

@@ -507,7 +507,7 @@ await step('Renomear pelo título e alterar modelo pelo menu', async () => {
   await page.locator('.chat-header button[aria-label="Mais opções da conversa"]').click();
   await page.waitForSelector('.sheet--menu', { timeout: 5000 });
   await sleep(220);
-  assert((await page.locator('.menu-item').count()) === 3, 'menu deveria ter 3 ações');
+  assert((await page.locator('.menu-item').count()) === 5, 'menu deveria ter 5 ações');
   await page.locator('.menu-item', { hasText: 'Alterar modelo' }).click();
   await page.waitForSelector('.sheet--picker', { timeout: 5000 });
   await sleep(250);
@@ -554,7 +554,7 @@ await step('Excluir: confirmação, cancelar mantém, confirmar remove e volta �
 
 // ── 7. Ajustes, tema, demo, onboarding, deep link ──────────────────────────
 await step('Ajustes: cartão de conexão, tema claro/escuro e hápticos', async () => {
-  await page.locator('.home-top-actions .icon-btn[aria-label="Abrir ajustes"]').click();
+  await page.locator('.tabbar-item[aria-label="Ajustes"]').click();
   await page.waitForSelector('.settings-screen .conn-card', { timeout: 10000 });
   await sleep(500);
   const conn = await txt('.conn-card');

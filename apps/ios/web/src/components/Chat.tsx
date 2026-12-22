@@ -1,3 +1,4 @@
+import { InsightsSheet, contextPercent } from './Insights';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   ArrowDown,
@@ -6,11 +7,13 @@ import {
   Camera,
   Check,
   ChevronLeft,
+  ChevronRight,
   Copy,
   FolderClosed,
   Loader2,
   Lock,
   MessageSquare,
+  Info,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -57,6 +60,7 @@ import {
 import { ApprovalSheet, type DecideResult } from './ApprovalSheet';
 import { QuestionSheet, type SubmitResult } from './QuestionSheet';
 import { ModelPickerSheet } from './Pickers';
+import type { ChatPart } from '../lib/chatModel';
 import {
   applyTurnEvent,
   approvalToolLabel,
@@ -111,7 +115,11 @@ interface DisplayMessage {
   createdAt: number;
   reasoning?: string | null;
   images?: string[];
+  /** Ferramentas que rodaram antes desta resposta. */
+  steps?: ToolStep[];
 }
+
+type ToolStep = Extract<ChatPart, { kind: 'tool' }>;
 
 async function compressImageFile(file: File): Promise<PendingImage> {
   const maxEdge = 1280;
@@ -151,21 +159,71 @@ interface ChatProps {
   handoff?: ChatHandoff | null;
 }
 
-type SheetKind = 'menu' | 'rename' | 'model' | 'delete' | null;
+type SheetKind = 'menu' | 'rename' | 'model' | 'delete' | null | 'insights';
 
 const TERMINAL = new Set(['done', 'failed', 'cancelled']);
 const NEAR_BOTTOM_PX = 96;
 
 function mapHistory(list: MessageView[]): DisplayMessage[] {
   const out: DisplayMessage[] = [];
+  // Chamadas e raciocínio dos passos sem texto esperam a próxima resposta.
+  let steps: ToolStep[] = [];
+  let thoughts: string[] = [];
+  const flush = (key: string | number, content: string, createdAt: number) => {
+    out.push({ id: key, role: 'assistant', content, createdAt, reasoning: thoughts.join('\n\n') || null, steps: steps.length ? steps : undefined });
+    steps = [];
+    thoughts = [];
+  };
   for (const m of list) {
-    if (m.role !== 'user' && m.role !== 'assistant') continue; // tool/system são ignorados
     const content = typeof m.content === 'string' ? m.content : '';
     const reasoning = typeof m.reasoning === 'string' && m.reasoning.trim() ? m.reasoning : null;
-    if (!content.trim() && !reasoning) continue;
-    out.push({ id: m.id, role: m.role, content, createdAt: m.createdAt || Date.now(), reasoning });
+    const createdAt = m.createdAt || Date.now();
+    if (m.role === 'tool') {
+      const callId = String((m.toolCalls as { tool_call_id?: string } | null)?.tool_call_id ?? `h-${m.id}`);
+      let step = steps.find((s) => s.callId === callId);
+      if (!step) {
+        step = { kind: 'tool', id: `h-${m.id}`, callId, name: m.toolName || 'tool', args: '', status: 'ok' };
+        steps.push(step);
+      }
+      step.preview = content.slice(0, 4000);
+      if (/^\s*(error|erro)\b/i.test(content)) step.status = 'error';
+      continue;
+    }
+    if (m.role === 'user') {
+      if (steps.length || thoughts.length) flush(`steps-${m.id}`, '', createdAt);
+      if (content.trim()) out.push({ id: m.id, role: 'user', content, createdAt });
+      continue;
+    }
+    if (m.role !== 'assistant') continue;
+    const calls = Array.isArray(m.toolCalls) ? (m.toolCalls as Array<{ id?: string; name?: string; arguments?: unknown }>) : [];
+    if (reasoning) thoughts.push(reasoning);
+    if (content.trim()) flush(m.id, content, createdAt);
+    for (const c of calls) {
+      const args = typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments ?? {});
+      steps.push({ kind: 'tool', id: `h-${m.id}-${c.id}`, callId: String(c.id), name: String(c.name || 'tool'), args, status: 'ok' });
+    }
+  }
+  if (steps.length || thoughts.length) {
+    const last = list[list.length - 1];
+    flush(`steps-${last.id}`, '', last.createdAt || Date.now());
   }
   return out;
+}
+
+/** O que foi feito antes da resposta, recolhido para não poluir a conversa. */
+function StepsGroup({ steps }: { steps: ToolStep[] }) {
+  const [open, setOpen] = useState(false);
+  const failed = steps.filter((s) => s.status === 'error').length;
+  return (
+    <div className="steps">
+      <button type="button" className="steps-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <ChevronRight size={14} aria-hidden="true" />
+        <span>{steps.length === 1 ? '1 ação' : `${steps.length} ações`}</span>
+        {failed ? <span className="steps-failed">{failed === 1 ? '1 falhou' : `${failed} falharam`}</span> : null}
+      </button>
+      {open ? steps.map((s) => <ToolCard key={s.id} part={s} />) : null}
+    </div>
+  );
 }
 
 function sameSessionSummary(a: SessionSummary | null, b: SessionSummary): boolean {
@@ -184,6 +242,10 @@ function sameSessionSummary(a: SessionSummary | null, b: SessionSummary): boolea
   );
 }
 
+function stepsKey(m: DisplayMessage): string {
+  return (m.steps || []).map((s) => `${s.callId}${s.status}${s.preview?.length || 0}`).join();
+}
+
 function sameDisplayMessages(a: DisplayMessage[], b: DisplayMessage[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -194,6 +256,7 @@ function sameDisplayMessages(a: DisplayMessage[], b: DisplayMessage[]): boolean 
       x.role !== y.role ||
       x.content !== y.content ||
       (x.reasoning || '') !== (y.reasoning || '') ||
+      stepsKey(x) !== stepsKey(y) ||
       (x.createdAt || 0) !== (y.createdAt || 0) ||
       (x.images?.length || 0) !== (y.images?.length || 0)
     ) {
@@ -214,8 +277,10 @@ function liveToMessage(live: LiveTurn): DisplayMessage | null {
     .map((p) => p.text)
     .join('\n\n')
     .trim();
-  if (!content && !reasoning) return null;
+  const steps = live.parts.filter((p): p is ToolStep => p.kind === 'tool');
+  if (!content && !reasoning && !steps.length) return null;
   return {
+    steps: steps.length ? steps : undefined,
     id: `archived-${live.turnId}`,
     role: 'assistant',
     content,
@@ -323,6 +388,8 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     }
     return next;
   }, []);
+
+  const settledRevRef = useRef<{ turnId: string; rev: string } | null>(null);
 
   const loadSession = useCallback(async () => {
     setLoading(true);
@@ -436,14 +503,23 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   // sem turno local rodando, a conversa aberta atualiza quando o Desktop
   // responde, quando um turno iniciado no PC aparece como `running`, etc.
   useEffect(() => {
-    if (live || loading || loadError || sending) return;
+    const settled = live?.status === 'done' || live?.status === 'cancelled';
+    if ((live && !settled) || loading || loadError || sending) return;
     let cancelled = false;
+    // A primeira consulta traz tudo; as seguintes só dizem se algo mudou.
+    let rev: string | undefined;
     const tick = async () => {
       if (document.visibilityState === 'hidden') return;
-      if (liveRef.current || sendingRef.current) return;
+      const card = liveRef.current;
+      // O cartão concluído fica até a conversa mudar no PC.
+      if (sendingRef.current || (card && (!settledRevRef.current || card.turnId !== settledRevRef.current.turnId))) return;
       try {
-        const res = await client.getSession(sessionId);
-        if (cancelled || !aliveRef.current || liveRef.current || sendingRef.current) return;
+        const known = card ? settledRevRef.current?.rev : rev;
+        const res = await client.getSession(sessionId, 200, known);
+        if (cancelled || !aliveRef.current || sendingRef.current || liveRef.current !== card) return;
+        rev = res.rev;
+        if (res.unchanged) return;
+        if (card) clearLive();
         setSession((prev) => (sameSessionSummary(prev, res.session) ? prev : res.session));
         const mapped = mapHistory(res.messages || []);
         setMessages((prev) => (sameDisplayMessages(prev, mapped) ? prev : mapped));
@@ -468,30 +544,44 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       window.removeEventListener('focus', onFocus);
       offLifecycle();
     };
-  }, [live, loading, loadError, sending, sessionId, client]);
+  }, [live, loading, loadError, sending, sessionId, client, clearLive]);
 
-  // Depois do terminal (done/cancelled), substitui o card ao vivo pelo
-  // histórico persistido — que já tem a resposta final — e volta ao polling
-  // contínuo. Em `failed` mantemos o card com "Tentar novamente".
+  // Depois do terminal (done/cancelled), guarda a versão do histórico que já
+  // inclui a resposta. O cartão continua na tela, com ferramentas, aprovações e
+  // tokens, até a conversa mudar. Em `failed` mantemos o card com "Tentar novamente".
   useEffect(() => {
-    if (!live || live.status === 'streaming' || live.status === 'failed') return;
+    if (!live || (live.status !== 'done' && live.status !== 'cancelled')) return;
     const turnId = live.turnId;
+    if (settledRevRef.current?.turnId === turnId) return;
     const t = window.setTimeout(async () => {
       try {
         const res = await client.getSession(sessionId);
-        if (!aliveRef.current) return;
-        if (liveRef.current?.turnId !== turnId) return;
-        if (liveRef.current.status === 'streaming') return;
+        if (!aliveRef.current || liveRef.current?.turnId !== turnId) return;
         setSession((prev) => (sameSessionSummary(prev, res.session) ? prev : res.session));
-        const mapped = mapHistory(res.messages || []);
-        setMessages((prev) => (sameDisplayMessages(prev, mapped) ? prev : mapped));
-        clearLive();
+        // Um conector antigo não manda `rev`: a próxima consulta troca o cartão.
+        settledRevRef.current = { turnId, rev: res.rev ?? 'old' };
       } catch {
         /* mantém o card atual; o próximo envio ou sync recarrega */
       }
     }, 450);
     return () => window.clearTimeout(t);
-  }, [live, client, sessionId, clearLive]);
+  }, [live, client, sessionId]);
+
+  // Contexto em uso no cabeçalho: só quando a conversa cresce e está parada.
+  const [ctxPct, setCtxPct] = useState<number | null>(null);
+  const messageCount = messages.length;
+  useEffect(() => {
+    if (live?.status === 'streaming') return;
+    let cancelled = false;
+    client
+      .getInsights(sessionId)
+      .then((d) => !cancelled && setCtxPct(contextPercent(d.context.used, d.context.window)))
+      // Um conector antigo não tem a rota: o cabeçalho só fica sem o número.
+      .catch(() => !cancelled && setCtxPct(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [client, sessionId, messageCount, live?.status]);
 
   // Toast quando uma aprovação/pergunta some porque o turno terminou.
   useEffect(() => {
@@ -1173,6 +1263,11 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                   <span className="dot" aria-hidden="true">·</span>
                   <ProviderDot provider={provider} modelId={modelId} size={6} />
                   <span className="chat-sub-model">{shortModelLabel(modelLabel)}</span>
+                  {ctxPct === null ? null : (
+                    <button type="button" className="chat-ctx" onClick={() => setSheet('insights')} aria-label={`Contexto em uso: ${ctxPct}%. Ver informações da conversa`}>
+                      {ctxPct}%
+                    </button>
+                  )}
                 </>
               ) : (
                 <span className="skeleton skeleton--line" style={{ width: 120, height: 10 }} />
@@ -1400,6 +1495,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                       {m.reasoning ? (
                         <ReasoningBlock part={{ kind: 'reasoning', id: `hist-reason-${m.id}`, text: m.reasoning, state: 'done' }} />
                       ) : null}
+                      {m.steps ? <StepsGroup steps={m.steps} /> : null}
                       {m.content ? (
                         <div className="part part--text">
                           <Markdown
@@ -1759,7 +1855,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             ) : (
               <>
                 <Lock size={10} aria-hidden="true" />
-                O Zerith pede sua aprovação antes de agir no seu PC.
+                O Zerith pede aprovação antes de ações de risco.
               </>
             )}
           </p>
@@ -1787,6 +1883,8 @@ export function Chat({ sessionId, handoff }: ChatProps) {
         />
       ) : null}
 
+      {sheet === 'insights' ? <InsightsSheet sessionId={sessionId} onClose={() => setSheet(null)} /> : null}
+
       {sheet === 'menu' && session ? (
         <BottomSheet dismissible onDismiss={() => setSheet(null)} ariaLabel="Opções da conversa" initialFocus=".menu-item" className="sheet--menu" layerClassName="sheet-layer--menu">
           <div className="menu-head">
@@ -1801,6 +1899,15 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             </div>
           </div>
           <div className="menu-list" role="menu" aria-label="Ações da conversa">
+            <button type="button" className="menu-item" role="menuitem" onClick={() => setSheet('insights')}>
+              <span className="menu-item-icon" aria-hidden="true">
+                <Info size={17} />
+              </span>
+              <span className="menu-item-text">
+                <strong>Informações da conversa</strong>
+                <small>Contexto, tokens, custo e modelo.</small>
+              </span>
+            </button>
             <button
               type="button"
               className="menu-item"

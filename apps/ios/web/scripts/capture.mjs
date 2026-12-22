@@ -252,7 +252,7 @@ if (want('07-ajustes') || want('08-nova-conversa') || want('09-tema-claro') || w
   if (want('07-ajustes')) {
     await page.goto(`${BASE}/?demo=1#/home`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('.session-card', { timeout: 10000 });
-    await page.locator('.home-top-actions .icon-btn[aria-label="Abrir ajustes"]').click();
+    await page.locator('.tabbar-item[aria-label="Ajustes"]').click();
     await page.waitForSelector('.settings-screen .conn-card', { timeout: 10000 });
     await page.waitForTimeout(500);
     await shot(page, '07-ajustes', { settle: 250 });
@@ -306,7 +306,8 @@ if (want('07-ajustes') || want('08-nova-conversa') || want('09-tema-claro') || w
   await page.locator('.inv-close-btn').click();
   await page.waitForSelector('.sheet--inventory-detail', { state: 'detached', timeout: 6000 });
 
-  await page.locator('.tabbar-item[aria-label="Memória"]').click();
+  await page.locator('.tabbar-item[aria-label="Biblioteca"]').click();
+  await page.locator('.lib-tab', { hasText: 'Memória' }).click();
   await page.waitForSelector('.memory-screen .mem-fact', { timeout: 10000 });
   await shot(page, '25-memoria', { settle: 650 });
   await page.locator('#mem-tab-pages').click();
@@ -327,6 +328,54 @@ if (want('07-ajustes') || want('08-nova-conversa') || want('09-tema-claro') || w
   await page.locator('.devices-card').scrollIntoViewIfNeeded();
   await page.waitForTimeout(700);
   await shot(page, '27-seguranca', { settle: 550 });
+  await ctx.close();
+}
+
+// Biblioteca, histórico com ações e informações da conversa, nos dois temas.
+for (const theme of ['dark', 'light']) {
+  const { ctx, page } = await newPage('standard', { colorScheme: theme });
+  await page.addInitScript((t) => {
+    try {
+      window.localStorage.setItem('zerith.theme', t);
+    } catch {}
+  }, theme);
+  await openDemo(page);
+  await shot(page, `40-inicio-${theme}`, { settle: 500 });
+  await page.locator('.home-routines').click();
+  await page.waitForSelector('.lib-item', { timeout: 8000 });
+  await shot(page, `41-rotinas-${theme}`);
+  await page.locator('.lib-item').first().click();
+  await page.waitForSelector('.sheet--library', { timeout: 6000 });
+  await shot(page, `42-rotina-${theme}`, { settle: 500 });
+  await page.keyboard.press('Escape');
+  await page.locator('.lib-tab', { hasText: 'Skills' }).click();
+  await page.waitForSelector('.lib-item', { timeout: 8000 });
+  await shot(page, `43-skills-${theme}`);
+  await page.locator('.lib-item').first().click();
+  await page.waitForSelector('.lib-body', { timeout: 6000 });
+  await shot(page, `44-skill-${theme}`, { settle: 500 });
+  await page.keyboard.press('Escape');
+  await page.locator('.tabbar-item[aria-label="Conversas"]').click();
+  await page.locator('.session-card', { hasText: 'Diagnóstico de queda de BGP' }).click();
+  await page.waitForSelector('.composer-input', { timeout: 8000 });
+  await page.locator('.composer-input').fill('Rode o diagnóstico de novo');
+  await page.locator('.composer-send').click();
+  await page.waitForSelector('.sheet--approval', { timeout: 20000 });
+  await page.locator('.approval-option--primary').first().click();
+  await page.waitForSelector('.sheet--approval', { state: 'detached', timeout: 8000 });
+  await page.waitForSelector('.assistant-msg--live:not(.is-streaming) .assistant-foot', { timeout: 30000 });
+  await shot(page, `45-chat-concluido-${theme}`, { settle: 900 });
+  await page.locator('.chat-ctx').click();
+  await page.waitForSelector('.insight-rows', { timeout: 6000 });
+  await shot(page, `46-informacoes-${theme}`, { settle: 500 });
+  await page.keyboard.press('Escape');
+  // reabrindo, o turno vem do histórico
+  await page.locator('.chat-back').click();
+  await page.locator('.session-card', { hasText: 'Diagnóstico de queda de BGP' }).click();
+  await page.waitForSelector('.steps-head', { timeout: 8000 });
+  await page.locator('.steps-head').last().click();
+  await page.locator('.steps-head').last().scrollIntoViewIfNeeded();
+  await shot(page, `47-historico-acoes-${theme}`, { settle: 600 });
   await ctx.close();
 }
 

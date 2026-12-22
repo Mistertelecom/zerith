@@ -4665,7 +4665,10 @@ fn net_inventory(args: &Value, ctx: &CallCtx<'_>, _: &Exec<'_>) -> Result<String
                 )));
             };
             return match opt_str(args, "text") {
-                Some(text) => cards::save(&root, device, text).map_err(ToolError::Failed),
+                Some(text) => {
+                    let refused = refused_commands(device.vendor.as_str());
+                    cards::save(&root, device, text, &refused).map_err(ToolError::Failed)
+                }
                 None => Ok(cards::read(&root, device)
                     .unwrap_or_else(|| "esse equipamento ainda não tem ficha".into())),
             };
@@ -6625,6 +6628,21 @@ fn refused_scope(id: &str) -> String {
         .and_then(|(v, _, _)| v)
         .map(|v| format!("vendor:{v}"))
         .unwrap_or_else(|| format!("session:{id}"))
+}
+
+/// Every command a device of this vendor has refused.
+fn refused_commands(vendor: &str) -> Vec<String> {
+    let Ok(mut guard) = REFUSED.lock() else {
+        return Vec::new();
+    };
+    let map = guard.get_or_insert_with(|| {
+        let mut m = HashMap::new();
+        refused_load(&mut m);
+        m
+    });
+    map.get(&format!("vendor:{vendor}"))
+        .map(|cmds| cmds.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Why a device of this session's vendor already refused `cmd`, if one did.

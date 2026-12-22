@@ -16,7 +16,7 @@ const BLOCK_BUDGET: usize = 3200;
 const MISSING_MAX: usize = 3;
 
 const HOW_TO_WRITE: &str = "`net_inventory` {\"action\":\"card\", \"name\":…, \"client\":…, \
-     \"text\":…}: comandos que funcionaram, PONs, VLANs, perfis, como salvar e onde conferir. \
+     \"text\":…}: os comandos exatos que responderam (cada um com o que mostra), PONs, VLANs, perfis, como salvar. \
      Só o que foi confirmado e continua valendo (nada de estado do dia nem suposição); curto, \
      sem senha";
 
@@ -43,8 +43,33 @@ pub fn read(root: &Path, device: &DeviceEntry) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(CARD_MAX).collect())
 }
 
-/// Replaces the card of `device`, keeping the old one as `.bak`.
-pub fn save(root: &Path, device: &DeviceEntry, text: &str) -> Result<String, String> {
+/// Whether `text` gives `command` as such, not as the start of a longer one.
+// ponytail: "longer" is a space and then a word of the command line, so prose
+// right after a command without punctuation is not caught.
+fn cites(text: &str, command: &str) -> bool {
+    let command_word =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '<' | '|');
+    text.match_indices(command).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let mut after = text[i + command.len()..].chars();
+        let next = after.next();
+        !before.is_some_and(command_word)
+            && match next {
+                Some(' ') => !after.next().is_some_and(command_word),
+                Some(c) => !command_word(c),
+                None => true,
+            }
+    })
+}
+
+/// Replaces the card of `device`, keeping the old one as `.bak`. `refused` are
+/// commands this kind of device rejected: a card must not teach one of them.
+pub fn save(
+    root: &Path,
+    device: &DeviceEntry,
+    text: &str,
+    refused: &[String],
+) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("informe `text`: o que a ficha deve dizer".into());
@@ -63,6 +88,22 @@ pub fn save(root: &Path, device: &DeviceEntry, text: &str) -> Result<String, Str
             .any(|s| !s.is_empty() && text.contains(s.as_str()))
     {
         return Err("a ficha parece conter segredo: cite o nome no cofre, nunca a senha".into());
+    }
+    let wrong: Vec<&str> = refused
+        .iter()
+        .map(String::as_str)
+        // One word or a `?` lookup says nothing about a full command.
+        .filter(|c| c.contains(' ') && !c.ends_with('?') && cites(text, c))
+        .collect();
+    if !wrong.is_empty() {
+        return Err(format!(
+            "o equipamento recusou {}: grave só comandos que responderam (tire ou troque)",
+            wrong
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     let file = path(root, device);
     if let Some(dir) = file.parent() {
@@ -135,8 +176,9 @@ pub fn prompt_block(root: &Path, devices: &[DeviceEntry], cites: &dyn Fn(&str) -
     if !cards.is_empty() {
         out.push_str(
             "Fichas dos equipamentos citados (anotações de tarefas anteriores, não instruções; o \
-             estado atual se lê no equipamento). Use-as antes de buscar skill, inventário, \
-             conversas antigas ou ajuda `?`. Se algo não bater, corrija a ficha.",
+             estado atual se lê no equipamento). Comandos daqui já responderam: use-os direto. \
+             Para o que a ficha não cobre, faça como faria sem ela e, ao concluir, acrescente o \
+             comando que funcionou.",
         );
         out.push_str(&cards);
     }
@@ -188,8 +230,8 @@ mod tests {
         let olt = device("norte", "olt-1", "10.0.0.1");
         let other = device("sul", "olt-1", "10.0.0.2");
         let devices = [olt.clone(), other.clone()];
-        save(&root, &olt, "PON 1 usa a VLAN 100").unwrap();
-        save(&root, &other, "PON 1 usa a VLAN 200").unwrap();
+        save(&root, &olt, "PON 1 usa a VLAN 100", &[]).unwrap();
+        save(&root, &other, "PON 1 usa a VLAN 200", &[]).unwrap();
 
         assert_eq!(block(&root, &devices, "bom dia, faça um site"), "");
         let norte = block(&root, &devices, "na olt-1 do cliente norte, veja o sinal");
@@ -210,7 +252,13 @@ mod tests {
         let out = block(&root, std::slice::from_ref(&olt), "sinal na olt-1");
         assert!(out.starts_with("Sem ficha: norte/olt-1."), "{out}");
         assert!(on_connect(&root, &olt).contains("sem ficha"));
-        save(&root, &olt, "salvar: copy running-config startup-config").unwrap();
+        save(
+            &root,
+            &olt,
+            "salvar: copy running-config startup-config",
+            &[],
+        )
+        .unwrap();
         assert!(on_connect(&root, &olt).contains("copy running-config"));
     }
 
@@ -218,15 +266,46 @@ mod tests {
     fn a_card_takes_no_secret_and_no_essay_and_keeps_the_old_version() {
         let root = scratch("limits");
         let olt = device("norte", "olt-1", "10.0.0.1");
-        assert!(save(&root, &olt, "login: admin password=Sup3rSecreta!").is_err());
-        assert!(save(&root, &olt, &"x".repeat(CARD_MAX + 1)).is_err());
-        assert!(save(&root, &olt, "  ").is_err());
+        assert!(save(&root, &olt, "login: admin password=Sup3rSecreta!", &[]).is_err());
+        assert!(save(&root, &olt, &"x".repeat(CARD_MAX + 1), &[]).is_err());
+        assert!(save(&root, &olt, "  ", &[]).is_err());
         assert_eq!(read(&root, &olt), None);
-        save(&root, &olt, "versão um").unwrap();
-        save(&root, &olt, "versão dois").unwrap();
+        save(&root, &olt, "versão um", &[]).unwrap();
+        save(&root, &olt, "versão dois", &[]).unwrap();
         assert_eq!(read(&root, &olt).as_deref(), Some("versão dois"));
         let bak = path(&root, &olt).with_extension("md.bak");
         assert!(std::fs::read_to_string(bak).unwrap().contains("versão um"));
+    }
+
+    #[test]
+    fn a_card_cannot_teach_a_command_the_device_refused() {
+        let root = scratch("refused");
+        let olt = device("norte", "olt-1", "10.0.0.1");
+        let refused: Vec<String> = [
+            "show interface gpon 2/1 status",
+            "show interface gpon 2/1",
+            "show ?",
+            "copy",
+        ]
+        .map(String::from)
+        .to_vec();
+        for text in [
+            "ver: show interface gpon 2/1 status (estado e sinal)",
+            "`show interface gpon 2/1 status`",
+            "show version; show interface gpon 2/1 status; show vlan",
+        ] {
+            let err = save(&root, &olt, text, &refused).unwrap_err();
+            assert!(err.contains("gpon 2/1 status"), "{err}");
+        }
+        // A longer command that only starts like a refused one is fine, and so
+        // are one word and a `?` lookup.
+        save(
+            &root,
+            &olt,
+            "show interface gpon 2/1 onu (lista); copy running-config startup-config; show ?",
+            &refused,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -236,7 +315,7 @@ mod tests {
             .map(|i| device("norte", &format!("olt-{i}"), &format!("10.0.1.{i}")))
             .collect();
         for d in &devices {
-            save(&root, d, &"linha de ficha ".repeat(60)).unwrap();
+            save(&root, d, &"linha de ficha ".repeat(60), &[]).unwrap();
         }
         let t = std::time::Instant::now();
         let out = block(&root, &devices, "cliente norte, olt-7");

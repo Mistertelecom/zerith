@@ -16,8 +16,9 @@ const BLOCK_BUDGET: usize = 3200;
 const MISSING_MAX: usize = 3;
 
 const HOW_TO_WRITE: &str = "`net_inventory` {\"action\":\"card\", \"name\":…, \"client\":…, \
-     \"text\":…}: comandos que funcionaram, PONs, VLANs, perfis, como salvar e onde conferir; \
-     curto, sem senha";
+     \"text\":…}: comandos que funcionaram, PONs, VLANs, perfis, como salvar e onde conferir. \
+     Só o que foi confirmado e continua valendo (nada de estado do dia nem suposição); curto, \
+     sem senha";
 
 fn path(root: &Path, device: &DeviceEntry) -> PathBuf {
     let part = |s: &str| sanitize_path_component(&s.to_lowercase());

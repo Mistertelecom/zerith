@@ -2624,7 +2624,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
              Use para achar host, usuário e VPN.",
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "description": "list (padrão) | upsert | upsert_client | remove | save_vpn | card"},
-                "text": {"type": "string", "description": "card: comandos que funcionaram, PONs, VLANs, perfis, como salvar (até 1500 caracteres, sem senha)"},
+                "text": {"type": "string", "description": "card: comandos, PONs, VLANs, perfis, como salvar; só o confirmado e duradouro (até 1500 caracteres, sem senha)"},
                 "name": {"type": "string", "description": "nome do equipamento/VM (ex.: core-01, pve-01, olt-centro)"},
                 "client": {"type": "string", "description": "nome do cliente/empresa (ex.: TelecomSul, HospitalVida)"},
                 "site": {"type": "string", "description": "POP / Datacenter / Filial (ex.: DC-Curitiba, POP-Norte)"},

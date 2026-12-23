@@ -35,7 +35,7 @@ const VERSION_FILES = [
     write: (s, v) =>
       s
         .replace(/Release v\d+\.\d+\.\d+/g, `Release v${v}`)
-        .replace(/version-v\d+\.\d+\.\d+-/g, `version-v${v}-`),
+        .replace(/(version|release)-v\d+\.\d+\.\d+-/g, `$1-v${v}-`),
   },
   {
     path: "crates/zerith-desktop/frontend/package.json",

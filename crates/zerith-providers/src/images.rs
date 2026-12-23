@@ -286,11 +286,6 @@ mod tests {
         assert_eq!(a["messages"][0]["content"][2]["source"]["type"], "base64");
         let c = crate::codex::body(&req, false);
         assert_eq!(c["input"][0]["content"][1]["type"], "input_image");
-        let g = crate::antigravity::body(&req, None);
-        assert_eq!(
-            g["request"]["contents"][0]["parts"][1]["inlineData"]["data"],
-            "iVBORw0KGgo="
-        );
 
         // a plain user message keeps the plain string content
         let plain = ChatRequest::new("m", vec![ChatMessage::user("oi")]);
@@ -307,14 +302,6 @@ mod tests {
         assert_eq!(sa["messages"][0]["content"].as_array().unwrap().len(), 1);
         let sc = crate::codex::body(&syn_req, false);
         assert_eq!(sc["input"][0]["content"].as_array().unwrap().len(), 1);
-        let sg = crate::antigravity::body(&syn_req, None);
-        assert_eq!(
-            sg["request"]["contents"][0]["parts"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     #[test]

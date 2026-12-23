@@ -9,7 +9,7 @@
 //! request header, never to a log or an error message.
 
 mod anthropic;
-mod antigravity;
+pub mod antigravity;
 pub mod bili;
 mod codex;
 mod config;
@@ -429,11 +429,6 @@ mod reasoning_effort_tests {
         let anth_off = anthropic::body(&off, false);
         assert!(anth_off.get("thinking").is_none());
         assert!(anth_off.get("temperature").is_some());
-        assert!(antigravity::body(&off, None)
-            .get("request")
-            .and_then(|r| r.get("generationConfig"))
-            .and_then(|g| g.get("thinkingConfig"))
-            .is_none());
 
         for (level, budget) in [("low", 2048u32), ("medium", 8192), ("high", 16384)] {
             let req = ChatRequest::new("claude-sonnet-4-5", vec![ChatMessage::user("oi")])
@@ -458,12 +453,6 @@ mod reasoning_effort_tests {
             assert!(
                 anth["max_tokens"].as_u64().unwrap() >= u64::from(budget) + 1024,
                 "Anthropic requires max_tokens > budget_tokens"
-            );
-
-            let ag = antigravity::body(&req, Some("proj-1"));
-            assert_eq!(
-                ag["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-                json!(budget)
             );
         }
     }

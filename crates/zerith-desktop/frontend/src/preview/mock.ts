@@ -984,7 +984,9 @@ export function installMock(theme: string) {
             ? { tool: "claude-code", minutes: 47 }
             : a.account === "codex"
               ? { tool: "codex", minutes: 0 }
-              : null;
+              : a.account === "antigravity"
+                ? { tool: "antigravity", minutes: 1 }
+                : null;
         case "routing":
           return {
             main_model: "claude-assinatura:claude-sonnet-5-5",
@@ -1058,31 +1060,14 @@ export function installMock(theme: string) {
           if (a.account === "antigravity")
             return {
               email: null,
-              plan: "Claude and GPT models",
-              five_hour: w(0, 4),
-              seven_day: w(0.2, 117),
+              plan: null,
+              five_hour: null,
+              seven_day: null,
               buckets: [
-                {
-                  group: "Claude and GPT models",
-                  label: "Semanal",
-                  window: w(0.2, 117),
-                },
-                {
-                  group: "Claude and GPT models",
-                  label: "Sessão (5 h)",
-                  window: w(0, 4),
-                },
-                ...[
-                  "Claude Opus 5.5 (High)",
-                  "Claude Sonnet 5.5 (High)",
-                  "Gemini 3 Flash",
-                  "Gemini 3.1 Flash Image",
-                  "GPT-OSS 120B (Medium)",
-                ].map((m, i) => ({
-                  group: "Modelos",
-                  label: m,
-                  window: w([12, 74, 0, 35, 93][i], 4),
-                })),
+                { group: "Gemini Models", label: "Semanal", window: w(99.2, 40) },
+                { group: "Gemini Models", label: "Sessão (5 h)", window: w(2, 5) },
+                { group: "Claude and GPT models", label: "Semanal", window: w(0, 117) },
+                { group: "Claude and GPT models", label: "Sessão (5 h)", window: w(1, 4) },
               ],
             };
           if (a.account === "codex")

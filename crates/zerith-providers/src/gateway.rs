@@ -173,6 +173,7 @@ pub fn is_context_overflow(err: &ProviderError) -> bool {
 /// um erro de failover.
 pub fn suggested_cooldown_ms(err: &ProviderError) -> u64 {
     match err {
+        ProviderError::RateLimited { body, .. } if crate::antigravity::only_one_family(body) => 0,
         ProviderError::RateLimited {
             retry_after_ms: Some(ms),
             ..

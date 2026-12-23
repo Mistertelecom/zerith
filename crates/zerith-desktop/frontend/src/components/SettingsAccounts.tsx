@@ -61,12 +61,14 @@ const WINDOW_H = 5;
 const OAUTH_TOOLS: Record<string, string> = {
   "claude-code": "Assinatura Claude Pro ou Max",
   codex: "Assinatura ChatGPT Plus ou Pro",
-  antigravity: "Conta Google · Gemini",
+  antigravity: "Conta Google · Antigravity CLI oficial",
   muse: "Conta muse.ai · Muse Spark (protocolo não oficial)",
 };
 
 /** Logins captured from Zerith's own browser window (cookies), not OAuth. */
 const BROWSER_CAPTURE = new Set(["muse"]);
+/** The login stays inside the provider's own command line (Google's `agy`). */
+const OWN_CLI = new Set(["antigravity"]);
 
 type OAuthState = { tool: string; minutes: number } | null;
 
@@ -89,7 +91,7 @@ function OAuthPill({ state }: { state: OAuthState | undefined }) {
     );
   // Muse's short session tokens are re-minted from the stored cookies on
   // each connection: their expiry says nothing about the login
-  if (BROWSER_CAPTURE.has(state.tool))
+  if (BROWSER_CAPTURE.has(state.tool) || OWN_CLI.has(state.tool))
     return (
       <span className="badge ok">
         <span className="dot ok" />
@@ -1090,6 +1092,12 @@ function ConnectSheet(p: {
                   valem e a conta pode ser limitada. Não é a API de modelos da
                   Meta (dev.meta.ai).
                 </p>
+              ) : tool && OWN_CLI.has(tool) ? (
+                <p className="sheet-lead">
+                  O Zerith usa o programa oficial do Google (agy), com o login
+                  que já está nele. Se ainda não houver login, o navegador abre
+                  para você entrar. O Zerith não lê nem guarda a credencial.
+                </p>
               ) : (
                 <p className="sheet-lead">
                   O botão abre o navegador para você entrar com a sua conta (
@@ -1097,6 +1105,9 @@ function ConnectSheet(p: {
                   cofre do sistema.
                 </p>
               )}
+              {/* one login per command line: a second id would be the same account */}
+              {tool && OWN_CLI.has(tool) && linked.length ? null : (
+                <>
               <Field
                 label="ID da conta"
                 value={form.id}
@@ -1119,9 +1130,13 @@ function ConnectSheet(p: {
                 )}
                 {linked.length
                   ? "Conectar outra conta"
-                  : "Conectar com o navegador"}
+                  : tool && OWN_CLI.has(tool)
+                    ? "Conectar pelo CLI oficial"
+                    : "Conectar com o navegador"}
               </button>
-              {tool && BROWSER_CAPTURE.has(tool) ? null : (
+                </>
+              )}
+              {tool && (BROWSER_CAPTURE.has(tool) || OWN_CLI.has(tool)) ? null : (
                 <>
                   {/* 9router's way for Claude: take the CLI's saved token, no browser */}
                   <button
@@ -1148,6 +1163,7 @@ function ConnectSheet(p: {
               )}
               {/* a second subscription: paste the other machine's .credentials.json;
                   Muse: the Cookie header of a signed-in muse.ai tab */}
+              {tool && OWN_CLI.has(tool) ? null : (
               <details className="paste-cred">
                 <summary>
                   {tool && BROWSER_CAPTURE.has(tool)
@@ -1180,6 +1196,7 @@ function ConnectSheet(p: {
                   Importar credencial colada
                 </button>
               </details>
+              )}
             </>
           ) : (
             <div className="form">
@@ -1724,9 +1741,7 @@ export function QuotaTab(p: {
     .filter(
       (a) =>
         a.enabled &&
-        isOauth(a) &&
-        a.oauth_tool !== "antigravity" &&
-        a.provider !== "antigravity",
+        isOauth(a),
     )
     .sort((a, b) => a.priority - b.priority);
   const keys = p.accounts.filter((a) => a.enabled && !isOauth(a));
@@ -1750,7 +1765,7 @@ export function QuotaTab(p: {
         <EmptyState
           icon={Gauge}
           title="Nenhuma assinatura conectada"
-          text="Conecte Claude Code, Codex ou Muse em Contas."
+          text="Conecte Claude Code, Codex, Antigravity ou Muse em Contas."
         />
       ) : null}
       {subs.map((a) => {

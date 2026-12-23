@@ -716,9 +716,6 @@ fn fetch_oauth_account_quota(
     if let Ok(Some(c)) =
         zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account_id)
     {
-        if c.tool == OAuthTool::Antigravity {
-            return Ok(Quota::default());
-        }
         if c.tool == OAuthTool::Muse {
             return zerith_runtime::muse_plan_quota(account_id, &c, store);
         }
@@ -757,11 +754,6 @@ fn quota_entry_for_account(
     };
 
     if acc.auth == SettingsAuthMode::Oauth {
-        let is_antigravity = acc.oauth_tool.as_deref() == Some("antigravity")
-            || acc.provider.eq_ignore_ascii_case("antigravity");
-        if is_antigravity {
-            return None;
-        }
         let tool = acc
             .oauth_tool
             .clone()
@@ -1152,7 +1144,9 @@ mod tests {
         assert!(!serialized.contains("access_token"));
         assert!(!serialized.contains("refresh_token"));
 
-        assert!(quota_entry_for_account(&antig_acc, None, 1000, &|_, _| Ok(q.clone())).is_none());
+        let out_antig = quota_entry_for_account(&antig_acc, None, 1000, &|_, _| Ok(q.clone()))
+            .expect("antigravity reads its plan through agy");
+        assert_eq!(out_antig["buckets"][0]["utilization"], 42.5);
     }
 
     #[test]

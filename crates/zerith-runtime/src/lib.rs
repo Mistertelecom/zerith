@@ -1412,6 +1412,10 @@ pub fn hydrate_oauth_with(
         &zerith_providers::OAuthCredential,
     ) -> std::result::Result<zerith_providers::OAuthCredential, String>,
 ) -> Option<zerith_providers::OAuthCredential> {
+    // `agy` keeps its own login: there is nothing to look up or renew.
+    if acc.oauth_tool.as_deref() == Some("antigravity") {
+        return Some(zerith_providers::antigravity::credential());
+    }
     let load = || {
         zerith_core::secrets::load_oauth(store, &acc.id)
             .ok()

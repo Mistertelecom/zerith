@@ -143,7 +143,7 @@ mod tests {
         assert!(!routable(&sub), "Claude subscription stays direct");
         let mut gem = ProviderConfig::new(ProviderKind::Gemini);
         gem.protocol = Protocol::Gemini;
-        assert!(!routable(&gem), "Gemini wire is not proxied");
+        assert!(!routable(&gem), "agy is not an HTTP endpoint");
     }
 
     #[test]

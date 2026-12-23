@@ -14,7 +14,7 @@ O Zerith fala diretamente com APIs **OpenAI-compatible** (`POST {base}/chat/comp
 | `ollama` | OpenAI | `http://localhost:11434/v1` | não |
 | `lmstudio` (alias `lm-studio`) | OpenAI | `http://localhost:1234/v1` | não |
 | `codex` | Responses | `https://chatgpt.com/backend-api/codex` | OAuth (assinatura) |
-| `antigravity` | Gemini `v1internal` | `https://daily-cloudcode-pa.googleapis.com` | OAuth (assinatura) |
+| `antigravity` | CLI oficial `agy` (JSON por entrada/saída padrão) | nenhuma: quem fala com o Google é o `agy` | login do próprio `agy` |
 | `muse` | muse.ai (Noise sobre WebSocket, **não oficial**) | `https://muse.ai` | login do navegador (sua conta) |
 | `custom` | configurável | defina `ZERITH_BASE_URL` ou `base_url` | sim |
 

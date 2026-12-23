@@ -1,235 +1,718 @@
-//! `daily-cloudcode-pa.googleapis.com/v1internal`: what an Antigravity
-//! subscription answers on, the same endpoint and headers 9router uses.
+//! An Antigravity subscription, through Google's own command line (`agy`).
 //!
-//! Gemini's wire, wrapped: `{model, project?, request: {contents,
-//! systemInstruction, tools, generationConfig}}`, answered as SSE where every
-//! `data:` is `{response: {candidates, usageMetadata}}`. Only the `daily`
-//! host lists Gemini 4 (Hydrogen, Argon); the stable one stops at 3.x.
+//! Zerith never sees the login: `agy` signs in, keeps the credential and talks
+//! to Google. Zerith writes one JSON line per message on its stdin and reads
+//! the answer as JSON lines (`--input-format stream-json`).
+//!
+//! `agy` is an agent with tools of its own. Its commands and files are denied
+//! by rule ([`SETTINGS`]), because whatever runs on this machine goes through
+//! Zerith's tools and Zerith's permissions. Zerith's tools travel in the
+//! prompt, with the contract Muse already uses ([`crate::muse::tools`]).
+//!
+//! Starting `agy` takes about four seconds, so a conversation keeps its
+//! process: later steps send only what is new and answer in about two.
 
+use crate::muse::{chat, tools};
+use crate::oauth::{ModelInfo, Quota, QuotaBucket, QuotaWindow};
 use crate::{
-    Cancel, ChatRequest, Client, Completion, ProviderError, Result, Role, StreamEvent, ToolCall,
-    Usage,
+    Cancel, ChatRequest, Client, Completion, OAuthCredential, OAuthTool, ProviderError, Result,
+    StreamEvent, Usage,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-pub const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
-/// Without an Antigravity user agent the API answers 403 "no valid license".
-pub const USER_AGENT: &str = "antigravity/hub/2.24.0 windows/amd64";
-// Google's `resource:method`, so the version sits in the path, not the base.
-const PATH: &str = "v1internal:streamGenerateContent?alt=sse";
-/// Gemini 3+ refuses a replayed `functionCall` without a thought signature.
-/// The real one is not kept across turns; this value is the documented way to
-/// say so, and is what 9router sends too.
-const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
+pub const SITE: &str = "https://antigravity.google";
+pub const INSTALL: &str = "irm https://antigravity.google/cli/install.ps1 | iex";
 
-pub(crate) fn body(req: &ChatRequest, project: Option<&str>) -> Value {
-    let image_turns =
-        crate::images::active_image_message_indices(&req.messages, crate::images::MAX_IMAGE_TURNS);
-    let mut system = Vec::new();
-    let mut contents: Vec<Value> = Vec::new();
-    // tool_call_id → name: a functionResponse must repeat the call's name
-    let mut names = std::collections::HashMap::new();
-    for (idx, m) in req.messages.iter().enumerate() {
-        let (role, parts) = match m.role {
-            Role::System => {
-                system.push(json!({"text": m.content}));
-                continue;
-            }
-            Role::User => {
-                let mut parts = vec![json!({"text": m.content})];
-                if !m.synthetic && image_turns.contains(&idx) {
-                    parts.extend(
-                        crate::images::local_images(&m.content)
-                            .iter()
-                            .map(|i| json!({"inlineData": {"mimeType": i.mime, "data": i.data}})),
-                    );
+/// Deny wins over ask and allow, and `strict` asks for everything else, which
+/// nobody is there to grant. This holds for `agy`'s own subagents too.
+const SETTINGS: &str = r#"{"toolPermission":"strict","permissions":{"allow":[],"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
+
+const OWN_TOOLS: &str = "[Environment]\nThe tools built into this command line are blocked here and calling them only wastes time. The only tools you have are the ones listed under [Tools], called with the JSON described there.";
+
+/// `agy` cuts a message near 192,000 bytes and only the model is told. Longer
+/// ones go in parts.
+const MAX_MESSAGE: usize = 180_000;
+/// Live processes (about 240 MB each) and how long an idle one stays.
+const MAX_LIVE: usize = 3;
+const IDLE: Duration = Duration::from_secs(300);
+/// The plan is not read more often than this, whoever asks.
+const QUOTA_TTL: Duration = Duration::from_secs(600);
+const LOGIN_WINDOW: Duration = Duration::from_secs(300);
+
+// --- the program ---------------------------------------------------------------
+
+/// How to start `agy`. Tests start themselves instead.
+#[derive(Clone, Debug)]
+struct Launch {
+    bin: PathBuf,
+    lead: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Launch {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(&self.bin);
+        c.args(&self.lead)
+            .args(args)
+            .envs(self.env.iter().cloned())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped());
+        // an empty folder: `agy` reads the project files of where it starts
+        let dir = std::env::temp_dir().join("zerith-agy");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            c.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        c
+    }
+
+    /// Runs to the end, or is stopped at `limit`. (exit ok, what it printed)
+    fn run(&self, args: &[&str], limit: Duration) -> std::result::Result<(bool, String), String> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("o agy não abriu: {e}"))?;
+        let out = drain(child.stdout.take());
+        let err = drain(child.stderr.take());
+        let end = Instant::now() + limit;
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("o agy não respondeu a tempo".into());
                 }
-                ("user", parts)
-            }
-            Role::Assistant => {
-                let mut parts = Vec::new();
-                if !m.content.is_empty() {
-                    parts.push(json!({"text": m.content}));
-                }
-                for c in &m.tool_calls {
-                    names.insert(c.id.clone(), c.name.clone());
-                    let args: Value = serde_json::from_str::<Value>(&c.arguments)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    parts.push(json!({
-                        "functionCall": {"name": c.name, "args": args, "id": c.id},
-                        "thoughtSignature": SKIP_SIGNATURE,
-                    }));
-                }
-                ("model", parts)
-            }
-            Role::Tool => {
-                let id = m.tool_call_id.clone().unwrap_or_default();
-                let part = json!({"functionResponse": {
-                    "name": names.get(&id).cloned().unwrap_or_default(),
-                    "id": id,
-                    "response": {"output": m.content},
-                }});
-                ("user", vec![part])
             }
         };
-        if parts.is_empty() {
+        let text = out.join().unwrap_or_default();
+        let err = err.join().unwrap_or_default();
+        Ok((ok, if ok { text } else { format!("{text}\n{err}") }))
+    }
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut raw);
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    })
+}
+
+/// Where Google's installer puts it, then `PATH`.
+pub fn find() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(Path::new(&d).join("agy").join("bin"));
+    }
+    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        dirs.push(Path::new(&h).join(".local").join("bin"));
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn launch() -> std::result::Result<Launch, String> {
+    let bin = find().ok_or_else(|| {
+        format!("o Antigravity CLI (agy) não está instalado; no PowerShell: {INSTALL}")
+    })?;
+    Ok(Launch {
+        bin,
+        lead: Vec::new(),
+        env: Vec::new(),
+    })
+}
+
+/// What the vault keeps for this account: a mark, with nothing secret in it.
+pub fn credential() -> OAuthCredential {
+    OAuthCredential {
+        access_token: String::new(),
+        refresh_token: None,
+        expires_at: i64::MAX,
+        account_id: None,
+        tool: OAuthTool::Antigravity,
+        imported: Some(false),
+    }
+}
+
+/// Uses the login `agy` already has, or lets it open the browser for one.
+pub fn login() -> std::result::Result<OAuthCredential, String> {
+    let l = launch()?;
+    if !l.run(&["login", "--status"], Duration::from_secs(30))?.0 {
+        let (ok, text) = l.run(&["login"], LOGIN_WINDOW)?;
+        if !ok {
+            return Err(format!(
+                "o login do agy não terminou; em um terminal, rode \"{}\" login. {}",
+                l.bin.display(),
+                short(&text)
+            ));
+        }
+    }
+    Ok(credential())
+}
+
+pub fn models() -> std::result::Result<Vec<ModelInfo>, String> {
+    let (ok, text) = launch()?.run(&["models"], Duration::from_secs(40))?;
+    if !ok {
+        return Err(short(&text));
+    }
+    Ok(parse_models(&text))
+}
+
+/// `<id>\t<name>` per line, after a line of progress.
+fn parse_models(text: &str) -> Vec<ModelInfo> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(id, name)| (id.trim(), name.trim()))
+        .filter(|(id, name)| !id.is_empty() && !id.contains(' ') && !name.is_empty())
+        .map(|(id, name)| ModelInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+        })
+        .collect()
+}
+
+fn short(text: &str) -> String {
+    text.trim().chars().take(400).collect()
+}
+
+// --- quota -----------------------------------------------------------------------
+
+static QUOTA: Mutex<Option<(Instant, Quota)>> = Mutex::new(None);
+
+/// The plan as `agy usage` reports it. Holding the lock while it runs keeps
+/// two screens from asking twice.
+pub fn quota() -> std::result::Result<Quota, String> {
+    let mut slot = QUOTA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, q)) = slot.as_ref() {
+        if at.elapsed() < QUOTA_TTL {
+            return Ok(q.clone());
+        }
+    }
+    let (ok, text) = launch()?.run(&["usage", "--json"], Duration::from_secs(40))?;
+    if !ok {
+        return Err(short(&text));
+    }
+    let q = parse_quota(&text).ok_or("o agy não informou a cota")?;
+    *slot = Some((Instant::now(), q.clone()));
+    Ok(q)
+}
+
+fn parse_quota(text: &str) -> Option<Quota> {
+    let v: Value = text
+        .lines()
+        .find_map(|l| serde_json::from_str(l.trim()).ok())?;
+    let mut q = Quota::default();
+    for g in v["command"]["data"]["groups"].as_array()? {
+        let group = g["name"].as_str().unwrap_or("Modelos");
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            let Some(left) = b["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            let label = match b["window"].as_str() {
+                Some("weekly") => "Semanal",
+                Some("5h") => "Sessão (5 h)",
+                _ => b["name"].as_str().unwrap_or("Limite"),
+            };
+            q.buckets.push(QuotaBucket {
+                group: group.to_string(),
+                label: label.to_string(),
+                window: QuotaWindow {
+                    utilization: ((1.0 - left) * 100.0).clamp(0.0, 100.0),
+                    resets_at: b["reset_time"].as_str().map(str::to_string),
+                    resets_at_epoch: None,
+                },
+            });
+        }
+    }
+    (!q.buckets.is_empty()).then_some(q)
+}
+
+/// Google's models share one allowance and the others share another.
+fn family(model: &str) -> &'static str {
+    if model.starts_with("gemini") {
+        "Gemini"
+    } else {
+        "Claude e GPT"
+    }
+}
+
+/// Family -> (when to try again, when the plan resets). `agy` has said "quota
+/// reached, resets in 39 h" and answered minutes later, so its word holds only
+/// for [`SPENT_FOR`].
+type Spent = HashMap<&'static str, (Instant, Instant)>;
+static SPENT: Mutex<Option<Spent>> = Mutex::new(None);
+const SPENT_FOR: Duration = Duration::from_secs(600);
+
+fn spent_for(model: &str) -> Option<Duration> {
+    let map = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let (again, reset) = *map.as_ref()?.get(family(model))?;
+    let now = Instant::now();
+    (now < again).then(|| reset.saturating_duration_since(now))
+}
+
+const SPENT_BODY: &str = "antigravity: cota do grupo ";
+
+fn spent_error(model: &str, wait: Duration) -> ProviderError {
+    ProviderError::RateLimited {
+        retry_after_ms: Some(wait.as_millis() as u64),
+        body: format!("{SPENT_BODY}{} esgotada", family(model)),
+    }
+}
+
+/// One family ran out: the account's other models still answer, so it is not
+/// put on cooldown ([`crate::gateway::suggested_cooldown_ms`]).
+pub(crate) fn only_one_family(body: &str) -> bool {
+    body.starts_with(SPENT_BODY)
+}
+
+/// "Resets in 39h57m21s."
+fn reset_in(text: &str) -> Option<Duration> {
+    let rest = text.split("Resets in ").nth(1)?;
+    let (mut secs, mut n) = (0u64, 0u64);
+    for c in rest.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                n = n.saturating_mul(10).saturating_add(c as u64 - '0' as u64);
+                continue;
+            }
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => break,
+        };
+        secs = secs.saturating_add(n.saturating_mul(unit));
+        n = 0;
+    }
+    (secs > 0).then(|| Duration::from_secs(secs.min(8 * 86_400)))
+}
+
+fn failure(model: &str, text: &str) -> ProviderError {
+    let low = text.to_ascii_lowercase();
+    if low.contains("quota") || low.contains("resource_exhausted") {
+        let wait = reset_in(text).unwrap_or(Duration::from_secs(600));
+        SPENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                family(model),
+                (Instant::now() + wait.min(SPENT_FOR), Instant::now() + wait),
+            );
+        // the next look at the plan must not show the old numbers
+        if let Ok(mut q) = QUOTA.try_lock() {
+            *q = None;
+        }
+        return spent_error(model, wait);
+    }
+    let status = if low.contains("authentication required") || low.contains("not signed in") {
+        401
+    } else if low.contains("unknown model") || low.contains("model not found") {
+        404
+    } else {
+        502
+    };
+    ProviderError::Http {
+        status,
+        body: format!("antigravity: {}", short(text)),
+    }
+}
+
+// --- one live conversation -------------------------------------------------------
+
+struct Live {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr: Arc<Mutex<String>>,
+    thread: Option<chat::ThreadState>,
+    /// `agy` counts the whole conversation; the last count, to take off.
+    counted: Usage,
+    used: Instant,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // closing stdin ends it; the kill is for one stuck in a turn
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Live {
+    fn start(l: &Launch, model: &str) -> Result<Self> {
+        let mut child = l
+            .command(&[
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                model,
+                "--settings",
+                SETTINGS,
+                "--disable-slash-commands",
+                // without it `agy` leaves a server running after it ends
+                "--no-server",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| ProviderError::Transport(format!("o agy não abriu: {e}")))?;
+        let (tx, lines) = std::sync::mpsc::channel();
+        if let Some(out) = child.stdout.take() {
+            std::thread::spawn(move || {
+                for l in BufReader::new(out).split(b'\n').map_while(|l| l.ok()) {
+                    if tx.send(String::from_utf8_lossy(&l).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(err) = child.stderr.take() {
+            let keep = Arc::clone(&stderr);
+            std::thread::spawn(move || {
+                for l in BufReader::new(err).split(b'\n').map_while(|l| l.ok()) {
+                    let mut s = keep.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.len() < 4_000 {
+                        s.push_str(&String::from_utf8_lossy(&l));
+                        s.push('\n');
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            stderr,
+            thread: None,
+            counted: Usage::default(),
+            used: Instant::now(),
+        })
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// One message, one answer. `quiet` is how long it may say nothing.
+    fn turn(
+        &mut self,
+        model: &str,
+        message: &str,
+        cancel: &Cancel,
+        quiet: Duration,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Usage> {
+        let line = format!(
+            "{}\n",
+            json!({"event": "user", "message": {"content": message}})
+        );
+        let gone = |s: &Self| {
+            // the reason is printed just before it ends
+            std::thread::sleep(Duration::from_millis(100));
+            let why = s.stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if why.trim().is_empty() {
+                ProviderError::Transport("o agy fechou sem responder".into())
+            } else {
+                failure(model, &why)
+            }
+        };
+        let sent = self
+            .stdin
+            .as_mut()
+            .map(|i| i.write_all(line.as_bytes()).and_then(|_| i.flush()));
+        if !matches!(sent, Some(Ok(()))) {
+            return Err(gone(self));
+        }
+        let mut spoke = false;
+        let mut last = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
+            let raw = match self.lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(l) => l,
+                Err(RecvTimeoutError::Timeout) if last.elapsed() < quiet => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(ProviderError::Transport("o agy parou de responder".into()))
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(gone(self)),
+            };
+            last = Instant::now();
+            let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
+                continue;
+            };
+            if let Some(d) = v["step_update"]["text_delta"].as_str() {
+                if v["step_update"]["step_type"] == "agent_response" {
+                    spoke = true;
+                    on_text(d);
+                }
+            }
+            if v["event"] != "result" {
+                continue;
+            }
+            let r = &v["result"];
+            if r["status"] != "SUCCESS" {
+                return Err(failure(
+                    model,
+                    r["error"].as_str().unwrap_or("resposta sem sucesso"),
+                ));
+            }
+            if !spoke {
+                on_text(r["response"].as_str().unwrap_or(""));
+            }
+            let total = usage(&r["usage"]);
+            let before = std::mem::replace(&mut self.counted, total.clone());
+            return Ok(minus(&total, &before));
+        }
+    }
+}
+
+/// `input_tokens` leaves the cached ones out; Zerith's prompt count has them.
+fn usage(u: &Value) -> Usage {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    let prompt = n("input_tokens") + n("cache_read_tokens");
+    let completion = n("output_tokens");
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt + completion,
+        cache_read_tokens: n("cache_read_tokens"),
+        ..Default::default()
+    }
+}
+
+fn minus(a: &Usage, b: &Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens.saturating_sub(b.prompt_tokens),
+        completion_tokens: a.completion_tokens.saturating_sub(b.completion_tokens),
+        total_tokens: a.total_tokens.saturating_sub(b.total_tokens),
+        cache_read_tokens: a.cache_read_tokens.saturating_sub(b.cache_read_tokens),
+        ..Default::default()
+    }
+}
+
+/// Cuts at a line when there is one, never inside a character.
+fn parts(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = rest[..cut].rfind('\n').filter(|n| *n > max / 2) {
+            cut = nl + 1;
+        }
+        let (a, b) = rest.split_at(cut);
+        out.push(a);
+        rest = b;
+    }
+    out.push(rest);
+    out
+}
+
+/// Every live conversation, by account, model, chat and first message.
+static LIVE: Mutex<Option<HashMap<String, Live>>> = Mutex::new(None);
+
+fn with_live<T>(f: impl FnOnce(&mut HashMap<String, Live>) -> T) -> T {
+    let mut g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(HashMap::new))
+}
+
+/// Puts a conversation back and lets go of the ones nobody uses.
+fn keep(key: String, live: Live) {
+    static SWEEPER: std::sync::Once = std::sync::Once::new();
+    let dropped = with_live(|m| {
+        m.insert(key, live);
+        let mut out = Vec::new();
+        while m.len() > MAX_LIVE {
+            let Some(old) = m.iter().min_by_key(|(_, l)| l.used).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            out.extend(m.remove(&old));
+        }
+        out
+    });
+    drop(dropped);
+    SWEEPER.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let idle: Vec<Live> = with_live(|m| {
+                let old: Vec<String> = m
+                    .iter()
+                    .filter(|(_, l)| l.used.elapsed() > IDLE)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                old.iter().filter_map(|k| m.remove(k)).collect()
+            });
+            drop(idle);
+        });
+    });
+}
+
+fn converse(
+    l: &Launch,
+    account: &str,
+    conversation: Option<&str>,
+    req: &ChatRequest,
+    cancel: &Cancel,
+    quiet: Duration,
+    on_event: &mut dyn FnMut(StreamEvent),
+) -> Result<()> {
+    if let Some(wait) = spent_for(&req.model) {
+        return Err(spent_error(&req.model, wait));
+    }
+    let key = chat::thread_key(&format!("{account}:{}", req.model), conversation, req);
+    let offered = chat::offered(req).to_vec();
+    // taken out while it works: a second request of the same chat gets its own
+    let mut live = with_live(|m| m.remove(&key));
+    if live.as_mut().is_some_and(|l| !l.alive()) {
+        live = None;
+    }
+    let mut reused = live.is_some();
+    loop {
+        let mut now = match live.take() {
+            Some(l) => l,
+            None => Live::start(l, &req.model)?,
+        };
+        let plan = chat::plan(req, now.thread.as_ref());
+        // rewritten history (a compaction) starts over in a clean process
+        if plan.fresh && now.thread.is_some() {
+            drop(now);
+            reused = false;
+            now = Live::start(l, &req.model)?;
+        }
+        let text = if plan.fresh {
+            format!("{OWN_TOOLS}\n\n{}", plan.text)
+        } else {
+            plan.text.clone()
+        };
+        let mut gate = tools::Gate::new();
+        let mut painted = false;
+        let result = {
+            let mut on_text = |t: &str| {
+                let out = if offered.is_empty() {
+                    t.to_string()
+                } else {
+                    gate.feed(t, &offered)
+                };
+                if !out.is_empty() {
+                    painted = true;
+                    on_event(StreamEvent::Delta(out));
+                }
+            };
+            say(&mut now, &req.model, &text, cancel, quiet, &mut on_text)
+        };
+        let usage = match result {
+            Ok(u) => u,
+            // a process that died while idle: once more, with everything
+            Err(ProviderError::Transport(_)) if reused && !painted => {
+                reused = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        now.thread = Some(plan.after);
+        now.used = Instant::now();
+        // a one-off (a title, a summary) has nothing to continue
+        if conversation.is_some() {
+            keep(key, now);
+        }
+        let (rest, calls) = if offered.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            gate.finish(&offered)
+        };
+        if !rest.is_empty() {
+            on_event(StreamEvent::Delta(rest));
+        }
+        let stop = if calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        if !calls.is_empty() {
+            on_event(StreamEvent::ToolCalls(calls));
+        }
+        on_event(StreamEvent::Done {
+            usage: Some(usage),
+            stop_reason: Some(stop.into()),
+        });
+        return Ok(());
+    }
+}
+
+/// Sends a message, in parts when it is longer than `agy` takes.
+fn say(
+    live: &mut Live,
+    model: &str,
+    text: &str,
+    cancel: &Cancel,
+    quiet: Duration,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Usage> {
+    let before = live.counted.clone();
+    let all = parts(text, MAX_MESSAGE);
+    let n = all.len();
+    for (i, part) in all.iter().enumerate() {
+        if i + 1 < n {
+            let m = format!("[Part {} of {n} of one long message. Do not act on it yet: reply only OK and wait for the rest.]\n{part}", i + 1);
+            live.turn(model, &m, cancel, quiet, &mut |_| {})?;
             continue;
         }
-        // Consecutive same-role turns (steering/synthetic user messages,
-        // parallel tool results, or tool result followed by user prompt) merge.
-        match contents.last_mut() {
-            Some(last) if last["role"] == role => {
-                if let Some(arr) = last["parts"].as_array_mut() {
-                    arr.extend(parts);
-                }
-            }
-            _ => contents.push(json!({"role": role, "parts": parts})),
-        }
+        let m = if n > 1 {
+            format!("[Part {n} of {n}. The message is complete: answer it as a whole.]\n{part}")
+        } else {
+            part.to_string()
+        };
+        live.turn(model, &m, cancel, quiet, on_text)?;
     }
-    let mut request = json!({"contents": contents});
-    if !system.is_empty() {
-        request["systemInstruction"] = json!({"role": "user", "parts": system});
-    }
-    if !req.tools.is_empty() {
-        let decls: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": clean_schema(t.parameters.clone()),
-                })
-            })
-            .collect();
-        request["tools"] = json!([{"functionDeclarations": decls}]);
-    }
-    let mut gen = json!({});
-    if let Some(n) = req.max_tokens {
-        gen["maxOutputTokens"] = json!(n);
-    }
-    if let Some(t) = req.temperature {
-        gen["temperature"] = json!(t);
-    }
-    if let Some(budget) = crate::thinking_budget(req.reasoning_effort.as_deref()) {
-        gen["thinkingConfig"] = json!({"thinkingBudget": budget});
-    }
-    if gen.as_object().is_some_and(|o| !o.is_empty()) {
-        request["generationConfig"] = gen;
-    }
-    let mut b = json!({"model": req.model, "userAgent": "antigravity", "request": request});
-    if let Some(p) = project.filter(|p| !p.is_empty()) {
-        b["project"] = json!(p);
-    }
-    b
+    Ok(minus(&live.counted, &before))
 }
 
-/// The API is a protobuf behind JSON: any key outside its `Schema` message
-/// (`$ref`, `const`, `exclusiveMinimum`, `propertyNames`, a list in `type`…)
-/// is a 400 for the whole turn, so one MCP server with a rich schema (rea:
-/// 1,100+ such keys) broke every request. `$ref`s are inlined from the root's
-/// `$defs`/`definitions`, then only known keys are kept.
-fn clean_schema(v: Value) -> Value {
-    let defs = v
-        .get("$defs")
-        .or_else(|| v.get("definitions"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    strip_schema(inline_refs(v, &defs, 0))
-}
-
-/// Replaces `{"$ref": "#/$defs/X"}` with the definition. A cycle or an
-/// unknown target becomes an empty schema (any value).
-// ponytail: depth 8 caps recursive types; deeper levels accept any value.
-fn inline_refs(v: Value, defs: &Value, depth: u8) -> Value {
-    match v {
-        Value::Object(mut o) => {
-            if let Some(Value::String(r)) = o.remove("$ref") {
-                let name = r.rsplit('/').next().unwrap_or_default();
-                return match defs.get(name) {
-                    Some(d) if depth < 8 => inline_refs(d.clone(), defs, depth + 1),
-                    _ => Value::Object(Default::default()),
-                };
-            }
-            for x in o.values_mut() {
-                *x = inline_refs(x.take(), defs, depth);
-            }
-            Value::Object(o)
-        }
-        Value::Array(a) => {
-            Value::Array(a.into_iter().map(|x| inline_refs(x, defs, depth)).collect())
-        }
-        other => other,
-    }
-}
-
-/// Fields of the Gemini `Schema` message that pass through unchanged.
-const SCHEMA_KEYS: &[&str] = &[
-    "type",
-    "format",
-    "title",
-    "description",
-    "nullable",
-    "enum",
-    "required",
-    "minItems",
-    "maxItems",
-    "minProperties",
-    "maxProperties",
-    "minLength",
-    "maxLength",
-    "pattern",
-    "example",
-    "default",
-    "minimum",
-    "maximum",
-    "propertyOrdering",
-];
-
-/// Keeps only what the API accepts; a dropped constraint only loosens the
-/// schema, it never rejects a call the tool would take.
-fn strip_schema(v: Value) -> Value {
-    let Value::Object(o) = v else { return v };
-    let mut out = serde_json::Map::new();
-    for (k, x) in o {
-        match (k.as_str(), x) {
-            // property names are the tool's own words: only their schemas are cleaned
-            ("properties", Value::Object(ps)) => {
-                let ps = ps.into_iter().map(|(n, s)| (n, strip_schema(s)));
-                out.insert(k, Value::Object(ps.collect()));
-            }
-            ("items", Value::Array(mut a)) if !a.is_empty() => {
-                out.insert(k, strip_schema(a.swap_remove(0)));
-            }
-            ("items", x) => {
-                out.insert(k, strip_schema(x));
-            }
-            ("anyOf" | "oneOf", Value::Array(a)) => {
-                out.insert(k, Value::Array(a.into_iter().map(strip_schema).collect()));
-            }
-            ("type", Value::Array(ts)) => {
-                if let Some(t) = ts.into_iter().find(|t| t != "null") {
-                    out.insert(k, t);
-                }
-            }
-            ("const", x @ Value::String(_)) => {
-                out.entry("enum").or_insert(json!([x]));
-            }
-            ("exclusiveMinimum", x @ Value::Number(_)) => {
-                out.entry("minimum").or_insert(x);
-            }
-            ("exclusiveMaximum", x @ Value::Number(_)) => {
-                out.entry("maximum").or_insert(x);
-            }
-            (_, x) if SCHEMA_KEYS.contains(&k.as_str()) => {
-                out.insert(k, x);
-            }
-            _ => {}
-        }
-    }
-    Value::Object(out)
+pub(crate) fn stream(
+    client: &Client,
+    req: &ChatRequest,
+    cancel: &Cancel,
+    on_event: &mut impl FnMut(StreamEvent),
+) -> Result<()> {
+    let cfg = client.config();
+    let l = launch().map_err(|e| ProviderError::Http {
+        status: 401,
+        body: e,
+    })?;
+    converse(
+        &l,
+        cfg.account_id.as_deref().unwrap_or("antigravity"),
+        crate::bili::conversation_id().as_deref(),
+        req,
+        cancel,
+        Duration::from_millis(cfg.timeout_ms.max(120_000)),
+        on_event,
+    )
 }
 
 pub(crate) fn complete(client: &Client, req: &ChatRequest, cancel: &Cancel) -> Result<Completion> {
@@ -241,117 +724,16 @@ pub(crate) fn complete(client: &Client, req: &ChatRequest, cancel: &Cancel) -> R
         tool_calls: Vec::new(),
         thinking_blocks: Vec::new(),
     };
-    stream(client, req, cancel, &mut |e| match e {
-        StreamEvent::Delta(d) => out.text.push_str(&d),
-        StreamEvent::Reasoning(r) => out.reasoning.get_or_insert_with(String::new).push_str(&r),
-        StreamEvent::ThinkingBlocks(b) => out.thinking_blocks = b,
+    stream(client, req, cancel, &mut |ev| match ev {
+        StreamEvent::Delta(t) => out.text.push_str(&t),
         StreamEvent::ToolCalls(c) => out.tool_calls = c,
         StreamEvent::Done { usage, stop_reason } => {
             out.usage = usage;
             out.finish_reason = stop_reason;
         }
+        _ => {}
     })?;
     Ok(out)
-}
-
-pub(crate) fn stream(
-    client: &Client,
-    req: &ChatRequest,
-    cancel: &Cancel,
-    on_event: &mut impl FnMut(StreamEvent),
-) -> Result<()> {
-    let project = client
-        .config()
-        .oauth
-        .as_ref()
-        .and_then(|c| c.account_id.as_deref());
-    let resp = client.post_stream(PATH, &body(req, project), cancel)?;
-    let mut state = GeminiStream::default();
-    crate::stream::for_each_data(resp, cancel, |data| state.feed(data, on_event))?;
-    state.finish(on_event)
-}
-
-#[derive(Default)]
-pub(crate) struct GeminiStream {
-    calls: Vec<ToolCall>,
-    usage: Option<Usage>,
-    finish_reason: Option<String>,
-    seen: usize,
-}
-
-impl GeminiStream {
-    pub(crate) fn feed(&mut self, data: &str, on: &mut impl FnMut(StreamEvent)) -> Result<bool> {
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            return Ok(false);
-        };
-        self.seen += 1;
-        let r = v.get("response").unwrap_or(&v);
-        if let Some(e) = r.get("error") {
-            if e.get("message").is_none() {
-                return Err(ProviderError::Malformed("erro do antigravity".into()));
-            }
-            return Err(crate::stream::stream_error(e));
-        }
-        if let Some(f) = r["candidates"][0]["finishReason"].as_str() {
-            self.finish_reason = Some(f.to_string());
-        }
-        for part in r["candidates"][0]["content"]["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if let Some(f) = part.get("functionCall") {
-                let n = self.calls.len();
-                self.calls.push(ToolCall {
-                    id: f["id"]
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| crate::stream::fallback_call_id(n)),
-                    name: f["name"].as_str().unwrap_or_default().to_string(),
-                    arguments: f.get("args").unwrap_or(&json!({})).to_string(),
-                });
-            } else if let Some(t) = part["text"].as_str().filter(|t| !t.is_empty()) {
-                on(if part["thought"] == true {
-                    StreamEvent::Reasoning(t.to_string())
-                } else {
-                    StreamEvent::Delta(t.to_string())
-                });
-            }
-        }
-        if let Some(u) = r.get("usageMetadata") {
-            let prompt = u["promptTokenCount"].as_u64().unwrap_or(0);
-            let total = u["totalTokenCount"].as_u64().unwrap_or(0);
-            let cached = u["cachedContentTokenCount"].as_u64().unwrap_or(0);
-            self.usage = Some(Usage {
-                prompt_tokens: prompt,
-                completion_tokens: total.saturating_sub(prompt),
-                total_tokens: total,
-                cache_read_tokens: cached,
-                cache_write_tokens: 0,
-                estimated: false,
-            });
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn finish(self, on: &mut impl FnMut(StreamEvent)) -> Result<()> {
-        if self.seen == 0 {
-            return Err(ProviderError::Malformed(
-                "o stream do antigravity terminou sem nenhum evento".into(),
-            ));
-        }
-        if self.finish_reason.is_none() {
-            return Err(ProviderError::Transport(crate::stream::CUT.into()));
-        }
-        if !self.calls.is_empty() {
-            on(StreamEvent::ToolCalls(self.calls));
-        }
-        on(StreamEvent::Done {
-            usage: self.usage,
-            stop_reason: self.finish_reason,
-        });
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -359,199 +741,263 @@ mod tests {
     use super::*;
     use crate::{ChatMessage, ToolDef};
 
+    /// Not a test: the stand-in for `agy`, which the tests below start as a
+    /// process of its own. It counts turns and reports a running total of
+    /// tokens, as the real one does.
     #[test]
-    fn a_tool_round_trip_becomes_gemini_contents() {
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: r#"{"cmd":"echo hi"}"#.into(),
-        };
-        let req = ChatRequest::new(
-            "gemini-4-hydrogen-medium",
-            vec![
-                ChatMessage::system("sys"),
-                ChatMessage::user("oi"),
-                ChatMessage::assistant("", vec![call]),
-                ChatMessage::tool("c1", "hi"),
-            ],
-        )
-        .tools(vec![ToolDef {
-            name: "shell".into(),
-            description: "d".into(),
-            parameters: json!({"$schema": "x", "type": "object",
-                "properties": {"a": {"type": ["string", "null"]}}}),
-        }]);
-        let b = body(&req, Some("proj"));
-        assert_eq!(b["project"], "proj");
-        let r = &b["request"];
-        assert_eq!(r["systemInstruction"]["parts"][0]["text"], "sys");
-        let fc = &r["contents"][1]["parts"][0];
-        assert_eq!(fc["functionCall"]["args"]["cmd"], "echo hi");
-        assert_eq!(fc["thoughtSignature"], SKIP_SIGNATURE);
-        assert_eq!(
-            r["contents"][2]["parts"][0]["functionResponse"]["name"],
-            "shell"
-        );
-        let p = &r["tools"][0]["functionDeclarations"][0]["parameters"];
-        assert!(p.get("$schema").is_none());
-        assert_eq!(p["properties"]["a"]["type"], "string");
-    }
-
-    #[test]
-    fn mcp_schemas_with_refs_are_inlined_for_gemini() {
-        let s = clean_schema(json!({
-            "type": "object",
-            "$defs": {"Addr": {"type": "string", "examples": ["0x1"]},
-                      "Node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}},
-            "properties": {"at": {"$ref": "#/$defs/Addr"}, "tree": {"$ref": "#/$defs/Node"}}
-        }));
-        assert!(s.get("$defs").is_none());
-        assert_eq!(s["properties"]["at"], json!({"type": "string"}));
-        // a recursive type ends in an empty schema instead of looping
-        assert!(!s.to_string().contains("$ref"));
-    }
-
-    #[test]
-    fn json_schema_keys_gemini_rejects_are_dropped_or_mapped() {
-        // the keys the API named in its 400 for the rea MCP server
-        let s = clean_schema(json!({
-            "type": "object",
-            "propertyNames": {"pattern": "^[a-z]+$"},
-            "dependentRequired": {"a": ["b"]},
-            "additionalProperties": false,
-            "properties": {
-                "const": {"type": "string"},
-                "mode": {"oneOf": [{"const": "fast"}, {"const": 2}]},
-                "n": {"type": "integer", "exclusiveMinimum": 0},
-                "xs": {"type": "array", "items": [{"type": "string"}]}
+    fn fake_agy() {
+        if std::env::var("ZERITH_FAKE_AGY").is_err() {
+            return;
+        }
+        let mut turn = 0u64;
+        for line in std::io::stdin().lines().map_while(|l| l.ok()) {
+            turn += 1;
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let msg = v["message"]["content"].as_str().unwrap();
+            if msg.contains("TRAVAR") {
+                std::thread::sleep(Duration::from_secs(20));
             }
-        }));
-        let text = s.to_string();
-        for bad in [
-            "propertyNames",
-            "dependentRequired",
-            "additionalProperties",
-            "exclusiveMinimum",
-            "\"const\":\"",
-            "\"const\":2",
-        ] {
-            assert!(!text.contains(bad), "{bad} left in {text}");
+            if msg.contains("COTA") {
+                println!(
+                    "{}",
+                    json!({"event":"result","result":{"status":"ERROR","response":"","error":"Individual quota reached. Resets in 39h57m21s."}})
+                );
+                continue;
+            }
+            let reply = if msg.contains("USE_TOOL") {
+                r#"{"tool_calls":[{"name":"shell","arguments":{"command":"dir"}}]}"#.to_string()
+            } else {
+                format!(
+                    "pid={} turno={turn} bytes={} fim={}",
+                    std::process::id(),
+                    msg.len(),
+                    msg.contains("CODIGO-FINAL")
+                )
+            };
+            let (a, b) = reply.split_at(reply.len() / 2);
+            for d in [a, b] {
+                println!(
+                    "{}",
+                    json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":d}})
+                );
+            }
+            println!(
+                "{}",
+                json!({"event":"result","result":{"status":"SUCCESS","response":reply,"usage":{"input_tokens":100*turn,"cache_read_tokens":10*turn,"output_tokens":5*turn}}})
+            );
+            if msg.contains("MORRER") {
+                std::process::exit(0);
+            }
         }
-        // a property literally named `const` is the tool's, not a keyword
-        assert_eq!(s["properties"]["const"], json!({"type": "string"}));
-        assert_eq!(
-            s["properties"]["mode"]["oneOf"][0],
-            json!({"enum": ["fast"]})
-        );
-        assert_eq!(s["properties"]["n"]["minimum"], 0);
-        assert_eq!(s["properties"]["xs"]["items"], json!({"type": "string"}));
+        std::process::exit(0);
     }
 
-    #[test]
-    fn sse_becomes_text_reasoning_calls_and_usage() {
-        let mut st = GeminiStream::default();
-        let mut ev = Vec::new();
-        for d in [
-            r#"{"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"hm"}]}}]}}"#,
-            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"Olá"},{"functionCall":{"name":"glob","args":{"p":"*"},"id":"x"},"thoughtSignature":"s"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"totalTokenCount":10}}}"#,
-        ] {
-            st.feed(d, &mut |e| ev.push(e)).unwrap();
+    fn fake() -> Launch {
+        Launch {
+            bin: std::env::current_exe().unwrap(),
+            lead: [
+                "--exact",
+                "antigravity::tests::fake_agy",
+                "--nocapture",
+                "--",
+            ]
+            .map(String::from)
+            .to_vec(),
+            env: vec![("ZERITH_FAKE_AGY".into(), "1".into())],
         }
-        st.finish(&mut |e| ev.push(e)).unwrap();
-        assert_eq!(ev[0], StreamEvent::Reasoning("hm".into()));
-        assert_eq!(ev[1], StreamEvent::Delta("Olá".into()));
-        let StreamEvent::ToolCalls(c) = &ev[2] else {
-            panic!()
+    }
+
+    struct Out {
+        text: String,
+        calls: Vec<crate::ToolCall>,
+        usage: Usage,
+    }
+
+    fn ask(
+        chat: Option<&str>,
+        model: &str,
+        msgs: Vec<ChatMessage>,
+        cancel: &Cancel,
+    ) -> Result<Out> {
+        let req = ChatRequest::new(model, msgs).tools(vec![ToolDef {
+            name: "shell".into(),
+            description: "runs".into(),
+            parameters: json!({"type": "object"}),
+        }]);
+        let mut o = Out {
+            text: String::new(),
+            calls: Vec::new(),
+            usage: Usage::default(),
         };
-        assert_eq!(
-            (c[0].id.as_str(), c[0].arguments.as_str()),
-            ("x", r#"{"p":"*"}"#)
-        );
+        converse(
+            &fake(),
+            "conta",
+            chat,
+            &req,
+            cancel,
+            Duration::from_secs(10),
+            &mut |e| match e {
+                StreamEvent::Delta(t) => o.text.push_str(&t),
+                StreamEvent::ToolCalls(c) => o.calls = c,
+                StreamEvent::Done { usage, .. } => o.usage = usage.unwrap(),
+                _ => {}
+            },
+        )?;
+        Ok(o)
+    }
+
+    fn pid(t: &str) -> String {
+        t.split_whitespace().next().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn a_conversation_keeps_its_process_and_sends_only_what_is_new() {
+        let c = Cancel::default();
+        let mut m = vec![
+            ChatMessage::system("REGRA ".repeat(500)),
+            ChatMessage::user("oi"),
+        ];
+        let a = ask(Some("vivo"), "claude-x", m.clone(), &c).unwrap();
+        m.push(ChatMessage::assistant(a.text.clone(), vec![]));
+        m.push(ChatMessage::user("e agora"));
+        let b = ask(Some("vivo"), "claude-x", m.clone(), &c).unwrap();
+        assert_eq!(pid(&a.text), pid(&b.text));
+        assert!(b.text.contains("turno=2"), "{}", b.text);
+        let size = |t: &str| -> usize {
+            let s = t.split("bytes=").nth(1).unwrap();
+            s.split(' ').next().unwrap().parse().unwrap()
+        };
         assert!(
-            matches!(&ev[3], StreamEvent::Done { usage: Some(u), stop_reason: Some(s) } if u.completion_tokens == 7 && s == "STOP")
+            size(&a.text) > 3_000 && size(&b.text) < 500,
+            "{} / {}",
+            a.text,
+            b.text
+        );
+        // the running total is not charged twice
+        assert_eq!((a.usage.prompt_tokens, b.usage.prompt_tokens), (110, 110));
+        assert_eq!(b.usage.completion_tokens, 5);
+
+        // a compacted history starts over, with everything
+        let again = vec![
+            m[0].clone(),
+            ChatMessage::user("oi"),
+            ChatMessage::user("resumo"),
+        ];
+        let d = ask(Some("vivo"), "claude-x", again, &c).unwrap();
+        assert_ne!(pid(&d.text), pid(&b.text));
+        assert!(
+            d.text.contains("turno=1") && size(&d.text) > 3_000,
+            "{}",
+            d.text
         );
     }
 
     #[test]
-    fn a_stream_without_finish_reason_is_cut_and_errors_are_typed() {
-        let mut st = GeminiStream::default();
-        let mut ev = Vec::new();
-        st.feed(
-            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"meio"}]}}]}}"#,
-            &mut |e| ev.push(e),
+    fn a_process_that_died_while_idle_is_replaced_without_an_error() {
+        let c = Cancel::default();
+        let mut m = vec![ChatMessage::user("MORRER depois de responder")];
+        let a = ask(Some("morto"), "claude-x", m.clone(), &c).unwrap();
+        m.push(ChatMessage::assistant(a.text.clone(), vec![]));
+        m.push(ChatMessage::user("continua?"));
+        let b = ask(Some("morto"), "claude-x", m, &c).unwrap();
+        assert_ne!(pid(&a.text), pid(&b.text));
+    }
+
+    #[test]
+    fn a_call_in_the_answer_is_zeriths_tool_call_and_not_text() {
+        let m = vec![ChatMessage::user("USE_TOOL")];
+        let o = ask(Some("chamada"), "claude-x", m, &Cancel::default()).unwrap();
+        assert_eq!(o.calls.len(), 1);
+        assert_eq!(o.calls[0].name, "shell");
+        assert_eq!(o.text.trim(), "");
+    }
+
+    #[test]
+    fn a_long_message_arrives_whole_in_parts() {
+        let text = format!("{}CODIGO-FINAL", "configuração da porta\n".repeat(20_000));
+        let o = ask(
+            None,
+            "claude-x",
+            vec![ChatMessage::user(text)],
+            &Cancel::default(),
         )
         .unwrap();
-        assert!(matches!(
-            st.finish(&mut |e| ev.push(e)),
-            Err(ProviderError::Transport(ref m)) if m == crate::stream::CUT
-        ));
-        let mut st = GeminiStream::default();
-        let e = st
-            .feed(
-                r#"{"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}}"#,
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(matches!(e, ProviderError::Http { status: 503, .. }));
-        assert!(crate::is_cut_off("MAX_TOKENS"));
+        assert!(
+            o.text.contains("turno=3") && o.text.contains("fim=true"),
+            "{}",
+            o.text
+        );
+        // all three turns are in the bill
+        assert_eq!(o.usage.prompt_tokens, 330);
+
+        let t = "é".repeat(1000);
+        let p = parts(&t, 301);
+        assert!(p.iter().all(|x| x.len() <= 301));
+        assert_eq!(p.concat(), t);
     }
 
     #[test]
-    fn consecutive_user_and_tool_turns_merge_and_non_object_args_become_empty_object() {
-        let req = ChatRequest::new(
-            "gemini-4-hydrogen-medium",
-            vec![
-                ChatMessage::synthetic_user("resumo"),
-                ChatMessage::user("primeira pergunta"),
-                ChatMessage::assistant(
-                    "",
-                    vec![
-                        ToolCall {
-                            id: "c1".into(),
-                            name: "t_arr".into(),
-                            arguments: "[1, 2, 3]".into(),
-                        },
-                        ToolCall {
-                            id: "c2".into(),
-                            name: "t_str".into(),
-                            arguments: "\"hello\"".into(),
-                        },
-                        ToolCall {
-                            id: "c3".into(),
-                            name: "t_bad".into(),
-                            arguments: "not json".into(),
-                        },
-                    ],
-                ),
-                ChatMessage::tool("c1", "r1"),
-                ChatMessage::tool("c2", "r2"),
-                ChatMessage::tool("c3", "r3"),
-                ChatMessage::synthetic_user("contexto extra"),
-                ChatMessage::user("siga"),
-            ],
+    fn a_spent_family_waits_alone_and_answers_at_once() {
+        let c = Cancel::default();
+        let go = |m: &str, t: &str| ask(None, m, vec![ChatMessage::user(t)], &c);
+        let e = go("gemini-x", "COTA").err().unwrap();
+        let ProviderError::RateLimited { retry_after_ms, .. } = &e else {
+            panic!("{e}");
+        };
+        assert_eq!(retry_after_ms.unwrap(), (39 * 3600 + 57 * 60 + 21) * 1000);
+        assert_eq!(crate::suggested_cooldown_ms(&e), 0, "the account goes on");
+        let t = Instant::now();
+        assert!(go("gemini-y", "oi").is_err());
+        assert!(t.elapsed() < Duration::from_millis(50));
+        assert!(go("claude-x", "oi").is_ok());
+        // and it is tried again long before the date the plan gives
+        let (again, reset) = SPENT.lock().unwrap().as_ref().unwrap()["Gemini"];
+        assert!(again <= Instant::now() + SPENT_FOR && reset > again);
+    }
+
+    #[test]
+    fn stopping_ends_the_turn_at_once() {
+        let c = Cancel::default();
+        let stop = c.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            stop.cancel();
+        });
+        let t = Instant::now();
+        let r = ask(
+            Some("parar"),
+            "claude-x",
+            vec![ChatMessage::user("TRAVAR")],
+            &c,
         );
-        let b = body(&req, None);
-        let contents = b["request"]["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 3, "must alternate user/model/user: {b}");
-        assert_eq!(contents[0]["role"], "user");
-        assert_eq!(contents[0]["parts"].as_array().unwrap().len(), 2);
-        assert_eq!(contents[0]["parts"][0]["text"], "resumo");
-        assert_eq!(contents[0]["parts"][1]["text"], "primeira pergunta");
+        assert!(matches!(r, Err(ProviderError::Cancelled)));
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
 
-        assert_eq!(contents[1]["role"], "model");
-        let model_parts = contents[1]["parts"].as_array().unwrap();
-        assert!(model_parts.len() >= 3);
-        for part in &model_parts[..3] {
-            assert_eq!(part["functionCall"]["args"], json!({}));
-        }
+    #[test]
+    fn models_and_plan_are_read_from_what_agy_prints() {
+        let m = parse_models("Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\r\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].id, "gemini-4-neon-high");
+        assert_eq!(m[0].name, "Gemini Neon (High)");
 
-        assert_eq!(contents[2]["role"], "user");
-        let last_parts = contents[2]["parts"].as_array().unwrap();
-        assert_eq!(last_parts.len(), 5);
-        assert_eq!(last_parts[0]["functionResponse"]["id"], "c1");
-        assert_eq!(last_parts[1]["functionResponse"]["id"], "c2");
-        assert_eq!(last_parts[2]["functionResponse"]["id"], "c3");
-        assert_eq!(last_parts[3]["text"], "contexto extra");
-        assert_eq!(last_parts[4]["text"], "siga");
+        let q = parse_quota(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.0082,"reset_time":"2026-12-25T15:26:03Z"},{"window":"5h","remaining_fraction":0.98}]},
+            {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1}]}]}}}"#.replace('\n', " ").as_str()).unwrap();
+        assert_eq!(q.buckets.len(), 3);
+        assert_eq!(
+            (q.buckets[0].group.as_str(), q.buckets[0].label.as_str()),
+            ("Gemini Models", "Semanal")
+        );
+        assert!((q.buckets[0].window.utilization - 99.18).abs() < 0.01);
+        assert_eq!(q.buckets[2].window.utilization, 0.0);
+        assert!(parse_quota("nada").is_none());
+    }
+
+    #[test]
+    fn the_vault_mark_has_no_secret_and_never_expires() {
+        let c = credential();
+        assert!(c.access_token.is_empty() && c.refresh_token.is_none());
+        assert!(!c.needs_refresh(i64::MAX - 1));
     }
 }

@@ -316,7 +316,7 @@ pub fn save_account(
 
 /// Removes a gateway account by id from the user settings layer.
 /// Provider an OAuth tool speaks: Codex has its own preset, Claude Code rides
-/// the Anthropic one, Antigravity the Google one.
+/// the Anthropic one, Antigravity goes through Google's `agy`.
 pub fn oauth_provider(tool: OAuthTool) -> &'static str {
     match tool {
         OAuthTool::ClaudeCode => "anthropic",
@@ -365,7 +365,10 @@ pub fn oauth_login(
         })?;
         return connect_account(root, tool, account, &cred);
     }
-    oauth::ready(tool)?;
+    if oauth::uses_own_cli(tool) {
+        let cred = zerith_providers::antigravity::login()?;
+        return connect_account(root, tool, account, &cred);
+    }
     let pkce = oauth::Pkce::generate();
     let state = oauth::random_state();
     // Providers with their own hosted callback (Claude) end with a pasted code;
@@ -428,6 +431,9 @@ pub fn oauth_import(root: &Path, tool: OAuthTool, account: &str) -> Result<Strin
     if account.is_empty() {
         return Err("Informe o ID da conta antes de entrar".into());
     }
+    if zerith_providers::oauth::uses_own_cli(tool) {
+        return oauth_login(root, tool, account, &|_| {});
+    }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(std::path::PathBuf::from)
@@ -467,6 +473,11 @@ fn connect_account(
             zerith_providers::muse::MODEL_ID
         ));
     }
+    if zerith_providers::oauth::uses_own_cli(tool) {
+        return Ok(format!(
+            "conta {account} conectada pelo Antigravity CLI (agy), com o login dele"
+        ));
+    }
     let minutes = (cred.expires_at - zerith_providers::oauth::now_secs()).max(0) / 60;
     Ok(format!(
         "conta {account} conectada via {} (expira em {minutes} min)",
@@ -492,8 +503,7 @@ pub fn oauth_import_pasted(
         OAuthTool::Codex => zerith_providers::oauth::parse_codex_credentials(raw)
             .ok_or("não achei tokens.access_token nesse JSON")?,
         OAuthTool::Antigravity => {
-            zerith_providers::oauth::parse_9router_credentials(OAuthTool::Antigravity, raw)
-                .ok_or("não achei accessToken nesse JSON (formato do 9router)")?
+            return Err("o Antigravity entra pelo CLI oficial (agy): use Conectar".into())
         }
         // the Cookie header (or a cookie export) of a signed-in muse.ai tab
         OAuthTool::Muse => zerith_providers::muse::import_pasted(raw)?,
@@ -502,7 +512,6 @@ pub fn oauth_import_pasted(
 }
 
 /// The subscription 9router already stores, copied straight from its sqlite.
-/// Antigravity has no other way in: its own credential is DPAPI-sealed.
 pub fn oauth_import_9router(root: &Path, tool: OAuthTool, account: &str) -> Result<String, String> {
     let account = account.trim();
     if account.is_empty() {
@@ -518,9 +527,6 @@ pub fn oauth_import_9router(root: &Path, tool: OAuthTool, account: &str) -> Resu
 /// Plan quota for an OAuth account, refreshing the token when it went stale.
 pub fn account_quota(root: &Path, account: &str) -> Result<zerith_providers::oauth::Quota, String> {
     match zerith_core::secrets::load_oauth(&zerith_core::secrets::Configured, account) {
-        Ok(Some(c)) if c.tool == OAuthTool::Antigravity => {
-            return Ok(zerith_providers::oauth::Quota::default());
-        }
         // Muse reads its Settings dialog with the stored cookies (cached for
         // 15 min); the Noise tokens play no part
         Ok(Some(c)) if c.tool == OAuthTool::Muse => {

@@ -222,130 +222,102 @@ export const CATALOG: CatalogEntry[] = [
     oauthTool: "antigravity",
     provider: "antigravity",
     protocol: "openai",
-    baseUrl: "https://daily-cloudcode-pa.googleapis.com",
+    baseUrl: "https://antigravity.google",
     color: "#F59E0B",
     website: "https://antigravity.google",
     featured: true,
     models: [
       {
-        id: "gemini-4-carbon-high",
-        name: "Gemini 4 Carbon (High)",
+        id: "gemini-4-neon-high",
+        name: "Gemini Neon (High)",
+      },
+      {
+        id: "gemini-4-neon-xhigh",
+        name: "Gemini Neon (XHigh)",
+      },
+      {
+        id: "gemini-4-neon-medium",
+        name: "Gemini Neon (Medium)",
+      },
+      {
+        id: "gemini-4-neon-low",
+        name: "Gemini Neon (Low)",
       },
       {
         id: "gemini-4-carbon-medium",
-        name: "Gemini 4 Carbon (Medium)",
+        name: "Gemini Carbon (Medium)",
+      },
+      {
+        id: "gemini-4-carbon-high",
+        name: "Gemini Carbon (High)",
       },
       {
         id: "gemini-4-carbon-low",
-        name: "Gemini 4 Carbon (Low)",
+        name: "Gemini Carbon (Low)",
       },
       {
-        id: "gemini-4-carbon",
-        name: "Gemini 4 Carbon",
+        id: "gemini-helium-high",
+        name: "Gemini Helium (High)",
       },
       {
-        id: "gemini-4-argon-high",
-        name: "Gemini 4 Argon (High)",
+        id: "gemini-helium-xhigh",
+        name: "Gemini Helium (XHigh)",
       },
       {
-        id: "gemini-4-argon-medium",
-        name: "Gemini 4 Argon (Medium)",
+        id: "gemini-helium-medium",
+        name: "Gemini Helium (Medium)",
       },
       {
-        id: "gemini-4-argon-low",
-        name: "Gemini 4 Argon (Low)",
+        id: "gemini-helium-low",
+        name: "Gemini Helium (Low)",
       },
       {
-        id: "gemini-3.8-flash-high",
-        name: "Gemini 3.8 Flash (High)",
+        id: "gemini-4-hydrogen-high",
+        name: "Gemini Hydrogen (High)",
       },
       {
-        id: "gemini-3.8-flash-medium",
-        name: "Gemini 3.8 Flash (Medium)",
+        id: "gemini-4-hydrogen-xhigh",
+        name: "Gemini Hydrogen (XHigh)",
       },
       {
-        id: "gemini-3.8-flash-low",
-        name: "Gemini 3.8 Flash (Low)",
+        id: "gemini-4-hydrogen-medium",
+        name: "Gemini Hydrogen (Medium)",
       },
       {
-        id: "gemini-3.8-flash",
-        name: "Gemini 3.8 Flash",
+        id: "gemini-4-hydrogen-low",
+        name: "Gemini Hydrogen (Low)",
       },
       {
-        id: "gemini-3.7-flash-high",
-        name: "Gemini 3.7 Flash (High)",
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
       },
       {
-        id: "gemini-3.7-flash-medium",
-        name: "Gemini 3.7 Flash (Medium)",
-      },
-      {
-        id: "gemini-3.7-flash-low",
-        name: "Gemini 3.7 Flash (Low)",
-      },
-      {
-        id: "gemini-3.6-flash-high",
-        name: "Gemini 3.6 Flash (High)",
-      },
-      {
-        id: "gemini-3.6-flash-medium",
-        name: "Gemini 3.6 Flash (Medium)",
-      },
-      {
-        id: "gemini-3.6-flash-low",
-        name: "Gemini 3.6 Flash (Low)",
-      },
-      {
-        id: "gemini-3.1-pro-high",
-        name: "Gemini 3.1 Pro (High)",
-      },
-      {
-        id: "gemini-pro-agent",
-        name: "Gemini 3.1 Pro (High)",
-      },
-      {
-        id: "gemini-3.1-pro-low",
-        name: "Gemini 3.1 Pro (Low)",
-      },
-      {
-        id: "claude-sonnet-5-5-high",
-        name: "Claude Sonnet 5.5 (High)",
-      },
-      {
-        id: "claude-sonnet-5-5-medium",
-        name: "Claude Sonnet 5.5 (Medium)",
-      },
-      {
-        id: "claude-sonnet-5-5-low",
-        name: "Claude Sonnet 5.5 (Low)",
-      },
-      {
-        id: "claude-sonnet-5-5",
-        name: "Claude Sonnet 5.5 (Thinking)",
-      },
-      {
-        id: "claude-opus-5-5-high",
-        name: "Claude Opus 5.5 (High)",
-      },
-      {
-        id: "claude-opus-5-5-medium",
-        name: "Claude Opus 5.5 (Medium)",
+        id: "gemini-pro-orchestrator",
+        name: "Orchestrator (Carbon)",
       },
       {
         id: "claude-opus-5-5-low",
         name: "Claude Opus 5.5 (Low)",
       },
       {
-        id: "claude-opus-5-5",
-        name: "Claude Opus 5.5 (Thinking)",
+        id: "claude-opus-5-5-medium",
+        name: "Claude Opus 5.5 (Medium)",
       },
       {
-        id: "claude-sonnet-4-6",
-        name: "Claude Sonnet 4.6 (Thinking)",
+        id: "claude-opus-5-5-high",
+        name: "Claude Opus 5.5 (High)",
       },
       {
-        id: "claude-opus-4-6-thinking",
-        name: "Claude Opus 4.6 (Thinking)",
+        id: "claude-sonnet-5-5-low",
+        name: "Claude Sonnet 5.5 (Low)",
+      },
+      {
+        id: "claude-sonnet-5-5-medium",
+        name: "Claude Sonnet 5.5 (Medium)",
+      },
+      {
+        id: "claude-sonnet-5-5-high",
+        name: "Claude Sonnet 5.5 (High)",
       },
     ],
   },

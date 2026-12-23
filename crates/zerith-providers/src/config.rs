@@ -17,8 +17,8 @@ pub enum Protocol {
     /// `POST {base}/responses`: the Responses API a Codex subscription answers
     /// on. Flat `input`, typed SSE.
     Responses,
-    /// `POST {base}:streamGenerateContent`: Gemini's own wire, as an
-    /// Antigravity subscription speaks it (`v1internal`, wrapped request).
+    /// Google's `agy` command line, over its stdin and stdout
+    /// (`crate::antigravity`). No HTTP call of Zerith's own.
     Gemini,
     /// muse.ai's web protocol: Noise over WebSocket, the account's own login
     /// (`crate::muse`). Unofficial; not Meta's Model API.
@@ -141,7 +141,8 @@ impl OAuthCredential {
         // and saves them back through `muse::set_persist_hook`: renewing at
         // gateway build would bootstrap (maybe in a headless browser) on every
         // turn, even when Muse is not the account that answers.
-        if self.tool == OAuthTool::Muse {
+        // `agy` keeps and renews its own login.
+        if matches!(self.tool, OAuthTool::Muse | OAuthTool::Antigravity) {
             return false;
         }
         const SKEW: i64 = 300;
@@ -163,7 +164,7 @@ pub enum ProviderKind {
     LmStudio,
     /// A Codex subscription: OAuth only, own base URL and protocol.
     Codex,
-    /// An Antigravity subscription: OAuth only, Gemini's wire.
+    /// An Antigravity subscription, through Google's `agy`.
     Antigravity,
     /// A muse.ai account (Muse Spark): browser login, unofficial protocol.
     Muse,
@@ -212,7 +213,7 @@ impl ProviderKind {
             ProviderKind::Ollama => "http://localhost:11434/v1",
             ProviderKind::LmStudio => "http://localhost:1234/v1",
             ProviderKind::Codex => "https://chatgpt.com/backend-api/codex",
-            ProviderKind::Antigravity => crate::antigravity::BASE_URL,
+            ProviderKind::Antigravity => crate::antigravity::SITE,
             ProviderKind::Muse => crate::muse::bootstrap::SITE,
             ProviderKind::Custom => "",
         }
@@ -228,11 +229,11 @@ impl ProviderKind {
         }
     }
 
-    /// Whether the provider takes OpenAI-style tool definitions. Muse does
-    /// not: its tool calls are emulated through the prompt
+    /// Whether the provider takes OpenAI-style tool definitions. Muse and
+    /// `agy` do not: their tool calls are emulated through the prompt
     /// (`crate::muse::tools`).
     pub fn native_tools(self) -> bool {
-        !matches!(self, ProviderKind::Muse)
+        !matches!(self, ProviderKind::Muse | ProviderKind::Antigravity)
     }
 
     /// Whether usage comes from Zerith's estimate instead of the provider.

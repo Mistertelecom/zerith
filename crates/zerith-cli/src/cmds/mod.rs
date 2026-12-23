@@ -1509,6 +1509,9 @@ pub fn login_cmd_with(
 
     let cred = if oauth::uses_browser_capture(a.tool) {
         muse_login(a.paste || a.no_browser)?
+    } else if oauth::uses_own_cli(a.tool) {
+        println!("O login é do Antigravity CLI (agy); se ele pedir, conclua no navegador.");
+        zerith_providers::antigravity::login()?
     } else if a.from_9router {
         let db = std::env::var_os("APPDATA")
             .map(std::path::PathBuf::from)
@@ -1534,9 +1537,6 @@ pub fn login_cmd_with(
     } else {
         let pkce = oauth::Pkce::generate();
         let state = oauth::random_state();
-        if let Err(why) = oauth::ready(a.tool) {
-            return Err(why.into());
-        }
         // bind before the browser: a busy fixed port fails here, not after consent
         let (listener, port) = oauth::bind(a.tool)?;
         let url = oauth::authorize_url(a.tool, &pkce, &state, port);
@@ -1594,6 +1594,10 @@ pub fn login_cmd_with(
             a.account,
             zerith_providers::muse::MODEL_ID
         );
+        return Ok(());
+    }
+    if oauth::uses_own_cli(a.tool) {
+        println!("conta {} conectada pelo Antigravity CLI (agy)", a.account);
         return Ok(());
     }
     let minutes = (cred.expires_at - oauth::now_secs()).max(0) / 60;

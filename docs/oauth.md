@@ -11,7 +11,7 @@ zerith login claude-code                      # abre o navegador (PKCE, porta ef
 zerith login codex --account codex-trabalho   # porta fixa 1455, /auth/callback
 zerith login codex --import                   # reusa ~/.codex/auth.json, sem navegador
 zerith login claude-code --import             # reusa ~/.claude/.credentials.json
-zerith login antigravity                      # exige ZERITH_GOOGLE_CLIENT_ID (veja abaixo)
+zerith login antigravity                      # usa o login do Antigravity CLI (agy)
 zerith login muse                             # janela do navegador no muse.ai (veja Muse abaixo)
 zerith accounts list                          # mostra a conta e a origem
 ```
@@ -35,11 +35,11 @@ como antes.
 | | claude-code | codex | antigravity |
 |---|---|---|---|
 | provider do settings | `anthropic` | `codex` | `antigravity` |
-| authorize | `claude.ai/oauth/authorize` | `auth.openai.com/oauth/authorize` | `accounts.google.com/o/oauth2/v2/auth` |
-| token | `platform.claude.com/v1/oauth/token` | `auth.openai.com/oauth/token` | `oauth2.googleapis.com/token` |
-| PKCE | S256 | S256, porta fixa 1455 | S256 |
-| API depois do login | `api.anthropic.com/v1/messages` (`Authorization: Bearer` + `anthropic-beta: oauth-2025-04-20`) | `chatgpt.com/backend-api/codex/responses` | `daily-cloudcode-pa.googleapis.com/v1internal` |
-| import local | `~/.claude/.credentials.json` (`claudeAiOauth`) | `~/.codex/auth.json` (`tokens`) | não (token em DPAPI) |
+| authorize | `claude.ai/oauth/authorize` | `auth.openai.com/oauth/authorize` | feito pelo `agy` |
+| token | `platform.claude.com/v1/oauth/token` | `auth.openai.com/oauth/token` | guardado pelo `agy` |
+| PKCE | S256 | S256, porta fixa 1455 | não (login do `agy`) |
+| API depois do login | `api.anthropic.com/v1/messages` (`Authorization: Bearer` + `anthropic-beta: oauth-2025-04-20`) | `chatgpt.com/backend-api/codex/responses` | CLI `agy` |
+| import local | `~/.claude/.credentials.json` (`claudeAiOauth`) | `~/.codex/auth.json` (`tokens`) | não |
 
 ## Renovação e falha
 
@@ -59,10 +59,11 @@ como antes.
   dividido em partes de 1024 caracteres (`<id>.oauth` guarda a contagem, `<id>.oauth.0…n` os
   pedaços). Um `zerith secret delete <id>.oauth` sozinho não limpa as partes — use o login seguinte
   (que reescreve tudo) ou remova `<id>.oauth.0…n` também.
-- **Antigravity** não tem client OAuth público: exporte `ZERITH_GOOGLE_CLIENT_ID` com o client id do
-  seu projeto Google antes de `zerith login antigravity`. O transporte da API (`v1internal`, SSE no
-  formato Gemini) está em `crates/zerith-providers/src/antigravity.rs`; sem client secret, a
-  renovação relê a conexão salva pelo 9router.
+- **Antigravity** passa pelo programa oficial do Google (`agy`), que faz o login, guarda a credencial
+  e fala com o Google. Instale no PowerShell com `irm https://antigravity.google/cli/install.ps1 | iex`.
+  O Zerith não lê esse login. As ferramentas de arquivo e comando do `agy` ficam negadas: o que roda
+  na máquina passa pelas ferramentas do Zerith. A cota vem de `agy usage`, no máximo a cada 10 min
+  (`crates/zerith-providers/src/antigravity.rs`).
 - **Codex** só responde na API Responses; o corpo e o SSE não são os do `chat/completions`
   (`crates/zerith-providers/src/codex.rs`).
 

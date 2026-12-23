@@ -40,6 +40,9 @@ pub enum OAuthError {
     LoginLost,
     #[error("io: {0}")]
     Io(String),
+    /// What an official command line answered, already readable.
+    #[error("{0}")]
+    Cli(String),
 }
 
 pub type Result<T> = std::result::Result<T, OAuthError>;
@@ -103,23 +106,16 @@ const CODEX: Provider = Provider {
     manual_redirect: None,
 };
 
+// The login belongs to Google's own command line (`crate::antigravity`). The
+// entry only exists so `provider()` stays total.
 const ANTIGRAVITY: Provider = Provider {
-    // ponytail: o Google exige um client cadastrado e o id do CLI do Antigravity
-    // não é público. O transporte e o refresh já funcionam com um token colado
-    // no cofre; o login completo entra quando houver client próprio.
     client_id: "",
-    authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
-    token_url: "https://oauth2.googleapis.com/token",
-    scopes: &[
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/cclog",
-        "https://www.googleapis.com/auth/experimentsandconfigs",
-    ],
+    authorize_url: crate::antigravity::SITE,
+    token_url: crate::antigravity::SITE,
+    scopes: &[],
     fixed_port: None,
-    refresh_encoding: Encoding::Form,
-    extra_authorize: &[("access_type", "offline"), ("prompt", "consent")],
+    refresh_encoding: Encoding::Json,
+    extra_authorize: &[],
     manual_redirect: None,
 };
 
@@ -137,32 +133,14 @@ const MUSE: Provider = Provider {
     manual_redirect: None,
 };
 
-/// The client id actually used. Antigravity has no public one, so it comes from
-/// `ZERITH_GOOGLE_CLIENT_ID` — the flow refuses to start without it instead of
-/// sending an empty client to Google.
+/// The client id actually used.
 pub fn client_id(tool: OAuthTool) -> String {
-    if matches!(tool, OAuthTool::Antigravity) {
-        return std::env::var("ZERITH_GOOGLE_CLIENT_ID")
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default();
-    }
     provider(tool).client_id.to_string()
 }
 
-/// Whether the tool has everything a browser login needs. Says what is missing
-/// so the CLI can print it verbatim.
-pub fn ready(tool: OAuthTool) -> std::result::Result<(), String> {
-    if tool == OAuthTool::Muse {
-        // a browser login, no client to register
-        return Ok(());
-    }
-    if client_id(tool).is_empty() {
-        return Err(format!(
-            "{} não tem client OAuth público: defina ZERITH_GOOGLE_CLIENT_ID com o client id do seu projeto Google antes de entrar",
-            tool.as_str()
-        ));
-    }
-    Ok(())
+/// Whether Google's `agy` does the login by itself (`crate::antigravity`).
+pub fn uses_own_cli(tool: OAuthTool) -> bool {
+    tool == OAuthTool::Antigravity
 }
 
 pub fn provider(tool: OAuthTool) -> &'static Provider {
@@ -517,13 +495,8 @@ pub fn refresh(tool: OAuthTool, cred: &OAuthCredential) -> Result<OAuthCredentia
     if tool == OAuthTool::Muse {
         return crate::muse::renew(cred);
     }
-    // Antigravity's client secret is not public, so we cannot renew it
-    // ourselves; 9router keeps its copy fresh, so re-read that one.
-    if tool == OAuthTool::Antigravity {
-        return ninerouter_db()
-            .and_then(|db| import_from_9router(tool, &db))
-            .filter(|c| c.expires_at > now_secs())
-            .ok_or(OAuthError::NoRefreshToken);
+    if uses_own_cli(tool) {
+        return Ok(crate::antigravity::credential());
     }
     let p = provider(tool);
     let refresh_token = cred
@@ -760,23 +733,6 @@ fn browser_command(url: &str) -> std::process::Command {
     c
 }
 
-/// One `v1internal` call. The `daily` host is the one that lists Gemini 4
-/// (Hydrogen, Argon), and without an Antigravity user agent it answers 403
-/// "no valid license".
-fn antigravity_post(access_token: &str, method: &str) -> Result<String> {
-    read_body(
-        agent()
-            .post(&format!(
-                "{}/v1internal:{method}",
-                crate::antigravity::BASE_URL
-            ))
-            .set("Authorization", &format!("Bearer {access_token}"))
-            .set("Content-Type", "application/json")
-            .set("User-Agent", crate::antigravity::USER_AGENT)
-            .send_string("{}"),
-    )
-}
-
 /// A model the account can chat with: the id the API takes, the name it shows.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ModelInfo {
@@ -786,12 +742,9 @@ pub struct ModelInfo {
 
 /// The models a subscription offers right now. Only Antigravity publishes a
 /// live list; the others answer empty and the window keeps its catalogue.
-pub fn fetch_models(tool: OAuthTool, access_token: &str) -> Result<Vec<ModelInfo>> {
+pub fn fetch_models(tool: OAuthTool, _access_token: &str) -> Result<Vec<ModelInfo>> {
     match tool {
-        OAuthTool::Antigravity => Ok(parse_antigravity_model_list(&antigravity_post(
-            access_token,
-            "fetchAvailableModels",
-        )?)),
+        OAuthTool::Antigravity => crate::antigravity::models().map_err(OAuthError::Cli),
         // one model per account; no list to fetch
         OAuthTool::Muse => Ok(vec![ModelInfo {
             id: crate::muse::MODEL_ID.into(),
@@ -799,54 +752,6 @@ pub fn fetch_models(tool: OAuthTool, access_token: &str) -> Result<Vec<ModelInfo
         }]),
         _ => Ok(Vec::new()),
     }
-}
-
-/// The app's own "Recommended" order first (Gemini 4 Hydrogen/Argon, Claude,
-/// GPT-OSS), then every other named chat model. Internal, disabled and image
-/// models stay out, and one name is listed once (`-tiered-high` repeats
-/// `-high`).
-fn parse_antigravity_model_list(body: &str) -> Vec<ModelInfo> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
-    };
-    let Some(models) = v["models"].as_object() else {
-        return Vec::new();
-    };
-    let image: Vec<&str> = v["imageGenerationModelIds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x.as_str())
-        .collect();
-    let recommended = v["agentModelSorts"][0]["groups"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|g| g["modelIds"].as_array().into_iter().flatten())
-        .filter_map(|x| x.as_str());
-    let mut ids: Vec<&str> = recommended.collect();
-    let mut rest: Vec<&str> = models.keys().map(String::as_str).collect();
-    rest.sort();
-    ids.extend(rest);
-    let mut out: Vec<ModelInfo> = Vec::new();
-    for id in ids {
-        let Some(m) = models.get(id) else { continue };
-        let Some(name) = m["displayName"].as_str().map(str::trim) else {
-            continue;
-        };
-        if m["isInternal"].as_bool().unwrap_or(false)
-            || id.contains("disabled")
-            || image.contains(&id)
-            || out.iter().any(|o| o.id == id || o.name == name)
-        {
-            continue;
-        }
-        out.push(ModelInfo {
-            id: id.to_string(),
-            name: name.to_string(),
-        });
-    }
-    out
 }
 
 /// `2026-11-17T23:34:03.322Z` → unix seconds. No chrono in this crate; days
@@ -873,15 +778,13 @@ pub fn iso_to_epoch(iso: &str) -> Option<i64> {
 }
 
 /// The connection 9router already stores for this provider, read from its own
-/// sqlite (`%APPDATA%/9router/db/data.sqlite`). Antigravity has no other way in:
-/// its credential is DPAPI-sealed and its client secret is not public.
+/// sqlite (`%APPDATA%/9router/db/data.sqlite`).
 pub fn import_from_9router(tool: OAuthTool, db: &std::path::Path) -> Option<OAuthCredential> {
     let provider = match tool {
         OAuthTool::ClaudeCode => "claude",
         OAuthTool::Codex => "codex",
-        OAuthTool::Antigravity => "antigravity",
-        // 9router stores no muse.ai login
-        OAuthTool::Muse => return None,
+        // no muse.ai login there, and Antigravity goes through its own CLI
+        OAuthTool::Muse | OAuthTool::Antigravity => return None,
     };
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -977,7 +880,7 @@ fn bucket(group: &str, label: impl Into<String>, window: &QuotaWindow) -> QuotaB
 }
 
 /// Reads the plan quota for a stored OAuth credential (using `account_id`
-/// for Codex headers when present). Antigravity quota polling is disabled.
+/// for Codex headers when present). Antigravity's comes from `agy usage`.
 pub fn fetch_quota_for(cred: &OAuthCredential) -> Result<Quota> {
     if cred.tool == OAuthTool::Muse {
         // read from muse.ai's Settings dialog in a headless browser, cached
@@ -1064,7 +967,7 @@ fn fetch_quota_with(
                 .map_err(map_unauth)
                 .map(|body| parse_codex_quota(&body))
         }
-        OAuthTool::Antigravity => Ok(Quota::default()),
+        OAuthTool::Antigravity => crate::antigravity::quota().map_err(OAuthError::Cli),
         OAuthTool::Muse => crate::muse::fetch_quota(
             &OAuthCredential {
                 access_token: access_token.to_string(),
@@ -1178,7 +1081,7 @@ pub fn import_local(tool: OAuthTool, home: &std::path::Path) -> Option<OAuthCred
     match tool {
         OAuthTool::Codex => import_codex(home),
         OAuthTool::ClaudeCode => import_claude(home),
-        OAuthTool::Antigravity => None, // DPAPI; only the own flow can read it
+        OAuthTool::Antigravity => None, // `agy` keeps its own login
         OAuthTool::Muse => None,        // a browser login, no CLI file
     }
 }
@@ -1355,34 +1258,6 @@ mod tests {
         let e = wait_for_code_within(listener, "/callback", "st", Duration::from_millis(300))
             .unwrap_err();
         assert!(e.to_string().contains("não voltou"), "{e}");
-    }
-
-    #[test]
-    fn antigravity_quota_makes_no_requests_and_returns_empty() {
-        let q = fetch_quota(OAuthTool::Antigravity, "unused-token").unwrap();
-        assert_eq!(q, Quota::default());
-    }
-
-    #[test]
-    fn antigravity_model_list_keeps_the_recommended_order_and_drops_noise() {
-        let body = r#"{"models":{
-            "gemini-4-hydrogen-high":{"displayName":"Gemini 4 Hydrogen (High)"},
-            "gemini-4-hydrogen-tiered-high":{"displayName":"Gemini 4 Hydrogen (High)"},
-            "gemini-4-carbon-disabled":{"displayName":"Gemini 4 Carbon"},
-            "gemini-3.1-flash-image":{"displayName":"Gemini 3.1 Flash Image"},
-            "chat_20706":{"isInternal":true},
-            "a-model":{"displayName":"A"},
-            "gpt-oss-120b-medium":{"displayName":"GPT-OSS 120B (Medium) "}},
-            "imageGenerationModelIds":["gemini-3.1-flash-image"],
-            "agentModelSorts":[{"groups":[{"modelIds":["gemini-4-hydrogen-high","gpt-oss-120b-medium","gemini-4-carbon-disabled"]}]}]}"#;
-        let ids: Vec<String> = parse_antigravity_model_list(body)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(
-            ids,
-            ["gemini-4-hydrogen-high", "gpt-oss-120b-medium", "a-model"]
-        );
     }
 
     #[test]
@@ -1638,19 +1513,6 @@ mod tests {
     fn antigravity_has_no_local_import() {
         let dir = scratch("antig");
         assert!(import_local(OAuthTool::Antigravity, &dir).is_none());
-    }
-
-    /// Antigravity has no public client: the flow must refuse with the variable
-    /// name instead of sending an empty client to Google.
-    #[test]
-    fn antigravity_refuses_to_start_without_a_client_id() {
-        if std::env::var("ZERITH_GOOGLE_CLIENT_ID").is_ok() {
-            return; // a dev box with the variable set exercises the other branch
-        }
-        let e = ready(OAuthTool::Antigravity).unwrap_err();
-        assert!(e.contains("ZERITH_GOOGLE_CLIENT_ID"), "{e}");
-        assert!(ready(OAuthTool::ClaudeCode).is_ok());
-        assert!(ready(OAuthTool::Codex).is_ok());
     }
 
     /// The authorize URL reaches the opener as one untouched argument: no

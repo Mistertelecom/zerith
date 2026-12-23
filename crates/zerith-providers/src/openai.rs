@@ -212,7 +212,9 @@ impl Client {
         match (self.cfg.auth, &self.cfg.oauth) {
             // the Muse "token" is the cookie jar: it never goes into a header
             // of an HTTP call made through this client
-            (AuthMode::Oauth, Some(cred)) if cred.tool == OAuthTool::Muse => {}
+            // (and `agy` keeps its own login: Zerith has no token to send)
+            (AuthMode::Oauth, Some(cred))
+                if matches!(cred.tool, OAuthTool::Muse | OAuthTool::Antigravity) => {}
             (AuthMode::Oauth, Some(cred)) => {
                 h.insert(
                     "authorization".into(),
@@ -228,10 +230,7 @@ impl Client {
                             h.insert("chatgpt-account-id".into(), id.clone());
                         }
                     }
-                    OAuthTool::Antigravity => {
-                        h.insert("user-agent".into(), crate::antigravity::USER_AGENT.into());
-                    }
-                    OAuthTool::Muse => {}
+                    OAuthTool::Antigravity | OAuthTool::Muse => {}
                 }
             }
             _ => {
@@ -246,11 +245,11 @@ impl Client {
                             h.insert("x-api-key".into(), key);
                         }
                         // Responses takes the same Bearer the OpenAI path takes.
-                        Protocol::OpenAi | Protocol::Responses | Protocol::Gemini => {
+                        Protocol::OpenAi | Protocol::Responses => {
                             h.insert("authorization".into(), format!("Bearer {key}"));
                         }
-                        // no API keys: a Muse account is a browser login
-                        Protocol::Muse => {}
+                        // no API keys: Muse is a browser login, `agy` has its own
+                        Protocol::Muse | Protocol::Gemini => {}
                     }
                 }
             }
@@ -362,6 +361,32 @@ impl Client {
     /// Endpoint + auth in one round trip. A 401 is a real answer and is reported
     /// as such; only a transport failure becomes an error.
     pub fn probe(&self) -> Probe {
+        if self.cfg.protocol == Protocol::Gemini {
+            let started = std::time::Instant::now();
+            let found = crate::antigravity::models();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            return match found {
+                Ok(list) => Probe {
+                    ok: !list.is_empty(),
+                    status: 200,
+                    latency_ms,
+                    detail: format!("{} modelos pelo Antigravity CLI (agy)", list.len()),
+                    model_names: list
+                        .iter()
+                        .map(|m| (m.id.clone(), m.name.clone()))
+                        .collect(),
+                    models: list.into_iter().map(|m| m.id).collect(),
+                },
+                Err(e) => Probe {
+                    ok: false,
+                    status: 0,
+                    latency_ms,
+                    models: Vec::new(),
+                    model_names: std::collections::BTreeMap::new(),
+                    detail: e,
+                },
+            };
+        }
         if self.cfg.protocol == Protocol::Muse {
             // muse.ai has no /models: the login in the vault is the check
             let ok = self.cfg.oauth.is_some();
@@ -467,6 +492,9 @@ impl Client {
     }
 
     pub fn models(&self) -> Result<Vec<String>> {
+        if self.cfg.protocol == Protocol::Gemini {
+            return Ok(self.models_with_names()?.0);
+        }
         if self.cfg.protocol == Protocol::Muse {
             return Ok(vec![crate::muse::MODEL_ID.to_string()]);
         }
@@ -484,6 +512,13 @@ impl Client {
     pub fn models_with_names(
         &self,
     ) -> Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        if self.cfg.protocol == Protocol::Gemini {
+            let list = crate::antigravity::models().map_err(ProviderError::Transport)?;
+            return Ok((
+                list.iter().map(|m| m.id.clone()).collect(),
+                list.into_iter().map(|m| (m.id, m.name)).collect(),
+            ));
+        }
         if self.cfg.protocol == Protocol::Muse {
             return Ok((
                 vec![crate::muse::MODEL_ID.to_string()],

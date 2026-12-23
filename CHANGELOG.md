@@ -11,12 +11,26 @@ Every version carries the same points in Portuguese and English.
 **Corrigido**
 - Pedido encerrado antes da hora com uma pergunta ou oferta: nos modos autônomos, o Zerith confere uma vez se o que falta faz parte do pedido e faz. Pergunta que depende mesmo de você continua chegando igual.
 - Avisos automáticos de investigação longa não sugerem mais encerrar o pedido.
+- Conta do Antigravity volta a funcionar pelo programa oficial do Google (agy), com o login que já está nele.
+
+**Melhorado**
+- Cota do Antigravity na tela de Cotas, no PC e no celular, separada por grupo de modelos. Esgotar um grupo não bloqueia o outro.
+
+**Removido**
+- Acesso ao Antigravity por endereço interno do Google e cópia de login do 9router para essa conta.
 
 ### English
 
 **Fixed**
 - A request that ended too early on a question or an offer: in the autonomous modes, Zerith checks once whether what is missing belongs to the request, and does it. A question that really depends on you still arrives unchanged.
 - Automatic notes about long investigations no longer suggest ending the request.
+- The Antigravity account works again through Google's official program (agy), with the login it already has.
+
+**Improved**
+- Antigravity quota on the Quotas screen, on desktop and mobile, split by model group. Using up one group does not block the other.
+
+**Removed**
+- Antigravity access through Google's internal address, and copying that account's login from 9router.
 
 ## 0.5.32
 

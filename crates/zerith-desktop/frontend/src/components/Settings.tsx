@@ -369,9 +369,7 @@ export function Settings({
           .filter(
             (a) =>
               a.enabled &&
-              isOauth(a) &&
-              a.oauth_tool !== "antigravity" &&
-              a.provider !== "antigravity",
+              isOauth(a),
           )
           .map((a) =>
             api

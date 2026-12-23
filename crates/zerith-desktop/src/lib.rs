@@ -270,6 +270,7 @@ pub fn run() {
             commands::session_usage,
             commands::create_session,
             commands::session_messages,
+            commands::session_todos,
             commands::session_fork,
             commands::set_archived,
             commands::rename_session,

@@ -5,6 +5,14 @@ Este documento descreve os artefatos publicados pelo workflow
 que ainda falta para assinatura de SO. Onde não há evidência executada, está
 dito.
 
+## Notas da versão
+
+Toda versão precisa de uma seção `## X.Y.Z` no `CHANGELOG.md`, com os mesmos
+pontos em `### Português` e `### English`: só o que é novo, melhorou, foi
+corrigido ou saiu, do ponto de vista de quem usa. `release.mjs` e o workflow
+param sem ela. O texto vai para a página da release e abre no app uma vez
+depois da atualização.
+
 ## O que sai no pacote
 
 | Plataforma | Arquivo | Conteúdo |

@@ -614,7 +614,7 @@ const mediaSlot = {
   outputDir: "C:/Users/Joao/Pictures/Zerith",
 };
 
-const messages: Record<
+export const messages: Record<
   string,
   {
     id?: number;
@@ -856,6 +856,17 @@ export function installMock(theme: string) {
           };
         case "list_sessions":
           return sessions;
+        case "session_todos":
+          // &todos=1: a conversation left with steps open
+          return new URLSearchParams(location.search).get("todos")
+            ? [
+                ["Ler a configuração atual", "completed", ""],
+                ["Reiniciar o serviço antigo", "completed", "[skipped]"],
+                ["Validar no servidor de teste", "completed", "[failed]"],
+                ["Trocar a implementação", "in_progress", ""],
+                ["Rodar os testes", "pending", ""],
+              ].map(([subject, status, description], i) => ({ id: i + 1, subject, status, description }))
+            : [];
         case "session_messages": {
           if (
             a.id === "s1" &&
@@ -1424,6 +1435,35 @@ export function installMock(theme: string) {
           return state.theme;
         case "background_jobs":
           return state.jobs;
+        case "terminals_list": {
+          // &terms=<n>: device sessions left open by the turn.
+          const open = Number(new URLSearchParams(globalThis.location?.search ?? "").get("terms") ?? 0);
+          return [
+            ["acme/core", "192.0.2.1", "cisco_iosxe", "core", "acme", null, "ssh", true, 0],
+            ["acme/borda", "192.0.2.2", "mikrotik_router_os", "borda", "acme", null, "ssh", false, 14],
+            ["acme/olt-centro", "192.0.2.4", "huawei_olt", "olt", "acme", "wg-acme", "ssh", false, 95],
+            ["filial/switch-01", "198.51.100.9", "cisco_nxos", "acesso", "filial", null, "telnet", false, 640],
+            ["filial/servidor", "198.51.100.20", "linux", null, "filial", "wg-filial", "ssh", false, 4100],
+            ["lab/ne", "192.0.2.5", "huawei_vrp", "core", "lab", null, "ssh", false, 33],
+          ]
+            .slice(0, open)
+            .map(([device, host, vendor, role, client, vpn, transport, busy, idleSecs], i) => ({
+              id: `term-${i + 1}`,
+              command: `${transport}://${host}`,
+              alive: true,
+              busy,
+              vendor,
+              device,
+              host,
+              role,
+              client,
+              vpn,
+              transport,
+              idleSecs,
+            }));
+        }
+        case "terminal_tail":
+          return "CORE#show running-config | section ospf\nrouter ospf 1\n router-id 10.255.0.1\n network 10.9.9.0 0.0.0.3 area 0\nCORE#";
         case "memory_curate_plan":
           return {
             merges: [

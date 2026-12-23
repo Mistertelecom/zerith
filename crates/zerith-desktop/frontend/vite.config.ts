@@ -4,7 +4,8 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
-  server: { port: 5183, strictPort: true },
+  // The release notes come from the CHANGELOG.md at the root.
+  server: { port: 5183, strictPort: true, fs: { allow: ["../../.."] } },
   build: {
     target: "chrome110",
     outDir: "dist",

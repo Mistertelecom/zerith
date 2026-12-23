@@ -44,6 +44,11 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      # Before the long build: a version without its notes is not released.
+      - name: Check the release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: node scripts/release.mjs --notes "${GITHUB_REF_NAME#zerith-v}"
       - name: Exclude workspace from Windows Defender
         if: runner.os == 'Windows'
         shell: pwsh
@@ -270,33 +275,7 @@ jobs:
             done
           done
       - name: Release notes
-        run: |
-          {
-            echo "## Zerith ${GITHUB_REF_NAME}"
-            echo
-            prev="$(git tag --list 'zerith-v*' --sort=-v:refname | grep -Fxv "${GITHUB_REF_NAME}" | head -n 1 || true)"
-            if [ -n "$prev" ]; then
-              changes="$(git log --no-merges --pretty=format:'- %s (%h)' "${prev}..${GITHUB_REF_NAME}" | grep -vE '^- chore\(release\): bump version' || true)"
-              if [ -n "$changes" ]; then
-                echo "### O que mudou desde \`${prev}\`"
-                echo
-                echo "$changes"
-                echo
-              fi
-            fi
-            echo "Arquivos portáteis do CLI e, no Windows, o instalador do app desktop Tauri 2 (\`Zerith_<versão>_x64-setup.exe\`)."
-            echo "O Zerith instalado detecta esta versão automaticamente e valida tanto o \`.sha256\` quanto a assinatura criptográfica Ed25519 (\`.sig\`)."
-            echo
-            echo "**Sem certificado Authenticode/notarização de SO**:"
-            echo "o Windows SmartScreen e o Gatekeeper do macOS ainda podem avisar na primeira execução manual. Para atualizações dentro do app, o instalador é verificado por assinatura Ed25519 com chave pública embutida."
-            echo
-            echo "<details>"
-            echo "<summary>Limitações conhecidas e critérios de aceite (docs/aceite.md)</summary>"
-            echo
-            cat docs/aceite.md
-            echo
-            echo "</details>"
-          } > RELEASE_NOTES.md
+        run: node scripts/release.mjs --notes "${GITHUB_REF_NAME#zerith-v}" > RELEASE_NOTES.md
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

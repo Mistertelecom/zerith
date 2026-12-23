@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { CircleAlert, CircleArrowUp, Download, RefreshCw } from "lucide-react";
 import { updateApi, type UpdateInfo } from "../lib/api";
+import { tr, useLang } from "../lib/i18n";
 import { Row } from "./ui";
+import { hasNews, openNews } from "./WhatsNew";
 
 /** Last automatic check: `{ at, info }`. */
 const KEY = "zerith.updateCheck";
@@ -36,6 +38,7 @@ export function UpdatePill() {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
+  const lang = useLang();
 
   useEffect(() => {
     const seen = (e: Event) => {
@@ -71,13 +74,18 @@ export function UpdatePill() {
       ) : (
         <CircleArrowUp size={14} strokeWidth={2} />
       )}
-      <span className="update-text" title={phase === "error" ? error : info.notes || undefined}>
+      <span className="update-text" title={phase === "error" ? error : undefined}>
         {phase === "downloading"
           ? "Baixando…"
           : phase === "error"
             ? `Falhou: ${error}`
             : `Nova versão ${info.latest} disponível`}
       </span>
+      {phase === "idle" && info.latest && hasNews(info.notes) ? (
+        <button className="update-later" onClick={() => openNews(info.latest!, info.notes)}>
+          {tr(lang, "Novidades", "What's new")}
+        </button>
+      ) : null}
       <button
         className="update-go"
         disabled={phase === "downloading"}
@@ -99,6 +107,7 @@ export function UpdatePill() {
 export function AppVersion() {
   const [version, setVersion] = useState("");
   const [latest, setLatest] = useState<string | null>(null);
+  const lang = useLang();
   useEffect(() => {
     getVersion()
       .then(setVersion)
@@ -113,7 +122,9 @@ export function AppVersion() {
   if (!version) return null;
   return (
     <p className="app-version">
-      Zerith v{version}
+      <button type="button" onClick={() => openNews(version)} title={tr(lang, "Ver as novidades desta versão", "See what's new in this version")}>
+        Zerith v{version}
+      </button>
       {latest ? <span className="app-version-new"> · nova versão {latest} disponível</span> : null}
     </p>
   );
@@ -121,6 +132,7 @@ export function AppVersion() {
 
 /** Ajustes › Geral: the running version and a manual check. */
 export function UpdateRow() {
+  const lang = useLang();
   const [version, setVersion] = useState("…");
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
@@ -174,6 +186,9 @@ export function UpdateRow() {
           {phase === "downloading" ? "Baixando…" : `Atualizar para ${info.latest}`}
         </button>
       ) : null}
+      <button className="btn btn-sm" onClick={() => (info?.newer && info.latest && hasNews(info.notes) ? openNews(info.latest, info.notes) : openNews(version))}>
+        {tr(lang, "Novidades", "What's new")}
+      </button>
       <button className="btn btn-sm" disabled={phase === "checking" || phase === "downloading"} onClick={check}>
         {phase === "checking" ? <span className="spinner" /> : <RefreshCw size={14} strokeWidth={2} />}{" "}
         {phase === "checking" ? "Verificando…" : "Verificar agora"}

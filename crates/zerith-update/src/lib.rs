@@ -343,7 +343,8 @@ pub fn fetch_latest() -> Result<LatestRelease, String> {
         .as_str()
         .unwrap_or_default()
         .chars()
-        .take(800)
+        // Both languages of the notes; the window shows one.
+        .take(8000)
         .collect();
     let latest = info.latest.clone().unwrap_or_else(|| tag.to_string());
     let mut installer_url = None;

@@ -796,6 +796,63 @@
   color: var(--label-caption);
   font-variant-numeric: tabular-nums;
 }
+.app-version button {
+  color: inherit;
+  font: inherit;
+}
+.app-version button:hover {
+  color: var(--label-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.news {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 92vw);
+  max-height: 70vh;
+  background: var(--layer-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-3);
+  overflow: hidden;
+  outline: none;
+}
+.news header {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding: 16px 12px 12px 22px;
+}
+.news h2 {
+  flex: 1;
+  font-size: var(--fs-h2);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.news-body {
+  display: grid;
+  gap: 18px;
+  padding: 4px 22px 22px;
+  overflow-y: auto;
+}
+.news h3 {
+  margin-bottom: 6px;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--label-primary);
+}
+.news ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--fs-ui);
+  line-height: 1.55;
+  color: var(--label-secondary);
+}
+.news li::marker {
+  color: var(--label-caption);
+}
 .app-version-new {
   color: var(--label-secondary);
 }
@@ -979,6 +1036,15 @@
 .insp-task.completed > svg {
   color: var(--label-tertiary);
 }
+.insp-task.failed {
+  color: var(--label-primary);
+}
+.insp-task.failed > svg {
+  color: var(--danger-text);
+}
+.insp-task.skipped {
+  color: var(--label-tertiary);
+}
 .insp-spin {
   animation: spin 1.4s linear infinite;
 }
@@ -1088,146 +1154,246 @@
   right: 0;
 }
 
-/* ---- background jobs (shell run_in_background) ----------------------- */
+/* ---- open sessions: top bar button and side console ------------------ */
 
-.jobs-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: none;
-  padding: 6px 10px 6px 20px;
-  border-bottom: 1px solid var(--line-faint);
+.sess-btn {
+  gap: 6px;
+  padding: 0 9px;
+  color: var(--label-secondary);
+  font-variant-numeric: tabular-nums;
 }
-.job-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  min-width: 0;
-  min-height: 30px;
-  height: auto;
-  padding: 3px 0;
-}
-.job-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  border-radius: var(--r-xs);
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-.job-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  padding: 2px;
-  border-radius: var(--r-sm);
-  color: var(--label-tertiary);
-}
-.job-toggle:hover {
+.sess-btn:hover,
+.sess-btn.on {
   background: var(--hover);
   color: var(--label-primary);
 }
-.job-toggle .chev {
-  transition: transform var(--t-base) var(--ease);
+.sess-btn .dot {
+  margin: 0;
 }
-.job-toggle.on .chev {
-  transform: rotate(90deg);
+
+.sess {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: clamp(320px, 32vw, 460px);
+  min-height: 0;
+  border-left: 1px solid var(--line-faint);
+  background: var(--bg-base);
 }
-.job-tail {
-  max-height: 220px;
-  overflow: auto;
-  margin: 2px 0 6px 22px;
-  padding: 8px 10px;
+.sess-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 44px;
+  padding: 0 8px 0 16px;
+}
+.sess-head h3 {
+  flex: 1;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--label-primary);
+}
+.sess-idle {
+  height: 26px;
+  padding: 0 9px;
   border-radius: var(--r-sm);
-  background: var(--layer-1);
-  font-family: var(--mono);
+  color: var(--label-tertiary);
   font-size: var(--fs-small);
-  white-space: pre-wrap;
-  word-break: break-word;
+  transition: background var(--t-base) var(--ease), color var(--t-base) var(--ease);
 }
-.job-cmd {
-  flex: 1 1 140px;
+.sess-idle:hover {
+  background: var(--hover);
+  color: var(--label-primary);
+}
+.sess-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 8px 8px;
+  list-style: none;
+}
+/* With a console open the list keeps to its own rows and the console grows. */
+.sess.has-console .sess-list {
+  flex: 0 1 auto;
+  max-height: 42%;
+}
+.sess-item {
+  position: relative;
+  border-radius: var(--r-sm);
+  transition: background var(--t-base) var(--ease);
+}
+.sess-item:hover {
+  background: var(--hover);
+}
+.sess-item.on {
+  background: var(--active);
+}
+.sess-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  padding: 4px 38px 4px 8px;
+  text-align: left;
+}
+.sess-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--r-xs);
+  background: var(--layer-2);
+  color: var(--label-secondary);
+}
+.sess-text {
+  display: grid;
+  flex: 1;
   min-width: 0;
-  max-width: 100%;
+  line-height: 1.35;
+}
+.sess-name,
+.sess-sub {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--mono);
-  font-size: var(--fs-small);
+}
+.sess-name {
+  font-size: var(--fs-ui);
+  font-weight: 550;
   color: var(--label-primary);
 }
-.job-meta {
+.sess-sub {
+  font-family: var(--mono);
+  font-size: var(--fs-caption);
+  color: var(--label-tertiary);
+}
+.sess-state {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex: none;
   font-size: var(--fs-small);
-  color: var(--label-secondary);
-  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--label-tertiary);
 }
-.job-meta .dot {
+.sess-state.live {
+  color: var(--label-primary);
+}
+.sess-state .dot {
   margin: 0;
 }
-
-.term-block {
+.sess-close {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  opacity: 0;
+}
+.sess-item:hover .sess-close,
+.sess-item.on .sess-close,
+.sess-close:focus-visible {
+  opacity: 1;
+}
+.sess-close:hover {
+  color: var(--danger-text);
+}
+.sess-empty {
+  padding: 8px 16px;
+  font-size: var(--fs-small);
+  line-height: 1.55;
+  color: var(--label-tertiary);
+}
+.sess-console {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-}
-
-.term-badge {
-  flex: none;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--layer-2);
-  border: 1px solid var(--line);
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--label-secondary);
-  white-space: nowrap;
-}
-
-.term-tail {
-  margin: 0;
-  padding: 8px 10px;
-  max-height: 160px;
-  overflow: auto;
-  border-radius: 6px;
+  flex: 1 1 0;
+  min-height: 0;
+  border-top: 1px solid var(--line-faint);
   background: var(--code-bg);
-  border: 1px solid var(--line);
+}
+.sess-tail {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
   font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: var(--fs-small);
+  line-height: 1.55;
   color: var(--label-secondary);
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
-
-.term-input {
+.sess-keys {
   display: flex;
-  gap: 6px;
-  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 6px 10px;
 }
-
-.term-input input {
+.sess-keys button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--line);
+  color: var(--label-secondary);
+  font-size: var(--fs-caption);
+}
+.sess-keys button:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--label-primary);
+}
+.sess-keys .end {
+  margin-left: auto;
+  border-color: transparent;
+}
+.sess-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 42px;
+  padding: 0 8px 0 14px;
+  border-top: 1px solid var(--line-faint);
+  color: var(--label-tertiary);
+  font-family: var(--mono);
+}
+.sess-input input {
   flex: 1;
   min-width: 0;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--layer-1);
+  border: 0;
+  background: transparent;
   color: var(--label-primary);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-small);
+}
+/* The whole line lights up: the field itself has no edge to outline. */
+.sess-input input:focus-visible {
+  outline: none;
+}
+.sess-input:focus-within {
+  box-shadow: inset 0 1px 0 var(--ring);
 }
 
-.term-input input:focus {
-  outline: none;
-  border-color: var(--accent);
+/* No room for a column: the console covers the conversation instead. */
+@media (max-width: 980px) {
+  .main-body {
+    position: relative;
+  }
+  .sess {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 6;
+    width: min(460px, 100%);
+    box-shadow: var(--shadow-3);
+  }
 }
 
 /* ---- Bots roster, hero & modal (v0.3.3) ------------------------------- */

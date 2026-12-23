@@ -136,8 +136,8 @@
 /* The answer is what the turn is for: crisp readable prose across the column.
    Code and tables keep their thin borders (.md rules). */
 .msg-answer .md {
-  font-size: 14.5px;
-  line-height: 1.65;
+  font-size: var(--fs-answer);
+  line-height: 1.7;
   color: var(--answer-text);
 }
 
@@ -319,10 +319,19 @@
   margin-top: 12px;
 }
 .md > * + :is(h1, h2, h3, h4) {
-  margin-top: 24px;
+  margin-top: 26px;
 }
-.md > :is(h1, h2, h3, h4) + * {
+/* A title and the subtitle right under it are one opening. */
+.md > :is(h1, h2, h3, h4) + :is(h1, h2, h3, h4) {
+  margin-top: 14px;
+}
+.md > :is(h1, h2, h3, h4) + *:not(h1, h2, h3, h4) {
   margin-top: 8px;
+}
+/* What is boxed breathes more than a line of prose. */
+.md > * + :is(.md-code, .md-table),
+.md > :is(.md-code, .md-table) + *:not(h1, h2, h3, h4) {
+  margin-top: 16px;
 }
 .md :is(ul, ol, blockquote, pre, hr) {
   margin-bottom: 0;
@@ -381,8 +390,10 @@
 }
 .md ul,
 .md ol {
-  margin-top: 0;
   padding-left: 22px;
+}
+.md li > :is(ul, ol) {
+  margin-top: 6px;
 }
 .md li + li {
   margin-top: 6px;
@@ -771,6 +782,25 @@
   white-space: nowrap;
   font-family: var(--mono);
   font-size: var(--fs-small);
+  color: var(--label-tertiary);
+}
+.tool-arg.cmd {
+  color: var(--label-secondary);
+}
+.tool-device {
+  flex: none;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-ui);
+  font-weight: 550;
+  color: var(--label-primary);
+}
+.tool-more {
+  flex: none;
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
   color: var(--label-tertiary);
 }
 .tool-state {
@@ -3183,59 +3213,63 @@
 .activity-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   max-width: 100%;
-  height: 24px;
-  padding: 0 6px 0 0;
+  height: 28px;
+  margin-left: -8px;
+  padding: 0 8px;
   border-radius: var(--r-sm);
-  background: transparent;
   color: var(--label-tertiary);
-  font-size: 12.5px;
+  font-size: var(--fs-ui);
   line-height: 1;
   text-align: left;
-  transition: color var(--t-base) var(--ease);
+  transition: background var(--t-base) var(--ease), color var(--t-base) var(--ease);
 }
 .activity-toggle:hover {
-  background: transparent;
-  color: var(--label-secondary);
-}
-.activity-toggle.live .activity-primary {
-  color: var(--label-primary);
+  background: var(--hover);
 }
 .activity-toggle.open .chev {
   transform: rotate(90deg);
 }
-
 .activity-primary {
   flex: none;
-  font-weight: 450;
-  color: var(--label-tertiary);
+  font-weight: 500;
+  color: var(--label-secondary);
   font-variant-numeric: tabular-nums;
-  transition: color var(--t-base) var(--ease);
 }
-.activity-toggle:hover .activity-primary {
+.activity-toggle.live .activity-primary {
   color: var(--label-primary);
 }
-
+.activity-devices,
+.activity-device {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.activity-devices {
+  gap: 10px;
+  color: var(--label-secondary);
+}
+.activity-device {
+  gap: 5px;
+}
+.activity-device > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.4;
+}
 .activity-meta {
-  flex: 0 1 auto;
+  /* The counts give way before the device names do. */
+  flex: 0 100 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-small);
-  color: var(--label-caption);
+  line-height: 1.4;
+  color: var(--label-tertiary);
 }
-
-.activity-sep {
-  flex: none;
-  color: var(--label-caption);
-  font-size: var(--fs-small);
-  user-select: none;
-  padding: 0 2px;
-}
-
 .activity-live-dot {
   flex: none;
   width: 6px;
@@ -3245,39 +3279,92 @@
   animation: breathe 1.3s var(--ease) infinite;
 }
 
-/* The running command's last output line, under the summary while closed. */
-.activity-live-line {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  align-self: flex-start;
-  max-width: 100%;
-  margin-left: 0;
-  padding: 2px 8px 2px 2px;
-  border-radius: var(--r-sm);
-  color: var(--label-tertiary);
-  font-family: var(--mono);
-  font-size: var(--fs-caption);
-  line-height: 1.4;
-  text-align: left;
-  transition: background var(--t-base) var(--ease), color var(--t-base) var(--ease);
+/* The turn at work: the summary line and the step under way, in one box. */
+.activity-wrap.live {
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--code-bg);
+  overflow: hidden;
 }
-.activity-live-line:hover {
-  background: var(--hover);
+.activity-wrap.live .activity-toggle {
+  flex: 1;
+  height: 38px;
+  margin: 0;
+  padding: 0 12px;
+  border-radius: 0;
+}
+.activity-wrap.live .chev {
+  margin-left: auto;
+}
+.live-step {
+  border-top: 1px solid var(--line-faint);
+}
+.live-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  font-size: var(--fs-ui);
+}
+.live-step-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
   color: var(--label-secondary);
 }
-.activity-live-line svg {
+.live-step-device {
   flex: none;
-  color: var(--chat-accent);
-}
-.activity-live-line span {
+  max-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 550;
+  color: var(--label-primary);
+}
+button.live-step-device:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.live-step-what {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  color: var(--label-secondary);
+}
+.live-step-what.plain {
+  flex: none;
+  font-family: var(--font);
+  font-size: var(--fs-ui);
+}
+.live-step-side {
+  display: inline-flex;
+  gap: 10px;
+  flex: none;
+  margin-left: auto;
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+  color: var(--label-tertiary);
+}
+.live-step-out {
+  margin: 0;
+  padding: 0 12px 12px 34px;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  line-height: 1.55;
+  color: var(--label-tertiary);
+  white-space: pre;
+  text-overflow: ellipsis;
 }
 
-/* A failure on the summary line: red when a tool broke, amber when a command
-   ran and exited non-zero. Text only, no badge. */
 .activity-flag {
   display: inline-flex;
   align-items: center;
@@ -3294,12 +3381,8 @@
 }
 
 .activity-drawer-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-left: 4px;
-  padding: 4px 0 6px 14px;
-  border-left: 1px solid var(--line);
+  margin-left: -8px;
+  padding: 2px 0 6px;
   min-width: 0;
 }
 .activity-drawer-body .tools {
@@ -3555,40 +3638,39 @@
 /* The prompt whose answer is in view, once its bubble scrolled away. */
 .pinned-prompt-wrap {
   position: absolute;
-  top: 6px;
+  top: 0;
   left: 0;
   right: 0;
   z-index: 4;
-  width: min(780px, 100% - 64px);
-  margin: 0 auto;
-  display: flex;
-  justify-content: flex-end;
+  padding: 0 0 12px;
+  /* Solid down to the line, so no text shows through or beside it. */
+  background: linear-gradient(to bottom, var(--bg-base) 39px, transparent);
   pointer-events: none;
 }
 .pinned-prompt {
-  max-width: min(76%, 60ch);
-  padding: 5px 12px;
-  border-radius: 14px;
-  background: rgba(17, 18, 22, 0.82);
-  backdrop-filter: blur(10px);
-  border: 1px solid var(--line-faint);
-  box-shadow: var(--shadow-1);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(780px, 100% - 64px);
+  height: 38px;
+  margin: 0 auto;
+  border-bottom: 1px solid var(--line-faint);
   color: var(--label-tertiary);
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: var(--fs-ui);
+  text-align: left;
+  pointer-events: auto;
+  transition: color var(--t-base) var(--ease);
+}
+.pinned-prompt > svg {
+  flex: none;
+}
+.pinned-prompt > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  pointer-events: auto;
-  transition: color var(--t-base) var(--ease), border-color var(--t-base) var(--ease);
-}
-:root[data-theme="light"] .pinned-prompt {
-  background: rgba(250, 250, 250, 0.88);
-  border-color: var(--line);
 }
 .pinned-prompt:hover {
   color: var(--label-primary);
-  border-color: var(--line);
 }
 
 /* Steps, context and subagents in one line above the field. */

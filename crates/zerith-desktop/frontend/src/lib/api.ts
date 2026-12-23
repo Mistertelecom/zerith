@@ -72,6 +72,14 @@ export interface Boot {
   memory_paused: boolean;
 }
 
+/** How a step ended: `task_plan` keeps failed and skipped ones as completed,
+ * with the outcome at the start of the description. */
+export function taskState(t: Pick<Todo, "status" | "description">): Todo["status"] | "failed" | "skipped" {
+  if (t.status !== "completed") return t.status;
+  if (t.description.startsWith("[failed]")) return "failed";
+  return t.description.startsWith("[skipped]") ? "skipped" : "completed";
+}
+
 export interface Todo {
   id: number;
   session_id: string;
@@ -1192,6 +1200,8 @@ export const api = {
   revealWorkspace: (path: string) => invoke<void>("reveal_workspace", { path }),
   sessionMessages: (id: string, limit = 400) =>
     invoke<ChatMessage[]>("session_messages", { id, limit }),
+  /** The conversation's checklist, for when it is opened again. */
+  sessionTodos: (id: string) => invoke<Todo[]>("session_todos", { id }),
   /** Resume em segundo plano uma conversa importada ao abri-la. */
   sessionWarm: (sessionId: string, model: string) =>
     void invoke<void>("session_warm", { sessionId, model }).catch(() => undefined),

@@ -11,6 +11,9 @@ import {
   Bot,
   CheckCircle2,
   CircleDashed,
+  CircleMinus,
+  CirclePause,
+  CircleX,
   Download,
   Gauge,
   GitBranch,
@@ -46,6 +49,7 @@ import {
   type Session,
   type SessionUsageTotals,
   type Workflow,
+  taskState,
 } from "./lib/api";
 import {
   applyEvent,
@@ -76,9 +80,10 @@ import { BotModal } from "./components/BotModal";
 import { askConfirm, ConfirmHost } from "./components/ConfirmDialog";
 import { SessionCost } from "./components/SessionCost";
 import { AppVersion } from "./components/Update";
+import { WhatsNew } from "./components/WhatsNew";
 import { FolderPill } from "./components/FolderPill";
-import { BackgroundJobs } from "./components/BackgroundJobs";
-import { ActiveTerminals } from "./components/ActiveTerminals";
+import { SessionsButton, SessionsPanel } from "./components/Sessions";
+import { onOpenSession, setSessionsBusy } from "./lib/sessions";
 import { translateText, tr, useDomTranslator, useLang } from "./lib/i18n";
 import { InlineBoundary } from "./components/InlineBoundary";
 
@@ -412,7 +417,29 @@ export default function App() {
   const [inspector, setInspector] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // The strip above the composer opens the panel where steps and subagents are listed.
-  const openDetails = useCallback(() => setInspector(true), []);
+  // One side panel at a time: the sessions' console or the details.
+  const [sessionsPanel, setSessionsPanel] = useState<{ focus: string | null } | null>(null);
+  const openDetails = useCallback(() => {
+    setSessionsPanel(null);
+    setInspector(true);
+  }, []);
+  const toggleDetails = useCallback(() => {
+    setSessionsPanel(null);
+    setInspector((v) => !v);
+  }, []);
+  const toggleSessions = useCallback(() => {
+    setInspector(false);
+    setSessionsPanel((v) => (v ? null : { focus: null }));
+  }, []);
+  const closeSessions = useCallback(() => setSessionsPanel(null), []);
+  useEffect(
+    () =>
+      onOpenSession((id) => {
+        setInspector(false);
+        setSessionsPanel({ focus: id });
+      }),
+    [],
+  );
   // Folders used before (newest first, from the store) and the one picked for
   // a conversation that does not exist yet.
   const [recent, setRecent] = useState<string[]>([]);
@@ -818,10 +845,19 @@ export default function App() {
     // Never show the previous chat's rows under this one while it loads.
     setMessages([]);
     loadHistory(selected, HISTORY_PAGE);
+    // The checklist arrives by event during a turn; reopened, it is read.
+    void api
+      .sessionTodos(selected)
+      .then((tasks) => {
+        const cur = turnsRef.current[selected];
+        if (!tasks.length || cur?.busy || cur?.tasks.length) return;
+        updateTurn(selected, (t) => (t.busy ? t : { ...t, tasks }));
+      })
+      .catch(() => undefined);
     // An imported conversation summarizes in the background while it is
     // read, so its first turn does not wait for months of history.
     api.sessionWarm(selected, model);
-  }, [selected, setTurn, loadHistory]);
+  }, [selected, setTurn, loadHistory, updateTurn]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1169,7 +1205,10 @@ export default function App() {
           { kind: "note", text: noticeText(text) ?? text },
         ]);
       }
-      const busyTurn: TurnState = { ...emptyTurn, busy: true };
+      // An open checklist goes on into the new turn; the core drops a
+      // finished one.
+      const tasks = turnsRef.current[id]?.tasks ?? [];
+      const busyTurn: TurnState = { ...emptyTurn, busy: true, tasks };
       turnsRef.current = { ...turnsRef.current, [id]: busyTurn };
       updateTurn(id, () => busyTurn);
     });
@@ -1427,7 +1466,10 @@ export default function App() {
       cancelRequestedRef.current.delete(id);
       deliveredUserMsgIdRef.current.delete(id);
       markedBusy = true;
-      const busyTurn: TurnState = { ...emptyTurn, busy: true };
+      // An open checklist goes on into the new turn; the core drops a
+      // finished one.
+      const tasks = turnsRef.current[id]?.tasks ?? [];
+      const busyTurn: TurnState = { ...emptyTurn, busy: true, tasks };
       turnsRef.current = { ...turnsRef.current, [id]: busyTurn };
       updateTurn(id, () => busyTurn);
       // `history: 0` = the execution profile's window, decided by the core.
@@ -2180,11 +2222,12 @@ export default function App() {
   );
 
   // Stabilized props & callbacks for memoized sibling chrome so 60Hz turn delta
-  // updates do not re-render Sidebar, Composer, BackgroundJobs, or ActiveTerminals.
+  // updates do not re-render Sidebar, Composer, or the sessions panel.
   const anyTurnBusy = useMemo(
     () => Object.values(turns).some((t) => t.busy),
     [turns],
   );
+  useEffect(() => setSessionsBusy(anyTurnBusy), [anyTurnBusy]);
 
   const sessionStatusesRef = useRef<Record<string, "busy" | "waiting">>({});
   const sessionStatuses = useMemo(() => {
@@ -2551,6 +2594,7 @@ export default function App() {
                 respondendo
               </span>
             ) : null}
+            <SessionsButton open={sessionsPanel != null} onToggle={toggleSessions} />
             {folder && branch ? (
               <button
                 type="button"
@@ -2654,7 +2698,7 @@ export default function App() {
                 </button>
                 <button
                   className={"icon-btn" + (inspector ? " on" : "")}
-                  onClick={() => setInspector((v) => !v)}
+                  onClick={toggleDetails}
                   aria-pressed={inspector}
                   aria-label={
                     inspector
@@ -2672,12 +2716,6 @@ export default function App() {
               </>
             ) : null}
           </header>
-          <BackgroundJobs
-            active={anyTurnBusy}
-            selected={selected}
-            sessions={sessions}
-          />
-          <ActiveTerminals active={anyTurnBusy} />
           <div className="main-body">
             {/* The composer keeps its place in the tree, so the first send from
               the hero does not remount it. */}
@@ -2851,6 +2889,14 @@ export default function App() {
                 folder={folderNode}
               />
             </div>
+            {sessionsPanel ? (
+              <SessionsPanel
+                focus={sessionsPanel.focus}
+                selected={selected}
+                sessions={sessions}
+                onClose={closeSessions}
+              />
+            ) : null}
             {selected && inspector ? (
               <aside className="inspector" aria-label="Detalhes da conversa">
                 {turn.subagents?.length ? (
@@ -2920,9 +2966,15 @@ export default function App() {
                     </div>
                     <ul className="insp-tasks">
                       {turn.tasks.map((t) => (
-                        <li key={t.id} className={"insp-task " + t.status}>
-                          {t.status === "completed" ? (
+                        <li key={t.id} className={"insp-task " + taskState(t)}>
+                          {taskState(t) === "failed" ? (
+                            <CircleX size={14} strokeWidth={2} aria-label={tr(lang, "Falhou", "Failed")} />
+                          ) : taskState(t) === "skipped" ? (
+                            <CircleMinus size={14} strokeWidth={2} aria-label={tr(lang, "Pulada", "Skipped")} />
+                          ) : t.status === "completed" ? (
                             <CheckCircle2 size={14} strokeWidth={2} />
+                          ) : t.status === "in_progress" && !turn.busy ? (
+                            <CirclePause size={14} strokeWidth={2} aria-label={tr(lang, "Parada", "Paused")} />
                           ) : t.status === "in_progress" ? (
                             <Loader
                               size={14}
@@ -3114,6 +3166,7 @@ export default function App() {
             />
           </Suspense>
         ) : null}
+        <WhatsNew />
         {paletteOpen ? (
           <CommandPalette
             query={paletteQuery}
@@ -3156,7 +3209,7 @@ export default function App() {
               {
                 label: inspector ? "Ocultar painel lateral" : "Mostrar painel lateral",
                 hint: "Inspetor",
-                run: () => setInspector((v) => !v),
+                run: toggleDetails,
               },
               {
                 label: "Abrir Workflows & Automações",

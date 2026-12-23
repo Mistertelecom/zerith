@@ -7,7 +7,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
-import { installMock } from "./mock";
+import { installMock, messages } from "./mock";
 import App from "../App";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
@@ -47,6 +47,54 @@ async function until(fn: () => HTMLElement | null, ms = 3000): Promise<HTMLEleme
 }
 
 const turn = (ev: unknown) => emit("turn:event", ["s1", ev]);
+
+const cli = (_host: string, cmds: string[]) =>
+  cmds.map((c) => `### ${c}\n${c.includes("ospf") ? "Neighbor ID  Pri  State     Dead Time  Address     Interface\n10.255.0.2   1    FULL/BDR  00:00:36   10.9.9.2    Te0/0/1\n10.255.0.7   1    FULL/DR   00:00:31   10.9.9.18   Te0/0/3" : "TenGigabitEthernet0/0/1 is up, line protocol is up\n  MTU 1500 bytes, BW 10000000 Kbit/sec\n  0 input errors, 0 CRC, 0 output drops"}`).join("\n\n");
+
+async function driveNetwork() {
+  let n = 0;
+  // What the core would have stored: the app reads it back when a turn ends.
+  const stored: typeof messages.s1 = [];
+  const call = async (name: string, args: object, preview: string, ok = true) => {
+    const id = `n${++n}`;
+    await turn({ type: "toolCall", id, name, args: JSON.stringify(args) });
+    await turn({ type: "toolResult", id, name, ok, preview });
+    stored.push(
+      { role: "assistant", content: "", reasoning: null, tool_name: null, tool_calls: [{ id, name, arguments: JSON.stringify(args) }] },
+      { role: "tool", content: preview, reasoning: null, tool_name: name, tool_calls: { tool_call_id: id } },
+    );
+  };
+  const say = async (text: string) => {
+    await turn({ type: "delta", text });
+    stored.push({ role: "assistant", content: text, reasoning: null, tool_name: null });
+  };
+  await turn({ type: "route", accountId: "claude-assinatura", provider: "anthropic", model: "claude-sonnet-5-5", attempts: 1 });
+  await turn({ type: "reasoning", text: "Preciso ver a vizinhança dos dois lados antes de concluir." });
+  await call("skill_load", { name: "bgp-ospf-mpls-tshoot" }, "# OSPF\n...");
+  await call("net_connect", { device: "acme/core" }, "term-1 conectado via ssh a acme/core (192.0.2.1, vendor=cisco_iosxe, role=core)\nCORE#");
+  await call("net_connect", { device: "acme/borda" }, "term-2 conectado via ssh a acme/borda (192.0.2.2, vendor=mikrotik_router_os)\n[admin@BORDA] >");
+  await call("terminal_batch", { id: "term-1", commands: ["show ip ospf neighbor", "show ip ospf interface brief", "show interfaces Te0/0/1"] }, cli("CORE", ["show ip ospf neighbor", "show ip ospf interface brief", "show interfaces Te0/0/1"]));
+  await say("A adjacência está `FULL`, então o problema não é o vizinho. Vou comparar o tipo de rede dos dois lados.");
+  await call("terminal_batch", { id: "term-2", commands: ["/routing ospf interface print detail", "/ip route print where ospf"] }, cli("BORDA", ["/routing ospf interface print detail", "/ip route print where ospf"]));
+  await call("terminal_send", { id: "term-1", input: "show ip ospf database router 10.255.0.2" }, "  Adv Router is not-reachable in topology Base with MTID 0");
+  await call("terminal_send", { id: "term-1", input: "show ip rout ospf | head -5" }, "[esta CLI não tem os filtros do Linux]\n% Invalid input detected", false);
+  await call("bash", { command: "ping -n 4 10.9.9.2" }, "Resposta de 10.9.9.2: bytes=32 tempo<1ms TTL=64\nPacotes: Enviados = 4, Recebidos = 4");
+  await call("bash", { command: "python -c \"print(1)\"" }, "exit 1\n[o comando FALHOU]\nTraceback", false);
+  if (q.get("done")) {
+    await say("**Causa:** o tipo de rede OSPF é diferente nas duas pontas do enlace.\n\n| Lado | Interface | Tipo de rede |\n|---|---|---|\n| Core (Cisco) | `Te0/0/1` | `BROADCAST` |\n| Borda (MikroTik) | `sfp1` | `ptp` |\n\nA adjacência sobe, mas o core descarta as rotas do vizinho.\n\n### Correção\n\n```\ninterface TenGigabitEthernet0/0/1\n ip ospf network point-to-point\n```\n\nA sessão OSPF cai por alguns segundos ao aplicar.");
+    await turn({ type: "usage", input: 41_200, output: 2_350 });
+    await turn({ type: "done", stored: 9, text: "", promptTokens: 0, completionTokens: 0, savedTokens: 0, modelUsed: null });
+    messages.s1.push(...stored);
+    await emit("turn:done", "s1");
+  } else {
+    await turn({ type: "toolCall", id: "live", name: "terminal_batch", args: JSON.stringify({ id: "term-1", commands: ["show running-config | section ospf"] }) });
+    await turn({ type: "toolProgress", toolCallId: "live", tool: "terminal_batch", chunk: "router ospf 1\n router-id 10.255.0.1\n network 10.9.9.0 0.0.0.3 area 0" });
+  }
+  if (q.get("tab") === "expand") {
+    await wait(200);
+    document.querySelectorAll<HTMLElement>(".activity-toggle").forEach((b) => b.click());
+  }
+}
 
 async function drive() {
   if (scene === "settings") {
@@ -111,6 +159,12 @@ async function drive() {
 
   (await until(() => byText("Migrar o cliente HTTP do provedor OpenAI")))?.click();
   await wait(300);
+  // A long network request: many commands, five open sessions (&terms=1),
+  // one failure, prose between the steps. &done=1 ends the turn.
+  if (scene === "rede") {
+    await driveNetwork();
+    return;
+  }
   await turn({ type: "route", accountId: "claude-assinatura", provider: "anthropic", model: "claude-sonnet-5-5", attempts: 1 });
   await turn({
     type: "tasks",

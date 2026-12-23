@@ -192,6 +192,16 @@ fn is_hidden_transcript_row(raw: Option<&serde_json::Value>) -> bool {
         || obj.contains_key("view_image")
 }
 
+/// The checklist of a conversation, for when it is opened again: during a
+/// turn it arrives by event.
+#[tauri::command]
+pub async fn session_todos(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Cmd<Vec<zerith_sessions::Todo>> {
+    state.with_store(|st| st.todo_list(&id).map_err(|e| e.to_string()))
+}
+
 /// The newest `limit` messages of a conversation, oldest first: a long chat
 /// opens on its latest answer.
 #[tauri::command]

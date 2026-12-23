@@ -4,6 +4,7 @@
 //
 // Commands:
 //   node scripts/release.mjs --check
+//   node scripts/release.mjs --notes <X.Y.Z>
 //   node scripts/release.mjs <X.Y.Z> [--dry-run] [--no-tag] [--skip-checks]
 
 import { execFileSync } from "node:child_process";
@@ -126,8 +127,29 @@ function checkVersions() {
   return ver;
 }
 
+/** The notes of a version in CHANGELOG.md: the same points in Portuguese and
+ * English. A version without them is not released. */
+function releaseNotes(version) {
+  const log = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
+  const part = log.split(/^## /m).find((p) => p.split("\n", 1)[0].trim() === version);
+  const count = (lang) =>
+    part
+      ?.split(/^### /m)
+      .find((p) => p.split("\n", 1)[0].trim() === lang)
+      ?.match(/^- .+$/gm)?.length ?? 0;
+  const [pt, en] = [count("Português"), count("English")];
+  if (!pt || pt !== en) {
+    console.error(
+      `CHANGELOG.md: "## ${version}" needs the same points under "### Português" (${pt}) and "### English" (${en}).`,
+    );
+    process.exit(1);
+  }
+  return part.slice(part.indexOf("\n") + 1).trim();
+}
+
 function cmdCheck() {
   const ver = checkVersions();
+  releaseNotes(ver);
   run(cargoBin(), ["fmt", "--all", "--check"]);
   console.log(`OK: all manifests, Cargo.lock, and rustfmt match v${ver}.`);
 }
@@ -154,6 +176,7 @@ function cmdRelease(version, flags) {
   if (!flags.dryRun) {
     ensureCleanTree();
   }
+  releaseNotes(version);
   const existingTag = run("git", ["tag", "--list", tag], { capture: true }).trim();
   if (existingTag && !flags.noTag) {
     console.error(`Tag '${tag}' already exists locally.`);
@@ -206,12 +229,15 @@ const args = process.argv.slice(2);
 if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
   console.log("Usage:");
   console.log("  node scripts/release.mjs --check");
+  console.log("  node scripts/release.mjs --notes <X.Y.Z>");
   console.log("  node scripts/release.mjs <X.Y.Z> [--dry-run] [--no-tag] [--skip-checks]");
   process.exit(0);
 }
 
 if (args.includes("--check")) {
   cmdCheck();
+} else if (args[0] === "--notes") {
+  console.log(releaseNotes(args[1] ?? ""));
 } else {
   const version = args.find((a) => !a.startsWith("-"));
   if (!version) {

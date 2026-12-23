@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { api, jobsApi, learnApi, type LearnedItem } from "../lib/api";
 import { tr, useLang, type Lang } from "../lib/i18n";
@@ -15,6 +15,7 @@ import {
   Clock,
   Code2,
   Copy,
+  CornerLeftUp,
   Cpu,
   ExternalLink,
   FileDiff,
@@ -41,6 +42,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { exitedNonZero, promptHeadline, type Block, type ToolRow } from "../lib/turn";
+import { devicesOf, shellView, termsOf, type ShellView, type Terms } from "../lib/shellView";
+import { openSession } from "../lib/sessions";
+import { DeviceIcon } from "./DeviceTag";
 import { ZerithMark } from "./ui";
 import { FileLangBadge } from "./FileLangIcon";
 import { DiffLines, TurnChanges, rows as diffRows, type Row as DiffRow } from "./Changes";
@@ -1332,6 +1336,32 @@ function commandOf(a: Record<string, unknown> | null): string | null {
   return null;
 }
 
+/** The device sessions this conversation opened: `term-1` is `acme/core`. */
+const TermsContext = createContext<Terms>(new Map());
+
+/** The device a call ran on, and its first command. */
+function ShellTarget({ view, fallback }: { view: ShellView; fallback: string }) {
+  const [first, ...more] = view.commands;
+  const line = first?.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? fallback;
+  return (
+    <>
+      {view.device ? (
+        <span className="tool-device" title={view.device}>
+          {view.device}
+        </span>
+      ) : null}
+      {line && line !== view.device ? (
+        <span className="tool-arg cmd" title={view.commands.join("\n") || line}>
+          {line}
+        </span>
+      ) : (
+        <span className="spacer" />
+      )}
+      {more.length ? <span className="tool-more">+{more.length}</span> : null}
+    </>
+  );
+}
+
 const textLines = (s: string) => s.replace(/\n$/, "").split("\n");
 
 /** Real line-level diff using common prefix/suffix trimming + Myers/LCS DP on the changed window. */
@@ -2181,8 +2211,13 @@ const ToolLine = memo(function ToolLine({
   nowMs?: number;
 }) {
   const lang = useLang();
+  const terms = useContext(TermsContext);
   const [open, setOpen] = useState(false);
   const Icon = useMemo(() => toolIcon(row.name), [row.name]);
+  const shell = useMemo(
+    () => (isShellTool(row.name) ? shellView(row, terms) : null),
+    [row, terms],
+  );
   const parsed = useMemo(() => parseArgs(row.args), [row.args]);
   const argsObj = useMemo(
     () => (parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null),
@@ -2273,10 +2308,16 @@ const ToolLine = memo(function ToolLine({
       <button className="tool-head" onClick={() => setOpen(!open)} aria-expanded={open} disabled={!body}>
         {!isFileTool ? (
           <span className="tool-icon">
-            <Icon size={14} strokeWidth={2} />
+            {shell?.vendor ? (
+              <DeviceIcon vendor={shell.vendor} name={shell.device} />
+            ) : (
+              <Icon size={14} strokeWidth={2} />
+            )}
           </span>
         ) : null}
-        <span className="tool-name">{label}</span>
+        {/* A command says what it did by itself; "Executou" before each of
+            thirty of them was a column of the same word. */}
+        {shell?.commands.length ? null : <span className="tool-name">{label}</span>}
         {subAction ? <span className="tool-sub-pill">{subAction}</span> : null}
         {isFileTool && rawPath ? (
           <span className="tool-file" title={rawPath}>
@@ -2284,6 +2325,8 @@ const ToolLine = memo(function ToolLine({
             <span className="tool-file-name">{fileBase}</span>
             {lineRange ? <span className="tool-range">{lineRange}</span> : null}
           </span>
+        ) : shell ? (
+          <ShellTarget view={shell} fallback={arg} />
         ) : (
           <span className="tool-arg" title={arg}>
             {arg}
@@ -2544,6 +2587,7 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
   nowMs?: number;
 }) {
   const lang = useLang();
+  const terms = useContext(TermsContext);
   const [open, setOpen] = useState(false);
   // A burst opened while it was running closes when the turn ends: the chat
   // keeps one summary row instead of the whole command log.
@@ -2558,7 +2602,7 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
       const o = p && typeof p === "object" ? (p as Record<string, unknown>) : null;
       let raw = "";
       if (command) {
-        raw = commandOf(o) ?? "";
+        raw = shellView(tool, terms).commands[0] ?? commandOf(o) ?? "";
         raw = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? raw;
       } else {
         raw =
@@ -2578,7 +2622,7 @@ const ToolBurstGroup = memo(function ToolBurstGroup({
     return names.length
       ? names.join(" · ") + (extra > 0 ? ` +${extra}` : "")
       : "";
-  }, [items, command]);
+  }, [items, command, terms]);
 
   return (
     <div className={"tool-burst" + (open ? " open" : "")}>
@@ -2832,20 +2876,7 @@ function formatElapsed(ms: number): string {
   return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
 }
 
-function shortToolTarget(row: ToolRow): string {
-  const parsed = parseArgs(row.args);
-  const o = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  const rawPath =
-    (typeof o?.path === "string" && o.path) ||
-    (typeof o?.file_path === "string" && o.file_path) ||
-    (typeof o?.filePath === "string" && o.filePath) ||
-    "";
-  if (rawPath) {
-    return rawPath.split(/[\\/]/).pop() ?? rawPath;
-  }
-  const arg = argSummaryFromParsed(parsed, row.args).trim();
-  return arg.length > 42 ? arg.slice(0, 41) + "…" : arg;
-}
+const NO_TERMS: Terms = new Map();
 
 interface ToolsSummary {
   totalCount: number;
@@ -2856,8 +2887,6 @@ interface ToolsSummary {
   broken: number;
   /** Commands that ran and exited non-zero (amber). */
   exited: number;
-  activeToolLabel: string | null;
-  liveLine: string | null;
 }
 
 function summarizeTools(tools: ToolRow[], lang: Lang): ToolsSummary {
@@ -2897,7 +2926,7 @@ function summarizeTools(tools: ToolRow[], lang: Lang): ToolsSummary {
   for (const t of counted) {
     if (EDIT_TOOLS.has(t.name)) edits += 1;
     else if (t.name.startsWith("net_")) network += 1;
-    else if (CMD_SUMMARY_TOOLS.has(t.name)) commands += 1;
+    else if (CMD_SUMMARY_TOOLS.has(t.name)) commands += Math.max(1, shellView(t, NO_TERMS).commands.length);
     else if (READ_SUMMARY_TOOLS.has(t.name)) reads += 1;
     else if (AGENT_SUMMARY_TOOLS.has(t.name)) agents += 1;
     else other += 1;
@@ -2907,29 +2936,9 @@ function summarizeTools(tools: ToolRow[], lang: Lang): ToolsSummary {
   if (reads > 0) parts.push(reads === 1 ? tr(lang, "1 leitura", "1 read") : tr(lang, `${reads} leituras`, `${reads} reads`));
   if (edits > 0) parts.push(edits === 1 ? tr(lang, "1 edição", "1 edit") : tr(lang, `${edits} edições`, `${edits} edits`));
   if (commands > 0) parts.push(commands === 1 ? tr(lang, "1 comando", "1 command") : tr(lang, `${commands} comandos`, `${commands} commands`));
-  if (network > 0) parts.push(network === 1 ? tr(lang, "1 rede", "1 network op") : tr(lang, `${network} rede`, `${network} network ops`));
+  if (network > 0) parts.push(network === 1 ? tr(lang, "1 ação de rede", "1 network op") : tr(lang, `${network} ações de rede`, `${network} network ops`));
   if (agents > 0) parts.push(agents === 1 ? tr(lang, "1 agente", "1 agent") : tr(lang, `${agents} agentes`, `${agents} agents`));
   if (other > 0) parts.push(other === 1 ? tr(lang, "1 outra", "1 other") : tr(lang, `${other} outras`, `${other} other`));
-
-  const runningTool = [...tools].reverse().find((t) => t.ok === undefined) ?? null;
-  const latestTool = runningTool ?? (counted.length > 0 ? counted[counted.length - 1] : null);
-  let activeToolLabel: string | null = null;
-  if (latestTool) {
-    const verb = toolActionLabel(latestTool.name, lang);
-    const target = shortToolTarget(latestTool);
-    activeToolLabel = target ? `${verb} ${target}` : verb;
-  }
-
-  let liveLine: string | null = null;
-  if (runningTool?.progress) {
-    const lines = runningTool.progress
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length > 0) {
-      liveLine = lines[lines.length - 1];
-    }
-  }
 
   return {
     totalCount: counted.length,
@@ -2938,9 +2947,72 @@ function summarizeTools(tools: ToolRow[], lang: Lang): ToolsSummary {
     removed,
     broken,
     exited,
-    activeToolLabel,
-    liveLine,
   };
+}
+
+const LIVE_LINES = 6;
+
+/** What is happening right now, under the closed activity line: the device,
+ * the command and the last lines it printed. */
+function LiveStep({ item, tools, nowMs }: { item: ActivityItem; tools: ToolRow[]; nowMs: number }) {
+  const lang = useLang();
+  const terms = useContext(TermsContext);
+  const running = tools.filter((t) => t.ok === undefined);
+  // Several at once (a broadcast, parallel shells): the last one shows its
+  // output and the others are counted, never piled up.
+  const row = running[running.length - 1] ?? tools[tools.length - 1];
+  const view = useMemo(() => (row ? shellView(row, terms) : null), [row, terms]);
+  if (!row || !view) return null;
+  const Icon = toolIcon(row.name);
+  const thinking = running.length === 0 && item.kind === "reasoning";
+  const command = view.commands[view.commands.length - 1]?.split(/\r?\n/).find((l) => l.trim());
+  const what = command ?? argSummaryFromParsed(parseArgs(row.args), row.args);
+  const out = (row.ok === undefined ? (row.progress ?? "") : "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .slice(-LIVE_LINES)
+    .join("\n");
+  const took = row.ok === undefined && row.startedAt != null ? nowMs - row.startedAt : 0;
+  return (
+    <div className="live-step">
+      <div className="live-step-head">
+        <span className="live-step-mark">
+          {view.vendor ? <DeviceIcon vendor={view.vendor} name={view.device} /> : <Icon size={14} strokeWidth={2} />}
+        </span>
+        {thinking ? (
+          <span className="live-step-what plain">{tr(lang, "Analisando o resultado", "Reading the result")}</span>
+        ) : (
+          <>
+            {view.device ? (
+              view.term ? (
+                <button
+                  type="button"
+                  className="live-step-device"
+                  title={tr(lang, "Abrir o console desta sessão", "Open this session's console")}
+                  onClick={() => openSession(view.term!)}
+                >
+                  {view.device}
+                </button>
+              ) : (
+                <span className="live-step-device">{view.device}</span>
+              )
+            ) : null}
+            {command ? null : <span className="live-step-what plain">{toolActionLabel(row.name, lang)}</span>}
+            {what && what !== view.device ? (
+              <span className="live-step-what" title={what}>
+                {what}
+              </span>
+            ) : null}
+          </>
+        )}
+        <span className="live-step-side">
+          {running.length > 1 ? tr(lang, `+${running.length - 1} em paralelo`, `+${running.length - 1} in parallel`) : null}
+          {took >= 3000 ? <span>{formatElapsed(took)}</span> : null}
+        </span>
+      </div>
+      {out ? <pre className="live-step-out">{out}</pre> : null}
+    </div>
+  );
 }
 
 /** Collapsible Antigravity-style work segment (`Worked for Xs ›` / `Thought for Xs ›`).
@@ -2979,7 +3051,9 @@ const WorkSegmentDrawer = memo(function WorkSegmentDrawer(props: {
     return () => window.clearInterval(id);
   }, [props.streaming, startedAt]);
 
+  const terms = useContext(TermsContext);
   const summary = useMemo(() => summarizeTools(seg.tools, lang), [seg.tools, lang]);
+  const devices = useMemo(() => devicesOf(seg.tools, terms), [seg.tools, terms]);
   const drawerOpen = userDrawerOpen ?? (toolsView === "detailed");
   const elapsedMs =
     startedAt != null
@@ -3005,14 +3079,11 @@ const WorkSegmentDrawer = memo(function WorkSegmentDrawer(props: {
           ? tr(lang, "1 ação", "1 action")
           : tr(lang, `${seg.tools.length} ações`, `${seg.tools.length} actions`);
 
-  const metaText = onlyReasoning
-    ? ""
-    : props.streaming
-      ? summary.activeToolLabel
-      : summary.categoryText;
+  const metaText = onlyReasoning ? "" : summary.categoryText;
+  const live = props.streaming && !drawerOpen && !onlyReasoning;
 
   return (
-    <div className="activity-wrap">
+    <div className={"activity-wrap" + (live ? " live" : "")}>
       <div className="activity-bar">
         <button
           type="button"
@@ -3026,9 +3097,20 @@ const WorkSegmentDrawer = memo(function WorkSegmentDrawer(props: {
         >
           {props.streaming ? <span className="activity-live-dot" aria-hidden="true" /> : null}
           <span className="activity-primary">{primaryLabel}</span>
+          {devices.length ? (
+            <span className="activity-devices" title={devices.map((d) => d.device).join("\n")}>
+              {devices.slice(0, 2).map((d) => (
+                <span key={d.device} className="activity-device">
+                  <DeviceIcon vendor={d.vendor} name={d.device} size={13} />
+                  <span>{d.device}</span>
+                </span>
+              ))}
+              {devices.length > 2 ? <span>+{devices.length - 2}</span> : null}
+            </span>
+          ) : null}
           {metaText ? (
             <span className="activity-meta" title={metaText}>
-              · {metaText}
+              {metaText}
             </span>
           ) : null}
           {summary.added > 0 || summary.removed > 0 ? (
@@ -3060,17 +3142,7 @@ const WorkSegmentDrawer = memo(function WorkSegmentDrawer(props: {
         </button>
       </div>
 
-      {!drawerOpen && props.streaming && summary.liveLine ? (
-        <button
-          type="button"
-          className="activity-live-line"
-          onClick={() => setUserDrawerOpen(true)}
-          title={summary.liveLine}
-        >
-          <Terminal size={12} strokeWidth={2} aria-hidden="true" />
-          <span>{summary.liveLine}</span>
-        </button>
-      ) : null}
+      {live ? <LiveStep item={seg.items[seg.items.length - 1]} tools={seg.tools} nowMs={nowMs} /> : null}
 
       {drawerOpen ? (
         <div className="activity-drawer-body">
@@ -3383,6 +3455,7 @@ export const Transcript = memo(function Transcript(props: {
   const box = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const lastTop = useRef(0);
+  const lastHeight = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const [away, setAway] = useState(false);
   const [pin, setPin] = useState<number | null>(null);
@@ -3391,6 +3464,19 @@ export const Transcript = memo(function Transcript(props: {
     () => props.blocks.flatMap((b) => (b.kind === "user" ? [b.text] : [])),
     [props.blocks],
   );
+  // Same sessions, same object: a streamed token must not redraw every row.
+  const termsRef = useRef<Terms>(NO_TERMS);
+  const terms = useMemo(() => {
+    const next = termsOf(props.blocks);
+    const same =
+      next.size === termsRef.current.size &&
+      [...next].every(([id, t]) => {
+        const was = termsRef.current.get(id);
+        return was?.device === t.device && was.vendor === t.vendor;
+      });
+    if (!same) termsRef.current = next;
+    return termsRef.current;
+  }, [props.blocks]);
   const onEdit = props.busy ? undefined : props.onEdit;
   const onBranch = props.busy ? undefined : props.onBranch;
   const onRetry = props.busy ? undefined : props.onRetry;
@@ -3412,7 +3498,11 @@ export const Transcript = memo(function Transcript(props: {
       // scroll to the end and its event (a tall block drawn for the first
       // time) left the view short of the end with nobody moving it, and the
       // view stopped following the answer.
-      pinned.current = near || (pinned.current && top >= lastTop.current - 1);
+      // Nor is content that shrank (the activity folding when the turn ends):
+      // the browser moved the view up, not the person.
+      const shrank = el.scrollHeight < lastHeight.current;
+      lastHeight.current = el.scrollHeight;
+      pinned.current = near || (pinned.current && (shrank || top >= lastTop.current - 1));
       lastTop.current = top;
       setAway(!pinned.current);
       if (pinRafRef.current === null) {
@@ -3469,6 +3559,7 @@ export const Transcript = memo(function Transcript(props: {
   }, [toEnd]);
 
   return (
+    <TermsContext.Provider value={terms}>
     <div className="transcript-wrap">
       <div className="transcript" ref={box}>
         <div className="stack">
@@ -3639,7 +3730,8 @@ export const Transcript = memo(function Transcript(props: {
               el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - 16;
             }}
           >
-            {promptHeadline(prompts[pin]) || tr(lang, "(imagem)", "(image)")}
+            <CornerLeftUp size={13} strokeWidth={2} aria-hidden />
+            <span>{promptHeadline(prompts[pin]) || tr(lang, "(imagem)", "(image)")}</span>
           </button>
         </div>
       ) : null}
@@ -3659,5 +3751,6 @@ export const Transcript = memo(function Transcript(props: {
         </button>
       ) : null}
     </div>
+    </TermsContext.Provider>
   );
 });

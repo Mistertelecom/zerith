@@ -1,0 +1,75 @@
+# Changelog
+
+Cada versão traz os mesmos pontos em português e inglês. O app e a página da
+release mostram este texto, e a publicação para se faltar um dos idiomas.
+Every version carries the same points in Portuguese and English.
+
+## 0.5.31
+
+### Português
+
+**Novo**
+- Painel de sessões ao lado da conversa, com console ao vivo dos equipamentos e dos processos em segundo plano.
+- Novidades de cada versão em português e inglês, no app e na página da release.
+
+**Melhorado**
+- Conversa no computador: cada etapa mostra o equipamento e o comando, e a etapa em andamento mostra a saída.
+- Conversa no celular: ações seguidas viram uma linha, com comandos no lugar de texto técnico.
+- Lista de tarefas: acompanha o trabalho e mostra o que falhou ou foi pulado. No computador, volta ao reabrir a conversa.
+
+**Corrigido**
+- Etapa que ficava girando depois do fim da resposta.
+- Resposta pronta que demorava até 45 s para aparecer no celular após perder a conexão.
+
+**Removido**
+- Faixas de terminais e processos empilhadas sobre a conversa.
+
+### English
+
+**New**
+- Sessions panel beside the chat, with a live console for devices and background processes.
+- Release notes in Portuguese and English, in the app and on the release page.
+
+**Improved**
+- Desktop chat: each step shows the device and the command, and the step under way shows its output.
+- Mobile chat: consecutive actions become one line, with commands instead of raw data.
+- Task list: follows the work and shows what failed or was skipped. On the desktop, it comes back when a chat is reopened.
+
+**Fixed**
+- A step that kept spinning after the answer ended.
+- A finished answer that took up to 45 s to show on the phone after a lost connection.
+
+**Removed**
+- Terminal and process strips stacked above the chat.
+
+## 0.5.30
+
+### Português
+
+**Novo**
+- Pedidos de OSPF começam pela ordem certa do diagnóstico.
+- A captura de pacotes aponta o que os dados indicam em TCP e PPPoE.
+- Skills repetidas são unidas em uma só.
+- Leitura direta de bancos SQLite.
+
+**Melhorado**
+- O que funcionou é guardado, e o que falhou é corrigido ou desativado.
+- Instaladores antigos e cópias sem uso saem do disco.
+
+**Corrigido**
+- Pedido que não saía quando todas as contas estavam em espera.
+
+### English
+
+**New**
+- OSPF requests start with the right order of diagnosis.
+- Packet captures point out what the data shows in TCP and PPPoE.
+- Repeated skills are merged into one.
+- SQLite databases can be read directly.
+
+**Improved**
+- What worked is kept, and what failed is corrected or turned off.
+- Old installers and unused copies leave the disk.
+
+**Fixed**
+- A request that did not go out when every account was waiting.

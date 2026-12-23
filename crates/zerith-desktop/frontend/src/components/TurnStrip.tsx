@@ -52,7 +52,7 @@ export const TurnStrip = memo(function TurnStrip(props: {
   const items: ReactNode[] = [];
   if (tasks.length > 0) {
     const done = tasks.filter((t) => t.status === "completed").length;
-    const now = tasks.find((t) => t.status === "in_progress");
+    const now = props.busy ? tasks.find((t) => t.status === "in_progress") : undefined;
     items.push(
       <button
         key="steps"

@@ -88,9 +88,12 @@ de estado) e Ajustes (Settings).
 (ponto respirando quando respondendo), botão de painel lateral. A conversa se lê numa coluna só, sem
 caixas no turno. Usuário: bolha à direita `layer-2`, raio 16 com canto inferior direito 6, máx 76%;
 quando a bolha sai da vista, a primeira linha do pedido fica fixa no topo e um clique volta a ele.
-Trabalho: uma linha-resumo ("Trabalhou por 2m · 3 leituras, 2 edições"); ao clicar, abre as ações em
+Fixo no topo, o pedido é uma barra sólida, sem flutuar sobre o texto. Trabalho: uma linha-resumo
+("Trabalhou por 2m · 3 leituras, 2 edições", com os equipamentos usados); ao clicar, abre as ações em
 texto simples, uma por linha, sem moldura (nome 13/500 `--label-tertiary`, argumento em mono, estado
-à direita: spinner / check / x). Vermelho só quando a ferramenta falhou; um comando que rodou e saiu
+à direita: spinner / check / x). Em terminal, a linha mostra o equipamento (logo do fabricante +
+nome) e o comando digitado, nunca o JSON nem o id da sessão. Só a ação em andamento tem cartão:
+equipamento, comando e as últimas 6 linhas da saída. Vermelho só quando a ferramenta falhou; um comando que rodou e saiu
 com código diferente de 0 fica em âmbar (`--warn-text`, "saiu com código 1"). Resposta: a parte mais
 forte do turno, largura toda, `--fs-answer` (15px), entrelinha 1.7, `--answer-text`; código e
 tabelas mantêm contorno fino. Raciocínio: dobra "Raciocínio" (Brain). Erro: callout `--danger-soft`
@@ -105,12 +108,20 @@ ShieldCheck, modelo com logo) à esquerda; Parar (Square) e Enviar (círculo 32p
 clique compacta) e subagentes rodando; etapas e subagentes abrem o painel lateral. Dica abaixo com
 `.kbd`.
 
+**Sessões:** uma pílula no topo com a contagem de terminais e processos abertos; nada se empilha
+sobre a conversa. Ela abre o painel lateral (um painel por vez: sessões ou detalhes), com a lista e,
+ao escolher uma, o console ao vivo.
+
 **Estado vazio da conversa:** herói centralizado — marca 40px, "Como posso ajudar?" (`--fs-hero`,
 600, -0.01em), subtítulo, composer, 4 sugestões em cartões com ícone.
 
 **Painel lateral (inspector):** só aparece com conversa aberta; cartões "Tarefas" (CircleDashed /
-Loader / CheckCircle2), "Rota" (logo + conta + modelo), "Uso" (tokens entrada/saída em mono,
+Loader / CheckCircle2; CirclePause quando o turno acabou com a etapa aberta, CircleX em
+`--danger-text` para falha, CircleMinus para pulada), "Rota" (logo + conta + modelo), "Uso" (tokens entrada/saída em mono,
 economizados em `--ok-text`).
+
+**Novidades:** diálogo `min(560px, 92vw)` com os pontos da versão no idioma da tela. Abre uma vez
+depois da atualização e pelo número da versão. Texto em `CHANGELOG.md`.
 
 **Ajustes (OpenHuman settings):** diálogo `min(1100px, 94vw) × min(740px, 90vh)`, `--shadow-3`,
 raio `--r-xl`, backdrop com blur. Nav esquerda `--bg-chrome` com título, grupos em caixa-alta e

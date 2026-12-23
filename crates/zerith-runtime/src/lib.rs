@@ -36,6 +36,7 @@ mod network_mode;
 mod picks;
 pub mod pipeline;
 pub mod plan;
+pub mod playbook;
 pub mod question;
 pub mod review;
 pub mod routines;
@@ -3118,6 +3119,17 @@ fn skill_digest(body: &str, max: usize) -> String {
     out
 }
 
+/// The vendor in the first line of a `net_connect` result.
+pub(crate) fn connected_vendor(tool_output: &str) -> Option<zerith_tools::network::Vendor> {
+    let head = tool_output.lines().find(|l| l.contains("vendor="))?;
+    let raw = head
+        .split("vendor=")
+        .nth(1)?
+        .split([',', ')', ' '])
+        .next()?;
+    zerith_tools::network::Vendor::parse(raw)
+}
+
 /// What `net_connect` output gains for a device of known vendor (`vendor=…`
 /// in its first line): the body of the vendor's main CLI skill (the
 /// candidate that names the vendor with the best [`cli_rank`], digest of at
@@ -3130,13 +3142,7 @@ pub fn device_skills_note(
     tool_output: &str,
     seen: &mut std::collections::HashSet<String>,
 ) -> Option<String> {
-    let head = tool_output.lines().find(|l| l.contains("vendor="))?;
-    let raw = head
-        .split("vendor=")
-        .nth(1)?
-        .split([',', ')', ' '])
-        .next()?;
-    let vendor = zerith_tools::network::Vendor::parse(raw)?;
+    let vendor = connected_vendor(tool_output)?;
     let terms = vendor_terms(vendor);
     if terms.is_empty() {
         return None;

@@ -1978,12 +1978,16 @@ fn turn_body(
                 // Equipamento aberto: as skills do vendor dele, da biblioteca.
                 // O corpo vai de novo quando o texto já saiu do contexto.
                 if outcome.ok && call.name == "net_connect" {
+                    // Read before the skill text below joins the output.
+                    let route = crate::connected_vendor(&outcome.output)
+                        .and_then(|v| crate::playbook::note(&skill_query, v, |t| hist.shows(t)));
                     let mut in_context = hist.skills_in_context();
                     if let Some(note) = ctx.skills.and_then(|lib| {
                         crate::device_skills_note(lib, &outcome.output, &mut in_context)
                     }) {
                         outcome.output.push_str(&note);
                     }
+                    outcome.output.push_str(&route.unwrap_or_default());
                 }
                 // A skill loaded mid-turn may name a tool the keywords left
                 // out (gui-engineering asks for `browser`): offer it from the

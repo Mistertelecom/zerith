@@ -478,6 +478,11 @@ impl History {
         out
     }
 
+    /// Whether the model can still read `text` in this conversation.
+    pub(crate) fn shows(&self, text: &str) -> bool {
+        self.items.iter().any(|it| it.msg.content.contains(text))
+    }
+
     /// Index of the latest message the person typed (not a synthetic note).
     fn last_real_user(&self) -> Option<usize> {
         self.items.iter().rposition(|i| is_person(&i.msg))

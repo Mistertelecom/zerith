@@ -6,7 +6,7 @@ name: Zerith release
 #
 #   Windows  zerith-<tag>-windows-x86_64.zip     + .sha256 + .sig (Ed25519)
 #   Linux    zerith-<tag>-linux-x86_64.tar.gz    + .sha256 + .sig (Ed25519)
-#   macOS    zerith-<tag>-macos-<arch>.tar.gz    + .sha256 + .sig (Ed25519)
+#   macOS    paused (zerith-<tag>-macos-<arch>.tar.gz when it is back)
 #   Windows  Zerith_<ver>_x64-setup.exe          + .sha256 + .sig (Ed25519)
 #
 # The updater (`crates/zerith-update`, used by the desktop window and by
@@ -41,7 +41,8 @@ jobs:
       fail-fast: false
       matrix:
         # Use ubuntu-latest with resilient apt retries; ubuntu-24.04 stalled workspace tests.
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # macOS is paused: add macos-latest back to build it again.
+        os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       # Before the long build: a version without its notes is not released.
@@ -249,8 +250,7 @@ jobs:
           if-no-files-found: error
 
   # Only a pushed tag publishes anything; manual runs stop at the artifacts.
-  # macOS runners are sometimes not handed out: Windows and Linux publish
-  # without it, and rerunning the failed job adds its files to the release.
+  # Windows and Linux are required; any other system only adds its files.
   publish:
     name: publish release
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/zerith-v') }}

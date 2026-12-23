@@ -20,7 +20,7 @@ depois da atualização.
 | Windows (CLI) | `zerith-<tag>-windows-x86_64.zip` + `.sha256` + `.sig` | `zerith.exe`, `bundled-skills/`, `bundled-plugins/` |
 | Windows (Desktop) | `Zerith_<ver>_x64-setup.exe` + `.sha256` + `.sig` | Instalador NSIS do `zerith-desktop` (Tauri 2) assinado com Ed25519 |
 | Linux (CLI) | `zerith-<tag>-linux-x86_64.tar.gz` + `.sha256` + `.sig` | `zerith`, `bundled-skills/`, `bundled-plugins/` |
-| macOS (CLI) | `zerith-<tag>-macos-<arch>.tar.gz` + `.sha256` + `.sig` | `zerith`, `bundled-skills/`, `bundled-plugins/` |
+| macOS (CLI, pausado) | `zerith-<tag>-macos-<arch>.tar.gz` + `.sha256` + `.sig` | `zerith`, `bundled-skills/`, `bundled-plugins/` |
 
 Cada arquivo portátil traz também README, LICENSE, avisos de terceiros e estes
 docs. As pastas `bundled-skills` e `bundled-plugins` são as skills e os plugins
@@ -36,14 +36,13 @@ verifica obrigatoriamente tanto o `.sha256` quanto a assinatura Ed25519
 (`.sig`) contra a chave pública embutida no binário.
 
 O workflow `.github/workflows/zerith-release.yml` roda, na matriz
-`windows-latest`, `ubuntu-latest`, `macos-latest`: `cargo test --workspace`,
+`windows-latest`, `ubuntu-latest`: `cargo test --workspace`,
 `cargo build --release -p zerith-cli`, empacota os arquivos portáteis, e no
 Windows constrói e assina o instalador NSIS do `zerith-desktop`. Numa tag
 `zerith-v*`, um job final cria um **rascunho** de release no GitHub com os
 arquivos e as limitações conhecidas; uma execução manual só gera artefatos.
-A release sai mesmo sem o macOS (o GitHub nem sempre entrega a máquina): os
-arquivos de Windows e Linux são obrigatórios, e `gh run rerun <id> --failed`
-anexa os do macOS depois.
+O macOS está pausado: para voltar, inclua `macos-latest` na matriz. Os arquivos
+de Windows e Linux são obrigatórios.
 
 O IPA vem do workflow `ios.yml` (`gh workflow run ios.yml --ref main`, depois
 `gh run download <id> -n zerith-ios-ipa`). Para anexá-lo à release e atualizar

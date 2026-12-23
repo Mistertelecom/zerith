@@ -2978,6 +2978,166 @@ fn a_child_reports_its_file_and_can_finish_on_its_last_step() {
     )));
 }
 
+/// Two children edit the same file at the same time in a folder without git,
+/// told its whole path: each works on its copy and both changes arrive.
+#[test]
+fn isolated_children_edit_the_same_file_and_both_changes_come_back() {
+    let e = env(Mode::Bypass);
+    let file = e.dir.path().join("lista.txt");
+    let ten = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+    std::fs::write(&file, ten).unwrap();
+    let task = |n: &str| json!({"run_in_background": false, "description": n, "prompt": format!("FILHO {n} ARQ:{}", file.display()), "isolation": "worktree"});
+    let (one, two) = (task("l2"), task("l8"));
+    // Neither reports before the other has edited.
+    let both = Arc::new(std::sync::Barrier::new(2));
+    let url = serve(move |b| {
+        let prompt = prompt_of(b);
+        if prompt == "PAI" {
+            let done = tool_msgs(b);
+            return match done.is_empty() {
+                true => calls(&[("a", "agent", one.clone()), ("b", "agent", two.clone())]),
+                false => text(&format!("{} {}", done[0]["content"], done[1]["content"])),
+            };
+        }
+        let line = prompt.split_whitespace().nth(1).unwrap().to_string();
+        let path = prompt.split("ARQ:").nth(1).unwrap().lines().next().unwrap();
+        match tool_msgs(b).len() {
+            0 => calls(&[("r", "read_file", json!({"path": path}))]),
+            1 => calls(&[(
+                "w",
+                "edit_file",
+                json!({"path": path, "old_string": line, "new_string": format!("{line} feito")}),
+            )]),
+            _ => {
+                both.wait();
+                text(&format!("Estado: concluído. Editei {path}."))
+            }
+        }
+    });
+    let mut paths = Vec::new();
+    let r = turn(
+        &e,
+        &url,
+        &Registry::new(),
+        AgentOptions {
+            subagents: subs(2),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |ev| {
+            if let RunEvent::SubagentChange { change, .. } = ev {
+                paths.push(change.path);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        ten.replace("l2", "l2 feito").replace("l8", "l8 feito"),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains("juntado"), "{}", r.text);
+    assert!(!r.text.contains("CONFLITO"), "{}", r.text);
+    // The person and the parent only ever see their own file.
+    assert_eq!(paths.len(), 2);
+    assert!(paths.iter().all(|p| !p.contains("zerith-iso")), "{paths:?}");
+    assert!(!r.text.contains("zerith-iso"), "{}", r.text);
+}
+
+/// `sleep 60; ls` in the shell while a child works: the child's end ends it.
+#[test]
+fn a_shell_sleep_wakes_when_a_background_child_finishes() {
+    use zerith_core::shellparse::Dialect;
+    if Dialect::NATIVE() != Dialect::Sh {
+        return;
+    }
+    let url = serve(|b| match prompt_of(b).as_str() {
+        "PAI" => match tool_msgs(b).len() {
+            0 => calls(&[(
+                "c1",
+                "agent",
+                json!({"description": "bg", "prompt": "BG", "agent": "explore", "run_in_background": true}),
+            )]),
+            1 => calls(&[("s1", "shell", json!({"command": "sleep 60; echo olhei"}))]),
+            _ => text(tool_msgs(b)[1]["content"].as_str().unwrap()),
+        },
+        _ => slow("pronto", Duration::from_millis(300)),
+    });
+    let e = env(Mode::Bypass);
+    let started = Instant::now();
+    let r = turn(
+        &e,
+        &url,
+        &Registry::new(),
+        AgentOptions {
+            subagents: subs(2),
+            ..AgentOptions::default()
+        },
+        TurnContext::default(),
+        "PAI",
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(25), "slept it all");
+    assert!(r.text.contains("olhei"), "{}", r.text);
+}
+
+/// Code that types into a network device is not delivered before its commands
+/// were compared with what the device takes; asked once, and not at all when
+/// the comparison was already made.
+#[test]
+fn code_with_device_commands_is_sent_to_the_check_once() {
+    let run = |check_first: bool| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let url = serve(move |b| {
+            let nudged = messages(b).iter().any(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .to_string()
+                        .contains("[Comandos de equipamento]")
+            });
+            if nudged {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            let write = (
+                "w",
+                "write_file",
+                json!({"path": "zte.go", "content": "package z\nvar c = \"show gpon onu state\"\n"}),
+            );
+            let check = (
+                "n",
+                "net_change",
+                json!({"dry_run": true, "vendor": "zte_olt", "config_commands": ["interface gpon-olt_1/{slot}/1"], "rollback_commands": ["end"]}),
+            );
+            match (tool_msgs(b).len(), check_first) {
+                (0, _) => calls(&[write]),
+                (1, true) => calls(&[check]),
+                _ => text("pronto"),
+            }
+        });
+        let e = env(Mode::Bypass);
+        turn(
+            &e,
+            &url,
+            &Registry::new(),
+            AgentOptions::default(),
+            TurnContext::default(),
+            "PAI",
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap();
+        asked.load(Ordering::Relaxed)
+    };
+    assert_eq!(run(false), 1);
+    assert_eq!(run(true), 0);
+}
+
 #[test]
 fn explicit_memory_only_request_never_enters_the_provider_or_tools_in_bypass() {
     use zerith_memory::{MemoryBackend, Scope, SqliteMemory};

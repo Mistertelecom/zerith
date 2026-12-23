@@ -113,7 +113,7 @@ const STEP_EXTENSION_WINDOW: usize = 12;
 /// Tools whose success means work happened, not just inspection: file edits,
 /// command execution and device operation. A turn that only reads is asking
 /// for more of the same, so it stops at the budget.
-fn step_progress_tool(name: &str) -> bool {
+pub(crate) fn step_progress_tool(name: &str) -> bool {
     matches!(
         name,
         "edit_file"
@@ -1845,7 +1845,7 @@ fn turn_body(
                     };
                     p.settled = Some(crate::pipeline::ToolOutcome::new(true, text));
                 }
-                // `sleep N; tail log` while a job runs: wait here, where the
+                // `sleep N; tail log` while a job or child runs: wait here, where the
                 // job's end wakes it, and hand the shell only what follows.
                 if p.settled.is_none() && p.inv.name == "shell" {
                     wait_out_leading_sleep(&mut p.inv.args, session_id, agent, cancel);
@@ -3445,7 +3445,7 @@ fn wait_out_leading_sleep(
     let Some((secs, rest)) = args["command"].as_str().and_then(leading_sleep) else {
         return;
     };
-    if !has_running_job(session_id) {
+    if !has_running_job(session_id) && !crate::subagent::background_running(session_id) {
         return;
     }
     let rest = rest.to_string();

@@ -113,7 +113,7 @@ porta em casa.
       <h3>Engineering &amp; Network Consulting Suite</h3>
       Built for production codebases and live telecom/ISP infrastructure.<br /><br />
       <ul>
-        <li><strong>Code Intelligence:</strong> <code>ripgrep</code> fast search, transactional <code>multi_edit</code>, stdio LSP diagnostics/definitions, Git worktree isolation &amp; turn <code>rewind</code>.</li>
+        <li><strong>Code Intelligence:</strong> <code>ripgrep</code> fast search, transactional <code>multi_edit</code>, stdio LSP diagnostics/definitions, isolated subagent copies (with or without Git) merged back &amp; turn <code>rewind</code>.</li>
         <li><strong>Live PTY &amp; Bastion SSH/Telnet:</strong> ConPTY/PTY strips, auto-paging (<code>--More--</code>), legacy SSH support, and OS-keyring credentials.</li>
         <li><strong>Red-Flag Safety:</strong> Platform-aware gating prevents destructive router/OLT commands without explicit approval.</li>
       </ul>
@@ -284,7 +284,7 @@ Zerith is organized across **15 cohesive Rust crates** plus a Tauri 2 + React 18
 | `zerith-sessions` | Transactional SQLite ownership, versioned `V1–V13` migrations, sessions, messages, file/turn checkpoints (`rewind`), usage/cost telemetry, and cron `schedules` |
 | `zerith-memory` | `MemoryBackend` & `SqliteMemory`: 4-arm hybrid recall (`BM25` + `trigram` + `temporal` + `graph` + `fusion`), `curate`, `remember_redacted`, and `MemoryPage` living models |
 | `zerith-providers` | Multi-account LLM gateway (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `ollama`, `lmstudio`, `codex`, `antigravity`, `muse`), prompt cache, failover & media APIs |
-| `zerith-runtime` | Agent execution loop, O(1) living-page prompt injection, policy & approval middleware, network risk classifier, `RTK` token saver, smart compaction, and `git worktree` subagents |
+| `zerith-runtime` | Agent execution loop, O(1) living-page prompt injection, policy & approval middleware, network risk classifier, `RTK` token saver, smart compaction, and subagents in isolated copies of the folder, merged back with a three-way merge |
 | `zerith-tools` | Tool registry & built-ins (`read_file`, `write_file`, `edit_file`, `multi_edit`, `grep`, `glob`, `shell`, `terminal_*`, `net_*`, `lsp_*`, `remote_shell`, `browser`, `web_*`) |
 | `zerith-workflows` | Global SQLite DAG workflow engine (`workflows.db`), 5-field cron evaluator, webhook server, retry/mock pins, and multi-channel HTTP dispatcher |
 | `zerith-skills` | `SKILL.md` parser/validator, static security risk scanner, GitHub skill installer with rollback, and bundled engineering/networking skills |

@@ -525,6 +525,7 @@ fn run_one(
         approvals: None,
         announce: None,
         isolation: None,
+        deadline_cap: None,
         parent_checkpoint: None,
         control: None,
         // A plan task has no parent turn that read anything.

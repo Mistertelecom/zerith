@@ -40,6 +40,7 @@ use zerith_security::{Mode, ModeHandle, Policy};
 use zerith_sessions::{Role, Store};
 use zerith_tools::{AgentRequest, EventSink, HostEvent, Registry, Services, SkillLoad};
 
+use crate::isolate::{swap_paths, Isolated};
 use crate::pipeline::{Flow, Middleware, ToolInvocation, ToolOutcome};
 use crate::{ApprovalGate, InboxReceiver, InboxSender, RunError, RunEvent, TurnContext};
 
@@ -83,8 +84,14 @@ pub const DEFAULT_CHILD_STEPS: usize = 120;
 /// Read-only children inspect a lot and write nothing: they get fewer steps,
 /// but the loop's progress extension still applies.
 const DEFAULT_READ_ONLY_CHILD_STEPS: usize = 40;
-/// How long a background child may run.
+/// How long a background child may run, and how far that stretches while it
+/// keeps producing work: 6 of 31 children were cut at 30 minutes in the middle
+/// of a test run, and 4 of them left no report.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
+const BACKGROUND_CAP: Duration = Duration::from_secs(90 * 60);
+const TIME_GRANT: Duration = Duration::from_secs(10 * 60);
+/// An edit, a build or a device answer this recent is work in progress.
+const WORKING: Duration = Duration::from_secs(5 * 60);
 /// How long `agent_manage action=list` waits for a background child to
 /// finish before answering with the running ones.
 const LIST_WAIT: Duration = Duration::from_secs(30);
@@ -208,12 +215,16 @@ pub(crate) struct Watch {
     pub timed_out: Arc<AtomicBool>,
 }
 
+/// A child's deadline, which [`spawn_wrap_up`] may push back.
+type Clock = Arc<Mutex<Instant>>;
+
 pub(crate) fn watch(
     parent: Cancel,
     child: Cancel,
-    deadline: Option<Instant>,
+    deadline: Option<Clock>,
     cause: Option<crate::events::CauseSlot>,
 ) -> Watch {
+    let now_at = move || deadline.as_ref().and_then(|d| d.lock().ok().map(|d| *d));
     let (tx, rx) = mpsc::channel::<()>();
     let timed_out = Arc::new(AtomicBool::new(false));
     let flag = timed_out.clone();
@@ -221,6 +232,8 @@ pub(crate) fn watch(
         // ponytail: 50 ms slices because `Cancel` has no wakeup; add a condvar
         // to `Cancel` if this ever matters.
         let slice = Duration::from_millis(50);
+        // Read again each time: the deadline moves while the child works.
+        let deadline = now_at();
         let wait = deadline.map_or(slice, |d| {
             d.saturating_duration_since(Instant::now()).min(slice)
         });
@@ -264,21 +277,63 @@ fn cancel_for(
     }
 }
 
-/// How long before its deadline a child is told to wrap up: two minutes,
-/// or a fifth of a short budget. Under 30 s there is no time to wrap up.
+/// How long before its deadline a child is told to wrap up: five minutes, or
+/// a fifth of a short budget. Two were not enough: told in time, children were
+/// still in their last test run at the cut. Under 30 s there is no time.
 fn wrap_up_lead(budget: Duration) -> Option<Duration> {
-    (budget >= Duration::from_secs(30)).then(|| (budget / 5).min(Duration::from_secs(120)))
+    (budget >= Duration::from_secs(30)).then(|| (budget / 5).min(Duration::from_secs(300)))
 }
 
-/// Sends [`WRAP_UP`] to the child at `at`, unless the returned handle is
-/// dropped first (the child ended).
-fn spawn_wrap_up(c: Arc<Control>, at: Instant) -> mpsc::Sender<()> {
+/// How far a deadline may move, and when the child last produced something.
+struct Stretch {
+    cap: Option<Instant>,
+    grant: Duration,
+    worked: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Stretch {
+    /// Pushes `clock` back when the child is still producing work and there is
+    /// room below the cap.
+    fn extend(&self, clock: &Clock) -> bool {
+        let busy = self
+            .worked
+            .lock()
+            .is_ok_and(|w| w.is_some_and(|w| w.elapsed() < WORKING.max(self.grant / 2)));
+        let (Some(cap), true, Ok(mut at)) = (self.cap, busy, clock.lock()) else {
+            return false;
+        };
+        let next = (*at + self.grant).min(cap);
+        let moved = next > *at;
+        *at = next;
+        moved
+    }
+}
+
+/// `lead` before the deadline: gives a child that is still working more time,
+/// or sends it [`WRAP_UP`]. Dropping the returned handle (the child ended)
+/// stops it.
+fn spawn_wrap_up(
+    c: Arc<Control>,
+    clock: Clock,
+    lead: Duration,
+    stretch: Stretch,
+) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) =
-            rx.recv_timeout(at.saturating_duration_since(Instant::now()))
-        {
-            c.send(WRAP_UP.to_string());
+    std::thread::spawn(move || loop {
+        let Ok(at) = clock.lock().map(|d| *d) else {
+            return;
+        };
+        let wait = at.checked_sub(lead).map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        });
+        match rx.recv_timeout(wait) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !stretch.extend(&clock) {
+                    c.send(WRAP_UP.to_string());
+                    return;
+                }
+            }
+            _ => return,
         }
     });
     tx
@@ -499,6 +554,9 @@ pub struct ChildSpec {
     /// Pulled by whoever owns the child (parent turn, plan).
     pub cancel: Cancel,
     pub deadline: Option<Instant>,
+    /// How far the deadline may move while the child produces work. `None`:
+    /// it does not move.
+    pub deadline_cap: Option<Instant>,
     /// Silence thresholds used by the child's stall watchdog (see
     /// [`SubagentOptions::stall_notice`]).
     pub stall_notice: Option<Duration>,
@@ -595,115 +653,6 @@ pub fn run_child(spec: ChildSpec) -> Result<ChildOutput, ChildError> {
     run_child_with(spec, &[])
 }
 
-struct WorktreeGuard {
-    repo_root: PathBuf,
-    worktree_dir: PathBuf,
-    active: bool,
-}
-
-impl WorktreeGuard {
-    fn git_cmd() -> std::process::Command {
-        #[allow(unused_mut)]
-        let mut cmd = std::process::Command::new("git");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd
-    }
-
-    fn enter(workspace: &Path, id: &str) -> Result<Self, String> {
-        let top = Self::git_cmd()
-            .arg("-C")
-            .arg(workspace)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .map_err(|e| format!("falha ao rodar git: {e}"))?;
-        if !top.status.success() {
-            return Err("isolation=\"worktree\" requer um repositório git válido".into());
-        }
-        let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
-        let wt_dir = std::env::temp_dir().join(format!("zerith-wt-{id}"));
-        if wt_dir.exists() {
-            let _ = std::fs::remove_dir_all(&wt_dir);
-        }
-        let add = Self::git_cmd()
-            .arg("-C")
-            .arg(&repo_root)
-            .args(["worktree", "add", "--detach"])
-            .arg(&wt_dir)
-            .arg("HEAD")
-            .output()
-            .map_err(|e| format!("falha ao criar git worktree: {e}"))?;
-        if !add.status.success() {
-            return Err(format!(
-                "git worktree add falhou: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            ));
-        }
-        Ok(Self {
-            repo_root,
-            worktree_dir: wt_dir,
-            active: true,
-        })
-    }
-
-    /// Removes the worktree if clean; if dirty, keeps it and returns diff stat note.
-    fn finish(mut self) -> Option<String> {
-        self.cleanup()
-    }
-
-    fn cleanup(&mut self) -> Option<String> {
-        if !std::mem::take(&mut self.active) {
-            return None;
-        }
-        let status = Self::git_cmd()
-            .arg("-C")
-            .arg(&self.worktree_dir)
-            .args(["status", "--porcelain"])
-            .output();
-        let dirty = status
-            .as_ref()
-            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-            .unwrap_or(false);
-        if !dirty {
-            let _ = Self::git_cmd()
-                .arg("-C")
-                .arg(&self.repo_root)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.worktree_dir)
-                .output();
-            return None;
-        }
-        let stat = Self::git_cmd()
-            .arg("-C")
-            .arg(&self.worktree_dir)
-            .args(["diff", "--stat"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        Some(format!(
-            "\n\n[worktree isolado preservado em {}]\n{}",
-            self.worktree_dir.display(),
-            if stat.is_empty() {
-                "(arquivos não rastreados ou alterações pendentes)"
-            } else {
-                &stat
-            }
-        ))
-    }
-}
-
-/// Error paths (panic, timeout, cancel) drop the guard: a dirty worktree is
-/// kept then too, never `remove --force`d with the child's edits in it.
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
 /// [`run_child`] with the parent's middleware around every tool call.
 pub(crate) fn run_child_with(
     mut spec: ChildSpec,
@@ -724,22 +673,20 @@ pub(crate) fn run_child_with(
     if let Some(Ok(mut s)) = spec.control.as_ref().map(|c| c.session.lock()) {
         s.clone_from(&session.id);
     }
-    // No git (or no repository): the child runs in the shared folder and
-    // says so. Failing the delegation instead ended 18 children of one
+    // No copy possible (a huge folder, no disk): the child runs in the shared
+    // folder and says so. Failing the delegation instead ended 18 children of one
     // session before they started, in a folder that was never a repository.
     let mut isolation_note: Option<String> = None;
     let mut wt_guard = if spec.isolation.as_deref() == Some("worktree") {
-        match WorktreeGuard::enter(&spec.policy.workspace, &session.id) {
+        match Isolated::enter(&spec.policy.workspace, &session.id) {
             Ok(g) => {
-                spec.policy.workspace = g.worktree_dir.clone();
-                if spec.scope.is_some() {
-                    spec.scope = Some(Scope::workspace(&g.worktree_dir));
-                }
+                spec.policy.workspace = g.workspace();
+                spec.prompt = g.for_copy(&spec.prompt) + &g.note();
                 Some(g)
             }
             Err(e) => {
                 isolation_note = Some(format!(
-                    "\n[isolamento worktree indisponível ({e}); rodou no diretório compartilhado]"
+                    "\n[cópia isolada indisponível ({e}); rodou na pasta compartilhada]"
                 ));
                 None
             }
@@ -769,11 +716,13 @@ pub(crate) fn run_child_with(
     let deadline = spec
         .deadline
         .unwrap_or_else(|| Instant::now() + BACKGROUND_LIMIT);
+    let clock: Clock = Arc::new(Mutex::new(deadline));
+    let worked: Arc<Mutex<Option<Instant>>> = Arc::default();
     let cause = crate::events::CauseSlot::default();
     let watchdog = watch(
         spec.cancel.clone(),
         cancel.clone(),
-        Some(deadline),
+        Some(clock.clone()),
         Some(cause.clone()),
     );
     // Told before the cut, while it can still report (Gemini CLI gives its
@@ -783,7 +732,16 @@ pub(crate) fn run_child_with(
         control.clone(),
         wrap_up_lead(deadline.saturating_duration_since(Instant::now())),
     ) {
-        (Some(c), Some(lead)) => Some(spawn_wrap_up(c, deadline - lead)),
+        (Some(c), Some(lead)) => Some(spawn_wrap_up(
+            c,
+            clock,
+            lead,
+            Stretch {
+                cap: spec.deadline_cap,
+                grant: TIME_GRANT,
+                worked: worked.clone(),
+            },
+        )),
         _ => None,
     };
     let sink = spec.sink.clone();
@@ -976,7 +934,12 @@ pub(crate) fn run_child_with(
         let approvals = spec.approvals.clone();
         let parent_sink = sink.clone();
         let ctl = control.clone();
-        spec.registry.host().on_file_change(move |change| {
+        // What the person sees and undoes is their file, not the copy's.
+        let copy = wt_guard.as_ref().map(Isolated::dirs);
+        spec.registry.host().on_file_change(move |mut change| {
+            if let Some((dir, root)) = &copy {
+                change.path = swap_paths(&change.path, dir, root);
+            }
             if let Some(Ok(mut v)) = ctl.as_ref().map(|c| c.changed.lock()) {
                 if !v.contains(&change.path) {
                     v.push(change.path.clone());
@@ -1048,8 +1011,11 @@ pub(crate) fn run_child_with(
                             }
                         }
                         RunEvent::ToolResult { id, ok, .. } => {
-                            if let Ok(mut m) = inflight.lock() {
-                                m.remove(id);
+                            let tool = inflight.lock().ok().and_then(|mut m| m.remove(id));
+                            if *ok && tool.is_some_and(|t| crate::agent::step_progress_tool(&t)) {
+                                if let Ok(mut w) = worked.lock() {
+                                    *w = Some(Instant::now());
+                                }
                             }
                             if let (false, Some(c)) = (*ok, &control) {
                                 c.failed.fetch_add(1, Ordering::Relaxed);
@@ -1283,9 +1249,10 @@ pub(crate) fn run_child_with(
     };
     let timed_out = watchdog.timed_out.load(Ordering::SeqCst);
     drop(watchdog);
+    let undo = spec.parent_checkpoint.clone();
     // A failure still tells where the kept edits are.
     let mut fail = |msg: String| {
-        let note = wt_guard.take().and_then(WorktreeGuard::finish);
+        let note = wt_guard.take().and_then(Isolated::leave);
         ChildError::Failed(msg + note.as_deref().unwrap_or(""))
     };
     match run {
@@ -1301,7 +1268,7 @@ pub(crate) fn run_child_with(
             let steps = control
                 .as_ref()
                 .map_or(0, |c| c.steps.load(Ordering::Relaxed));
-            let note = wt_guard.take().and_then(WorktreeGuard::finish);
+            let note = wt_guard.take().and_then(Isolated::leave);
             Err(ChildError::Stopped(
                 format!(
                     "[parado a pedido após {steps} passo(s), antes de concluir]{}{}",
@@ -1321,7 +1288,7 @@ pub(crate) fn run_child_with(
             let partial = cap_summary(last_real_text(&store, &session.id).unwrap_or_default());
             let step = last_step.load(Ordering::Relaxed);
             let tool = last_tool.lock().map(|t| t.clone()).unwrap_or_default();
-            let note = wt_guard.take().and_then(WorktreeGuard::finish);
+            let note = wt_guard.take().and_then(Isolated::leave);
             Err(ChildError::Stalled(
                 format!(
                     "[travado: sem progresso há {}{}{}]{}{}",
@@ -1356,7 +1323,7 @@ pub(crate) fn run_child_with(
                 return Err(ChildError::TimedOut);
             }
             let tool = last_tool.lock().map(|t| t.clone()).unwrap_or_default();
-            let note = wt_guard.take().and_then(WorktreeGuard::finish);
+            let note = wt_guard.take().and_then(|g| g.finish(undo.as_deref()));
             Err(ChildError::TimedOutPartial(
                 format!(
                     "[tempo esgotado no passo {step}{}: não concluiu]{}{}",
@@ -1410,10 +1377,11 @@ pub(crate) fn run_child_with(
                         format!("; último texto: {partial}")
                     }
                 );
-                let ChildError::Failed(msg) = fail(msg) else {
-                    unreachable!()
-                };
-                return Err(ChildError::StepLimit(msg, saved));
+                let note = wt_guard.take().and_then(|g| g.finish(undo.as_deref()));
+                return Err(ChildError::StepLimit(
+                    msg + note.as_deref().unwrap_or(""),
+                    saved,
+                ));
             }
             // Checked again on the report the parent gets: still off after
             // the child was sent back (or changed by a stop hook), the
@@ -1458,8 +1426,10 @@ pub(crate) fn run_child_with(
                     &tool,
                 );
             }
-            if let Some(wt_note) = wt_guard.and_then(WorktreeGuard::finish) {
-                text.push_str(&wt_note);
+            if let Some(g) = wt_guard {
+                let (dir, root) = g.dirs();
+                text = swap_paths(&text, &dir, &root);
+                text.push_str(&g.finish(undo.as_deref()).unwrap_or_default());
             }
             if let Some(n) = &isolation_note {
                 text.push_str(n);
@@ -1934,6 +1904,14 @@ pub(crate) fn background_finished(session: &str) -> bool {
     background().lock().is_ok_and(|m| {
         m.values()
             .any(|s| s.parent == session && s.result().is_some())
+    })
+}
+
+/// Whether `session` has a background child still at work.
+pub(crate) fn background_running(session: &str) -> bool {
+    background().lock().is_ok_and(|m| {
+        m.values()
+            .any(|s| s.parent == session && s.result().is_none())
     })
 }
 
@@ -2763,11 +2741,9 @@ impl Services for Runtime {
             } else {
                 cancel.clone()
             },
-            deadline: Some(if req.background {
-                Instant::now() + BACKGROUND_LIMIT
-            } else {
-                deadline
-            }),
+            // A background child's time starts when it gets a slot (below).
+            deadline: (!req.background).then_some(deadline),
+            deadline_cap: None,
             stall_notice: self.stall_notice,
             stall_stop: self.stall_stop,
             sink: Some(sink.clone()),
@@ -2825,7 +2801,9 @@ impl Services for Runtime {
             m.insert(id.clone(), c.clone());
         }
         let bg_control = spec.control.clone();
+        let in_background = req.background;
         let work = move || -> Result<String, String> {
+            let mut spec = spec;
             let _listed = listed;
             // Waiting for a permit must be visible: without it the card says
             // "iniciando..." for as long as the running children take.
@@ -2844,6 +2822,11 @@ impl Services for Runtime {
                 Some((gate, _)) => Some(gate.acquire(limit, &spec.cancel, spec.deadline)?),
                 None => None,
             };
+            if in_background {
+                let now = Instant::now();
+                spec.deadline = Some(now + BACKGROUND_LIMIT);
+                spec.deadline_cap = Some(now + BACKGROUND_CAP);
+            }
             announce("running", "iniciando...");
             match run_child_with(spec, &middleware) {
                 Ok(o) => {
@@ -3482,77 +3465,8 @@ mod effort_cap_tests {
 }
 
 #[cfg(test)]
-mod worktree_tests {
+mod policy_tests {
     use super::*;
-
-    fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("git deve estar disponível no ambiente de teste")
-    }
-
-    #[test]
-    fn worktree_guard_cleans_up_clean_and_preserves_dirty_with_diff_stat() {
-        let base = std::env::temp_dir().join(format!(
-            "zerith-wt-repo-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&base).unwrap();
-        assert!(git(&base, &["init"]).status.success());
-        assert!(git(&base, &["config", "user.email", "test@zerith.local"])
-            .status
-            .success());
-        assert!(git(&base, &["config", "user.name", "Zerith Test"])
-            .status
-            .success());
-        std::fs::write(base.join("app.txt"), "linha1\n").unwrap();
-        assert!(git(&base, &["add", "app.txt"]).status.success());
-        assert!(git(&base, &["commit", "-m", "init"]).status.success());
-
-        // 1. Clean worktree is removed automatically on finish().
-        let clean = WorktreeGuard::enter(&base, "clean-sub").unwrap();
-        let clean_path = clean.worktree_dir.clone();
-        assert!(clean_path.exists());
-        assert!(clean.finish().is_none());
-        assert!(!clean_path.exists(), "worktree limpo deveria ser removido");
-
-        // 2. Dirty worktree is preserved and returns a diff-stat note.
-        let dirty = WorktreeGuard::enter(&base, "dirty-sub").unwrap();
-        let dirty_path = dirty.worktree_dir.clone();
-        std::fs::write(dirty_path.join("app.txt"), "linha1\nlinha2\n").unwrap();
-        let note = dirty.finish().expect("worktree sujo deve retornar nota");
-        assert!(note.contains("app.txt"), "{note}");
-        assert!(dirty_path.exists(), "worktree sujo deve ser preservado");
-
-        // 3. An error path only drops the guard: dirty edits survive that too.
-        let dropped = WorktreeGuard::enter(&base, "dropped-sub").unwrap();
-        let dropped_path = dropped.worktree_dir.clone();
-        std::fs::write(
-            dropped_path.join("app.txt"),
-            "editado
-",
-        )
-        .unwrap();
-        drop(dropped);
-        assert!(
-            dropped_path.exists(),
-            "drop não pode apagar edições pendentes"
-        );
-
-        for p in [&dirty_path, &dropped_path] {
-            let _ = git(
-                &base,
-                &["worktree", "remove", "--force", &p.to_string_lossy()],
-            );
-        }
-        let _ = std::fs::remove_dir_all(&base);
-    }
 
     #[test]
     fn child_policy_only_tightens_never_loosens() {
@@ -4057,7 +3971,48 @@ mod wrap_up_tests {
         (c, rx)
     }
 
-    /// Two minutes before a 30-minute budget, a fifth of a short one, none
+    fn still(worked: Option<Instant>, cap: Option<Instant>) -> Stretch {
+        Stretch {
+            cap,
+            grant: Duration::from_millis(100),
+            worked: Arc::new(Mutex::new(worked)),
+        }
+    }
+
+    fn clock(ms: u64) -> Clock {
+        Arc::new(Mutex::new(Instant::now() + Duration::from_millis(ms)))
+    }
+
+    /// A child producing work gets more time, up to the cap, and is told to
+    /// wrap up before that; an idle one is told at the first limit.
+    #[test]
+    fn a_working_child_gets_more_time_and_an_idle_one_does_not() {
+        let now = Instant::now();
+        let cap = now + Duration::from_millis(350);
+        let lead = Duration::from_millis(20);
+        let (c, rx) = child("more-a");
+        let at = clock(60);
+        let _keep = spawn_wrap_up(c, at.clone(), lead, still(Some(now), Some(cap)));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!rx.has_pending(), "still working: not told yet");
+        while !rx.has_pending() && now.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rx.has_pending(), "told before the cap");
+        assert_eq!(*at.lock().unwrap(), cap, "never past the cap");
+
+        for (name, worked, cap) in [("more-b", None, Some(cap)), ("more-c", Some(now), None)] {
+            let (c, rx) = child(name);
+            let at = clock(60);
+            let before = *at.lock().unwrap();
+            let _keep = spawn_wrap_up(c, at.clone(), lead, still(worked, cap));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(rx.has_pending(), "{name}");
+            assert_eq!(*at.lock().unwrap(), before, "{name}");
+        }
+    }
+
+    /// Five minutes before a 30-minute budget, a fifth of a short one, none
     /// under 30 s; the warning arrives on time, and never after the child
     /// ended.
     #[test]
@@ -4069,11 +4024,11 @@ mod wrap_up_tests {
         );
         assert_eq!(
             wrap_up_lead(BACKGROUND_LIMIT),
-            Some(Duration::from_secs(120))
+            Some(Duration::from_secs(300))
         );
 
         let (c, rx) = child("wrap-a");
-        let _keep = spawn_wrap_up(c, Instant::now() + Duration::from_millis(40));
+        let _keep = spawn_wrap_up(c, clock(40), Duration::ZERO, still(None, None));
         let t0 = Instant::now();
         while !rx.has_pending() && t0.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
@@ -4081,7 +4036,12 @@ mod wrap_up_tests {
         assert!(rx.has_pending(), "the warning reached the child");
 
         let (c, rx) = child("wrap-b");
-        drop(spawn_wrap_up(c, Instant::now() + Duration::from_millis(80)));
+        drop(spawn_wrap_up(
+            c,
+            clock(80),
+            Duration::ZERO,
+            still(None, None),
+        ));
         std::thread::sleep(Duration::from_millis(300));
         assert!(!rx.has_pending(), "a child that ended gets no warning");
     }

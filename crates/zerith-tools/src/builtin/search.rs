@@ -82,12 +82,25 @@ const SKIPPED_DIRS: &[&str] = &[
     ".cache",
 ];
 
-fn skipped(e: &walkdir::DirEntry) -> bool {
+/// What is never source: `bin` or `build` may be, and a copy of a project
+/// without them would not compile.
+const BUILT_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    ".next",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".gradle",
+    ".cache",
+];
+
+fn skipped(e: &walkdir::DirEntry, dirs: &[&str]) -> bool {
     e.depth() > 0
         && e.file_type().is_dir()
-        && e.file_name()
-            .to_str()
-            .is_some_and(|n| SKIPPED_DIRS.contains(&n))
+        && e.file_name().to_str().is_some_and(|n| dirs.contains(&n))
 }
 
 #[derive(Clone)]
@@ -187,6 +200,15 @@ fn walk<'a>(
     base: &'a Path,
     exec: &'a Exec<'_>,
 ) -> impl Iterator<Item = Result<(String, walkdir::DirEntry)>> + 'a {
+    walk_with(base, SKIPPED_DIRS, |_, _| false, || exec.check())
+}
+
+fn walk_with<'a>(
+    base: &'a Path,
+    skip: &'static [&'static str],
+    prune: impl Fn(&str, &walkdir::DirEntry) -> bool + 'a,
+    check: impl Fn() -> Result<()> + 'a,
+) -> impl Iterator<Item = Result<(String, walkdir::DirEntry)>> + 'a {
     let base_rules = load_root_gitignore(base);
     let nested = std::sync::Mutex::new(Vec::<(PathBuf, Vec<IgnoreRule>)>::new());
     walkdir::WalkDir::new(base)
@@ -196,7 +218,7 @@ fn walk<'a>(
         .sort_by_file_name()
         .into_iter()
         .filter_entry(move |e| {
-            if skipped(e) {
+            if skipped(e, skip) {
                 return false;
             }
             if e.depth() == 0 {
@@ -223,6 +245,9 @@ fn walk<'a>(
                     }
                 }
             }
+            if prune(&rel, e) {
+                return false;
+            }
             if is_dir {
                 let gi = e.path().join(".gitignore");
                 if gi.is_file() {
@@ -239,7 +264,7 @@ fn walk<'a>(
             true
         })
         .filter_map(move |e| {
-            if let Err(err) = exec.check() {
+            if let Err(err) = check() {
                 return Some(Err(err));
             }
             let e = e.ok()?;
@@ -263,6 +288,59 @@ pub(crate) fn walk_files<'a>(
     exec: &'a Exec<'_>,
 ) -> impl Iterator<Item = Result<(String, PathBuf)>> + 'a {
     walk(base, exec).map(|r| r.map(|(rel, e)| (rel, e.into_path())))
+}
+
+/// Every file of a project without git, relative with `/`, for a copy of it:
+/// `.gitignore` applies, and only build and dependency folders stay out. A
+/// top folder past `heavy` files or 150 MB (a toolchain, a data folder kept
+/// beside the code) comes back by name, without its files. `Err` past
+/// `budget`.
+// ponytail: only the first level is weighed; a heavy folder deeper than that
+// makes its whole top folder heavy.
+pub fn project_files(
+    base: &Path,
+    heavy: usize,
+    budget: Duration,
+) -> std::result::Result<(Vec<String>, Vec<String>), String> {
+    const HEAVY_BYTES: u64 = 150 * 1024 * 1024;
+    /// Not copied, whatever folder it is in: it weighs nothing here.
+    const LARGE_FILE: u64 = 16 * 1024 * 1024;
+    let seen = std::cell::RefCell::new(HashMap::<String, (usize, u64)>::new());
+    let over = |(n, bytes): &(usize, u64)| *n > heavy || *bytes > HEAVY_BYTES && heavy < usize::MAX;
+    let prune = |rel: &str, e: &walkdir::DirEntry| {
+        let Some((top, _)) = rel.split_once('/') else {
+            return false;
+        };
+        let mut seen = seen.borrow_mut();
+        let sum = seen.entry(top.to_string()).or_default();
+        if over(sum) {
+            return true;
+        }
+        if e.file_type().is_file() {
+            let len = e.metadata().map_or(0, |m| m.len());
+            sum.0 += 1;
+            sum.1 += if len > LARGE_FILE { 0 } else { len };
+        }
+        false
+    };
+    let until = Instant::now() + budget;
+    let check = move || match Instant::now() < until {
+        true => Ok(()),
+        false => Err(ToolError::Timeout(budget)),
+    };
+    let mut out = Vec::new();
+    for f in walk_with(base, BUILT_DIRS, prune, check) {
+        out.push(f.map_err(|e| e.to_string())?.0);
+    }
+    let mut tops: Vec<String> = seen
+        .borrow()
+        .iter()
+        .filter(|(_, sum)| over(sum))
+        .map(|(top, _)| top.clone())
+        .collect();
+    tops.sort();
+    out.retain(|f| !tops.iter().any(|t| f.split('/').next() == Some(t)));
+    Ok((out, tops))
 }
 
 const MAX_MATCHES: usize = 500;

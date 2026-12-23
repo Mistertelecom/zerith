@@ -29,6 +29,7 @@ pub mod events;
 mod fast_apply;
 pub mod goal;
 pub mod guards;
+mod isolate;
 mod lang;
 pub mod learn;
 pub mod memory_request;

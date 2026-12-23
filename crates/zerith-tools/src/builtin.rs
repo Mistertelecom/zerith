@@ -11,6 +11,7 @@ use crate::{CallCtx, Exec, Permission, Result, Tool, ToolError, ToolSpec};
 
 mod edit;
 mod search;
+pub use search::project_files;
 mod sqlite;
 
 pub(crate) use edit::reindent_replacement;

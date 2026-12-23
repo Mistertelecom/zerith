@@ -4,6 +4,36 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.32
+
+### Português
+
+**Novo**
+- Conferência dos comandos que o código envia a equipamentos: compara com o que cada um já aceitou ou recusou, sem enviar nada.
+- Cópia isolada para subagentes que editam a mesma pasta, com ou sem Git. As mudanças voltam sozinhas e conflito é avisado.
+
+**Melhorado**
+- Subagente em segundo plano ganha mais tempo enquanto está produzindo, até 90 minutos, e é avisado 5 minutos antes do fim.
+- O tempo do subagente só começa a contar quando ele sai da fila.
+
+**Corrigido**
+- Cópia isolada que partia do último commit e ignorava o que ainda não tinha sido salvo no Git.
+- Espera no shell que não acordava quando um subagente terminava.
+
+### English
+
+**New**
+- Check of the commands that code sends to devices: compared with what each one already accepted or refused, without sending anything.
+- Isolated copy for subagents that edit the same folder, with or without Git. Changes come back on their own and conflicts are reported.
+
+**Improved**
+- A background subagent gets more time while it is producing work, up to 90 minutes, and is warned 5 minutes before the end.
+- A subagent's time only starts when it leaves the queue.
+
+**Fixed**
+- Isolated copy that started from the last commit and ignored what was not yet committed to Git.
+- A wait in the shell that did not wake when a subagent finished.
+
 ## 0.5.31
 
 ### Português

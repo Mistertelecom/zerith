@@ -683,6 +683,16 @@ impl Store {
         self.replace_in_message(session_id, message_id, &pairs)
     }
 
+    /// Takes one message out of the conversation; the row stays, as after a
+    /// rewind.
+    pub fn supersede_message(&self, session_id: &str, message_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET superseded = 1 WHERE session_id = ?1 AND id = ?2",
+            params![session_id, message_id],
+        )?;
+        Ok(())
+    }
+
     /// Like [`Store::mask_in_message`], each value replaced by its own text
     /// (a typed password by its label). Empty values are skipped.
     pub fn replace_in_message(

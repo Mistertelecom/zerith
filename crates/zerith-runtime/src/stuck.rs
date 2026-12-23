@@ -864,11 +864,11 @@ impl Stuck {
         self.quiet_steps = self.quiet_steps.saturating_add(1);
         if self.quiet_steps == QUIET_PACE_FIRST {
             out.push(format!(
-                "[Parecer] {QUIET_PACE_FIRST} passos seguidos só investigando, sem nenhum texto para a pessoa e sem edição. Se já tem um achado útil, escreva agora o que já sabe (o que achou, o que falta confirmar, o próximo passo) antes de continuar; um parecer parcial vale mais que uma hora de silêncio."
+                "[Parecer] {QUIET_PACE_FIRST} passos seguidos só investigando, sem nenhum texto para a pessoa e sem edição. Se já tem um achado útil, escreva agora o que já sabe (o que achou, o que falta confirmar, o próximo passo) e continue no mesmo turno até concluir o pedido; um parecer parcial vale mais que uma hora de silêncio, mas não encerra o trabalho."
             ));
         } else if self.quiet_steps == QUIET_PACE_SECOND {
             out.push(format!(
-                "[Parecer] já são {QUIET_PACE_SECOND} passos sem texto nem edição. Entregue agora o parecer do que tem; se o que falta não cabe numa resposta, pergunte à pessoa como quer seguir."
+                "[Parecer] já são {QUIET_PACE_SECOND} passos sem texto nem edição. Escreva agora o parecer do que tem e siga para o que falta do pedido; encerre só se o que falta depender da pessoa."
             ));
         }
         out

@@ -360,12 +360,9 @@ mod tests {
 
     #[test]
     fn a_turn_closes_its_last_step_and_drops_a_finished_list() {
-        let dir = tempfile::Builder::new()
-            .tempdir_in(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../target/test-scratch"
-            ))
-            .unwrap();
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(root).unwrap();
         let db = dir.path().join("turn.db");
         let store = Store::open(&db).unwrap();
         let sid = store.create_session("t", SessionSource::Native).unwrap().id;

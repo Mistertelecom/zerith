@@ -27,6 +27,7 @@ pub mod cost;
 pub mod decision;
 pub mod events;
 mod fast_apply;
+mod finish;
 pub mod goal;
 pub mod guards;
 mod isolate;

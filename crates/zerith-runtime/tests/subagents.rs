@@ -3086,6 +3086,88 @@ fn a_shell_sleep_wakes_when_a_background_child_finishes() {
     assert!(r.text.contains("olhei"), "{}", r.text);
 }
 
+/// An answer that offers instead of doing goes back once: the model works, or
+/// stands by its question and the person sees the same answer, once.
+#[test]
+fn an_offer_goes_back_once_and_a_real_question_stays_as_it_was() {
+    // What the model replies to the note; what the turn returns.
+    let offer = "Os seis respondem ping; posso testar o HTTP deles. Quais são os seus?";
+    let run = |mode: Mode, reply: &'static str| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let url = serve(move |b| {
+            let noted = messages(b)
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains("[Concluir]"));
+            match (tool_msgs(b).len(), noted) {
+                (0, _) => calls(&[("g", "glob", json!({"pattern": "*.txt"}))]),
+                (1, false) => text(offer),
+                (1, true) if reply == "trabalha" => {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    calls(&[("g2", "glob", json!({"pattern": "*.md"}))])
+                }
+                (1, true) => {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    match reply {
+                        "falha" => bad_request(),
+                        _ => text(reply),
+                    }
+                }
+                // Asks again after working: not sent back a second time.
+                _ => text("Testei os seis e abrem na 8028. Quer que eu guarde a porta?"),
+            }
+        });
+        let e = env(mode);
+        let mut shown = String::new();
+        let r = turn(
+            &e,
+            &url,
+            &Registry::new(),
+            AgentOptions::default(),
+            TurnContext::default(),
+            "resolva o acesso dos APs",
+            &Cancel::default(),
+            |ev| {
+                if let RunEvent::Delta(t) = ev {
+                    shown.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        let stored: Vec<String> = e
+            .store
+            .messages(&e.sid, 100, 0)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        (
+            asked.load(Ordering::Relaxed),
+            r.text,
+            shown,
+            stored.join("|"),
+        )
+    };
+    let (n, text, _, _) = run(Mode::Bypass, "trabalha");
+    assert_eq!(n, 1);
+    assert!(text.contains("abrem na 8028"), "{text}");
+    // Kept, or the provider failed on the note: same answer, nothing of it left.
+    for reply in ["MANTER", "falha"] {
+        let (n, text, shown, stored) = run(Mode::Bypass, reply);
+        assert!(n >= 1, "{reply}");
+        assert_eq!(text, offer, "{reply}");
+        assert_eq!(shown, offer, "{reply}");
+        assert_eq!(stored.matches("Quais são").count(), 1, "{stored}");
+        assert!(
+            !stored.contains("[Concluir]") && !stored.contains("MANTER"),
+            "{stored}"
+        );
+    }
+    // A mode where the person approves each change: the question is theirs.
+    let (n, text, _, _) = run(Mode::Default, "MANTER");
+    assert_eq!((n, text.as_str()), (0, offer));
+}
+
 /// Code that types into a network device is not delivered before its commands
 /// were compared with what the device takes; asked once, and not at all when
 /// the comparison was already made.

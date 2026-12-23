@@ -4,6 +4,20 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.33
+
+### Português
+
+**Corrigido**
+- Pedido encerrado antes da hora com uma pergunta ou oferta: nos modos autônomos, o Zerith confere uma vez se o que falta faz parte do pedido e faz. Pergunta que depende mesmo de você continua chegando igual.
+- Avisos automáticos de investigação longa não sugerem mais encerrar o pedido.
+
+### English
+
+**Fixed**
+- A request that ended too early on a question or an offer: in the autonomous modes, Zerith checks once whether what is missing belongs to the request, and does it. A question that really depends on you still arrives unchanged.
+- Automatic notes about long investigations no longer suggest ending the request.
+
 ## 0.5.32
 
 ### Português

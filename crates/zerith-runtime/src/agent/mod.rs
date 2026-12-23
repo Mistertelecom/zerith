@@ -976,6 +976,10 @@ fn turn_body(
     // whether it was already sent back once to do so.
     let mut plan_offered = false;
     let mut plan_nudged = false;
+    // An answer that asked or offered went back to the model (`finish`), and
+    // the note that is waiting for its reply.
+    let mut finish_nudged = false;
+    let mut finish_note: Option<i64> = None;
     // A wire-level compaction notice from the billion-context proxy: the
     // proxy wrote it, not the model. Its plan may have been folded away, so
     // re-anchor the open tasks after each notice, and never let the notice
@@ -1188,6 +1192,10 @@ fn turn_body(
         // pause, instead of ending a long task on one overloaded answer.
         let mut step_retry = 0u32;
         let mut overflow_shrinks = 0usize;
+        // The reply to `finish::NOTE` is held while it may be the bare word
+        // that keeps the answer already on the screen.
+        let mut holding = finish_note.is_some();
+        let mut held = String::new();
         let out = loop {
             let out = request(
                 store,
@@ -1199,6 +1207,17 @@ fn turn_body(
                 &req,
                 cancel,
                 &mut |e: RunEvent| {
+                    let e = match e {
+                        RunEvent::Delta(t) if holding => {
+                            held.push_str(&t);
+                            if crate::finish::may_keep(&held) {
+                                return;
+                            }
+                            holding = false;
+                            RunEvent::Delta(std::mem::take(&mut held))
+                        }
+                        e => e,
+                    };
                     if let RunEvent::Delta(t) = &e {
                         painted.push_str(t);
                     }
@@ -1309,6 +1328,23 @@ fn turn_body(
         }
         let (mut out, mut gw_outcome, mut ttft_ms) = match out {
             Ok(o) => o,
+            // The answer was complete before the note: a provider that fails
+            // on its reply does not turn it into an error.
+            Err(e) if finish_note.is_some() && painted.is_empty() && !cancel.is_cancelled() => {
+                if let Some(note) = finish_note.take() {
+                    store.supersede_message(session_id, note)?;
+                }
+                log.emit(
+                    "finish/failed",
+                    json!({"step": step, "error": e.to_string()}),
+                );
+                if steer(store, session_id, agent, &mut hist, log, on_event, true)? > 0
+                    && step < max_steps
+                {
+                    continue;
+                }
+                break;
+            }
             Err(e) => {
                 keep_partial(store, session_id, &painted, &e, log, agent.subagents.depth)?;
                 return Err(e);
@@ -1436,20 +1472,36 @@ fn turn_body(
             });
         }
 
-        let id = store.append(
-            session_id,
-            &NewMessage {
-                reasoning: out.reasoning.clone(),
-                token_count: out.usage.as_ref().map(|u| u.completion_tokens as i64),
-                // Stored and replayed masked: a password typed into
-                // net_connect must not sit in the session DB or ride every
-                // later request; the call already ran with the real value.
-                // Other calls keep the model's own text (code, vault names).
-                tool_calls: (!out.calls.is_empty())
-                    .then(|| zerith_security::redact_calls(&json!(out.calls))),
-                ..NewMessage::new(Role::Assistant, out.text.clone())
-            },
-        )?;
+        // The model stands by its question: the note and this word leave the
+        // conversation, and the turn ends on the answer it already gave.
+        let noted = finish_note.take();
+        let kept = noted.filter(|_| out.calls.is_empty() && crate::finish::keeps(&out.text));
+        if noted.is_some() && kept.is_none() && !held.is_empty() {
+            on_event(RunEvent::Delta(std::mem::take(&mut held)));
+        }
+        if let Some(note) = kept {
+            store.supersede_message(session_id, note)?;
+            log.emit("finish/kept", json!({"step": step}));
+            out.text = last.1.clone();
+        }
+        let id = if kept.is_some() {
+            last.0
+        } else {
+            store.append(
+                session_id,
+                &NewMessage {
+                    reasoning: out.reasoning.clone(),
+                    token_count: out.usage.as_ref().map(|u| u.completion_tokens as i64),
+                    // Stored and replayed masked: a password typed into
+                    // net_connect must not sit in the session DB or ride every
+                    // later request; the call already ran with the real value.
+                    // Other calls keep the model's own text (code, vault names).
+                    tool_calls: (!out.calls.is_empty())
+                        .then(|| zerith_security::redact_calls(&json!(out.calls))),
+                    ..NewMessage::new(Role::Assistant, out.text.clone())
+                },
+            )?
+        };
         // Billed prompt over the estimate of the same request: the next
         // turn starts calibrated instead of at 1.0 (`Store::last_token_scale`).
         let token_scale = out
@@ -1469,12 +1521,18 @@ fn turn_body(
         // gives the model internal message ranges and turn-integrity warnings.
         let visible = crate::compact::strip_acp_notices(&out.text);
         acp_seen |= acp_compacted;
-        last = (id, visible.clone(), out.reasoning.clone());
-        let text_loop = stuck.observe_text(&visible);
+        if kept.is_none() {
+            last = (id, visible.clone(), out.reasoning.clone());
+        }
+        let text_loop = kept
+            .is_none()
+            .then(|| stuck.observe_text(&visible))
+            .flatten();
         let pace_note = stuck.observe_step(&out.calls, !visible.trim().is_empty());
         // A notice-only response has no model content and no call: keep it in
         // the transcript, but do not put an empty assistant turn on the wire.
-        if !visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted {
+        if kept.is_none() && (!visible.trim().is_empty() || !out.calls.is_empty() || !acp_compacted)
+        {
             hist.push(
                 ChatMessage::assistant(visible.clone(), out.calls.clone())
                     .with_thinking_blocks(out.thinking_blocks)
@@ -1619,7 +1677,19 @@ fn turn_body(
             // working while the person was being asked, and the reply they
             // typed meanwhile was lost when they pressed stop.
             let asked = asks_the_person(&visible);
+            // Where nothing is asked, that ending is first checked against
+            // the request: most of these were work left undone (`finish`).
+            let push_on = step < max_steps
+                && step > 1
+                && !finish_nudged
+                && agent.subagents.depth == 0
+                && agent.policy.is_some_and(|p| {
+                    use zerith_security::Mode;
+                    matches!(p.mode(), Mode::Bypass | Mode::AutoSafe)
+                })
+                && (asked || crate::finish::offers(&visible));
             if asked
+                && !push_on
                 && !unverified.is_empty()
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
@@ -1667,6 +1737,20 @@ fn turn_body(
                     json!({"message_id": id, "files": unverified.len(), "unseen": unseen.len()}),
                 );
                 hist.push(ChatMessage::synthetic_user(msg), id);
+                continue;
+            }
+            if push_on {
+                finish_nudged = true;
+                let id = store.append(
+                    session_id,
+                    &NewMessage {
+                        raw: Some(json!({"tool_context": true, "nudge": true})),
+                        ..NewMessage::new(Role::User, crate::finish::NOTE)
+                    },
+                )?;
+                finish_note = Some(id);
+                log.emit("finish/nudge", json!({"message_id": id, "asked": asked}));
+                hist.push(ChatMessage::synthetic_user(crate::finish::NOTE), id);
                 continue;
             }
             // Plan mode, and the plan only in the text: back once to hand it

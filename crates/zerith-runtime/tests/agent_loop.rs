@@ -1691,3 +1691,58 @@ fn the_learning_review_leaves_room_for_a_reasoning_model_to_answer() {
     assert_eq!(body["max_tokens"], 16_000, "{body}");
     assert_eq!(body["reasoning_effort"], "low", "{body}");
 }
+/// The checklist through whole turns: the model that forgets it is reminded,
+/// the last step closes with the answer, and the next request starts clean.
+#[test]
+fn the_checklist_follows_the_turn_and_a_finished_one_leaves() {
+    let dir = workspace();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let store = Store::open(dir.path().join("t.db")).unwrap();
+    let sid = session(&store);
+    let policy = Policy::new(
+        preset("workspace-write").unwrap(),
+        Mode::Default,
+        dir.path(),
+    );
+
+    let plan = |a: &str, b: &str| json!({"steps": [{"title": "ler", "status": a}, {"title": "resumir", "status": b}]});
+    let mut replies = vec![calls(&[(
+        "p1",
+        "task_plan",
+        plan("in_progress", "pending"),
+    )])];
+    for i in 0..8 {
+        let args = json!({"path": "a.txt", "offset": i + 1});
+        replies.push(calls(&[(&format!("r{i}"), "read_file", args)]));
+    }
+    replies.push(calls(&[(
+        "p2",
+        "task_plan",
+        plan("completed", "in_progress"),
+    )]));
+    replies.push(text("pronto"));
+    replies.push(text("outro assunto"));
+    let fake = serve(replies);
+    let client = client(&fake.url, Protocol::OpenAi);
+
+    let mut lists = Vec::new();
+    turn(&store, &client, &policy, &sid, |e| {
+        if let RunEvent::Tasks { items } = e {
+            lists.push(items);
+        }
+    })
+    .unwrap();
+    let last: Vec<_> = lists.last().unwrap().iter().map(|t| t.status).collect();
+    assert_eq!(last, [zerith_sessions::TodoStatus::Completed; 2]);
+    let sent = |i: usize| fake.seen.lock().unwrap()[i].1.to_string();
+    assert!(!sent(8).contains("lista de etapas"), "too early");
+    assert!(sent(9).contains("lista de etapas"), "{}", sent(9));
+
+    let mut cleared = false;
+    turn(&store, &client, &policy, &sid, |e| {
+        cleared |= matches!(e, RunEvent::Tasks { items } if items.is_empty());
+    })
+    .unwrap();
+    assert!(cleared);
+    assert!(store.todo_list(&sid).unwrap().is_empty());
+}

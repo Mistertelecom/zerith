@@ -40,6 +40,46 @@ fn line(t: &Todo, all: &[Todo]) -> String {
     s
 }
 
+/// A new turn: a checklist with nothing left open belongs to the work before
+/// it and leaves the list. Kept, it hid that the new work had no plan of its
+/// own. Returns whether steps are still open, and whether the list changed.
+pub fn begin_turn(store: &Store, session: &str) -> (bool, bool) {
+    let all = store.todo_list(session).unwrap_or_default();
+    if all.is_empty() || all.iter().any(|t| t.status != TodoStatus::Completed) {
+        return (!all.is_empty(), false);
+    }
+    let gone = TodoPatch {
+        status: Some(TodoStatus::Deleted),
+        ..Default::default()
+    };
+    let ok = all
+        .iter()
+        .all(|t| store.todo_update(session, t.id, &gone).is_ok());
+    (false, ok)
+}
+
+/// The answer was delivered: when the one step still open is the one under
+/// way, the answer was it. Two or more open steps stay as the model left
+/// them, because nobody said they were done. Returns whether it changed.
+pub fn end_turn(store: &Store, session: &str) -> bool {
+    let all = store.todo_list(session).unwrap_or_default();
+    let mut open = all.iter().filter(|t| t.status != TodoStatus::Completed);
+    let (Some(last), None) = (open.next(), open.next()) else {
+        return false;
+    };
+    last.status == TodoStatus::InProgress
+        && store
+            .todo_update(
+                session,
+                last.id,
+                &TodoPatch {
+                    status: Some(TodoStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+}
+
 /// `TaskCompleted` (Claude Code's name): before `task_update` marks an open
 /// task `completed`. A blocking hook keeps it open; its reason is the
 /// model's error. Any other call passes untouched.
@@ -316,6 +356,41 @@ mod tests {
         go("task_update", json!({"id": 1, "status": "deleted"})).unwrap();
         assert!(!go("task_list", json!({})).unwrap().contains("#1"));
         assert!(go("task_update", json!({"id": 99, "status": "completed"})).is_err());
+    }
+
+    #[test]
+    fn a_turn_closes_its_last_step_and_drops_a_finished_list() {
+        let dir = tempfile::Builder::new()
+            .tempdir_in(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/test-scratch"
+            ))
+            .unwrap();
+        let db = dir.path().join("turn.db");
+        let store = Store::open(&db).unwrap();
+        let sid = store.create_session("t", SessionSource::Native).unwrap().id;
+        let plan = |steps: Value| run(&db, &sid, "task_plan", &json!({ "steps": steps })).unwrap();
+
+        // Two steps open: nobody said the second was done.
+        plan(json!([{"title": "A", "status": "in_progress"}, {"title": "B"}]));
+        assert!(!end_turn(&store, &sid));
+        assert_eq!(begin_turn(&store, &sid), (true, false));
+
+        // Only the step under way is open: the answer was it.
+        plan(
+            json!([{"title": "A", "status": "completed"}, {"title": "B", "status": "in_progress"}]),
+        );
+        assert!(end_turn(&store, &sid));
+        assert!(!end_turn(&store, &sid), "nothing left to close");
+
+        // The next turn starts without the finished list.
+        assert_eq!(begin_turn(&store, &sid), (false, true));
+        assert!(store.todo_list(&sid).unwrap().is_empty());
+        assert_eq!(begin_turn(&store, &sid), (false, false));
+
+        // A step that never started is not closed by an answer.
+        plan(json!([{"title": "A"}]));
+        assert!(!end_turn(&store, &sid));
     }
 
     #[test]

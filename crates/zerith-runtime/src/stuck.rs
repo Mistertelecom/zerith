@@ -152,6 +152,21 @@ pub(crate) fn is_build_check(cmd: &str) -> bool {
     any
 }
 
+/// Whether a `task_plan` call leaves any step to do.
+fn plan_has_open_steps(args: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()
+        .and_then(|v| {
+            Some(v["steps"].as_array()?.iter().any(|s| {
+                matches!(
+                    s["status"].as_str().unwrap_or("pending"),
+                    "pending" | "in_progress"
+                )
+            }))
+        })
+        .unwrap_or(false)
+}
+
 /// Esperar e consultar em volta é legítimo: um ciclo só dessas não avisa.
 fn is_poll(name: &str) -> bool {
     matches!(name, "sleep" | "process" | "shell_output" | "last_status")
@@ -160,6 +175,11 @@ fn is_poll(name: &str) -> bool {
 /// Tool calls without a checklist before the turn asks for one. Twelve is
 /// past a quick look and well before a 60-step exploration.
 const PLAN_EARLY_CALLS: u32 = 12;
+/// Calls since the checklist last changed before the model is told so, and
+/// how many times a turn. Of 201 long requests with a plan, 138 never touched
+/// it again: the screen showed the first step under way until the end.
+const PLAN_STALE_CALLS: u32 = 8;
+const PLAN_STALE_NOTES: u8 = 3;
 /// Single-read steps in a row before the turn is told to batch its reads.
 const SERIAL_READS: u8 = 5;
 /// Passos seguidos sem texto visível, sem edição e sem tarefa que disparam o
@@ -198,6 +218,11 @@ pub(crate) struct Stuck {
     /// Successful edits since the last task tool: a plan that never changes
     /// while files do is stale, and the next step is chosen from memory.
     edits_since_plan: u32,
+    /// Whether the checklist has open steps, the calls since it last changed
+    /// and the reminders already given.
+    plan_open: bool,
+    calls_since_plan: u32,
+    stale_plan_notes: u8,
     early_plan_nudge: bool,
     last_text: String,
     text_repeats: u8,
@@ -640,6 +665,22 @@ impl Stuck {
         {
             self.plan_seen = true;
             self.edits_since_plan = 0;
+            self.calls_since_plan = 0;
+            match name {
+                "task_plan" => self.plan_open = plan_has_open_steps(args),
+                "task_create" => self.plan_open = true,
+                _ => {}
+            }
+        } else if self.plan_open && !is_poll(name) {
+            self.calls_since_plan += 1;
+            if self.calls_since_plan >= PLAN_STALE_CALLS && self.stale_plan_notes < PLAN_STALE_NOTES
+            {
+                self.calls_since_plan = 0;
+                self.stale_plan_notes += 1;
+                out.push(format!(
+                    "[Plano] {PLAN_STALE_CALLS} ações sem mexer na lista de etapas, e a pessoa acompanha por ela. Se alguma terminou ou outra começou, mande o `task_plan` atualizado na mesma resposta da próxima ação; se nada mudou, siga."
+                ));
+            }
         }
         // One note, never a gate: a long task may keep a checklist, a short
         // one does not need it, and the model knows which this is.
@@ -777,6 +818,12 @@ impl Stuck {
     /// even before this turn touches it.
     pub fn note_plan_exists(&mut self, yes: bool) {
         self.has_plan = yes;
+        self.plan_open = yes;
+    }
+
+    /// Whether this turn wrote or changed the checklist.
+    pub fn plan_touched(&self) -> bool {
+        self.plan_seen
     }
 
     /// One read per step, step after step: says once per turn to batch the
@@ -1328,6 +1375,38 @@ Permission denied, please try again.";
     }
 
     #[test]
+    fn a_plan_left_behind_is_remembered_and_a_finished_one_is_not() {
+        let stale = |notes: &[String]| notes.iter().any(|n| n.contains("lista de etapas"));
+        let work = |s: &mut Stuck, from: u32, n: u32| -> u32 {
+            (from..from + n)
+                .filter(|i| {
+                    let args = format!(r#"{{"id":"term-1","input":"show interface {i}"}}"#);
+                    stale(&s.observe("terminal_send", &args, true))
+                })
+                .count() as u32
+        };
+        let mut s = Stuck::default();
+        assert_eq!(work(&mut s, 0, 10), 0, "no plan, nothing to update");
+        let open = r#"{"steps":[{"title":"a","status":"in_progress"},{"title":"b"}]}"#;
+        s.observe("task_plan", open, true);
+        assert_eq!(work(&mut s, 100, PLAN_STALE_CALLS - 1), 0);
+        assert_eq!(work(&mut s, 200, 1), 1);
+        // Updating starts the count over.
+        s.observe("task_plan", open, true);
+        assert_eq!(work(&mut s, 300, PLAN_STALE_CALLS - 1), 0);
+        // A long turn hears it a few times, not forever.
+        assert_eq!(work(&mut s, 400, 100), u32::from(PLAN_STALE_NOTES) - 1);
+
+        let mut s = Stuck::default();
+        s.observe(
+            "task_plan",
+            r#"{"steps":[{"title":"a","status":"completed"}]}"#,
+            true,
+        );
+        assert_eq!(work(&mut s, 0, 30), 0, "a finished plan is not stale");
+    }
+
+    #[test]
     fn an_existing_plan_suppresses_the_early_plan_nudge() {
         let mut s = Stuck::default();
         s.note_plan_exists(true);
@@ -1335,7 +1414,7 @@ Permission denied, please try again.";
             let args = format!(r#"{{"path":"file-{i}.rs"}}"#);
             let notes = s.observe("read_file", &args, true);
             assert!(
-                notes.iter().all(|n| !n.contains("task_plan")),
+                notes.iter().all(|n| !n.contains("nenhum checklist")),
                 "call {i}: {notes:?}"
             );
         }

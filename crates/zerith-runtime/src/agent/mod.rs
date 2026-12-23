@@ -924,13 +924,13 @@ fn turn_body(
     let mut reason = "done";
     // Repetições, falhas idênticas, ciclos e texto repetido: avisa o modelo.
     let mut stuck = crate::stuck::Stuck::default();
-    // A checklist from an earlier turn is still the plan; the detector must
+    // Open steps from an earlier turn are still the plan; the detector must
     // not ask for a new one after twelve read-only calls.
-    stuck.note_plan_exists(
-        store
-            .todo_list(session_id)
-            .is_ok_and(|items| !items.is_empty()),
-    );
+    let (plan_open, plan_cleared) = crate::tasks::begin_turn(store, session_id);
+    stuck.note_plan_exists(plan_open);
+    if plan_cleared {
+        on_event(RunEvent::Tasks { items: Vec::new() });
+    }
     // Passos e contexto gastos, ditos ao modelo a 50/75/90%.
     let mut turn_budget = crate::budget::Budget::default();
     // What of the subagents' spend was already reported as Usage.
@@ -2399,6 +2399,19 @@ fn turn_body(
         completion_tokens += k.completion;
         cache_read_tokens += k.cache_read;
         cache_write_tokens += k.cache_write;
+    }
+    // A `TaskCompleted` hook decides what is done: nothing closes behind it.
+    let hooked = ctx
+        .settings
+        .is_some_and(|s| !s.hooks.task_completed.is_empty());
+    if reason == "done"
+        && stuck.plan_touched()
+        && !hooked
+        && crate::tasks::end_turn(store, session_id)
+    {
+        if let Ok(items) = store.todo_list(session_id) {
+            on_event(RunEvent::Tasks { items });
+        }
     }
     on_event(RunEvent::Done {
         stored: Some(last.0),

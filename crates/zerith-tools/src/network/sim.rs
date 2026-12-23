@@ -147,6 +147,17 @@ fn fake_device(prompt: &'static str) -> (u16, Arc<Mutex<Seen>>) {
                 polls += 1;
                 let state = if polls < 3 { "INACTIVE" } else { "ACTIVE" };
                 let _ = s.write_all(format!("Status: {state}\r\n{prompt}").as_bytes());
+            } else if cmd == "show gpon ?" {
+                // What a CLI prints at the `?`, then at the Enter after it.
+                let _ = s.write_all(
+                    format!(
+                        "show gpon\r\n  onu      Show onu settings\r\n  profile  GPON profile \
+                         settings\r\n{prompt} show gpon\r\n% Incomplete command.\r\n{prompt}"
+                    )
+                    .as_bytes(),
+                );
+            } else if cmd.starts_with("show gpon sinal") {
+                let _ = s.write_all(format!("% Unknown command.\r\n{prompt}").as_bytes());
             } else if cmd == "show bad" {
                 let _ = s.write_all(format!("% Invalid input detected\r\n{prompt}").as_bytes());
             } else if cmd == "show slow" {
@@ -245,6 +256,22 @@ fn measure(name: &str, seen: &Seen, started: Instant) {
         seen.typed_while_busy.trim().len(),
         started.elapsed().as_secs_f32()
     );
+}
+
+/// The `?` is a question, not a mistake: it stops no batch, is not noted as
+/// refused, and what it listed comes back when a guess fails later.
+#[test]
+fn what_the_help_listed_comes_back_with_a_refused_command() {
+    with_olt(|id, ctx, exec, _| {
+        let out = batch(id, ctx, exec, json!(["show gpon ?", "show version"]));
+        assert!(out.contains("ok: show version"), "the batch went on: {out}");
+        assert_eq!(refused_before(id, "show gpon ?"), None);
+        let out = batch(id, ctx, exec, json!(["show gpon sinal hwtc12345678"]));
+        assert!(
+            out.contains("depois de `show gpon` esta CLI aceita: onu, profile"),
+            "{out}"
+        );
+    });
 }
 
 #[test]

@@ -228,7 +228,7 @@ porta em casa.
 
 - **Native `.docx` Reading in `read_file`:** Reads Microsoft Word (`.docx`) paragraphs, headings, and tables directly as paginated Markdown without Python/COM dependencies (`zip` + `quick-xml`).
 - **SSH Connection Pool + Multi-Hop `jump_host` in Workflows:** 90s TTL `russh` session multiplexing across probes/SFTP/shells in `zerith-tools` plus native multi-hop `direct-tcpip` jump execution in `zerith-workflows`.
-- **Pure-Rust Packet & Security Inspection (`net_pcap`, `net_tls`, `net_ip_intel`):** Streaming `.pcap`/`.pcapng` analyzer with BGP/DNS/ICMP/TCP anomaly detection (`pcap-parser` + `etherparse`), `rustls`/`x509-parser` TLS & chain inspection even for expired/self-signed certs, and offline `ipnet` + RDAP/ASN/RPKI queries.
+- **Pure-Rust Packet & Security Inspection (`net_pcap`, `net_tls`, `net_ip_intel`):** Streaming `.pcap`/`.pcapng` analyzer with BGP/DNS/ICMP/TCP anomaly detection, TCP health (handshake and server response time, MSS, zero window, black-holed full segments) and PPPoE discovery/login, with a reading of what they point to (`pcap-parser` + `etherparse`), `rustls`/`x509-parser` TLS & chain inspection even for expired/self-signed certs, and offline `ipnet` + RDAP/ASN/RPKI queries.
 - **Desktop Integration (`zerith-desktop`):** Fuzzy `@` file mention ranking wired to backend `nucleo-matcher`, fuzzy inventory search + live `Eventos NOC` (`net_events.jsonl`) tab with one-click chat investigation, and offline semantic memory status + backfill control.
 
 ### Previous (`v0.4.96`)

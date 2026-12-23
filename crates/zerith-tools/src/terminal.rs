@@ -1575,18 +1575,8 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     )?;
     let mut note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
     // A device session: remember what it refused, and say so on a repeat.
-    if let (Some(cmd), Some(_)) = (input.as_deref(), vendor) {
-        if let Some(why) = crate::network::has_cli_error(&text) {
-            if let Some(before) = crate::network::refused_before(id, cmd) {
-                note.push_str(&format!(
-                    "[repetido: um equipamento deste fabricante já recusou este comando ({before}); \
-                     consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
-                ));
-            }
-            crate::network::remember_refused(id, cmd, why);
-        } else {
-            crate::network::forget_refused(id, cmd);
-        }
+    if let (Some(cmd), Some(v)) = (input.as_deref(), vendor) {
+        note.push_str(&crate::network::heed(id, v, cmd, &text, alive).1);
     }
     let text = match args["input"].as_str().filter(|_| parse) {
         Some(typed) => crate::textfsm::render(vendor.unwrap_or_default().as_str(), typed, &text),

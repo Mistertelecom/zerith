@@ -21,6 +21,7 @@ use pcap_parser::{LegacyPcapReader, Linktype, PcapBlockOwned, PcapError, PcapNGR
 use serde_json::Value;
 use zerith_providers::Cancel;
 
+use super::tcp_health::{pppoe_frame, TcpHealth};
 use super::{opt_str, str_arg, CallCtx, Exec, Result, ToolError};
 
 const DEFAULT_MAX_PACKETS: usize = 50_000;
@@ -115,6 +116,7 @@ struct CaptureStats {
     dns_errors: usize,
     seen_tcp_seqs: HashSet<TcpSeqKey>,
     anomaly_samples: Vec<String>,
+    health: TcpHealth,
 }
 
 impl CaptureStats {
@@ -136,6 +138,7 @@ struct ParsedPacketInfo<'a> {
     vlan_ids: Vec<u16>,
     transport: Option<TransportSlice<'a>>,
     app_tags: Vec<&'static str>,
+    pppoe: Option<&'static str>,
 }
 
 fn tag_ports(sport: u16, dport: u16, tags: &mut Vec<&'static str>) {
@@ -204,10 +207,19 @@ fn extract_from_sliced<'a>(
         vlan_ids,
         transport,
         app_tags,
+        pppoe: None,
     }
 }
 
 fn parse_packet_bytes<'a>(data: &'a [u8], linktype: Linktype) -> Option<ParsedPacketInfo<'a>> {
+    if let Some(p) = pppoe_frame(data).filter(|_| linktype == Linktype::ETHERNET) {
+        let mut info =
+            p.ip.and_then(|ip| parse_packet_bytes(ip, Linktype::RAW))
+                .unwrap_or_else(|| extract_from_sliced(&[], None, None, "pppoe", None));
+        info.vlan_ids = p.vlans;
+        info.pppoe = Some(p.what);
+        return Some(info);
+    }
     let sliced = match linktype {
         Linktype::ETHERNET => SlicedPacket::from_ethernet(data).ok(),
         Linktype::LINUX_SLL => SlicedPacket::from_linux_sll(data).ok(),
@@ -298,6 +310,7 @@ fn parse_packet_bytes<'a>(data: &'a [u8], linktype: Linktype) -> Option<ParsedPa
         vlan_ids,
         transport: lax.transport,
         app_tags,
+        pppoe: None,
     })
 }
 
@@ -338,6 +351,7 @@ fn record_packet(
         let matched_proto = info.l4_proto == want_proto
             || info.l3_proto == want_proto
             || (want_proto == "icmp" && info.l4_proto == "icmpv6")
+            || (want_proto == "pppoe" && info.pppoe.is_some())
             || info.app_tags.contains(&want_proto.as_str());
         if !matched_proto {
             return;
@@ -345,6 +359,9 @@ fn record_packet(
     }
 
     stats.matched += 1;
+    if let Some(what) = info.pppoe {
+        stats.health.pppoe(what);
+    }
     let pkt_bytes = u64::from(orig_len.max(raw.len() as u32));
     stats.total_bytes += pkt_bytes;
     if let Some(ts) = ts_secs {
@@ -408,6 +425,7 @@ fn record_packet(
                     "#{idx} TCP RST {src_label}:{sp} -> {dst_label}:{dp}"
                 ));
             }
+            let mut again = false;
             if !tcp.payload().is_empty() && stats.seen_tcp_seqs.len() < MAX_TRACKED_TCP_SEQS {
                 if let (Some(src), Some(dst)) = (info.src_ip, info.dst_ip) {
                     let key = TcpSeqKey {
@@ -418,6 +436,7 @@ fn record_packet(
                         seq: tcp.sequence_number(),
                     };
                     if !stats.seen_tcp_seqs.insert(key) {
+                        again = true;
                         stats.tcp_retransmissions += 1;
                         stats.push_anomaly(format!(
                             "#{idx} TCP retransmissão seq={} {src_label}:{sp} -> {dst_label}:{dp}",
@@ -425,6 +444,9 @@ fn record_packet(
                         ));
                     }
                 }
+            }
+            if let (Some(src), Some(dst)) = (info.src_ip, info.dst_ip) {
+                stats.health.tcp(ts_secs, (src, sp), (dst, dp), tcp, again);
             }
         }
         Some(TransportSlice::Udp(ref udp)) => {
@@ -447,6 +469,12 @@ fn record_packet(
         Some(TransportSlice::Icmpv4(ref icmp4)) => match icmp4.icmp_type() {
             Icmpv4Type::DestinationUnreachable(h) => {
                 stats.icmp_errors += 1;
+                if matches!(
+                    h,
+                    etherparse::icmpv4::DestUnreachableHeader::FragmentationNeeded { .. }
+                ) {
+                    stats.health.too_big();
+                }
                 stats.push_anomaly(format!(
                     "#{idx} ICMPv4 DestUnreachable ({h:?}) {src_label} -> {dst_label}"
                 ));
@@ -472,6 +500,7 @@ fn record_packet(
                     "#{idx} ICMPv6 TimeExceeded ({c:?}) {src_label} -> {dst_label}"
                 ));
             }
+            Icmpv6Type::PacketTooBig { .. } => stats.health.too_big(),
             _ => {}
         },
         _ => {}
@@ -698,6 +727,8 @@ fn format_report(path: &Path, filter: &PacketFilter, stats: &CaptureStats) -> St
         }
     }
 
+    out.push_str(&stats.health.report());
+
     if filter.anomalies_only {
         return out;
     }
@@ -871,6 +902,219 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(10),
         };
         net_pcap(&args, &ctx, &exec).unwrap()
+    }
+
+    /// One conversation: who speaks, when (ms), flags, MSS, window, size, seq.
+    struct Seg(bool, u32, u8, Option<u16>, u16, usize, u32);
+
+    fn conversation(server: [u8; 4], pppoe: bool, segs: &[Seg]) -> Vec<(u32, Vec<u8>)> {
+        let cli = [100, 64, 0, 9];
+        segs.iter()
+            .map(|&Seg(client, ms, flags, mss, win, size, seq)| {
+                let (a, b, sp, dp) = if client {
+                    (cli, server, 50_000, 443)
+                } else {
+                    (server, cli, 443, 50_000)
+                };
+                let opts: Vec<_> = mss
+                    .map(etherparse::TcpOptionElement::MaximumSegmentSize)
+                    .into_iter()
+                    .collect();
+                let b = PacketBuilder::ipv4(a, b, 60)
+                    .tcp(sp, dp, seq, win)
+                    .options(&opts)
+                    .unwrap();
+                let mut ip = Vec::new();
+                b.write(&mut ip, &vec![0u8; size]).unwrap();
+                ip[20 + 13] = flags;
+                let mut eth = vec![1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1];
+                if pppoe {
+                    eth.extend([0x81, 0x00, 0x01, 0x90, 0x88, 0x64, 0x11, 0, 0, 7]);
+                    eth.extend((ip.len() as u16 + 2).to_be_bytes());
+                    eth.extend([0x00, 0x21]);
+                } else {
+                    eth.extend([0x08, 0x00]);
+                }
+                eth.extend(ip);
+                (ms, eth)
+            })
+            .collect()
+    }
+
+    fn read(pkts: &[(u32, Vec<u8>)]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.pcap");
+        let mut out = Vec::new();
+        out.extend(0xa1b2_c3d4u32.to_le_bytes());
+        out.extend([2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend(65535u32.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        for (ms, p) in pkts {
+            out.extend((1_700_000_000 + ms / 1000).to_le_bytes());
+            out.extend((ms % 1000 * 1000).to_le_bytes());
+            out.extend((p.len() as u32).to_le_bytes());
+            out.extend((p.len() as u32).to_le_bytes());
+            out.extend(p);
+        }
+        std::fs::write(&path, out).unwrap();
+        run_tool(json!({"path": path.to_string_lossy(), "anomalies_only": true}))
+    }
+
+    const S: u8 = 0x02;
+    const SA: u8 = 0x12;
+    const A: u8 = 0x10;
+
+    /// Each capture has one cause, and the reading names that one only.
+    #[test]
+    fn net_pcap_tells_what_the_tcp_problem_points_to() {
+        let web = [203, 0, 113, 10];
+        let open = |rtt: u32| {
+            vec![
+                Seg(true, 0, S, Some(1460), 64000, 0, 1),
+                Seg(false, rtt, SA, Some(1460), 64000, 0, 1),
+                Seg(true, rtt + 1, A, None, 64000, 300, 2),
+            ]
+        };
+        let with = |rtt, more: Vec<Seg>| {
+            let mut v = open(rtt);
+            v.extend(more);
+            v
+        };
+        let only = |out: &str, want: &str, not: &[&str]| {
+            assert!(out.contains(want), "{want}: {out}");
+            for n in not {
+                assert!(!out.contains(n), "{n}: {out}");
+            }
+        };
+
+        // Full segments never get through a PPPoE path with no MSS clamp.
+        let hole = with(
+            20,
+            vec![
+                Seg(false, 40, A, None, 64000, 200, 2),
+                Seg(false, 41, A, None, 64000, 1452, 202),
+                Seg(false, 300, A, None, 64000, 1452, 202),
+                Seg(false, 900, A, None, 64000, 1452, 202),
+            ],
+        );
+        let out = read(&conversation(web, true, &hole));
+        only(
+            &out,
+            "suspeita de MTU/MSS",
+            &["perda no caminho", "lentidão da aplicação"],
+        );
+        assert!(out.contains("MSS acima de 1452 dentro do PPPoE"), "{out}");
+        assert!(
+            out.contains("VLAN 400") && out.contains("PPPoE: sessão"),
+            "{out}"
+        );
+
+        let slow = with(20, vec![Seg(false, 2600, A, None, 64000, 200, 2)]);
+        only(
+            &read(&conversation(web, false, &slow)),
+            "lentidão da aplicação",
+            &["MTU/MSS", "perda no caminho"],
+        );
+
+        let far = with(350, vec![Seg(false, 720, A, None, 64000, 200, 2)]);
+        only(
+            &read(&conversation(web, false, &far)),
+            "a demora está no caminho",
+            &["aplicação"],
+        );
+
+        let stuck = with(
+            20,
+            vec![
+                Seg(false, 40, A, None, 64000, 900, 2),
+                Seg(true, 50, A, None, 0, 0, 302),
+                Seg(true, 60, A, None, 0, 0, 302),
+                Seg(true, 90, A, None, 64000, 0, 302),
+            ],
+        );
+        let out = read(&conversation(web, false, &stuck));
+        only(&out, "é o host, não a rede", &["MTU/MSS"]);
+        assert!(
+            out.contains("Janela zerada: 1 vez(es)"),
+            "one closing: {out}"
+        );
+
+        let mut lossy = open(20);
+        for i in 0..200u32 {
+            let size = if i % 2 == 0 { 1400 } else { 300 };
+            lossy.push(Seg(false, 40 + i, A, None, 64000, size, 2 + i * 1400));
+            if i % 20 < 2 {
+                lossy.push(Seg(false, 240 + i, A, None, 64000, size, 2 + i * 1400));
+            }
+        }
+        only(
+            &read(&conversation(web, false, &lossy)),
+            "perda no caminho",
+            &["suspeita de MTU"],
+        );
+
+        // One server silent while another answers; then nobody answers.
+        let dead = [
+            Seg(true, 0, S, Some(1460), 64000, 0, 1),
+            Seg(true, 1000, S, Some(1460), 64000, 0, 1),
+        ];
+        let mut both = conversation([198, 51, 100, 7], false, &dead);
+        let out = read(&both);
+        only(&out, "só vê um sentido", &["SYN sem resposta"]);
+        both.extend(conversation(web, false, &slow));
+        only(
+            &read(&both),
+            "SYN sem resposta, a maior parte para 198.51.100.7:443",
+            &["um sentido"],
+        );
+
+        let no = [
+            Seg(true, 0, S, None, 64000, 0, 1),
+            Seg(false, 5, 0x14, None, 0, 0, 1),
+        ];
+        only(
+            &read(&conversation(web, false, &no)),
+            "porta fechada",
+            &["sem resposta, a", "Janela"],
+        );
+
+        let fine = with(20, vec![Seg(false, 45, A, None, 64000, 1400, 2)]);
+        only(
+            &read(&conversation(web, false, &fine)),
+            "Saúde TCP",
+            &["Leitura"],
+        );
+    }
+
+    #[test]
+    fn net_pcap_reads_a_pppoe_login_that_fails() {
+        let frame = |kind: [u8; 2], code: u8, body: &[u8]| {
+            let mut f = vec![1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1];
+            f.extend(kind);
+            f.extend([0x11, code, 0, 1, 0, body.len() as u8]);
+            f.extend(body);
+            f
+        };
+        let disc = [0x88, 0x63];
+        let padi = (0, frame(disc, 0x09, &[1, 1, 0, 0]));
+        let out = read(&[padi.clone(), (3000, padi.1.clone())]);
+        assert!(
+            out.contains("PADI 2") && out.contains("PADI sem PADO"),
+            "{out}"
+        );
+        let nak = frame([0x88, 0x64], 0, &[0xc0, 0x23, 3, 1, 0, 5, 0]);
+        let out = read(&[
+            padi,
+            (5, frame(disc, 0x07, &[])),
+            (9, frame(disc, 0x19, &[])),
+            (12, frame(disc, 0x65, &[])),
+            (20, nak),
+        ]);
+        assert!(out.contains("Autenticação recusada"), "{out}");
+        assert!(
+            !out.contains("sem PADO") && !out.contains("sem PADS"),
+            "{out}"
+        );
     }
 
     #[test]

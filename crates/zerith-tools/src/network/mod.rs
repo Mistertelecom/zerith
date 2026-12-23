@@ -3043,6 +3043,8 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
         make_with(
             "net_pcap",
             "Analisa capturas `.pcap` e `.pcapng` nativamente em Rust (sem `tshark`/`tcpdump`): \
+             saúde TCP (abertura, resposta do servidor, MSS, janela zerada, repetição) com a leitura \
+             do que isso indica, PPPoE (PADI a PADS, autenticação e o IP dentro da sessão), \
              resumo de protocolos, top talkers/fluxos, portas de serviço (BGP/DNS/SNMP/SSH/TLS), \
              VLANs 802.1Q e anomalias NOC (TCP RST, retransmissões, SYN sem ACK, erros ICMP e DNS NXDOMAIN/SERVFAIL).",
             json!({"type": "object", "properties": {
@@ -6681,9 +6683,15 @@ static REFUSED: Mutex<Option<HashMap<String, HashMap<String, &'static str>>>> = 
 /// the data root (`refused-commands.json`). Session-scoped ones stay in
 /// memory: a session id means nothing after a restart.
 fn refused_file() -> std::path::PathBuf {
-    zerith_core::Paths::resolve()
-        .root
-        .join("refused-commands.json")
+    learned_root().join("refused-commands.json")
+}
+
+/// The data root; the unit tests, whose devices are made up, get their own.
+fn learned_root() -> std::path::PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("zerith-test-{}", std::process::id()));
+    }
+    zerith_core::Paths::resolve().root
 }
 
 /// The fixed label for a stored reason (the map holds `&'static str`).
@@ -6724,7 +6732,8 @@ fn refused_load(map: &mut HashMap<String, HashMap<String, &'static str>>) {
         .filter(|(s, _)| s.starts_with("vendor:") && s != "vendor:generic")
     {
         let slot = map.entry(scope).or_default();
-        for (cmd, why) in cmds {
+        // Older versions noted the `?` itself as refused.
+        for (cmd, why) in cmds.into_iter().filter(|(c, _)| !cli_help::is_help(c)) {
             slot.entry(cmd).or_insert_with(|| refused_label(&why));
         }
     }
@@ -6808,6 +6817,39 @@ pub(crate) fn remember_refused(id: &str, cmd: &str, why: &'static str) {
     }
 }
 
+/// Reads the answer to `cmd`: what it teaches is kept, and a refusal comes
+/// back with what to try. Gives the refusal, if it is one, and the note.
+pub(crate) fn heed(
+    id: &str,
+    vendor: Vendor,
+    cmd: &str,
+    out: &str,
+    alive: bool,
+) -> (Option<&'static str>, String) {
+    let refused = has_cli_error(out);
+    if cli_help::is_help(cmd) && !cli_help::is_shell(vendor) {
+        cli_help::learn(id, cmd, out);
+        // The Enter after the `?` ran an unfinished command: that is not one.
+        return (refused.filter(|w| !w.contains("incompleto")), String::new());
+    }
+    let Some(why) = refused else {
+        if alive {
+            forget_refused(id, cmd);
+        }
+        return (None, String::new());
+    };
+    let mut note = String::new();
+    if let Some(before) = refused_before(id, cmd) {
+        note.push_str(&format!(
+            "[repetido: um equipamento deste fabricante já recusou este comando ({before}); \
+             consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
+        ));
+    }
+    note.push_str(&cli_help::hint(id, vendor, cmd));
+    remember_refused(id, cmd, why);
+    (refused, note)
+}
+
 fn terminal_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     match opt_str(args, "until") {
         Some(pattern) => until::wait(pattern, args, ctx, exec),
@@ -6882,7 +6924,8 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
             exec,
         )?;
         let mut note = adjusted.map(|n| format!("{n}\n")).unwrap_or_default();
-        let refused = has_cli_error(&out);
+        let (refused, heeded) = heed(id, vendor, &sent, &out, alive);
+        note.push_str(&heeded);
         printed.push_str(&until::without_echo(&out, &sent));
         printed.push('\n');
         broken |= refused.is_some()
@@ -6890,17 +6933,6 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
             || out.contains("não enviado pelo Zerith")
             || out.contains(terminal::STILL_RUNNING_NOTE)
             || out.contains(terminal::UNSYNCED_NOTE);
-        if let Some(why) = refused {
-            if let Some(before) = refused_before(id, &sent) {
-                note.push_str(&format!(
-                    "[repetido: um equipamento deste fabricante já recusou este comando ({before}); \
-                     consulte a skill do fabricante ou troque o comando em vez de reenviar]\n"
-                ));
-            }
-            remember_refused(id, &sent, why);
-        } else if alive {
-            forget_refused(id, &sent);
-        }
         // The template is picked by what the model typed: RouterOS's
         // `without-paging` lands after `print` and would miss the index row.
         let shown = if parse {
@@ -6977,6 +7009,7 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
     })
 }
 
+mod cli_help;
 mod config_mode;
 mod diff;
 pub mod dns;
@@ -6993,6 +7026,7 @@ mod remote_project;
 mod sim;
 pub mod ssh_native;
 pub mod state;
+mod tcp_health;
 #[cfg(test)]
 mod tests;
 mod until;

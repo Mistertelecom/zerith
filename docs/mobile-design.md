@@ -341,3 +341,13 @@ Previews oficiais recapturados entre 19:12:22 e 19:13:06 (24 PNGs). O lead aceit
 9. **Limpeza de nomes:** `.glass`/`.icon-btn--glass`/`.state-icon--sapphire`/`.live-dot--sapphire`/`.fab` são nomes herdados (já sem vidro/azul/sapphire); renomear quando não houver custo em testes/e2e.
 
 *Última atualização: 17/12/2026 19:15 — diagnóstico da v1 + contrato de aceite + revisão visual da v2 (PNGs oficiais 19:03–19:04) + rodada final v2.1 aceita com follow-ups registrados (PNGs oficiais 19:12–19:13).*
+
+## 8. Chat a partir da 0.5.31
+
+Substitui, no que for diferente, a seção 3.3:
+
+- Duas ou mais ações seguidas viram uma linha-resumo com os equipamentos; a ação em andamento continua à vista.
+- Cada ação de terminal mostra o equipamento e o comando digitado, sem JSON nem id de sessão. A leitura vem do mesmo módulo do desktop (`lib/shellView.ts`).
+- Durante o turno, o estado ("Consultando…", tempo) ocupa o lugar do subtítulo no topo.
+- A resposta não repete o cabeçalho "Zerith". O rodapé é uma linha: modelo, duração e botões só com ícone. Tokens ficam em "Informações da conversa".
+- Tarefas: etapa que falhou ou foi pulada aparece como tal, e nenhuma fica girando depois do fim do turno.

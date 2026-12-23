@@ -345,7 +345,9 @@ export function applyTurnEvent(live: LiveTurn, ev: TurnEvent): LiveTurn {
             sessionId: it?.sessionId,
             subject: String(it?.subject || it?.title || 'Tarefa'),
             description: it?.description ? String(it.description) : undefined,
-            status: it?.status ? String(it.status) : 'pending',
+            // A failed or skipped step is stored as completed, with the
+            // outcome at the start of the description.
+            status: /^\[(failed|skipped)\]/.exec(String(it?.description ?? ''))?.[1] ?? (it?.status ? String(it.status) : 'pending'),
             blocks: Array.isArray(it?.blocks) ? it.blocks : undefined,
             blockedBy: Array.isArray(it?.blockedBy) ? it.blockedBy : undefined,
             createdAt: it?.createdAt,
@@ -570,6 +572,9 @@ export interface ToolVisual {
 }
 
 const TOOL_VISUALS: Array<{ re: RegExp; visual: ToolVisual }> = [
+  { re: /^(net_connect|terminal_open)$/i, visual: { label: 'Conectou', icon: 'network', tone: 'sapphire' } },
+  { re: /^(terminal_\w+|remote_shell)$/i, visual: { label: 'Terminal', icon: 'terminal', tone: 'sapphire' } },
+  { re: /^net_\w+$/i, visual: { label: 'Diagnóstico de rede', icon: 'network', tone: 'amber' } },
   { re: /^(ssh_exec|ssh|remote_exec|shell|bash|terminal|exec|run_command|run)$/i, visual: { label: 'Terminal', icon: 'terminal', tone: 'sapphire' } },
   { re: /^(apply_patch|edit|edit_file|str_replace|replace|patch|write|write_file|create_file)$/i, visual: { label: 'Editou arquivo', icon: 'edit', tone: 'violet' } },
   { re: /^(read|read_file|cat|view|open_file|open)$/i, visual: { label: 'Leu arquivo', icon: 'file', tone: 'cyan' } },
@@ -694,14 +699,19 @@ export function summarizeToolArgs(name: string, argsRaw: string): string {
   return truncate(raw.replace(/\s+/g, ' '), 76) || name;
 }
 
-export function prettyArgs(argsRaw: string): string {
+/** A call's arguments as name and value, for a person to read. */
+export function argLines(argsRaw: string): [string, string][] {
   const raw = (argsRaw || '').trim();
-  if (!raw) return '';
+  if (!raw) return [];
   try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
+    const v: unknown = JSON.parse(raw);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      return Object.entries(v).map(([k, x]) => [k.replace(/_/g, ' '), typeof x === 'string' ? x : JSON.stringify(x)]);
+    }
   } catch {
-    return raw;
+    // Still arriving, or not JSON: shown as it came.
   }
+  return [['conteúdo', raw]];
 }
 
 export type TaskVisualState = 'done' | 'active' | 'pending' | 'cancelled' | 'failed';
@@ -710,7 +720,7 @@ export function taskVisualState(status?: string | null): TaskVisualState {
   const s = (status || '').toLowerCase();
   if (/complet|done|finished|success/.test(s)) return 'done';
   if (/progress|active|running|doing|started/.test(s)) return 'active';
-  if (/cancel/.test(s)) return 'cancelled';
+  if (/cancel|skip/.test(s)) return 'cancelled';
   if (/fail|error|blocked/.test(s)) return 'failed';
   return 'pending';
 }
@@ -734,27 +744,11 @@ export interface MetaChip {
   text: string;
 }
 
-/** Linha discreta de modelo/uso/contexto ao final de um turno concluído. */
-export function buildMetaLine(opts: {
-  modelLabel?: string | null;
-  usage?: UsageInfo | null;
-  durationMs?: number | null;
-  route?: RouteInfo | null;
-  compact?: boolean;
-}): string[] {
+/** Modelo e duração; tokens e contexto ficam em "Informações da conversa". */
+export function buildMetaLine(opts: { modelLabel?: string | null; durationMs?: number | null }): string[] {
   const bits: string[] = [];
   const label = opts.modelLabel;
   if (label) bits.push(label);
-  const u = opts.usage;
-  if (u) {
-    if (typeof u.input === 'number' && u.input > 0) bits.push(`${formatNumber(u.input)} de entrada`);
-    if (typeof u.output === 'number' && u.output > 0) bits.push(`${formatNumber(u.output)} de saída`);
-    if (typeof u.cacheRead === 'number' && u.cacheRead > 0) bits.push(`${formatNumber(u.cacheRead)} em cache`);
-    if (typeof u.window === 'number' && u.window > 0 && typeof u.input === 'number' && u.input > 0) {
-      const pct = Math.min(100, Math.round((u.input / u.window) * 100));
-      bits.push(`${pct}% do contexto`);
-    }
-  }
   if (typeof opts.durationMs === 'number' && opts.durationMs > 0) bits.push(formatDuration(opts.durationMs));
   return bits;
 }

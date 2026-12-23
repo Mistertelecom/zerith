@@ -47,6 +47,8 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     strictPort: false,
+    // The chat shares its command reader and vendor marks with the desktop.
+    fs: { allow: ['../../..'] },
   },
   preview: {
     host: '127.0.0.1',

@@ -1,3 +1,4 @@
+import { termsOf } from '../lib/shell';
 import { InsightsSheet, contextPercent } from './Insights';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
@@ -55,7 +56,9 @@ import {
   SteerBubble,
   SubagentCard,
   TasksCard,
-  ToolCard,
+  ActivityRun,
+  TermsContext,
+  groupActivity,
 } from './ChatParts';
 import { ApprovalSheet, type DecideResult } from './ApprovalSheet';
 import { QuestionSheet, type SubmitResult } from './QuestionSheet';
@@ -208,22 +211,6 @@ function mapHistory(list: MessageView[]): DisplayMessage[] {
     flush(`steps-${last.id}`, '', last.createdAt || Date.now());
   }
   return out;
-}
-
-/** O que foi feito antes da resposta, recolhido para não poluir a conversa. */
-function StepsGroup({ steps }: { steps: ToolStep[] }) {
-  const [open, setOpen] = useState(false);
-  const failed = steps.filter((s) => s.status === 'error').length;
-  return (
-    <div className="steps">
-      <button type="button" className="steps-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <ChevronRight size={14} aria-hidden="true" />
-        <span>{steps.length === 1 ? '1 ação' : `${steps.length} ações`}</span>
-        {failed ? <span className="steps-failed">{failed === 1 ? '1 falhou' : `${failed} falharam`}</span> : null}
-      </button>
-      {open ? steps.map((s) => <ToolCard key={s.id} part={s} />) : null}
-    </div>
-  );
 }
 
 function sameSessionSummary(a: SessionSummary | null, b: SessionSummary): boolean {
@@ -1167,7 +1154,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
 
   const liveMetaBits = useMemo(() => {
     if (!live || live.status !== 'done') return [];
-    const bits = buildMetaLine({ modelLabel, usage: live.usage, durationMs: live.durationMs, route: live.route });
+    const bits = buildMetaLine({ modelLabel, durationMs: live.durationMs });
     if (live.route?.attempts && live.route.attempts > 1) bits.push(`${live.route.attempts} tentativas`);
     return bits;
   }, [live, modelLabel]);
@@ -1190,6 +1177,15 @@ export function Chat({ sessionId, handoff }: ChatProps) {
     [app],
   );
 
+  const terms = useMemo(
+    () =>
+      termsOf([
+        ...messages.map((m) => ({ kind: m.role, tools: m.steps })),
+        { kind: 'live', tools: live?.parts.filter((p): p is ToolStep => p.kind === 'tool') },
+      ]),
+    [messages, live],
+  );
+
   // ── Render ────────────────────────────────────────────────────────────────
   const renderPart = (part: LiveTurn['parts'][number], isLast: boolean) => {
     switch (part.kind) {
@@ -1204,12 +1200,8 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             {isLast && live?.status === 'streaming' ? <span className="stream-caret stream-caret--inline" aria-hidden="true" /> : null}
           </div>
         );
-      case 'reasoning':
-        return <ReasoningBlock key={part.id} part={part} />;
-      case 'tool':
-        return <ToolCard key={part.id} part={part} />;
       case 'tasks':
-        return <TasksCard key={part.id} part={part} />;
+        return <TasksCard key={part.id} part={part} live={live?.status === 'streaming'} />;
       case 'subagent':
         return <SubagentCard key={part.id} part={part} />;
       case 'approval':
@@ -1237,6 +1229,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
   };
 
   return (
+    <TermsContext.Provider value={terms}>
     <div className="screen chat-screen">
       <header className="chat-header">
         <div className="chat-header-row">
@@ -1255,7 +1248,22 @@ export function Chat({ sessionId, handoff }: ChatProps) {
               <span className="chat-title">{title}</span>
               <Pencil size={12} className="chat-title-pencil" aria-hidden="true" />
             </button>
-            <div className="chat-subtitle">
+            {streaming || remoteRunning ? (
+              <div className={`live-strip ${pendingApproval || pendingQuestion ? 'live-strip--waiting' : ''}`} role="status" aria-live="polite">
+                <span
+                  className={`live-dot ${pendingApproval || pendingQuestion ? 'live-dot--amber' : 'live-dot--green'}`}
+                  aria-hidden="true"
+                />
+                <span className="live-strip-label">{activityLabel}</span>
+                {streamNote && activityLabel !== streamNote && (streamStatus === 'reconnecting' || streamStatus === 'fallback') ? (
+                  <span className="live-strip-note">{streamNote}</span>
+                ) : null}
+                <span className="live-strip-time" aria-label={`Decorridos ${formatElapsed(elapsedMs)}`}>
+                  {formatElapsed(elapsedMs)}
+                </span>
+              </div>
+            ) : null}
+            <div className="chat-subtitle" hidden={streaming || remoteRunning}>
               {session ? (
                 <>
                   <FolderClosed size={11} aria-hidden="true" />
@@ -1287,23 +1295,6 @@ export function Chat({ sessionId, handoff }: ChatProps) {
             <MoreHorizontal size={21} />
           </button>
         </div>
-
-        {streaming || remoteRunning ? (
-          <div className={`live-strip ${pendingApproval || pendingQuestion ? 'live-strip--waiting' : ''}`} role="status" aria-live="polite">
-            <span
-              className={`live-dot ${pendingApproval || pendingQuestion ? 'live-dot--amber' : 'live-dot--green'}`}
-              aria-hidden="true"
-            />
-            <span className="live-strip-label">{activityLabel}</span>
-            {streamNote && activityLabel !== streamNote && (streamStatus === 'reconnecting' || streamStatus === 'fallback') ? (
-              <span className="live-strip-note">{streamNote}</span>
-            ) : null}
-            {live?.step && !pendingApproval && !pendingQuestion ? <span className="live-strip-step">passo {live.step}</span> : null}
-            <span className="live-strip-time" aria-label={`Decorridos ${formatElapsed(elapsedMs)}`}>
-              {formatElapsed(elapsedMs)}
-            </span>
-          </div>
-        ) : null}
 
         {searchOpen ? (
           <div
@@ -1486,16 +1477,15 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                   </div>
                 ) : (
                   <article key={m.id} className="assistant-msg" aria-label="Resposta do Zerith">
-                    <header className="assistant-head">
-                      <BrandMark size={23} />
-                      <span className="assistant-name">Zerith</span>
-                      <span className="assistant-time">{formatClock(m.createdAt)}</span>
-                    </header>
                     <div className="assistant-body">
-                      {m.reasoning ? (
-                        <ReasoningBlock part={{ kind: 'reasoning', id: `hist-reason-${m.id}`, text: m.reasoning, state: 'done' }} />
+                      {m.reasoning || m.steps ? (
+                        <ActivityRun
+                          parts={[
+                            ...(m.reasoning ? [{ kind: 'reasoning' as const, id: `hist-reason-${m.id}`, text: m.reasoning, state: 'done' as const }] : []),
+                            ...(m.steps ?? []),
+                          ]}
+                        />
                       ) : null}
-                      {m.steps ? <StepsGroup steps={m.steps} /> : null}
                       {m.content ? (
                         <div className="part part--text">
                           <Markdown
@@ -1508,10 +1498,10 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                     </div>
                     <footer className="assistant-foot">
                       <span className="assistant-meta">
-                        <span>{historyMetaBits.join(' · ')}</span>
+                        <span>{[formatClock(m.createdAt), ...historyMetaBits].join(' · ')}</span>
                       </span>
                       {m.content.trim() ? (
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span className="assistant-actions">
                           <button
                             type="button"
                             className="copy-answer-btn"
@@ -1519,11 +1509,10 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                             aria-label={speakingMsgId === m.id ? 'Parar leitura' : 'Ouvir resposta'}
                           >
                             {speakingMsgId === m.id ? (
-                              <Square size={11} fill="currentColor" aria-hidden="true" />
+                              <Square size={13} fill="currentColor" aria-hidden="true" />
                             ) : (
-                              <Volume2 size={13} aria-hidden="true" />
+                              <Volume2 size={17} aria-hidden="true" />
                             )}
-                            {speakingMsgId === m.id ? 'Parar' : 'Ouvir'}
                           </button>
                           <button
                             type="button"
@@ -1531,7 +1520,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                             onClick={() => void copyAnswer(m.content)}
                             aria-label="Copiar resposta"
                           >
-                            <Copy size={13} aria-hidden="true" /> Copiar
+                            <Copy size={16} aria-hidden="true" />
                           </button>
                         </span>
                       ) : null}
@@ -1542,19 +1531,6 @@ export function Chat({ sessionId, handoff }: ChatProps) {
 
               {live ? (
                 <article className={`assistant-msg assistant-msg--live ${live.status === 'streaming' ? 'is-streaming' : ''}`} aria-label="Resposta do Zerith">
-                  <header className="assistant-head">
-                    <BrandMark size={23} />
-                    <span className="assistant-name">Zerith</span>
-                    {live.status === 'streaming' ? (
-                      <span className="assistant-live">
-                        <span className="live-dot live-dot--sapphire" aria-hidden="true" />
-                        ao vivo
-                      </span>
-                    ) : live.endedAt ? (
-                      <span className="assistant-time">{formatClock(live.endedAt)}</span>
-                    ) : null}
-                  </header>
-
                   <div className="assistant-body">
                     {live.parts.length === 0 && live.status === 'streaming' ? (
                       <div className="thinking-row" aria-label="O Zerith está começando a responder">
@@ -1566,7 +1542,13 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                         <span>{streamStatus === 'reconnecting' ? 'Reconectando…' : 'Preparando o raciocínio…'}</span>
                       </div>
                     ) : null}
-                    {live.parts.map((part, index) => renderPart(part, index === live.parts.length - 1))}
+                    {groupActivity(live.parts).map((part) =>
+                      Array.isArray(part) ? (
+                        <ActivityRun key={part[0].id} parts={part} />
+                      ) : (
+                        renderPart(part, part === live.parts[live.parts.length - 1])
+                      ),
+                    )}
                   </div>
 
                   {live.status === 'done' ? (
@@ -1576,7 +1558,7 @@ export function Chat({ sessionId, handoff }: ChatProps) {
                       </span>
                       {liveText.trim() ? (
                         <button type="button" className="copy-answer-btn" onClick={() => void copyAnswer(liveText)} aria-label="Copiar resposta">
-                          <Copy size={13} aria-hidden="true" /> Copiar
+                          <Copy size={16} aria-hidden="true" />
                         </button>
                       ) : null}
                     </footer>
@@ -2145,5 +2127,6 @@ export function Chat({ sessionId, handoff }: ChatProps) {
       ) : null}
       <span className="sr-only">{providerTxt}</span>
     </div>
+    </TermsContext.Provider>
   );
 }

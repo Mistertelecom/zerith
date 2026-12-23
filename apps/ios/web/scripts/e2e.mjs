@@ -267,7 +267,12 @@ await step('Enviar mensagem → streaming → aprovação (Permitir nesta sessã
   assert((await page.locator('.assistant-msg--live .md table').count()) >= 1, 'tabela da resposta ao vivo ausente');
   assert((await page.locator('.assistant-msg--live .tool-card').count()) === 2, 'deveria haver 2 cards de ferramenta');
   assert((await txt('.assistant-msg--live .assistant-meta')).includes('Claude Opus 5.5'), 'meta deveria citar o modelo');
-  assert((await txt('.assistant-msg--live .assistant-meta')).includes('de entrada'), 'meta deveria citar tokens de entrada');
+  // Os tokens ficam nas informações da conversa, não embaixo de cada resposta.
+  await page.locator('.chat-ctx').click();
+  await page.waitForSelector('.insight-rows', { timeout: 6000 });
+  assert((await txt('.insight-rows')).includes('Tokens de entrada'), 'informações deveriam citar tokens de entrada');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.insight-rows', { state: 'detached', timeout: 4000 });
   assert((await page.locator('.composer-stop').count()) === 0, 'botão de interromper deveria sumir ao concluir');
   assert((await page.locator('.live-strip').count()) === 0, 'faixa ao vivo deveria sumir ao concluir');
   await page.screenshot({ path: path.join(SCREEN_DIR, 'turno-concluido.png') });
@@ -289,6 +294,20 @@ await step('Negar aprovação: nada é executado e o agente explica', async () =
   assert((await page.locator('.assistant-msg--live .tool-card--error').count()) >= 1, 'card de ferramenta deveria mostrar erro/negado');
   assert((await page.locator('.assistant-msg--live .task-item--cancelled').count()) >= 1, 'tarefas canceladas deveriam aparecer');
   await page.screenshot({ path: path.join(SCREEN_DIR, 'negado.png') });
+});
+
+await step('Rede: ações viram uma linha com o equipamento e os comandos reais', async () => {
+  await send('As rotas OSPF entre o core e a borda não entram.');
+  await page.waitForSelector('.assistant-msg--live .steps .tool-card--running', { timeout: 8000 });
+  assert((await page.locator('.assistant-msg--live .tool-card').count()) === 1, 'só a ação em execução deveria ficar aberta');
+  await waitDone();
+  const head = page.locator('.assistant-msg--live .steps-head');
+  assert((await head.innerText()).includes('4 ações') && (await head.innerText()).includes('acme/core'), 'resumo sem o equipamento');
+  assert((await page.locator('.assistant-msg--live .tool-card').count()) === 0, 'ações deveriam recolher ao concluir');
+  await head.click();
+  const live = await txt('.assistant-msg--live');
+  assert(live.includes('show ip ospf neighbor') && live.includes('+2'), 'comandos do lote ausentes');
+  assert(!live.includes('"commands"') && !live.includes('term-1'), 'JSON ou id interno apareceu na conversa');
 });
 
 await step('Cancelar (botão quadrado) interrompe o turno e preserva a conversa', async () => {

@@ -187,6 +187,26 @@ if (want('04-chat-streaming') || want('05-aprovacao') || want('15-aprovacao-envi
   if (want('16-chat-final')) await shot(page, '16-chat-final', { settle: 200 });
 }
 
+// ── Rede: vários equipamentos, ao vivo e com as ações abertas ───────────────
+if (want('48-rede')) {
+  for (const theme of ['dark', 'light']) {
+    const { ctx, page } = await newPage('standard');
+    await page.addInitScript((t) => window.localStorage.setItem('zerith.theme', t), theme);
+    await openDemo(page);
+    await page.locator('.session-card', { hasText: 'Diagnóstico de queda de BGP' }).click();
+    await waitChatReady(page);
+    await sendMessage(page, 'As rotas OSPF entre o core e a borda não entram.');
+    await page.waitForSelector('.steps .tool-card--running .tool-pre--out', { timeout: 12000 });
+    await page.waitForTimeout(500);
+    await shot(page, `48-rede-ao-vivo-${theme}`, { settle: 30 });
+    await page.waitForSelector('.assistant-msg--live .assistant-foot', { timeout: 20000 });
+    await page.locator('.assistant-msg--live .steps-head').click();
+    await page.locator('.assistant-msg--live .tool-head').nth(2).click();
+    await shot(page, `48-rede-aberto-${theme}`, { settle: 400 });
+    await ctx.close();
+  }
+}
+
 // ── 6. Pergunta (ask_user) ─────────────────────────────────────────────────
 if (flow && want('06-pergunta')) {
   const { page } = flow;

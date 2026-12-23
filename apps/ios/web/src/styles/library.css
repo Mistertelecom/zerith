@@ -52,10 +52,3 @@
 .settings-fold > summary::-webkit-details-marker { display: none; }
 .settings-fold > summary svg { transition: transform var(--t-fast); }
 .settings-fold[open] > summary svg { transform: rotate(180deg); }
-
-/* Ferramentas do histórico, recolhidas. */
-.steps { margin: 2px 0 8px; display: flex; flex-direction: column; gap: 6px; }
-.steps-head { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 32px; padding: 0 10px; font-size: 13px; color: var(--label-secondary); background: none; border: 1px solid var(--line); border-radius: var(--r-full); }
-.steps-head svg { transition: transform var(--t-fast); }
-.steps-head[aria-expanded='true'] svg { transform: rotate(90deg); }
-.steps-failed { color: var(--danger-text); }

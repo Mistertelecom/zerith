@@ -1,10 +1,13 @@
 import { FileLangBadge } from './FileLangIcon';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { DeviceIcon } from './DeviceIcon';
+import { devicesOf, shellView, type Terms } from '../lib/shell';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Bot,
   Brain,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Circle,
   Copy,
   Database,
@@ -29,7 +32,7 @@ import {
 import type { ChatPart } from '../lib/chatModel';
 import {
   approvalToolLabel,
-  prettyArgs,
+  argLines,
   savedSummary,
   subagentStateLabel,
   summarizeToolArgs,
@@ -110,125 +113,154 @@ function argPath(args: string): string {
   return found ? found[1] : '';
 }
 
+/** The device sessions this conversation opened: `term-1` is `acme/core`. */
+export const TermsContext = createContext<Terms>(new Map());
+
+const OUTPUT_LABEL = { running: 'Saída ao vivo', ok: 'Saída', error: 'Erro' } as const;
+
 export function ToolCard({ part }: { part: Extract<ChatPart, { kind: 'tool' }> }) {
   const visual = toolVisual(part.name);
   const Icon = TOOL_ICONS[visual.icon] || Wrench;
+  const terms = useContext(TermsContext);
+  const shell = shellView(part, terms);
   const running = part.status === 'running';
   const [open, setOpen] = useState(running);
   const touchedRef = useRef(false);
   useEffect(() => {
     if (!touchedRef.current && part.status !== 'running') setOpen(part.status === 'error');
   }, [part.status]);
-  const summary = summarizeToolArgs(part.name, part.args);
-  const argsPretty = prettyArgs(part.args);
+  const [command, ...more] = shell.commands;
+  const summary = command?.split('\n').find((l) => l.trim()) ?? summarizeToolArgs(part.name, part.args);
+  const title = shell.device ?? visual.label;
+  // Opened, the full commands replace the one cut line; running, one is enough.
+  const wrapped = !running && (more.length > 0 || summary.length > 34) && shell.commands.length > 0;
+  const details = shell.commands.length ? [] : argLines(part.args);
   const filePath = argPath(part.args);
   const liveOutput = (part.progress || '').trim();
   const resultOutput = (part.preview || '').trim();
-  const output = running ? liveOutput || resultOutput : resultOutput || liveOutput;
+  // A batch heads each command's output with `### `.
+  const output = (running ? liveOutput || resultOutput : resultOutput || liveOutput).replace(/^### /gm, '› ');
   const statusLabel = running ? 'Executando' : part.status === 'ok' ? 'Concluído' : 'Falhou';
+  // The newest lines are what matters while it runs.
+  const preRef = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    if (running && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+  }, [output, running]);
   return (
-    <div className={`tool-card tool-card--${part.status} tool-card--${visual.tone} ${open ? 'is-open' : ''}`}>
+    <div className={`tool-card tool-card--${part.status} ${open ? 'is-open' : ''}`}>
       <button
         type="button"
         className="tool-head"
         aria-expanded={open}
-        aria-label={`${visual.label}: ${summary}. ${statusLabel}. ${open ? 'Recolher detalhes' : 'Ver detalhes'}`}
+        aria-label={`${title}: ${summary}. ${statusLabel}. ${open ? 'Recolher detalhes' : 'Ver detalhes'}`}
         onClick={() => {
           touchedRef.current = true;
           setOpen((v) => !v);
         }}
       >
-        <span className={`tool-icon tool-icon--${visual.tone}`} aria-hidden="true">
-          <Icon size={16} />
+        <span className="tool-icon" aria-hidden="true">
+          {shell.vendor ? <DeviceIcon vendor={shell.vendor} /> : <Icon size={16} />}
         </span>
         <span className="tool-main">
-          <span className="tool-name-row">
-            <span className="tool-name">{visual.label}</span>
-            <span className={`tool-status tool-status--${part.status}`}>
-              {running ? <Loader2 size={11} className="spin" aria-hidden="true" /> : part.status === 'ok' ? <CheckCircle2 size={11} aria-hidden="true" /> : <XCircle size={11} aria-hidden="true" />}
-              {statusLabel}
+          <span className="tool-name">{title}</span>
+          {summary === title ? (
+            <span className="tool-summary plain">{visual.label}</span>
+          ) : !(open && wrapped) ? (
+            <span className="tool-summary">
+              {filePath ? <FileLangBadge path={filePath} /> : null}
+              {summary}
             </span>
-          </span>
-          <span className="tool-summary" title={summary}>
-            {filePath ? <FileLangBadge path={filePath} /> : null}
-            {summary}
-          </span>
+          ) : null}
         </span>
-        <ChevronDown size={16} className="tool-chev" aria-hidden="true" />
+        {more.length ? <span className="tool-more">+{more.length}</span> : null}
+        <span className={`tool-status tool-status--${part.status}`} aria-hidden="true">
+          {running ? <Loader2 size={15} className="spin" /> : part.status === 'ok' ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
+        </span>
       </button>
       {open ? (
         <div className="tool-body">
-          {argsPretty ? (
-            <div className="tool-section">
-              <span className="tool-section-label">Argumentos</span>
-              <pre className="tool-pre tool-pre--args" tabIndex={0}>
-                {argsPretty}
-              </pre>
-            </div>
+          {wrapped ? (
+            <pre className="tool-cmds" tabIndex={0}>
+              {shell.commands.join('\n')}
+            </pre>
+          ) : null}
+          {details.length ? (
+            <dl className="tool-args">
+              {details.map(([key, value]) => (
+                <div key={key}>
+                  <dt>{key}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
           ) : null}
           {output ? (
             <div className="tool-section">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
-                <span className="tool-section-label" style={{ marginBottom: 0 }}>
-                  {running ? 'Saída ao vivo' : part.status === 'error' ? 'Erro' : 'Saída'}
-                  {running ? <span className="stream-caret" aria-hidden="true" /> : null}
-                </span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() => void copyText(output)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      fontSize: 11,
-                      fontWeight: 600,
-                      padding: '2px 7px',
-                      borderRadius: 6,
-                      background: 'rgba(255,255,255,0.06)',
-                      color: 'var(--label-secondary)',
-                      border: '1px solid var(--line)',
-                    }}
-                    aria-label="Copiar saída"
-                  >
-                    <Copy size={10} aria-hidden="true" /> Copiar
+              <div className="tool-out-bar">
+                <span>{OUTPUT_LABEL[part.status]}</span>
+                {isNative() ? (
+                  <button type="button" onClick={() => nativeOpenTerminal(`${title} · ${summary}`, output)} aria-label="Ver saída no Terminal ANSI">
+                    <Terminal size={15} aria-hidden="true" />
                   </button>
-                  {isNative() ? (
-                    <button
-                      type="button"
-                      onClick={() => nativeOpenTerminal(`${visual.label} · ${summary}`, output)}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: 11,
-                        fontWeight: 600,
-                        padding: '2px 7px',
-                        borderRadius: 6,
-                        background: 'rgba(255,255,255,0.08)',
-                        color: 'var(--label-primary)',
-                        border: '1px solid var(--line)',
-                      }}
-                      aria-label="Ver saída no Terminal ANSI"
-                    >
-                      <Terminal size={10} aria-hidden="true" /> Terminal
-                    </button>
-                  ) : null}
-                </span>
+                ) : null}
+                <button type="button" onClick={() => void copyText(output)} aria-label="Copiar saída">
+                  <Copy size={15} aria-hidden="true" />
+                </button>
               </div>
-              <pre className={`tool-pre tool-pre--out ${part.status === 'error' ? 'is-error' : ''}`} tabIndex={0}>
+              <pre ref={preRef} className={`tool-pre tool-pre--out ${part.status === 'error' ? 'is-error' : ''}`} tabIndex={0}>
                 {output}
               </pre>
             </div>
           ) : running ? (
-            <div className="tool-waiting">
-              <Loader2 size={14} className="spin" aria-hidden="true" /> Aguardando saída…
-            </div>
+            <div className="tool-waiting">Aguardando saída…</div>
           ) : null}
         </div>
       ) : null}
     </div>
   );
+}
+
+type Activity = Extract<ChatPart, { kind: 'tool' | 'reasoning' }>;
+
+/** Consecutive work as one line; what runs now stays in view under it. */
+export function ActivityRun({ parts }: { parts: Activity[] }) {
+  const terms = useContext(TermsContext);
+  const [open, setOpen] = useState(false);
+  const all = parts.map((p) => (p.kind === 'tool' ? <ToolCard key={p.id} part={p} /> : <ReasoningBlock key={p.id} part={p} />));
+  const tools = parts.filter((p): p is Extract<ChatPart, { kind: 'tool' }> => p.kind === 'tool');
+  if (tools.length < 2) return <>{all}</>;
+  const devices = devicesOf(tools, terms);
+  const failed = tools.filter((t) => t.status === 'error').length;
+  const now = parts.filter((p) => (p.kind === 'tool' ? p.status === 'running' : p.state === 'streaming'));
+  return (
+    <div className="steps">
+      <button type="button" className="steps-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className="steps-count">{tools.length} ações</span>
+        {devices.length ? (
+          <span className="steps-device">
+            <DeviceIcon vendor={devices[0].vendor} size={14} />
+            <span>{devices[0].device}</span>
+          </span>
+        ) : null}
+        {devices.length > 1 ? <span>+{devices.length - 1}</span> : null}
+        {failed ? <span className="steps-failed">{failed === 1 ? '1 falhou' : `${failed} falharam`}</span> : null}
+        <ChevronRight size={16} aria-hidden="true" />
+      </button>
+      {open ? all : now.length ? all[parts.indexOf(now[now.length - 1])] : null}
+    </div>
+  );
+}
+
+/** Splits an answer into runs of work and everything else, in order. */
+export function groupActivity(parts: ChatPart[]): (ChatPart | Activity[])[] {
+  const out: (ChatPart | Activity[])[] = [];
+  for (const p of parts) {
+    const last = out[out.length - 1];
+    if (p.kind !== 'tool' && p.kind !== 'reasoning') out.push(p);
+    else if (Array.isArray(last)) last.push(p);
+    else out.push([p]);
+  }
+  return out;
 }
 
 // ── Tarefas ─────────────────────────────────────────────────────────────────
@@ -251,11 +283,11 @@ const TASK_STATE_LABEL: Record<TaskVisualState, string> = {
   done: 'concluída',
   active: 'em andamento',
   pending: 'pendente',
-  cancelled: 'cancelada',
+  cancelled: 'pulada',
   failed: 'falhou',
 };
 
-export function TasksCard({ part }: { part: Extract<ChatPart, { kind: 'tasks' }> }) {
+export function TasksCard({ part, live }: { part: Extract<ChatPart, { kind: 'tasks' }>; live: boolean }) {
   const items: TaskItem[] = part.items || [];
   if (!items.length) return null;
   const { done, total } = tasksProgress(items);
@@ -276,7 +308,9 @@ export function TasksCard({ part }: { part: Extract<ChatPart, { kind: 'tasks' }>
       </div>
       <ul className="tasks-list">
         {items.map((item) => {
-          const state = taskVisualState(item.status);
+          // Nothing is under way once the turn ended.
+          const seen = taskVisualState(item.status);
+          const state = seen === 'active' && !live ? 'pending' : seen;
           return (
             <li key={item.id} className={`task-item task-item--${state}`}>
               <TaskIcon state={state} />

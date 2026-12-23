@@ -17,7 +17,7 @@ import type {
   UsageInfo,
 } from './types';
 
-export type DemoScriptKey = 'diagnostico' | 'code' | 'olt' | 'question' | 'error' | 'triagem';
+export type DemoScriptKey = 'diagnostico' | 'code' | 'olt' | 'question' | 'error' | 'triagem' | 'rede';
 
 export interface ScriptRun {
   key: DemoScriptKey;
@@ -64,6 +64,7 @@ export function selectDemoScript(text: string, opts: { workspace?: string | null
   ) {
     return 'question';
   }
+  if (/\bospf\b/.test(t)) return 'rede';
   if (/(revis|review|\bpr\b|pull request|c[oó]digo|refator|\bbug\b|patch|\bdiff\b|typescript|fun[cç][aã]o|classe|teste unit|implement)/.test(t)) return 'code';
   if (/(\bolt\b|provision|workflow|playbook|automa[cç][aã]o|onu|vlan)/.test(t)) return 'olt';
   return 'diagnostico';
@@ -81,6 +82,8 @@ export async function runDemoScript(ctx: DemoTurnContext): Promise<void> {
       return runQuestion(ctx);
     case 'code':
       return runCode(ctx);
+    case 'rede':
+      return runRede(ctx);
     case 'olt':
       return runOlt(ctx);
     case 'triagem':
@@ -282,6 +285,34 @@ async function runDiagnostico(ctx: DemoTurnContext): Promise<void> {
   await ctx.sleep(150);
 
   ctx.done({ text: finalText });
+}
+
+// ── Rede: vários equipamentos no mesmo pedido ──────────────────────────────
+async function runRede(ctx: DemoTurnContext): Promise<void> {
+  const calls: [string, Record<string, unknown>, string][] = [
+    ['net_connect', { device: 'acme/core' }, 'term-1 conectado via ssh a acme/core (192.0.2.1, vendor=cisco_iosxe, role=core)'],
+    ['net_connect', { device: 'acme/borda' }, 'term-2 conectado via ssh a acme/borda (192.0.2.2, vendor=mikrotik_router_os, role=edge)'],
+    [
+      'terminal_batch',
+      { id: 'term-1', commands: ['show ip ospf neighbor', 'show ip ospf interface brief', 'show ip route ospf'] },
+      '### show ip ospf neighbor\n10.255.0.2  1  FULL/DR  00:00:35  10.9.9.2  Te0/0/1\n### show ip ospf interface brief\nTe0/0/1  1  0  10.9.9.1/30  1  BDR  1/1',
+    ],
+    ['terminal_send', { id: 'term-2', input: '/routing ospf interface print detail' }, 'interface=sfp1 network-type=ptp state=point-to-point'],
+  ];
+  ctx.emit('step', { n: 1 });
+  await ctx.streamReasoning('Se a adjacência sobe e as rotas não entram, começo pelo tipo de rede dos dois lados.');
+  for (const [i, [name, args, result]] of calls.entries()) {
+    if (ctx.isCancelled()) return;
+    const id = `rede-${i}`;
+    ctx.toolCall(id, name, args);
+    await ctx.toolProgress(id, name, result.split(/(?<=\n)/), 350);
+    if (ctx.isCancelled()) return;
+    ctx.toolResult(id, name, true, result);
+  }
+  const text = 'A adjacência está `FULL`, mas o **tipo de rede é diferente**: broadcast no core e ponto a ponto na borda. Por isso o core descarta as rotas.';
+  await ctx.streamText(text);
+  if (ctx.isCancelled()) return;
+  ctx.done({ text });
 }
 
 // ── 2. Revisão de código ────────────────────────────────────────────────────

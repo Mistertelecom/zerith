@@ -288,7 +288,7 @@ export async function createMockGateway({ port = MOCK_PORT, host = '127.0.0.1' }
         return;
       }
 
-      if (/reconect/.test(text)) {
+      if (/recone[cx]/.test(text)) {
         turn.dropFirst = true;
         emit(turn, 'reasoning', { text: 'Vou testar a reconexão do stream. ' });
         await sleep(80);

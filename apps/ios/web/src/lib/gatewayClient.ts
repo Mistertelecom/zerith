@@ -615,6 +615,15 @@ class TurnStream {
         if (Date.now() - this.notFoundSince < 45_000) {
           this.setStatus(this.hasOpened ? 'reconnecting' : 'connecting');
           this.attempt += 1;
+          // O turno pode já ter terminado e o stream expirado: sem perguntar,
+          // a resposta pronta esperava os 45 s inteiros.
+          if (this.attempt % 4 === 0) {
+            const turn = await this.client.getTurn(this.turnId).catch(() => null);
+            if (turn && ['done', 'failed', 'cancelled'].includes(turn.state)) {
+              await this.recoverFromGetTurn(true);
+              return;
+            }
+          }
           await this.wait(Math.min(250 + this.attempt * 100, 900));
           continue;
         }

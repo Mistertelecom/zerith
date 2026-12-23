@@ -826,6 +826,9 @@ export interface InstalledSkill {
   dir: string;
   installed_at: number;
   previous_dir: string | null;
+  /** Skills this one was written from, and the one that took its place. */
+  merged_from?: string[];
+  merged_into?: string | null;
 }
 
 /** A saved script, as `zerith_runtime::routines` describes it. */
@@ -1614,7 +1617,7 @@ export function onOAuthUrl(
 /** One thing the background review learned after a turn (`turn:learned`). */
 export interface LearnedItem {
   kind: "memória" | "skill";
-  op: "add" | "update" | "create" | "patch";
+  op: "add" | "update" | "create" | "patch" | "merge";
   text: string;
   id: number | null;
   name: string | null;

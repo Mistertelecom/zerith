@@ -12,6 +12,7 @@ pub mod author;
 pub mod catalog;
 pub mod frontmatter;
 pub mod install;
+pub mod merge;
 pub mod remote;
 pub mod scan;
 pub mod search;

@@ -247,9 +247,10 @@ impl Reviewer for ClientReviewer<'_> {
             vec![ChatMessage::system(system), ChatMessage::user(digest)],
         )
         // Reasoning models spend the same budget before the answer: with 2000
-        // the JSON came out cut and nothing was learned.
+        // the JSON came out cut and nothing was learned. Skills joined into
+        // one come back whole.
         .reasoning_effort("low")
-        .max_tokens(8000)
+        .max_tokens(16_000)
         .temperature(0.0);
         let t0 = std::time::Instant::now();
         let res = self.client.complete(&req, cancel);
@@ -421,7 +422,7 @@ pub struct Pass<'a> {
 pub struct Learned {
     /// `memória` or `skill`.
     pub kind: &'static str,
-    /// `add`, `update`, `create` or `patch`.
+    /// `add`, `update`, `create`, `patch` or `merge`.
     pub op: &'static str,
     pub text: String,
     pub id: Option<i64>,
@@ -502,7 +503,153 @@ pub fn after_turn_with_nudge(
         return out;
     };
     apply(&review, pass, &shown, &mut out);
+    if let Some(lib) = pass.skills {
+        match join_next(lib, reviewer, pass.session_id, false, cancel) {
+            Ok(Some(j)) => out.learned.extend(j.learned()),
+            Ok(None) => {}
+            Err(e) => out.refused.push(format!("juntar skills: {e}")),
+        }
+    }
     out
+}
+
+const JOIN_PROMPT: &str = r#"You maintain a library of skills (procedures an agent loads before a task). The skills below look like the same subject. Decide whether one skill should take their place.
+
+Join them when they teach the same procedure, or steps of one job a person asks for together, on the same kind of equipment or system. Do NOT join when the vendor, system or goal differs, or when one reads and the other changes production and joining would hide that difference.
+
+Reply ONLY with a JSON object: {"join":false,"why":"..."} or
+{"join":true,"name":"kebab-name","description":"Use when ... (up to 300 characters, with the trigger words of ALL of them, in the same languages)","category":"networking|backend|frontend|windows|devops|database|security|geral","instructions":"markdown"}
+
+The joined "instructions":
+- keep EVERY command, exact syntax, number, pitfall and check of every source: nothing may be lost. Say once what they repeat, in the most precise version;
+- where the sources disagree, keep both and say when each one applies;
+- the first 1200 characters carry the steps most used, because sometimes only the start is loaded. Then pitfalls, then the rest. A part that changes something stays apart from the ones that only read;
+- same language as the sources; no introduction, nothing about joining, no client data that was not there.
+"name": a new one, not the name of any source."#;
+
+/// Most text of one group sent to the model; past it the joined skill would
+/// be too long to load anyway.
+const JOIN_CHARS: usize = 60_000;
+/// A failed answer is not asked again before this.
+const JOIN_RETRY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What became of one group of look-alike skills.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joined {
+    pub sources: Vec<String>,
+    /// `None`: the model says they are different things, and why.
+    pub skill: Result<zerith_skills::merge::Merged, String>,
+}
+
+impl Joined {
+    fn learned(&self) -> Option<Learned> {
+        let m = self.skill.as_ref().ok()?;
+        Some(Learned {
+            kind: "skill",
+            op: "merge",
+            text: format!("juntou {}", self.sources.join(", ")),
+            id: None,
+            name: Some(m.name.clone()),
+            // Undoing removes the joined skill, which brings the others back.
+            previous: None,
+        })
+    }
+}
+
+/// Joins the closest group of look-alike skills the model wrote, one per
+/// call. A group already judged is not asked about again until one of its
+/// skills changes. `retry`: ask even what failed today.
+pub fn join_next(
+    lib: &Library,
+    reviewer: &dyn Reviewer,
+    session: &str,
+    retry: bool,
+    cancel: &Cancel,
+) -> Result<Option<Joined>, String> {
+    // Two answers finishing together would join the same group twice.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = lib.root().join("merge-judged.json");
+    let mut judged: std::collections::BTreeMap<String, i64> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let now = zerith_skills::catalog::now_ms();
+    // 0 = decided for good; a time = failed then.
+    let done = |at: &i64| *at == 0 || (!retry && now - at < JOIN_RETRY_MS);
+    for sources in zerith_skills::merge::groups(lib) {
+        let mut text = String::new();
+        for name in &sources {
+            let body = lib.load_body(name).map_err(|e| e.to_string())?;
+            text.push_str(&format!("\n\n# Skill `{name}`\n{body}"));
+        }
+        let stamp = format!("{}#{:016x}", sources.join("+"), fnv(&text));
+        if judged.get(&stamp).is_some_and(done) || text.chars().count() > JOIN_CHARS {
+            continue;
+        }
+        let result = join_group(lib, reviewer, &sources, &text, session, cancel);
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        judged.insert(stamp, if result.is_ok() { 0 } else { now });
+        if let Ok(b) = serde_json::to_vec_pretty(&judged) {
+            let _ = std::fs::write(&path, b);
+        }
+        return result.map(|skill| Some(Joined { sources, skill }));
+    }
+    Ok(None)
+}
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// The model's verdict on one group, applied. Inner `Err` = its reason not
+/// to join.
+fn join_group(
+    lib: &Library,
+    reviewer: &dyn Reviewer,
+    sources: &[String],
+    text: &str,
+    session: &str,
+    cancel: &Cancel,
+) -> Result<Result<zerith_skills::merge::Merged, String>, String> {
+    let answer = reviewer.review(JOIN_PROMPT, text, cancel)?;
+    let v: Value = answer
+        .find('{')
+        .zip(answer.rfind('}'))
+        .and_then(|(a, b)| serde_json::from_str(answer.get(a..=b)?).ok())
+        .ok_or("resposta sem JSON válido")?;
+    let field = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
+    match v["join"].as_bool() {
+        Some(false) => return Ok(Err(clip(&field("why"), 300))),
+        Some(true) => {}
+        None => return Err("resposta sem a decisão".into()),
+    }
+    let mut name = field("name");
+    let taken = |n: &str| lib.root().join(n).exists();
+    if taken(&name) {
+        name = format!("{}-geral", clip_name(&name));
+    }
+    let new = NewSkill {
+        name,
+        description: clip(&field("description").replace(['\n', '\r'], " "), 400),
+        category: Some(field("category")),
+        instructions: field("instructions"),
+        files: Vec::new(),
+    };
+    lib.merge_skills(&new, sources, session)
+        .map(Ok)
+        .map_err(|e| e.to_string())
+}
+
+/// Room for a suffix within the 64 characters of a skill name (all ASCII).
+fn clip_name(name: &str) -> &str {
+    name.get(..56).unwrap_or(name).trim_end_matches('-')
 }
 
 /// A memory write the reviewer asked for.
@@ -693,16 +840,26 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
                 out.push_str(&format!("- {}: {}\n", s.name, clip(&s.description, 160)));
             }
         }
-        let ai: Vec<_> = rows
+        // The ones about this turn. The first 20 of the library were shown
+        // whatever the subject: with 63, the 43 newest were never seen and
+        // the same procedure was written three times.
+        let about = format!("{} {}", clip(&d.user, 1500), clip(&d.answer, 1500));
+        let mut ai: Vec<_> = rows
             .iter()
             .filter(|s| s.source.starts_with(zerith_skills::author::AI_SOURCE))
-            .take(20)
+            .filter(|s| d.skills_used.contains(&s.name))
+            .cloned()
             .collect();
+        for s in zerith_skills::merge::closest_ai_skills(lib, &about, 20) {
+            if ai.len() < 20 && !ai.iter().any(|a| a.name == s.name) {
+                ai.push(s);
+            }
+        }
         out.push_str("\n# AI skills (can take a patch)\n");
         if ai.is_empty() {
             out.push_str("(none)\n");
         }
-        for s in ai {
+        for s in &ai {
             out.push_str(&format!("- {}: {}\n", s.name, clip(&s.description, 160)));
             if d.skills_used.contains(&s.name) {
                 if let Ok(body) = lib.load_body(&s.name) {
@@ -916,10 +1073,16 @@ fn apply_skill(op: &SkillOp, lib: &Library, session: &str, out: &mut Outcome) {
     let op = match op {
         SkillOp::Create {
             name, instructions, ..
-        } if owner(name) == Some(true) => SkillOp::Patch {
-            name: name.clone(),
-            instructions: instructions.clone(),
-        },
+        }
+        | SkillOp::Patch { name, instructions }
+            if owner(name) == Some(true) =>
+        {
+            SkillOp::Patch {
+                // Joined into another: the lesson goes to the one in use.
+                name: lib.resolve(name),
+                instructions: instructions.clone(),
+            }
+        }
         other => other.clone(),
     };
     match op {
@@ -1748,6 +1911,132 @@ mod tests {
         .unwrap();
         assert!(l.ai_created().unwrap().is_empty());
         assert!(undo("skill", None, Some("da-pessoa"), None, None, Some(&l)).is_err());
+    }
+
+    #[test]
+    fn the_reviewer_sees_the_skills_about_the_turn_not_the_oldest_ones() {
+        let l = lib("many-skills");
+        for i in 0..30 {
+            l.create_ai_skill(
+                &NewSkill {
+                    name: format!("antiga-{i}"),
+                    description: format!("Use when the build number {i} fails"),
+                    instructions: format!("- passo {i} do build"),
+                    ..NewSkill::default()
+                },
+                "s",
+            )
+            .unwrap();
+        }
+        l.create_ai_skill(
+            &NewSkill {
+                name: "olt-consulta".into(),
+                description: "Use when consulting an ONT on an OLT".into(),
+                instructions: "- veja a ONT na OLT pelo serial".into(),
+                ..NewSkill::default()
+            },
+            "s",
+        )
+        .unwrap();
+        let pass = Pass {
+            memory: None,
+            skills: Some(&l),
+            session_id: "s",
+        };
+        let d = TurnDigest::new("consulte a ONT de serial X na OLT");
+        let (text, _) = render(&d, &["x"], &pass);
+        let list = text.split("# AI skills").nth(1).unwrap();
+        assert!(
+            list.lines().nth(1).unwrap().contains("olt-consulta"),
+            "{list}"
+        );
+        assert_eq!(list.matches("\n- ").count(), 20);
+    }
+
+    #[test]
+    fn look_alike_skills_are_joined_after_a_review_and_judged_once() {
+        let l = lib("join");
+        let pass = Pass {
+            memory: None,
+            skills: Some(&l),
+            session_id: "s",
+        };
+        for (name, last) in [
+            ("ont-consulta", "- MAC: `show interface gpon<PON> onu mac`."),
+            (
+                "ont-inspecao",
+                "- Erros: `show gpon onu <sn> config-errors`.",
+            ),
+        ] {
+            let new = NewSkill {
+                name: name.into(),
+                description: "Use when reading an ONT on the OLT: PON, posição, perfil.".into(),
+                instructions: format!(
+                    "- Rode `show gpon onu <serial> summary` na OLT: PON, posição e perfil da ONT.\n{last}"
+                ),
+                ..NewSkill::default()
+            };
+            l.create_ai_skill(&new, "s").unwrap();
+            l.set_status(name, Status::Enabled).unwrap();
+        }
+        // First answer to the review, then the one about the group.
+        struct Script(RefCell<Vec<String>>, RefCell<Vec<String>>);
+        impl Reviewer for Script {
+            fn review(&self, sys: &str, _: &str, _: &Cancel) -> Result<String, String> {
+                self.1.borrow_mut().push(sys.to_string());
+                Ok(self.0.borrow_mut().remove(0))
+            }
+        }
+        let script = |a: &[&str]| {
+            Script(
+                RefCell::new(a.iter().map(|s| s.to_string()).collect()),
+                RefCell::default(),
+            )
+        };
+        let mut d = TurnDigest::new("consulte a ONT");
+        d.tools = vec![tool("shell", false), tool("shell", true)];
+        let none = r#"{"memory":[],"skill":{"op":"none"}}"#;
+
+        // Different things: not joined, and not asked again.
+        let r = script(&[none, r#"{"join":false,"why":"outro fabricante"}"#, none]);
+        assert!(after_turn(&d, &pass, &r, &Cancel::default())
+            .learned
+            .is_empty());
+        after_turn(&d, &pass, &r, &Cancel::default());
+        assert_eq!(r.1.borrow().len(), 3, "the group was asked about once");
+
+        // One of them changed: judged again, and this time joined.
+        l.update_ai_skill("ont-inspecao", "- Rode `show gpon onu <serial> summary` na OLT: PON, posição e perfil da ONT.\n- Erros de configuração: `show gpon onu <sn> config-errors`.").unwrap();
+        let r = script(&[
+            none,
+            r#"{"join":true,"name":"ont-na-olt","description":"Use when reading an ONT","category":"networking","instructions":"- `show gpon onu <serial> summary` na OLT: PON, posição e perfil da ONT. Rode primeiro.\n- MAC: `show interface gpon<PON> onu mac`."}"#,
+        ]);
+        let out = after_turn(&d, &pass, &r, &Cancel::default());
+        assert_eq!(out.learned.first().map(|l| l.op), Some("merge"), "{out:?}");
+        let body = l.skill_body("ont-consulta").unwrap();
+        assert!(body.contains("config-errors"), "put back: {body}");
+        let on = || {
+            l.enabled()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on(), ["ont-na-olt"]);
+        // A lesson for the old name goes to the joined skill.
+        let r = script(&[
+            r#"{"skill":{"op":"patch","name":"ont-consulta","instructions":"- Sinal abaixo de -27 dBm: limpar o conector."}}"#,
+        ]);
+        after_turn(&d, &pass, &r, &Cancel::default());
+        assert!(l.skill_body("ont-na-olt").unwrap().contains("-27 dBm"));
+        assert_eq!(on(), ["ont-na-olt"]);
+        undo("skill", None, Some("ont-na-olt"), None, None, Some(&l)).unwrap();
+        assert_eq!(on(), ["ont-consulta", "ont-inspecao"]);
+        // Undone by the person: the same group does not come back joined.
+        let r = script(&[none]);
+        assert!(after_turn(&d, &pass, &r, &Cancel::default())
+            .learned
+            .is_empty());
     }
 
     #[test]

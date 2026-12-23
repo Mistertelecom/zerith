@@ -61,6 +61,12 @@ pub struct Installed {
     /// Epoch ms when this skill was last loaded or auto-preloaded.
     #[serde(default)]
     pub last_used_at: Option<i64>,
+    /// The skills this one was written from (see `merge.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_from: Vec<String>,
+    /// The skill that took this one's place; it stays on disk, disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -254,6 +260,8 @@ impl Library {
             previous_dir: None,
             use_count: 0,
             last_used_at: None,
+            merged_from: Vec::new(),
+            merged_into: None,
         };
         m.skills.push(row.clone());
         self.save(&m)?;
@@ -345,6 +353,32 @@ impl Library {
             .find(|s| s.name == name)
             .ok_or_else(|| InstallError::Missing(name.to_string()))?;
         row.status = status;
+        if status == Status::Enabled {
+            // On again, it answers for itself; and the ones it was written
+            // from give it their place.
+            row.merged_into = None;
+            let from = row.merged_from.clone();
+            let in_use = |s: &&mut Installed| s.status == Status::Enabled && from.contains(&s.name);
+            for s in m.skills.iter_mut().filter(in_use) {
+                s.status = Status::Disabled;
+                s.merged_into = Some(name.to_string());
+            }
+        }
+        self.save(&m)
+    }
+
+    /// Notes on `name` the skills it was written from; they stay as they are
+    /// until it is enabled.
+    pub(crate) fn record_merge(&self, name: &str, from: &[String], uses: u64) -> Result<()> {
+        let _g = manifest_lock();
+        let mut m = self.manifest()?;
+        let row = m
+            .skills
+            .iter_mut()
+            .find(|s| s.name == name)
+            .ok_or_else(|| InstallError::Missing(name.to_string()))?;
+        row.merged_from = from.to_vec();
+        row.use_count = uses;
         self.save(&m)
     }
 
@@ -399,8 +433,13 @@ impl Library {
     }
 
     /// Removes the files and the row. The backup copies are left alone: a
-    /// removal the user regrets is still recoverable from disk.
+    /// removal the user regrets is still recoverable from disk. The skills
+    /// joined into it come back.
     pub fn remove(&self, name: &str) -> Result<()> {
+        self.remove_row(name, true)
+    }
+
+    pub(crate) fn remove_row(&self, name: &str, restore: bool) -> Result<()> {
         let _g = manifest_lock();
         let mut m = self.manifest()?;
         let idx = m
@@ -413,6 +452,14 @@ impl Library {
             std::fs::remove_dir_all(&dir)?;
         }
         m.skills.remove(idx);
+        if restore {
+            for s in &mut m.skills {
+                if s.merged_into.as_deref() == Some(name) {
+                    s.merged_into = None;
+                    s.status = Status::Enabled;
+                }
+            }
+        }
         self.save(&m)
     }
 
@@ -454,6 +501,8 @@ impl Library {
                 previous_dir: None,
                 use_count: 0,
                 last_used_at: None,
+                merged_from: Vec::new(),
+                merged_into: None,
             });
         }
         if let Ok(mut cache) = enabled_cache().lock() {
@@ -512,8 +561,10 @@ impl Library {
     /// The instruction body (frontmatter stripped) of an *enabled* skill, for
     /// progressive disclosure: the catalog carries descriptions, this carries
     /// the rest only when asked. `None` when missing, disabled or unreadable.
+    /// An old name gives the skill it was joined into.
     pub fn skill_body(&self, name: &str) -> Option<String> {
-        if !self.enabled().ok()?.iter().any(|s| s.name == name) {
+        let name = &self.resolve(name);
+        if !self.enabled().ok()?.iter().any(|s| s.name == *name) {
             return None;
         }
         let text = self.load_body(name).ok()?;

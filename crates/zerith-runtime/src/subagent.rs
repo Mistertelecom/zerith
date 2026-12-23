@@ -3144,6 +3144,9 @@ impl Services for Runtime {
             .skills_root
             .as_ref()
             .ok_or_else(|| "nenhuma biblioteca de skills neste turno".to_string())?;
+        // An old name (another skill or a memory cites it) loads what it was
+        // joined into.
+        let name = &lib.resolve(name);
         let mut body = lib
             .skill_body(name)
             .ok_or_else(|| format!("skill não encontrada ou desativada: {name}"))?;

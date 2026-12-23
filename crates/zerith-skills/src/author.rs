@@ -89,7 +89,7 @@ pub fn leaks_private_data(text: &str) -> Option<&'static str> {
     None
 }
 
-fn check_rel_path(rel: &str) -> Result<PathBuf> {
+pub(crate) fn check_rel_path(rel: &str) -> Result<PathBuf> {
     if rel.trim().is_empty() || rel.len() > 200 {
         return refuse("caminho de arquivo vazio ou longo demais");
     }
@@ -279,13 +279,17 @@ impl Library {
                 .map(|f| f.message.clone())
                 .collect();
             if replacing_ai {
-                self.remove(&new.name)?;
+                self.remove_row(&new.name, false)?;
             }
             let row = self.install_with_status(
                 &stage,
                 &format!("{AI_SOURCE}{session}"),
                 Status::Disabled,
             )?;
+            // Rewritten, it still answers for the skills joined into it.
+            if let Some(old) = existing.filter(|o| !o.merged_from.is_empty()) {
+                self.record_merge(&row.name, &old.merged_from, old.use_count)?;
+            }
             Ok(Created {
                 name: row.name,
                 files: new.files.len() + 1,
@@ -343,7 +347,10 @@ impl Library {
         let probe = NewSkill {
             name: name.to_string(),
             description: row.description.clone(),
-            category: None,
+            category: self.frontmatter(name).ok().and_then(|f| {
+                let mut all = f.metadata.into_iter().chain(f.extra);
+                all.find(|(k, _)| k == "category").map(|(_, v)| v)
+            }),
             instructions: instructions.to_string(),
             files: Vec::new(),
         };

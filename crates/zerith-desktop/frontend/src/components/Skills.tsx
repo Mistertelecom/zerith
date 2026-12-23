@@ -490,6 +490,7 @@ export function SkillsTab() {
                   const w = worst(s);
                   const risk = w === "high" || w === "warn";
                   const from = origin(s.installed.source);
+                  const into = s.installed.merged_into;
                   return (
                     <LibraryCard
                       key={name}
@@ -507,8 +508,9 @@ export function SkillsTab() {
                         />
                       }
                       meta={
-                        risk || from || s.scripts.length ? (
+                        risk || from || into || s.scripts.length ? (
                           <>
+                            {into ? <span title="Guardada; ativar de novo separa as duas">Juntada em {into}</span> : null}
                             {risk ? (
                               <span className={w === "high" ? "lib-danger" : "lib-warn"}>
                                 <AlertTriangle size={12} strokeWidth={2} /> {WORST[w][0]}
@@ -1284,6 +1286,18 @@ function SkillDetail(props: {
         </dd>
         <dt>Licença</dt>
         <dd>{s.installed.license || "—"}</dd>
+        {s.installed.merged_from?.length ? (
+          <>
+            <dt>Feita de</dt>
+            <dd>{s.installed.merged_from.join(", ")}. Remover esta traz as antigas de volta.</dd>
+          </>
+        ) : null}
+        {s.installed.merged_into ? (
+          <>
+            <dt>Juntada em</dt>
+            <dd>{s.installed.merged_into}</dd>
+          </>
+        ) : null}
       </dl>
 
       <section className="lib-doc" aria-label="SKILL.md">

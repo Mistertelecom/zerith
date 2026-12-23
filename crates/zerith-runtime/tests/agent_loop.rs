@@ -1688,6 +1688,6 @@ fn the_learning_review_leaves_room_for_a_reasoning_model_to_answer() {
     };
     assert_eq!(reviewer.review("s", "d", &Cancel::default()).unwrap(), "{}");
     let body = fake.seen.lock().unwrap()[0].1.clone();
-    assert_eq!(body["max_tokens"], 8000, "{body}");
+    assert_eq!(body["max_tokens"], 16_000, "{body}");
     assert_eq!(body["reasoning_effort"], "low", "{body}");
 }

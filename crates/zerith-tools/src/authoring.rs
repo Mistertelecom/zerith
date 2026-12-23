@@ -107,7 +107,8 @@ pub fn tools(ctx: Authoring) -> Vec<Box<dyn Tool>> {
                         "path": {"type": "string", "description": "references/<arquivo>.md (ou templates/, assets/)"},
                         "content": {"type": "string"}
                     }, "required": ["path", "content"]}},
-                    "overwrite": {"type": "boolean", "description": "se true, atualiza uma skill já criada pela própria IA (nunca altera skills do usuário)"}
+                    "overwrite": {"type": "boolean", "description": "se true, atualiza uma skill já criada pela própria IA (nunca altera skills do usuário)"},
+                    "merge_from": {"type": "array", "items": {"type": "string"}, "description": "junta estas skills em uma: carregue cada uma com `skill`, escreva em `instructions` TUDO que elas ensinam sem repetir, e passe os nomes aqui. As antigas ficam guardadas e desligadas, e o nome delas passa a abrir a nova. Se todas são da IA, a nova já nasce ativa"}
                 }, "required": ["name", "description", "instructions"]}),
             ),
         ),
@@ -175,8 +176,10 @@ impl Tool for Kind {
                         "name",
                         "description",
                         "instructions",
+                        "category",
                         "references",
                         "overwrite",
+                        "merge_from",
                     ],
                 )?;
                 let overwrite = args["overwrite"].as_bool().unwrap_or(false);
@@ -205,6 +208,30 @@ impl Tool for Kind {
                 };
                 let lib =
                     Library::open(paths.skills()).map_err(|e| ToolError::Failed(e.to_string()))?;
+                let from: Vec<String> = args["merge_from"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(String::from))
+                    .collect();
+                if !from.is_empty() {
+                    let m = lib
+                        .merge_skills(&new, &from, &session)
+                        .map_err(|e| ToolError::Failed(e.to_string()))?;
+                    let mut out = format!("{} viraram a skill {:?}. ", from.join(", "), m.name);
+                    if m.put_back > 0 {
+                        out.push_str(&format!(
+                            "{} trecho(s) que tinham ficado de fora do texto foram devolvidos no fim dela. ",
+                            m.put_back
+                        ));
+                    }
+                    out.push_str(if m.enabled {
+                        "Ela já está ativa; apagá-la traz as antigas de volta."
+                    } else {
+                        "Ela está DESATIVADA para a pessoa revisar na tela Skills; ao ativar, as antigas desligam."
+                    });
+                    return Ok(out);
+                }
                 let made = lib
                     .upsert_ai_skill(&new, &session, overwrite)
                     .map_err(|e| ToolError::Failed(e.to_string()))?;
@@ -443,6 +470,39 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("argumento desconhecido"), "{e}");
+    }
+
+    #[test]
+    fn skills_named_in_the_chat_are_joined_into_one() {
+        let (a, root) = ctx(&["read_file"], "default");
+        let t = tools(a.clone());
+        let create = t[by_name(&t, "create_skill")].as_ref();
+        let lib = Library::open(a.paths.skills()).unwrap();
+        for (n, step) in [
+            ("porta-a", "- `show port a` lê a porta"),
+            ("porta-b", "- `show port b` lê a outra"),
+        ] {
+            run(
+                create,
+                json!({"name": n, "description": "Use when x", "category": "networking", "instructions": step}),
+                &root,
+            )
+            .unwrap();
+            lib.set_status(n, zerith_skills::Status::Enabled).unwrap();
+        }
+        let out = run(
+            create,
+            json!({"name": "portas", "description": "Use when x", "merge_from": ["porta-a", "porta-b"],
+                   "instructions": "- `show port a` lê a porta"}),
+            &root,
+        )
+        .unwrap();
+        assert!(
+            out.contains("1 trecho(s)") && out.contains("ativa"),
+            "{out}"
+        );
+        assert_eq!(lib.enabled().unwrap().len(), 1);
+        assert!(lib.skill_body("porta-b").unwrap().contains("show port b"));
     }
 
     #[test]

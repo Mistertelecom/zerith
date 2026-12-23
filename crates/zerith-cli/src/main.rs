@@ -2279,6 +2279,38 @@ fn skills(paths: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Erro
             Library::open(paths.skills())?.rollback(name)?;
             println!("rolled back {name}");
         }
+        "merge" => {
+            // The same joining that runs after an answer, for all groups now.
+            paths.ensure()?;
+            let lib = Library::open(paths.skills())?;
+            let settings = zerith_core::Settings::load(paths, None).settings;
+            let (client, model) = zerith_runtime::learn::consolidation_route(&settings, None)
+                .ok_or("nenhum modelo configurado para juntar skills")?;
+            let reviewer = zerith_runtime::learn::ClientReviewer {
+                client: &client,
+                model: &model,
+                record: None,
+            };
+            let cancel = zerith_providers::Cancel::default();
+            let mut any = false;
+            while let Some(j) =
+                zerith_runtime::learn::join_next(&lib, &reviewer, "skills-merge", true, &cancel)?
+            {
+                any = true;
+                match j.skill {
+                    Ok(m) => println!(
+                        "{} -> {} ({} trecho(s) devolvidos)",
+                        j.sources.join(" + "),
+                        m.name,
+                        m.put_back
+                    ),
+                    Err(why) => println!("{}: separadas ({why})", j.sources.join(" + ")),
+                }
+            }
+            if !any {
+                println!("nenhuma skill da IA repetida");
+            }
+        }
         "installed" => {
             paths.ensure()?;
             let lib = Library::open(paths.skills())?;

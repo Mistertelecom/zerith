@@ -358,6 +358,24 @@ const skillView = (
   inventory: [["SKILL.md", 2400]],
   body: `# ${name}\n\n${description}\n\n## Quando usar\n\nSempre que a tarefa pedir.`,
 });
+// Two skills the model wrote about one subject, and the one that took their place.
+const joinedSkills = [
+  ["ont-na-olt", "Use when reading an ONT on the OLT: PON, perfil, MAC, erros.", "enabled"],
+  ["ont-consulta", "Use when consulting an ONT on the OLT.", "disabled"],
+  ["ont-inspecao", "Use when inspecting an ONT on the OLT.", "disabled"],
+].map(([n, d, status]) => {
+  const v = skillView(n, d, "ai-created:s1", status);
+  const joined = n === "ont-na-olt";
+  return {
+    ...v,
+    installed: {
+      ...v.installed,
+      merged_from: joined ? ["ont-consulta", "ont-inspecao"] : [],
+      merged_into: joined ? null : "ont-na-olt",
+    },
+  };
+});
+
 const allSkills: ReturnType<typeof skillView>[] = [
   ...[
     ["docx", "Cria, lê e edita documentos Word (.docx) com formatação."],
@@ -371,6 +389,7 @@ const allSkills: ReturnType<typeof skillView>[] = [
   ].map(([n, d]) =>
     skillView(n, d, `bundled:${n}`, n === "pdf" ? "enabled" : "disabled"),
   ),
+  ...joinedSkills,
   ...(skills as unknown as ReturnType<typeof skillView>[]),
 ];
 let routines = [

@@ -370,6 +370,8 @@ const joinedSkills = [
     ...v,
     installed: {
       ...v.installed,
+      worked: joined ? 12 : 0,
+      failed: joined ? 1 : 0,
       merged_from: joined ? ["ont-consulta", "ont-inspecao"] : [],
       merged_into: joined ? null : "ont-na-olt",
     },

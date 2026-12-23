@@ -1584,6 +1584,8 @@ fn send(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
                 ));
             }
             crate::network::remember_refused(id, cmd, why);
+        } else {
+            crate::network::forget_refused(id, cmd);
         }
     }
     let text = match args["input"].as_str().filter(|_| parse) {

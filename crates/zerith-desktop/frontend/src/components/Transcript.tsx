@@ -180,9 +180,9 @@ function LearnedNote(props: { text: string; items: LearnedItem[] }) {
     ? "Aprendizado desfeito"
     : total === 1
       ? props.items[0].kind === "skill"
-        ? props.items[0].op === "merge"
-          ? "Skills juntadas"
-          : "Skill salva"
+        ? { merge: "Skills juntadas", fix: "Skill corrigida", retire: "Skill desligada" }[
+            props.items[0].op as string
+          ] ?? "Skill salva"
         : "Memória salva"
       : `${total} aprendizados salvos`;
 
@@ -291,11 +291,9 @@ function LearnedNote(props: { text: string; items: LearnedItem[] }) {
             const isBusy = busyAll || busyIdx.has(idx);
             const kindLabel = item.kind === "skill" ? "Skill" : "Memória";
             const opLabel =
-              item.op === "merge"
-                ? " · junção"
-                : item.op === "update" || item.op === "patch"
-                  ? ` · ${item.op}`
-                  : "";
+              { merge: " · junção", fix: " · correção", retire: " · desligada", update: " · update", patch: " · patch" }[
+                item.op as string
+              ] ?? "";
             const itemText = formatLearnedItemText(item);
             return (
               <div key={idx} className={"learned-item" + (isUndone ? " undone" : "")}>

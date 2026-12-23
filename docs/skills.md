@@ -23,4 +23,7 @@ zerith skills catalog [--refresh]  # repos reais do GitHub; GITHUB_TOKEN opciona
   procedimento (`merge.rs`). O modelo escreve o texto; comando ou trecho que faltar é
   devolvido. As antigas ficam guardadas e desligadas, e o nome delas abre a nova;
   remover a junta traz as antigas de volta. Skill da pessoa só é junta se ela ativar.
+- Aprende com o resultado: a mensagem seguinte mostra se a resposta anterior funcionou.
+  A skill usada ganha ponto; linha errada de skill da IA é corrigida no lugar; a que errou
+  em 3 pedidos (e mais do que ajudou) ou nunca foi usada em 45 dias é desligada, não apagada.
 - O catálogo grava `fetched_at` e a URL de cada repositório.

@@ -826,6 +826,11 @@ export interface InstalledSkill {
   dir: string;
   installed_at: number;
   previous_dir: string | null;
+  /** Requests it helped, and ones its own text got wrong. */
+  worked?: number;
+  failed?: number;
+  /** Why Zerith turned it off by itself. */
+  retired?: string | null;
   /** Skills this one was written from, and the one that took its place. */
   merged_from?: string[];
   merged_into?: string | null;
@@ -1617,7 +1622,7 @@ export function onOAuthUrl(
 /** One thing the background review learned after a turn (`turn:learned`). */
 export interface LearnedItem {
   kind: "memória" | "skill";
-  op: "add" | "update" | "create" | "patch" | "merge";
+  op: "add" | "update" | "create" | "patch" | "fix" | "merge" | "retire";
   text: string;
   id: number | null;
   name: string | null;

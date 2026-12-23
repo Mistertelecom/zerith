@@ -6719,7 +6719,10 @@ fn refused_load(map: &mut HashMap<String, HashMap<String, &'static str>>) {
     let Ok(saved) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&text) else {
         return;
     };
-    for (scope, cmds) in saved.into_iter().filter(|(s, _)| s.starts_with("vendor:")) {
+    for (scope, cmds) in saved
+        .into_iter()
+        .filter(|(s, _)| s.starts_with("vendor:") && s != "vendor:generic")
+    {
         let slot = map.entry(scope).or_default();
         for (cmd, why) in cmds {
             slot.entry(cmd).or_insert_with(|| refused_label(&why));
@@ -6748,12 +6751,31 @@ fn refused_key(cmd: &str) -> String {
 }
 
 /// Whose memory a session uses: its vendor's, shared by the sessions of
-/// that vendor, else its own.
+/// that vendor, else its own. `generic` is not a vendor: what one unknown
+/// box refuses says nothing about the next.
 fn refused_scope(id: &str) -> String {
     terminal::terminal_meta(id)
         .and_then(|(v, _, _)| v)
+        .filter(|v| v != Vendor::Generic.as_str())
         .map(|v| format!("vendor:{v}"))
         .unwrap_or_else(|| format!("session:{id}"))
+}
+
+/// A device took `cmd`: what was noted against it is no longer true.
+pub(crate) fn forget_refused(id: &str, cmd: &str) {
+    let Ok(mut guard) = REFUSED.lock() else {
+        return;
+    };
+    let Some(map) = guard.as_mut() else {
+        return;
+    };
+    let scope = refused_scope(id);
+    let gone = map
+        .get_mut(&scope)
+        .is_some_and(|m| m.remove(&refused_key(cmd)).is_some());
+    if gone && scope.starts_with("vendor:") {
+        refused_save(map);
+    }
 }
 
 /// Why a device of this session's vendor already refused `cmd`, if one did.
@@ -6876,6 +6898,8 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
                 ));
             }
             remember_refused(id, &sent, why);
+        } else if alive {
+            forget_refused(id, &sent);
         }
         // The template is picked by what the model typed: RouterOS's
         // `without-paging` lands after `print` and would miss the index row.

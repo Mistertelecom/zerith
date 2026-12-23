@@ -41,6 +41,10 @@ impl Status {
 }
 
 /// One installed skill, as recorded in the manifest.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Installed {
     pub name: String,
@@ -64,6 +68,15 @@ pub struct Installed {
     /// The skills this one was written from (see `merge.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_from: Vec<String>,
+    /// Requests it was loaded for that went well, and ones its own
+    /// instructions got wrong, as the person's next message showed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub worked: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: u64,
+    /// Why Zerith turned it off by itself; turning it on clears this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<String>,
     /// The skill that took this one's place; it stays on disk, disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_into: Option<String>,
@@ -260,6 +273,9 @@ impl Library {
             previous_dir: None,
             use_count: 0,
             last_used_at: None,
+            worked: 0,
+            failed: 0,
+            retired: None,
             merged_from: Vec::new(),
             merged_into: None,
         };
@@ -357,6 +373,9 @@ impl Library {
             // On again, it answers for itself; and the ones it was written
             // from give it their place.
             row.merged_into = None;
+            if row.retired.take().is_some() {
+                row.failed = 0;
+            }
             let from = row.merged_from.clone();
             let in_use = |s: &&mut Installed| s.status == Status::Enabled && from.contains(&s.name);
             for s in m.skills.iter_mut().filter(in_use) {
@@ -364,6 +383,39 @@ impl Library {
                 s.merged_into = Some(name.to_string());
             }
         }
+        self.save(&m)
+    }
+
+    /// A request `name` was loaded for went well, or its instructions were
+    /// wrong. Gives back the row as it is now.
+    pub fn record_outcome(&self, name: &str, worked: bool) -> Result<Option<Installed>> {
+        let _g = manifest_lock();
+        let mut m = self.manifest()?;
+        let Some(row) = m.skills.iter_mut().find(|s| s.name == name) else {
+            return Ok(None);
+        };
+        let n = if worked {
+            &mut row.worked
+        } else {
+            &mut row.failed
+        };
+        *n = n.saturating_add(1);
+        let now = row.clone();
+        self.save(&m)?;
+        Ok(Some(now))
+    }
+
+    /// Turns a skill off because it does not help; it stays on disk.
+    pub fn retire(&self, name: &str, why: &str) -> Result<()> {
+        let _g = manifest_lock();
+        let mut m = self.manifest()?;
+        let row = m
+            .skills
+            .iter_mut()
+            .find(|s| s.name == name)
+            .ok_or_else(|| InstallError::Missing(name.to_string()))?;
+        row.status = Status::Disabled;
+        row.retired = Some(why.to_string());
         self.save(&m)
     }
 
@@ -501,6 +553,9 @@ impl Library {
                 previous_dir: None,
                 use_count: 0,
                 last_used_at: None,
+                worked: 0,
+                failed: 0,
+                retired: None,
                 merged_from: Vec::new(),
                 merged_into: None,
             });

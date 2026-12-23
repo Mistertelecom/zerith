@@ -491,6 +491,7 @@ export function SkillsTab() {
                   const risk = w === "high" || w === "warn";
                   const from = origin(s.installed.source);
                   const into = s.installed.merged_into;
+                  const retired = s.installed.retired;
                   return (
                     <LibraryCard
                       key={name}
@@ -508,9 +509,10 @@ export function SkillsTab() {
                         />
                       }
                       meta={
-                        risk || from || into || s.scripts.length ? (
+                        risk || from || into || retired || s.scripts.length ? (
                           <>
                             {into ? <span title="Guardada; ativar de novo separa as duas">Juntada em {into}</span> : null}
+                            {retired ? <span>Desligada pelo Zerith: {retired}</span> : null}
                             {risk ? (
                               <span className={w === "high" ? "lib-danger" : "lib-warn"}>
                                 <AlertTriangle size={12} strokeWidth={2} /> {WORST[w][0]}
@@ -1286,6 +1288,20 @@ function SkillDetail(props: {
         </dd>
         <dt>Licença</dt>
         <dd>{s.installed.license || "—"}</dd>
+        {s.installed.worked || s.installed.failed ? (
+          <>
+            <dt>Resultado</dt>
+            <dd>
+              Ajudou em {s.installed.worked ?? 0}, errou em {s.installed.failed ?? 0}
+            </dd>
+          </>
+        ) : null}
+        {s.installed.retired ? (
+          <>
+            <dt>Desligada</dt>
+            <dd>{s.installed.retired}</dd>
+          </>
+        ) : null}
         {s.installed.merged_from?.length ? (
           <>
             <dt>Feita de</dt>

@@ -14,6 +14,10 @@
 //!    already stored (no duplicates), ACE-style deltas appended to an existing
 //!    AI skill instead of a rewrite, and the ownership guard: only skills the
 //!    model created may be patched.
+//! 4. **Hindsight** ([`prior_turn`]): whether an answer worked is only known
+//!    from what the person writes next, so each review also judges the turn
+//!    before: the skills it loaded keep a score, a wrong line is corrected in
+//!    place, and a skill that keeps failing is turned off.
 
 use std::collections::HashSet;
 
@@ -96,6 +100,37 @@ const USER_MARKERS: &[&str] = &[
     "from now on",
 ];
 
+/// Phrases that say the previous answer did not do it. Only opens the review;
+/// the reviewer decides what they mean.
+const FAILED_MARKERS: &[&str] = &[
+    "não funcionou",
+    "nao funcionou",
+    "não funciona",
+    "nao funciona",
+    "não deu certo",
+    "nao deu certo",
+    "não resolveu",
+    "nao resolveu",
+    "não apareceu",
+    "nao apareceu",
+    "não mudou",
+    "nao mudou",
+    "não está funcionando",
+    "nao esta funcionando",
+    "mesmo erro",
+    "continua",
+    "continuou",
+    "voltou a",
+    "errado",
+    "errada",
+    "piorou",
+    "didn't work",
+    "doesn't work",
+    "not working",
+    "still",
+    "same error",
+];
+
 /// One tool call as the reviewer sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolTrace {
@@ -126,6 +161,73 @@ pub struct TurnDigest {
     pub steps: usize,
     /// Skills loaded through the `skill` tool this turn.
     pub skills_used: Vec<String>,
+    /// The turn before this one in the conversation.
+    pub prior: Option<PriorTurn>,
+}
+
+/// What the previous turn was asked and answered. This turn's message is the
+/// first evidence of how that went.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PriorTurn {
+    pub user: String,
+    pub answer: String,
+    pub skills_used: Vec<String>,
+    /// When its request was sent (epoch ms).
+    pub at: i64,
+}
+
+/// The turn before the last one of `session`, from the stored conversation.
+pub fn prior_turn(store: &Store, session: &str) -> Option<PriorTurn> {
+    use zerith_sessions::Role;
+    let rows = store.history_rows(session, 2).ok()?;
+    // Summaries, monitor reports and nudges are user rows with a marker.
+    let said = |m: &zerith_sessions::Message| {
+        m.role == Role::User && !crate::compact::is_synthetic_raw(m.raw.as_ref())
+    };
+    let first = rows.iter().position(said)?;
+    let last = rows.iter().rposition(said)?;
+    if first == last {
+        return None;
+    }
+    let mut p = PriorTurn {
+        user: zerith_security::redact(&rows[first].content),
+        at: rows[first].created_at,
+        ..PriorTurn::default()
+    };
+    for m in &rows[first..last] {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        if !m.content.trim().is_empty() {
+            p.answer = zerith_security::redact(&m.content);
+        }
+        for c in m
+            .tool_calls
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let f = if c["function"].is_object() {
+                &c["function"]
+            } else {
+                c
+            };
+            if f["name"] != "skill" {
+                continue;
+            }
+            let args = match &f["arguments"] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                v => v.clone(),
+            };
+            if let Some(n) = args["name"].as_str() {
+                if !p.skills_used.iter().any(|s| s == n) {
+                    p.skills_used.push(n.to_string());
+                }
+            }
+        }
+    }
+    Some(p)
 }
 
 impl TurnDigest {
@@ -196,7 +298,15 @@ pub fn gate(d: &TurnDigest) -> Vec<&'static str> {
     if d.steps >= MIN_STEPS {
         why.push("turno longo com vários passos");
     }
+    if d.prior.is_some() && has_phrase(&d.user, FAILED_MARKERS) {
+        why.push("a resposta anterior pode não ter funcionado");
+    }
     why
+}
+
+fn has_phrase(text: &str, phrases: &[&str]) -> bool {
+    let norm = format!(" {} ", words(text).join(" "));
+    phrases.iter().any(|m| norm.contains(&format!(" {m} ")))
 }
 
 fn user_signal(text: &str) -> bool {
@@ -327,7 +437,7 @@ pub fn route_with_store(
 
 /// The fixed instruction of the review call.
 pub const REVIEW_PROMPT: &str = r#"You review a FINISHED turn between a user and an agent and decide what is worth keeping for future conversations. Reply ONLY with a JSON object, no text outside it:
-{"memory":[{"op":"add|update|repeat|end","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"skill":{"op":"none|create|patch","name":"kebab-name","category":"networking|backend|frontend|windows|devops|database|security|geral","description":"Use when ... (up to 160 characters, include key PT/EN terms)","instructions":"markdown"}}
+{"memory":[{"op":"add|update|repeat|end","id":123,"kind":"instruction|preference|fact|entity|project","text":"..."}],"previous":{"result":"worked|failed|unknown","skill":""},"skill":{"op":"none|create|patch|fix","wrong":"...","name":"kebab-name","category":"networking|backend|frontend|windows|devops|database|security|geral","description":"Use when ... (up to 160 characters, include key PT/EN terms)","instructions":"markdown"}}
 
 What to keep in memory:
 - Write ONE short, atomic, self-contained sentence per item about ONE subject and ONE facet (its IP, its role, one rule, one preference — never join unrelated facets into one sentence).
@@ -346,6 +456,15 @@ Deduplication & state transitions against "Existing memory" (#id):
 - "end": this turn made an existing item #id no longer true (retired device, ended role, changed setup) -> emit {"op":"end","id":123,"text":"past-tense sentence stating what ended and when"}.
 
 skill: a reusable procedure, pitfall or fix discovered BY THE WORK of this turn (a command failed and another worked, a vendor needed a different syntax). Prefer "patch" on a skill the turn loaded or one under "AI skills" on the same subject; in a patch, "instructions" carries ONLY the new short bullets appended at the end. In "create", set a specific "category" (networking, backend, frontend, windows, devops, database, security, or geral) and "instructions" is the full markdown body: when to use, steps, pitfalls. Name the class of problem ("dmos-confirmed-commit"), never a ticket, a literal error message or a user file name. The description starts with "Use when" and includes short Portuguese and English trigger terms so search finds it in either language. A call "denied by this session's policy" is not a lesson: permissions change between sessions.
+
+"previous": how the turn under "Previous turn" went, judged ONLY by this turn's user message and by what this turn found.
+- "failed": the person says the same problem is still there, was not fixed, or that something the answer said or did is wrong; or this turn had to undo or redo it.
+- "worked": the person says it worked or praises the result, or reports a result that only exists if it did.
+- "unknown", the usual case: a new subject, a question, new data, "continue", "yes", a go-ahead for the next step, a request for something more. Silence about the result is not success.
+"skill": only for "failed", and only when an instruction of a skill listed in that turn's "Skills loaded" was itself wrong; copy its name. Otherwise leave it empty.
+
+Learn from both. What failed is worth more than what worked: when a stored fact or a skill line is what misled the turn, correct it ("update" the fact with what is true; "fix" the skill) instead of adding a second version beside it.
+- "fix": this turn PROVED a line of an AI skill wrong (the device refused it, the check failed, the person corrected it). "wrong" copies that ONE line exactly as it is in the skill; "instructions" is the line that takes its place, saying what works and, when it helps, what does not and where; empty removes the line. A command one device refuses may work on another model or version: then say which, do not delete.
 
 A turn that touched devices, servers or a project usually leaves at least one entity or project fact. An empty answer, {"memory":[],"skill":{"op":"none"}}, is right only when nothing durable came up."#;
 
@@ -422,7 +541,7 @@ pub struct Pass<'a> {
 pub struct Learned {
     /// `memória` or `skill`.
     pub kind: &'static str,
-    /// `add`, `update`, `create`, `patch` or `merge`.
+    /// `add`, `update`, `create`, `patch`, `fix`, `merge` or `retire`.
     pub op: &'static str,
     pub text: String,
     pub id: Option<i64>,
@@ -504,6 +623,10 @@ pub fn after_turn_with_nudge(
     };
     apply(&review, pass, &shown, &mut out);
     if let Some(lib) = pass.skills {
+        if let (Some(v), Some(p)) = (&review.previous, &digest.prior) {
+            score(v, p, lib, &mut out);
+        }
+        retire_unused(lib, zerith_skills::catalog::now_ms(), &mut out);
         match join_next(lib, reviewer, pass.session_id, false, cancel) {
             Ok(Some(j)) => out.learned.extend(j.learned()),
             Ok(None) => {}
@@ -673,12 +796,26 @@ pub enum SkillOp {
         name: String,
         instructions: String,
     },
+    /// Puts `instructions` in the place of the line `wrong`.
+    Fix {
+        name: String,
+        wrong: String,
+        instructions: String,
+    },
+}
+
+/// How the previous turn went; `skill` is the one that misled it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    Worked,
+    Failed { skill: Option<String> },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Review {
     pub memory: Vec<MemOp>,
     pub skill: Option<SkillOp>,
+    pub previous: Option<Verdict>,
 }
 
 /// Reads the reviewer's answer. Code fences and prose around the object are
@@ -725,6 +862,18 @@ pub fn parse_review(text: &str) -> Option<Review> {
         "patch" if !name.is_empty() && !instructions.is_empty() => {
             Some(SkillOp::Patch { name, instructions })
         }
+        "fix" if !name.is_empty() && !s(&sk["wrong"]).is_empty() => Some(SkillOp::Fix {
+            name,
+            wrong: s(&sk["wrong"]),
+            instructions,
+        }),
+        _ => None,
+    };
+    r.previous = match v["previous"]["result"].as_str() {
+        Some("worked") => Some(Verdict::Worked),
+        Some("failed") => Some(Verdict::Failed {
+            skill: Some(s(&v["previous"]["skill"])).filter(|n| !n.is_empty()),
+        }),
         _ => None,
     };
     Some(r)
@@ -761,6 +910,18 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
         }
     }
     turn.push_str(&format!("\n## Why review\n- {}\n", signals.join("\n- ")));
+    if let Some(p) = &d.prior {
+        turn = format!(
+            "# Previous turn (this turn's user message was written after its answer)\n## User message\n{}\n\n## Agent final answer\n{}\n## Skills loaded: {}\n\n{turn}",
+            clip(&p.user, 700),
+            clip(&p.answer, 900),
+            if p.skills_used.is_empty() {
+                "none".to_string()
+            } else {
+                p.skills_used.join(", ")
+            }
+        );
+    }
     let mut out = clip(&turn, DIGEST_CHARS);
 
     let mut shown = HashSet::new();
@@ -788,6 +949,18 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
             .map(|h| h.fact)
             .collect();
         facts.extend(zerith_memory::fusion::interleave_fuse(&[r_user, r_ans], 20));
+        // What the previous answer taught comes first: this turn is where it
+        // may turn out wrong.
+        if let Some(p) = &d.prior {
+            let of_prior = |f: &zerith_memory::Fact| {
+                f.session_id.as_deref() == Some(pass.session_id) && f.created_at >= p.at
+            };
+            let mut new: Vec<_> = mem.list(scope, 2000).unwrap_or_default();
+            new.retain(of_prior);
+            new.truncate(10);
+            new.append(&mut facts);
+            facts = new;
+        }
         out.push_str("\n# Existing memory\n");
         let mut any = false;
         for f in facts
@@ -830,12 +1003,17 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
     }
     if let Some(lib) = pass.skills {
         let rows = lib.manifest().map(|m| m.skills).unwrap_or_default();
-        let used: Vec<_> = rows
+        // The previous turn's too: a line of theirs may have just failed.
+        let prior = d.prior.iter().flat_map(|p| &p.skills_used);
+        let loaded: HashSet<String> = d
+            .skills_used
             .iter()
-            .filter(|s| d.skills_used.contains(&s.name))
+            .chain(prior)
+            .map(|n| lib.resolve(n))
             .collect();
+        let used: Vec<_> = rows.iter().filter(|s| loaded.contains(&s.name)).collect();
         if !used.is_empty() {
-            out.push_str("\n# Skills loaded this turn\n");
+            out.push_str("\n# Skills loaded in these turns\n");
             for s in &used {
                 out.push_str(&format!("- {}: {}\n", s.name, clip(&s.description, 160)));
             }
@@ -847,7 +1025,7 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
         let mut ai: Vec<_> = rows
             .iter()
             .filter(|s| s.source.starts_with(zerith_skills::author::AI_SOURCE))
-            .filter(|s| d.skills_used.contains(&s.name))
+            .filter(|s| loaded.contains(&s.name))
             .cloned()
             .collect();
         for s in zerith_skills::merge::closest_ai_skills(lib, &about, 20) {
@@ -855,17 +1033,17 @@ fn render(d: &TurnDigest, signals: &[&str], pass: &Pass) -> (String, HashSet<i64
                 ai.push(s);
             }
         }
-        out.push_str("\n# AI skills (can take a patch)\n");
+        out.push_str("\n# AI skills (can take a patch or a fix)\n");
         if ai.is_empty() {
             out.push_str("(none)\n");
         }
         for s in &ai {
             out.push_str(&format!("- {}: {}\n", s.name, clip(&s.description, 160)));
-            if d.skills_used.contains(&s.name) {
+            if loaded.contains(&s.name) {
                 if let Ok(body) = lib.load_body(&s.name) {
                     out.push_str(&format!(
                         "  corpo atual:\n{}\n",
-                        clip(skill_body(&body), 1200)
+                        clip(skill_body(&body), 6000)
                     ));
                 }
             }
@@ -890,6 +1068,71 @@ pub fn apply(review: &Review, pass: &Pass, shown: &HashSet<i64>, out: &mut Outco
     }
     if let (Some(lib), Some(op)) = (pass.skills, &review.skill) {
         apply_skill(op, lib, pass.session_id, out);
+    }
+}
+
+/// A skill of the model's that misled this many requests, and more than it
+/// helped, is turned off.
+const RETIRE_FAILED: u64 = 3;
+/// One that no request ever loaded in this long only makes the right one
+/// harder to pick.
+const RETIRE_UNUSED_MS: i64 = 45 * 24 * 60 * 60 * 1000;
+
+/// Scores the skills the previous turn loaded. A failure counts only against
+/// the skill whose instruction caused it.
+fn score(verdict: &Verdict, prior: &PriorTurn, lib: &Library, out: &mut Outcome) {
+    let used: HashSet<String> = prior.skills_used.iter().map(|n| lib.resolve(n)).collect();
+    let (names, worked) = match verdict {
+        Verdict::Worked => (used, true),
+        Verdict::Failed { skill } => {
+            let blamed = skill.as_deref().map(|n| lib.resolve(n));
+            (
+                blamed.into_iter().filter(|n| used.contains(n)).collect(),
+                false,
+            )
+        }
+    };
+    for name in names {
+        let Ok(Some(row)) = lib.record_outcome(&name, worked) else {
+            continue;
+        };
+        if row.source.starts_with(zerith_skills::author::AI_SOURCE)
+            && row.status == Status::Enabled
+            && row.failed >= RETIRE_FAILED
+            && row.failed > row.worked
+        {
+            let why = format!(
+                "errou em {} pedidos e acertou em {}",
+                row.failed, row.worked
+            );
+            retire(lib, &name, &why, out);
+        }
+    }
+}
+
+fn retire(lib: &Library, name: &str, why: &str, out: &mut Outcome) {
+    if lib.retire(name, why).is_ok() {
+        out.learned.push(Learned {
+            kind: "skill",
+            op: "retire",
+            text: format!("desligada: {why}"),
+            id: None,
+            name: Some(name.to_string()),
+            previous: None,
+        });
+    }
+}
+
+/// Turns off the model's skills that nothing ever used.
+fn retire_unused(lib: &Library, now: i64, out: &mut Outcome) {
+    let rows = lib.manifest().map(|m| m.skills).unwrap_or_default();
+    for r in rows.iter().filter(|r| {
+        r.source.starts_with(zerith_skills::author::AI_SOURCE)
+            && r.status == Status::Enabled
+            && r.use_count == 0
+            && now - r.installed_at > RETIRE_UNUSED_MS
+    }) {
+        retire(lib, &r.name, "nunca usada em 45 dias", out);
     }
 }
 
@@ -1128,6 +1371,66 @@ fn apply_skill(op: &SkillOp, lib: &Library, session: &str, out: &mut Outcome) {
                 Err(e) => out.refused.push(format!("{name}: {e}")),
             }
         }
+        SkillOp::Fix {
+            name,
+            wrong,
+            instructions,
+        } => {
+            let name = lib.resolve(&name);
+            if owner(&name) != Some(true) {
+                out.refused.push(format!(
+                    "{name}: só skills criadas pela IA são corrigidas sozinhas"
+                ));
+                return;
+            }
+            if let Some(why) = leaks_private_data(&instructions) {
+                out.refused.push(format!("{name}: a correção {why}"));
+                return;
+            }
+            let Ok(full) = lib.load_body(&name) else {
+                return;
+            };
+            let body = skill_body(&full).trim_end().to_string();
+            let wanted = norm(&wrong);
+            let mut hits = body
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| !wanted.is_empty() && norm(l) == wanted);
+            let (Some((at, old)), None) = (hits.next(), hits.next()) else {
+                out.refused
+                    .push(format!("{name}: a linha a corrigir não está na skill"));
+                return;
+            };
+            // The list mark and indent of the old line stay.
+            let mark: String = old
+                .chars()
+                .take_while(|c| c.is_whitespace() || "-*0123456789.)".contains(*c))
+                .collect();
+            let new = instructions
+                .trim()
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '*');
+            let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+            if new.is_empty() {
+                lines.remove(at);
+            } else {
+                lines[at] = format!("{mark}{}", new.replace('\n', " "));
+            }
+            match lib.update_ai_skill(&name, &lines.join("\n")) {
+                Ok(()) => out.learned.push(Learned {
+                    kind: "skill",
+                    op: "fix",
+                    text: if new.is_empty() {
+                        format!("tirou o que não funciona: {}", clip(old.trim(), 160))
+                    } else {
+                        clip(new, 200)
+                    },
+                    id: None,
+                    name: Some(name),
+                    previous: Some(body),
+                }),
+                Err(e) => out.refused.push(format!("{name}: {e}")),
+            }
+        }
         SkillOp::Patch { name, instructions } => {
             if owner(&name) != Some(true) {
                 out.refused.push(format!(
@@ -1162,14 +1465,21 @@ fn apply_skill(op: &SkillOp, lib: &Library, session: &str, out: &mut Outcome) {
                 return;
             }
             match lib.update_ai_skill(&name, &new_body) {
-                Ok(()) => out.learned.push(Learned {
-                    kind: "skill",
-                    op: "patch",
-                    text: clip(fresh.join(" ").trim(), 200),
-                    id: None,
-                    name: Some(name),
-                    previous: Some(body),
-                }),
+                Ok(()) => {
+                    // Turned off for never helping, and here it does again.
+                    let off = |r: &zerith_skills::Installed| r.name == name && r.retired.is_some();
+                    if rows.iter().any(off) {
+                        let _ = lib.set_status(&name, Status::Enabled);
+                    }
+                    out.learned.push(Learned {
+                        kind: "skill",
+                        op: "patch",
+                        text: clip(fresh.join(" ").trim(), 200),
+                        id: None,
+                        name: Some(name),
+                        previous: Some(body),
+                    })
+                }
                 Err(e) => out.refused.push(format!("{name}: {e}")),
             }
         }
@@ -1199,6 +1509,17 @@ pub fn undo(
             let lib = skills.ok_or("skills indisponíveis")?;
             match previous {
                 Some(p) => lib.update_ai_skill(name, p),
+                // Turned off, not written: undoing turns it on.
+                None if lib.manifest().is_ok_and(|m| {
+                    m.skills
+                        .iter()
+                        .any(|s| s.name == name && s.retired.is_some())
+                }) =>
+                {
+                    return lib
+                        .set_status(name, Status::Enabled)
+                        .map_err(|e| e.to_string())
+                }
                 None => lib.delete_ai_skill(name),
             }
             .map_err(|e| e.to_string())
@@ -1911,6 +2232,160 @@ mod tests {
         .unwrap();
         assert!(l.ai_created().unwrap().is_empty());
         assert!(undo("skill", None, Some("da-pessoa"), None, None, Some(&l)).is_err());
+    }
+
+    fn with_skill(l: &Library, name: &str, body: &str) {
+        let new = NewSkill {
+            name: name.into(),
+            description: "Use when reading an ONT".into(),
+            instructions: body.into(),
+            ..NewSkill::default()
+        };
+        l.create_ai_skill(&new, "s").unwrap();
+        l.set_status(name, Status::Enabled).unwrap();
+    }
+
+    fn after_failure(skill: &str, user: &str) -> TurnDigest {
+        let mut d = TurnDigest::new(user);
+        d.prior = Some(PriorTurn {
+            user: "veja o sinal da ONT".into(),
+            answer: "O sinal está bom.".into(),
+            skills_used: vec![skill.into()],
+            at: 0,
+        });
+        d
+    }
+
+    #[test]
+    fn a_wrong_line_is_replaced_and_a_skill_that_keeps_failing_is_turned_off() {
+        let l = lib("hindsight");
+        with_skill(
+            &l,
+            "ont-sinal",
+            "# Sinal\n\n1. Rode `show onu power`.\n2. Abaixo de -27 dBm, limpe o conector.",
+        );
+        let pass = Pass {
+            memory: None,
+            skills: Some(&l),
+            session_id: "s",
+        };
+        let row = || {
+            let m = l.manifest().unwrap();
+            m.skills
+                .into_iter()
+                .find(|s| s.name == "ont-sinal")
+                .unwrap()
+        };
+        let d = after_failure("ont-sinal", "não funcionou, o comando não existe");
+        assert!(gate(&d).iter().any(|w| w.contains("resposta anterior")));
+        let (text, _) = render(&d, &["x"], &pass);
+        assert!(text.contains("# Previous turn") && text.contains("Skills loaded: ont-sinal"));
+        assert!(
+            text.contains("show onu power"),
+            "its text is there to fix: {text}"
+        );
+
+        let fix = Canned::new(
+            r#"{"previous":{"result":"failed","skill":"ont-sinal"},"skill":{"op":"fix","name":"ont-sinal","wrong":"1. Rode `show onu power`.","instructions":"Rode `show gpon onu <serial> summary` (`show onu power` não existe na CGP.30-2)."}}"#,
+        );
+        let out = after_turn(&d, &pass, &fix, &Cancel::default());
+        assert_eq!(out.learned[0].op, "fix", "{out:?}");
+        let body = l.skill_body("ont-sinal").unwrap();
+        assert!(
+            body.contains("\n1. Rode `show gpon onu <serial> summary`"),
+            "{body}"
+        );
+        assert!(body.contains("2. Abaixo de -27"), "the rest stays: {body}");
+        assert!(!body.contains("1. Rode `show onu power`"), "{body}");
+        assert_eq!((row().worked, row().failed), (0, 1));
+
+        // A failure nobody pins on the skill does not count against it.
+        let other = Canned::new(r#"{"previous":{"result":"failed","skill":""}}"#);
+        after_turn(&d, &pass, &other, &Cancel::default());
+        assert_eq!(row().failed, 1);
+        let good = Canned::new(r#"{"previous":{"result":"worked","skill":""}}"#);
+        after_turn(&d, &pass, &good, &Cancel::default());
+        assert_eq!(row().worked, 1);
+
+        let bad = Canned::new(r#"{"previous":{"result":"failed","skill":"ont-sinal"}}"#);
+        assert!(after_turn(&d, &pass, &bad, &Cancel::default())
+            .learned
+            .is_empty());
+        let out = after_turn(&d, &pass, &bad, &Cancel::default());
+        assert_eq!(out.learned[0].op, "retire", "{out:?}");
+        assert!(l.enabled().unwrap().is_empty());
+        // Undoing turns it on, with a clean slate, instead of deleting it.
+        undo("skill", None, Some("ont-sinal"), None, None, Some(&l)).unwrap();
+        assert_eq!((row().status, row().failed), (Status::Enabled, 0));
+    }
+
+    #[test]
+    fn a_fix_needs_the_exact_line_and_an_ai_skill() {
+        let l = lib("fix-exact");
+        with_skill(&l, "ont-sinal", "- use a\n- use b");
+        let pass = Pass {
+            memory: None,
+            skills: Some(&l),
+            session_id: "s",
+        };
+        let d = after_failure("ont-sinal", "não funcionou");
+        let miss = Canned::new(
+            r#"{"skill":{"op":"fix","name":"ont-sinal","wrong":"- use c","instructions":"use d"}}"#,
+        );
+        let out = after_turn(&d, &pass, &miss, &Cancel::default());
+        assert!(out.learned.is_empty() && out.refused[0].contains("não está na skill"));
+        let gone = Canned::new(
+            r#"{"skill":{"op":"fix","name":"ont-sinal","wrong":"- use b","instructions":""}}"#,
+        );
+        let out = after_turn(&d, &pass, &gone, &Cancel::default());
+        assert!(out.learned[0].text.starts_with("tirou"), "{out:?}");
+        assert_eq!(l.skill_body("ont-sinal").unwrap().trim(), "- use a");
+    }
+
+    #[test]
+    fn unused_skills_go_off_after_a_while_and_used_ones_stay() {
+        let l = lib("unused");
+        with_skill(&l, "nunca-usada", "- x");
+        with_skill(&l, "usada", "- y");
+        l.record_use("usada").unwrap();
+        let mut out = Outcome::default();
+        let now = zerith_skills::catalog::now_ms();
+        retire_unused(&l, now, &mut out);
+        assert!(out.learned.is_empty());
+        retire_unused(&l, now + RETIRE_UNUSED_MS + 60_000, &mut out);
+        assert_eq!(out.learned.len(), 1);
+        assert_eq!(out.learned[0].name.as_deref(), Some("nunca-usada"));
+    }
+
+    #[test]
+    fn the_previous_turn_comes_from_the_stored_conversation() {
+        use zerith_sessions::{NewMessage, Role, SessionSource};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch/learn-prior");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("z.db")).unwrap();
+        let sid = store.create_session("t", SessionSource::Native).unwrap().id;
+        let add = |role, text: &str, calls: Option<Value>, raw: Option<Value>| {
+            let mut m = NewMessage::new(role, text);
+            m.tool_calls = calls;
+            m.raw = raw;
+            store.append(&sid, &m).unwrap();
+        };
+        add(Role::User, "veja a ONT", None, None);
+        assert_eq!(prior_turn(&store, &sid), None);
+        let call = json!([{"id": "1", "function": {"name": "skill", "arguments": "{\"name\":\"ont-sinal\"}"}}]);
+        add(Role::Assistant, "", Some(call), None);
+        add(Role::User, "aviso", None, Some(json!({"monitor": true})));
+        add(Role::Assistant, "sinal bom", None, None);
+        add(Role::User, "não funcionou", None, None);
+        add(Role::Assistant, "corrigido", None, None);
+        let p = prior_turn(&store, &sid).unwrap();
+        assert_eq!(
+            (p.user.as_str(), p.answer.as_str()),
+            ("veja a ONT", "sinal bom")
+        );
+        assert_eq!(p.skills_used, ["ont-sinal"]);
     }
 
     #[test]

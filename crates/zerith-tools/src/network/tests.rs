@@ -3254,6 +3254,9 @@ fn net_change_builds_vendor_tx_plans_evaluates_checks_and_respects_dry_run() {
         Some("comando inválido")
     );
     assert_eq!(refused_before("term-other", "show ip arp"), None);
+    // It was accepted since: the note is gone.
+    forget_refused("term-refused", "show ip arp");
+    assert_eq!(refused_before("term-refused", "show ip arp"), None);
     // A session with no known vendor keeps its own memory.
     assert_eq!(refused_scope("term-refused"), "session:term-refused");
     // What survives a restart: vendor scopes only, with their labels.

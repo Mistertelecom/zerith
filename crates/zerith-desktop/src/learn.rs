@@ -43,9 +43,11 @@ pub fn spawn(job: Job) {
         return;
     }
     std::thread::spawn(move || {
+        let mut job = job;
         let Ok(store) = Store::open(&job.db) else {
             return;
         };
+        job.digest.prior = learn::prior_turn(&store, &job.session_id);
         if store.session(&job.session_id).ok().flatten().is_none() {
             return;
         }

@@ -866,6 +866,10 @@ pub fn learn_after(
     if !settings.learning.enabled {
         return Vec::new();
     }
+    let digest = &learn::TurnDigest {
+        prior: learn::prior_turn(store, session_id),
+        ..digest.clone()
+    };
     let signals = learn::gate(digest);
     let nudge = learn::due_nudge(store, session_id, digest);
     if signals.is_empty() && nudge.is_none() {

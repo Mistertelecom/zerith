@@ -17,6 +17,8 @@ serde = { workspace = true }
 serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
+# `read_file` on a SQLite database; the version the sessions already use.
+rusqlite = { workspace = true, features = ["limits"] }
 walkdir = "2"
 # Already in Cargo.lock (through other crates): grep patterns.
 regex = "1"
@@ -83,7 +85,7 @@ ipnet = "2"
 
 [target.'cfg(windows)'.dependencies]
 # ConPTY for `terminal_*` (already in Cargo.lock through zerith-security).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }
 # `desktop_inspect`: UI Automation, background window capture and the
 # Windows OCR engine (already in Cargo.lock through Tauri).
 windows = { version = "0.62", features = [

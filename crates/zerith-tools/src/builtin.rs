@@ -11,6 +11,7 @@ use crate::{CallCtx, Exec, Permission, Result, Tool, ToolError, ToolSpec};
 
 mod edit;
 mod search;
+mod sqlite;
 
 pub(crate) use edit::reindent_replacement;
 pub(crate) use search::{file_glob, project_tags, walk_files, FileSyms, Sym};
@@ -121,12 +122,13 @@ pub(crate) fn all() -> Vec<Box<dyn crate::Tool>> {
     vec![
         tool(
             "read_file",
-            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê PDFs (página por página), planilhas Excel/OpenDocument (.xlsx, .xls, .xlsb, .xlsm, .ods) em tabelas Markdown (com `sheet`, `offset` e `limit`) e documentos Word (.docx).",
+            "Lê um arquivo de texto. Devolve linhas numeradas; use offset/limit para arquivos grandes. offset negativo lê as últimas N linhas. outline: true lista só as assinaturas (funções, classes, structs) com a linha, sem o corpo. Também lê PDFs (página por página), planilhas Excel/OpenDocument (.xlsx, .xls, .xlsb, .xlsm, .ods) em tabelas Markdown (com `sheet`, `offset` e `limit`) e documentos Word (.docx). Banco SQLite: sem `sql` mostra tabelas e colunas; com `sql` devolve as linhas da consulta, sem script e só leitura.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "primeira linha (1 = início); negativo = últimas N linhas"},
                 "limit": {"type": "integer", "description": "máximo de linhas (padrão 2000; 200 em planilhas)"},
                 "sheet": {"type": "string", "description": "opcional: nome da aba ao ler planilhas (.xlsx, .xls, .xlsb, .xlsm, .ods)"},
+                "sql": {"type": "string", "description": "consulta (SELECT) quando o arquivo é um banco SQLite"},
                 "outline": {"type": "boolean", "description": "lista só os símbolos do arquivo, com a linha"},
                 "symbol": {"type": "string", "description": "Read only this definition (function, method, class, struct...) instead of offset/limit: `name`, or `Parent.name` to pick the one inside a class/impl. Rust, Python, JS/TS, Go, C/C++."}
             }, "required": ["path"]}),
@@ -1154,6 +1156,14 @@ fn read_file(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String>
         exec.host.note_read(&path);
         return read_docx(&path, args);
     }
+    if file_len >= sqlite::MAGIC.len() as u64 {
+        use std::io::Read;
+        let mut head = [0u8; 16];
+        std::fs::File::open(&path)?.read_exact(&mut head)?;
+        if head == *sqlite::MAGIC {
+            return sqlite::read(&path, args, exec, READ_TOTAL_CHARS);
+        }
+    }
     if file_len > LARGE_READ_BYTES {
         use std::io::Read;
         let mut sniff = vec![0u8; BINARY_SNIFF_BYTES];
@@ -2022,6 +2032,21 @@ fn recursive_search_hint(cmd: &str) -> Option<&'static str> {
     )
 }
 
+/// A script written only to query a local SQLite file: 453 of 461 in a week
+/// just read, at some 700 characters each.
+fn sqlite_script_hint(cmd: &str) -> Option<&'static str> {
+    let low = cmd.to_ascii_lowercase();
+    let queries = low.contains("import sqlite3") || low.trim_start().starts_with("sqlite3 ");
+    let writes = [
+        "insert ", "update ", "delete ", "create ", "drop ", "alter ",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    (queries && !writes && !low.contains("ssh ") && low.contains("select ")).then_some(
+        "[nota: para consultar um banco SQLite deste computador, `read_file` com `path` e `sql` devolve as linhas direto, sem script.]",
+    )
+}
+
 /// `user@host` or `host` a hand-made `ssh`/`plink` logs in to, first one.
 fn ssh_target(cmd: &str) -> Option<String> {
     let words: Vec<&str> = cmd.split_whitespace().collect();
@@ -2069,7 +2094,7 @@ fn repeated_ssh_hint(cmd: &str, session: Option<&str>) -> Option<String> {
     };
     (n >= 2).then(|| {
         format!(
-            "[nota: {n}º ssh a `{host}` nesta sessão, cada um com login novo. Para um equipamento, `net_connect` mantém a sessão aberta e a reaproveita (cadastre o host, ou ele como `jump_host`, em net_inventory). Para um script longo nesse servidor, use `run_in_background: true`.]"
+            "[nota: {n}º ssh a `{host}` nesta sessão, cada um com login novo. Para um equipamento, `net_connect` mantém a sessão aberta e a reaproveita (cadastre o host, ou ele como `jump_host`, em net_inventory). Para ler ou alterar o código de um projeto nesse servidor, `remote_project` traz uma cópia para cá. Para um script longo, use `run_in_background: true`.]"
         )
     })
 }
@@ -2609,6 +2634,7 @@ fn shell_exec(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>, tool_call: bool)
         wait_loop_hint(cmd),
         recursive_search_hint(cmd),
         hand_browser_hint(cmd),
+        sqlite_script_hint(cmd),
         gui_thread_hint(&text),
         // The GUI note is the more specific one for the same slowness.
         slow_gui_test_hint(cmd, started.elapsed())
@@ -3226,6 +3252,20 @@ jump_host = "198.18.10.1"
         );
         // Another session counts on its own.
         assert!(repeated_ssh_hint(vps, Some("other-sess")).is_none());
+    }
+
+    #[test]
+    fn a_script_that_only_queries_sqlite_gets_the_note() {
+        use super::sqlite_script_hint as hint;
+        assert!(hint("python -c \"import sqlite3; c.execute('SELECT 1 FROM t')\"").is_some());
+        assert!(hint("sqlite3 a.db 'select * from t'").is_some());
+        for cmd in [
+            "ssh root@h \"sqlite3 a.db 'select 1'\"",
+            "python -c \"import sqlite3; c.execute('UPDATE t SET a = (select 1)')\"",
+            "cargo test sqlite",
+        ] {
+            assert!(hint(cmd).is_none(), "{cmd}");
+        }
     }
 
     #[test]

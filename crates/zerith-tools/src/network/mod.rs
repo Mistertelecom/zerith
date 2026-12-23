@@ -3148,27 +3148,14 @@ pub struct SystemTunnel {
 }
 
 /// The WireGuard tunnels up on this machine. Windows: the adapters named
-/// "WireGuard Tunnel" and their IPv4 routes. Linux/macOS: `wg show
+/// "WireGuard Tunnel" and their IPv4 routes, asked of the system itself
+/// (PowerShell took over a second). Linux/macOS: `wg show
 /// interfaces` and `ip -4 route show dev <if>`.
 pub fn system_wireguard_tunnels() -> Vec<SystemTunnel> {
-    let raw = if cfg!(windows) {
-        let ps = "foreach ($a in Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -match 'WireGuard' -and $_.Status -eq 'Up' }) { \
-                  $ip = (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; \
-                  $r = (Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.DestinationPrefix }) -join ','; \
-                  '{0}|{1}|{2}' -f $a.Name, $ip, $r }";
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
-    } else {
+    #[cfg(windows)]
+    let raw = win_tunnels::rows().join("\n");
+    #[cfg(not(windows))]
+    let raw = {
         let names = std::process::Command::new("wg")
             .args(["show", "interfaces"])
             .output()
@@ -6985,6 +6972,8 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 mod until;
+#[cfg(windows)]
+mod win_tunnels;
 
 pub use diff::{compute_hierarchical_net_diff, sanitize_config_line_on_demand};
 use diff::{load_config_input, net_diff};

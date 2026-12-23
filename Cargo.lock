@@ -8327,6 +8327,7 @@ dependencies = [
  "pdf-extract",
  "quick-xml",
  "regex",
+ "rusqlite",
  "russh",
  "russh-sftp",
  "rustls",

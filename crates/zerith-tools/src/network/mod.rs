@@ -3106,6 +3106,7 @@ pub(crate) fn all() -> Vec<Box<dyn Tool>> {
             json!({"type": "object", "properties": {
                 "id": {"type": "string", "description": "ID do terminal aberto via net_connect (ex.: term-1); opcional em dry_run"},
                 "vendor": {"type": "string", "description": "vendor explícito opcional (senão usa o do terminal)"},
+                "device": {"type": "string", "description": "com dry_run, sem terminal: equipamento do inventário (`Cliente/nome`). `commands_check` diz o que ele já aceitou ou recusou de cada comando; use em templates e código que enviam comandos (aceita marcadores como `{slot}`)"},
                 "pre_checks": {"type": "array", "items": {"type": "string"}, "description": "comandos read-only de referência antes da mudança"},
                 "config_commands": {"type": "array", "items": {"type": "string"}, "description": "comandos de configuração a aplicar na transação; o Zerith entra e sai do modo de configuração sozinho (não mande `configure terminal`/`end`)"},
                 "post_checks": {"type": "array", "items": {"type": "string"}, "description": "comandos de verificação pós-mudança"},
@@ -4380,6 +4381,27 @@ fn run_change_commands(
     Ok((rows, None))
 }
 
+/// Where the network tools save configuration backups.
+fn backups_root(workspace: &Path) -> std::path::PathBuf {
+    zerith_core::Settings::load(&zerith_core::Paths::resolve(), Some(workspace))
+        .settings
+        .network
+        .backups_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| workspace.join("backups"))
+}
+
+/// The last saved configuration of `dev`, by the tools or by the app.
+fn last_backup(dev: &DeviceEntry, workspace: &Path) -> Option<String> {
+    let app = zerith_core::Paths::resolve().root().join("backups");
+    [backups_root(workspace), app].iter().find_map(|root| {
+        std::fs::read_to_string(live::device_backup_dir(root, dev).join("latest.cfg")).ok()
+    })
+}
+
 fn net_change(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<String> {
     let lent = std::cell::Cell::new(None);
     let out = net_change_with(args, ctx, exec, &lent)?;
@@ -4438,8 +4460,19 @@ fn net_change_with(
     let per_cmd_secs = args["timeout_secs"].as_u64().unwrap_or(20).clamp(2, 300);
 
     let id = opt_str(args, "id");
+    // Only the check names a device: a change goes to an open terminal.
+    let device = opt_str(args, "device")
+        .filter(|_| dry_run)
+        .map(|d| {
+            let root = zerith_core::Paths::resolve().root().to_path_buf();
+            let inv = load_inventory(ctx.workspace, Some(&root))?;
+            find_inventory_device(&inv, d, None)
+        })
+        .transpose()
+        .map_err(ToolError::Failed)?;
     let vendor = opt_str(args, "vendor")
         .and_then(Vendor::parse)
+        .or_else(|| device.as_ref().map(|d| d.vendor))
         .or_else(|| {
             id.and_then(terminal::terminal_meta)
                 .and_then(|(v, _, _)| v)
@@ -4501,13 +4534,23 @@ fn net_change_with(
     }
 
     if dry_run {
-        return serde_json::to_string_pretty(&json!({
+        let mut out = json!({
             "status": "dry_run",
             "plan": plan,
             "snapshot_commands": snap_cmds,
             "warning": no_rollback,
-        }))
-        .map_err(|e| ToolError::Failed(e.to_string()));
+        });
+        let named = device
+            .as_ref()
+            .map(DeviceEntry::display_qualified_name)
+            .or_else(|| terminal::terminal_meta(id?)?.1);
+        if let Some(name) = named {
+            let backup = device.as_ref().and_then(|d| last_backup(d, ctx.workspace));
+            let mut cmds = config_commands.clone();
+            cmds.extend(explicit_rollback.iter().chain(&post_checks).cloned());
+            out["commands_check"] = cli_known::check(&name, vendor, &cmds, backup.as_deref());
+        }
+        return serde_json::to_string_pretty(&out).map_err(|e| ToolError::Failed(e.to_string()));
     }
     if let Some(why) = no_rollback {
         return Err(ToolError::BadArguments(why));
@@ -6833,8 +6876,13 @@ pub(crate) fn heed(
         return (refused.filter(|w| !w.contains("incompleto")), String::new());
     }
     let Some(why) = refused else {
-        if alive {
+        // Still running or out of step is not an answer yet.
+        if alive
+            && !out.contains(terminal::STILL_RUNNING_NOTE)
+            && !out.contains(terminal::UNSYNCED_NOTE)
+        {
             forget_refused(id, cmd);
+            cli_known::accepted(id, vendor, cmd, out);
         }
         return (None, String::new());
     };
@@ -6847,6 +6895,7 @@ pub(crate) fn heed(
     }
     note.push_str(&cli_help::hint(id, vendor, cmd));
     remember_refused(id, cmd, why);
+    cli_known::refused(id, vendor, cmd, why);
     (refused, note)
 }
 
@@ -7010,6 +7059,8 @@ fn run_batch(args: &Value, ctx: &CallCtx<'_>, exec: &Exec<'_>) -> Result<Batch> 
 }
 
 mod cli_help;
+mod cli_known;
+pub use cli_known::writes_device_commands;
 mod config_mode;
 mod diff;
 pub mod dns;

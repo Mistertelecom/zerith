@@ -274,6 +274,46 @@ fn what_the_help_listed_comes_back_with_a_refused_command() {
     });
 }
 
+/// What a device takes and refuses in a terminal is what the check of code
+/// for it answers with later, without a session and without sending.
+#[test]
+fn a_device_teaches_the_check_of_the_code_written_for_it() {
+    with_olt(|id, ctx, exec, seen| {
+        batch(
+            id,
+            ctx,
+            exec,
+            json!(["interface gpon-olt_1/2/3", "show gpon sinal hwtc12345678"]),
+        );
+        let sent = seen().ran.len();
+        let t = Instant::now();
+        let out = net_change(
+            &json!({"id": id, "dry_run": true, "config_commands": [
+                "interface gpon-olt_1/{slot}/{pon}",
+                "interface gpon_olt-1/{slot}/{pon}",
+                "show gpon sinal %s",
+                "show gpon potencia 1"
+            ]}),
+            ctx,
+            exec,
+        )
+        .unwrap();
+        println!(
+            "MEDIDA conferencia: {:.1} ms",
+            t.elapsed().as_secs_f32() * 1e3
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let c = &v["commands_check"];
+        assert_eq!(c["accepted_before"], "1 de 4", "{out}");
+        assert_eq!(c["problems"], 2, "{out}");
+        assert!(
+            out.contains("este equipamento usa `interface gpon-olt_#`"),
+            "{out}"
+        );
+        assert_eq!(seen().ran.len(), sent, "nothing was sent");
+    });
+}
+
 #[test]
 fn a_quiet_save_is_waited_for_before_the_next_command() {
     with_olt(|id, ctx, exec, seen| {

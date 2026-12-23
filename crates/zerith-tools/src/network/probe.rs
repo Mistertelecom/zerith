@@ -1398,16 +1398,7 @@ pub(super) fn backup_one_terminal_inner(
         .or(snap.host.as_deref())
         .unwrap_or(&snap.id);
     let dev_dir = sanitize_path_component(dev_raw);
-    let backups_root =
-        zerith_core::Settings::load(&zerith_core::Paths::resolve(), Some(ctx.workspace))
-            .settings
-            .network
-            .backups_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| ctx.workspace.join("backups"));
+    let backups_root = super::backups_root(ctx.workspace);
     let dir = backups_root.join(&client_dir).join(&dev_dir);
     let vendor = snap.vendor.as_deref().and_then(Vendor::parse);
     let (latest_path, history_path, diff_summary) = write_validated_backup(&dir, &cfg_out, vendor)?;

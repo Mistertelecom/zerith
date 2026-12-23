@@ -962,6 +962,9 @@ fn turn_body(
     // already sent back once to verify them (verify-on-stop).
     let mut unverified: Vec<String> = Vec::new();
     let mut verify_nudged = false;
+    // Code that types into network equipment was written and nobody compared
+    // its commands with what the device takes.
+    let (mut device_code, mut device_nudged) = (false, false);
     // Screen files edited since the last look, and whether the turn was
     // already sent back once to look at them.
     let mut unseen: Vec<String> = Vec::new();
@@ -1629,9 +1632,10 @@ fn turn_body(
             // One note for both gaps, so they cost one extra request.
             let check = !verify_nudged && !unverified.is_empty();
             let look = !look_nudged && !unseen.is_empty();
+            let device = !device_nudged && device_code;
             if step < max_steps
                 && !asked
-                && (check || look)
+                && (check || look || device)
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
                 let mut parts = Vec::new();
@@ -1645,6 +1649,10 @@ fn turn_body(
                 if look {
                     look_nudged = true;
                     parts.push(look_nudge(&unseen));
+                }
+                if device {
+                    device_nudged = true;
+                    parts.push(DEVICE_NUDGE.to_string());
                 }
                 let msg = parts.join("\n\n");
                 let id = store.append(
@@ -2053,6 +2061,14 @@ fn turn_body(
                         &cwd,
                         &mut unverified,
                     );
+                }
+                if outcome.ok && !is_root_orchestrator && !device_nudged {
+                    let args = p_args(&call.arguments);
+                    if call.name == "net_change" && args["dry_run"].as_bool() == Some(true) {
+                        device_code = false;
+                    } else if zerith_tools::network::writes_device_commands(&call.name, &args) {
+                        device_code = true;
+                    }
                 }
                 if outcome.ok && !is_root_orchestrator {
                     track_visual(&call.name, &p_args(&call.arguments), &mut unseen);
@@ -3287,6 +3303,12 @@ fn delivery_note(step: usize, elapsed: std::time::Duration) -> Option<String> {
         )
     })
 }
+
+/// What the model reads after writing code that sends commands to network
+/// equipment, once per turn. A fix was once delivered as tested with only the
+/// provisioning tried: the removal beside it still spoke another family's
+/// syntax, and the client found out.
+const DEVICE_NUDGE: &str = "[Comandos de equipamento] O código deste pedido envia comandos a equipamentos de rede. Antes de entregar, confira com `net_change` (`dry_run: true`, `device`, `config_commands`) os comandos de TODAS as ações que ele oferece a cada modelo afetado (provisionar, desprovisionar, reprovisionar, consultar), inclusive os que já existiam em templates ou no banco, não só o que foi pedido. Nada é enviado ao equipamento. Corrija o que vier como recusado ou de escrita diferente; o que vier como nunca visto, confirme com uma leitura ou diga no relatório que não foi confirmado. Sua próxima resposta substitui a anterior: repita o relatório completo com o resultado.\n[aviso automático do Zerith, não escrito pelo usuário]";
 
 /// What sends the model back to verify. Shown once per turn.
 fn verify_nudge(files: &[String], affected: &[String]) -> String {

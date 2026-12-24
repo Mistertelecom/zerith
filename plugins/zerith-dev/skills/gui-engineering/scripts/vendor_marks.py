@@ -27,13 +27,6 @@ def vendor(*hints):
     return None
 
 
-def _visible(color, dark):
-    c = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-    r, g, b = (x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c)
-    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    return (lum + 0.05) / 0.058 >= 3 if dark else 1.05 / (lum + 0.05) >= 3
-
-
 def vendor_svg(hint, dark=False):
     v = vendor(hint)
     if not v or "initials" in v:
@@ -41,7 +34,7 @@ def vendor_svg(hint, dark=False):
     svg = (DIR / f"{v['id']}.svg").read_text(encoding="utf-8")
     if v.get("ownColors"):
         return svg
-    color = v["color"] if _visible(v["color"], dark) else ("#e9eaee" if dark else "#1b1d22")
+    color = v["dark" if dark else "light"]
     head, body = re.match(r"([\s\S]*?<svg[^>]*>)([\s\S]*)", svg).groups()
     head = re.sub(r'\sfill="[^"]*"', "", head).replace("<svg ", f'<svg fill="{color}" ', 1)
     if v.get("flat"):

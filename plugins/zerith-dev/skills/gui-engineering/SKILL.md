@@ -88,7 +88,7 @@ Toda tela que mostra roteador, switch, OLT, ONT, rádio, servidor ou firewall tr
 Regras:
 - **Passe primeiro o campo de fabricante do dado**, depois modelo e nome. Um palpite pelo nome não vale mais que o cadastro.
 - **Fabricante desconhecido mostra o ícone do tipo** (`deviceBadge` já faz isso). Nunca ponha o logo de outro fabricante nem deixe buraco.
-- Um símbolo por equipamento, do mesmo tamanho na lista inteira: 20–24 px em tabela, 32 em cartão, 40–48 no detalhe. A cor do símbolo é a da marca; não pinte com a cor do estado. O estado fica ao lado.
+- Um símbolo por equipamento, do mesmo tamanho na lista inteira: 20–24 px em tabela, 32 em cartão, 40–48 no detalhe. A cor do símbolo é a da marca, já no tom certo para cada tema; não pinte com a cor do estado, não deixe branco e não ponha quadro branco atrás. O estado fica ao lado.
 - Símbolo não substitui texto: nome e modelo continuam escritos.
 - Projeto que já tem um componente de fabricante usa o dele; complete o que faltar com estes arquivos.
 - São 46 fabricantes. Para incluir outro: use o arquivo oficial se houver licença; se não, desenhe a partir do logo original (quadro de 24×24, forma cheia numa cor só, só o elemento que se reconhece em 20 px, sem o nome por extenso). Salve em `assets/vendors/<id>.svg`, acrescente a linha com a cor da marca em `vendors.json` e rode `node scripts/build-vendor-marks.mjs`. Compare com o original em 20 e 32 px, nos dois temas.

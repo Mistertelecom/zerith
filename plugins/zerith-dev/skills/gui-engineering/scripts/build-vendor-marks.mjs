@@ -21,6 +21,28 @@ const contrast = (a, b) => {
   return (x + 0.05) / (y + 0.05);
 };
 
+// The brand colour in a tone that reads on `bg`: same hue, lighter on a dark
+// background and darker on a light one. Never plain white or black.
+function tone(hex, bg, need) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const [max, min] = [Math.max(r, g, b), Math.min(r, g, b)];
+  const d = max - min;
+  let l = (max + min) / 2;
+  const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
+  const h = !d ? 0 : max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  const step = lum(bg) < 0.2 ? 0.01 : -0.01;
+  let out = hex.toLowerCase();
+  while (contrast(out, bg) < need) {
+    l += step;
+    const a = s * Math.min(l, 1 - l);
+    out = "#" + [0, 8, 4].map((n) => {
+      const k = (n + h * 2) % 12;
+      return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, "0");
+    }).join("");
+  }
+  return out;
+}
+
 function clean(id, svg) {
   svg = svg
     .replace(/<\?xml[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->|<metadata[\s\S]*?<\/metadata>|<title>[\s\S]*?<\/title>/g, "")
@@ -50,10 +72,10 @@ for (const v of vendors) {
     if (!v.ownColors) {
       // "flat": the file paints itself in the one brand colour; drop it.
       if (v.flat) e.inner = e.inner.replace(/\sfill="#\w+"/g, "");
-      // The brand colour, or the text colour where it would disappear.
-      e.light = contrast(v.color, "#ffffff") >= 3 ? v.color : "";
-      e.dark = contrast(v.color, "#15171c") >= 3 ? v.color : "";
     }
+    // Python reads these two from vendors.json: written back below.
+    e.light = v.light = tone(v.color, "#ffffff", 3);
+    e.dark = v.dark = tone(v.darkFrom ?? v.color, "#15171c", 4.5);
   } else e.initials = v.initials;
   if (!e.inner && !e.initials) throw new Error(`${v.id}: no symbol and no initials`);
   out[v.id] = e;
@@ -61,4 +83,5 @@ for (const v of vendors) {
 if (files.size) throw new Error(`not in vendors.json: ${[...files]}`);
 const src = readFileSync(join(assets, "vendor-marks.src.js"), "utf8");
 writeFileSync(join(assets, "vendor-marks.js"), src.replace("/*VENDORS*/{}", () => JSON.stringify(out)));
+writeFileSync(join(dir, "vendors.json"), `[\n${vendors.map((v) => "  " + JSON.stringify(v)).join(",\n")}\n]\n`);
 console.log(`${vendors.length} vendors, ${vendors.filter((v) => out[v.id].inner).length} with a symbol`);

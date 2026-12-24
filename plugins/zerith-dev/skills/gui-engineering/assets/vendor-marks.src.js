@@ -30,7 +30,7 @@
 
   const wrap = (inner, name, o) => {
     const cls = ["vm", o.tile && "vm-tile", o.mono && "vm-one", o.wide && "vm-wide", o.className].filter(Boolean).join(" ");
-    const vis = `<span class="${esc(cls)}" style="--vm:${+o.size || 20}px" ${o.label ? 'aria-hidden="true"' : `role="img" aria-label="${esc(name)}"`} title="${esc(name)}">${inner}</span>`;
+    const vis = `<span class="${esc(cls)}" style="--vm:${+o.size || 20}px${o.tint || ""}" ${o.label ? 'aria-hidden="true"' : `role="img" aria-label="${esc(name)}"`} title="${esc(name)}">${inner}</span>`;
     return o.label ? `<span class="vm-row">${vis}<span>${esc(o.label === true ? name : o.label)}</span></span>` : vis;
   };
 
@@ -39,9 +39,10 @@
     if (!id) return "";
     const v = V[id];
     if (!v.inner) return wrap(`<b>${esc(v.initials)}</b>`, v.name, { ...o, tile: true });
-    // A wide wordmark keeps its shape inside the same square.
-    const color = v.light === undefined ? "" : ` style="--vm-l:${v.light || "currentColor"};--vm-d:${v.dark || "currentColor"}"`;
-    return wrap(`<svg viewBox="${v.box}" fill="currentColor" aria-hidden="true"${color}>${v.inner}</svg>`, v.name, { ...o, wide: v.wide });
+    // The brand colour, in the tone that reads on each theme. The tile takes a
+    // faint tint of it.
+    const tint = `;--vm-l:${v.light};--vm-d:${v.dark}`;
+    return wrap(`<svg viewBox="${v.box}" fill="currentColor" aria-hidden="true">${v.inner}</svg>`, v.name, { ...o, wide: v.wide, tint });
   }
 
   const D = {
@@ -59,7 +60,7 @@
 
   function deviceIcon(type, o = {}) {
     const t = D[type] ? type : "device";
-    return wrap(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${D[t]}</svg>`, NAMES[t], o);
+    return wrap(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${D[t]}</svg>`, NAMES[t], { ...o, tint: ";--vm-l:var(--vm-n);--vm-d:var(--vm-n)" });
   }
 
   function deviceBadge(d = {}, o = {}) {
@@ -68,11 +69,12 @@
   }
 
   const css = `.vm{display:inline-grid;place-items:center;flex:none;width:var(--vm);height:var(--vm);line-height:0;vertical-align:middle}
-.vm svg{width:100%;height:100%;color:var(--vm-l,currentColor)}
-:is([data-theme=dark],.dark) .vm svg{color:var(--vm-d,currentColor)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light],.light) .vm svg{color:var(--vm-d,currentColor)}}
-.vm.vm-one svg{color:inherit!important}
-.vm-tile{border-radius:calc(var(--vm)*.25);background:color-mix(in srgb,currentColor 7%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 12%,transparent)}
+.vm{--vm-n:color-mix(in srgb,currentColor 62%,transparent);--vm-c:var(--vm-l,currentColor)}
+:is([data-theme=dark],.dark) .vm{--vm-c:var(--vm-d,currentColor)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light],.light) .vm{--vm-c:var(--vm-d,currentColor)}}
+.vm.vm-one{--vm-c:currentColor}
+.vm svg{width:100%;height:100%;color:var(--vm-c)}
+.vm-tile{border-radius:calc(var(--vm)*.25);background:color-mix(in srgb,var(--vm-c) 11%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--vm-c) 24%,transparent)}
 .vm-tile svg{width:62%;height:62%}
 .vm-tile.vm-wide svg{width:82%;height:82%}
 .vm b{font:600 calc(var(--vm)*.38)/1 inherit;font-family:inherit;letter-spacing:.02em;opacity:.8}

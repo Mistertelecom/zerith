@@ -7,6 +7,7 @@
 
 pub mod checkpoints;
 pub mod events;
+pub mod folders;
 pub mod migrations;
 pub mod names;
 pub mod ops;
@@ -18,6 +19,7 @@ pub mod types;
 pub mod usage;
 
 pub use events::{Event, TurnEnd, TurnSummary};
+pub use folders::Folder;
 pub use ops::{MessageHit, SessionFilter};
 pub use plan::{NewTask, Task, TaskState};
 pub use schedules::{CronExpr, NewSchedule, Schedule};

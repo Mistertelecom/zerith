@@ -373,6 +373,7 @@ impl Store {
             return Err(StoreError::NotFound(format!("session {id}")));
         }
         let _ = self.set_session_pinned(id, false);
+        let _ = self.forget_in_folders(id);
         Ok(())
     }
 

@@ -856,6 +856,17 @@ export function installMock(theme: string) {
           };
         case "list_sessions":
           return sessions;
+        case "session_folders":
+          // &pastas=1: some conversations already kept in folders
+          return new URLSearchParams(location.search).get("pastas")
+            ? [
+                { id: "f1", name: "Clientes", open: true, sessions: ["s3"] },
+                { id: "f2", name: "Projetos", open: false, sessions: ["s1", "s2"] },
+                { id: "f3", name: "Casa", open: true, sessions: [] },
+              ]
+            : [];
+        case "save_session_folders":
+          return (args as { folders: unknown }).folders;
         case "session_todos":
           // &todos=1: a conversation left with steps open
           return new URLSearchParams(location.search).get("todos")

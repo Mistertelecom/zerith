@@ -4,6 +4,12 @@ import {
   Bot,
   Brain,
   Check,
+  ChevronRight,
+  Folder as FolderIcon,
+  FolderInput,
+  FolderMinus,
+  FolderOpen,
+  FolderPlus,
   Gauge,
   Loader,
   MessageSquare,
@@ -20,14 +26,43 @@ import {
   X,
 } from "lucide-react";
 import type { AgentView, Session } from "../lib/api";
+import {
+  addFolder,
+  folderOf,
+  moveTo,
+  removeFolder,
+  renameFolder,
+  toggleFolder,
+  type Folder,
+} from "../lib/folders";
 import { translateText, tr, useLang } from "../lib/i18n";
 import { BotEmblem, emblemForAgent } from "./BotEmblem";
+import { askConfirm } from "./ConfirmDialog";
+import { FolderName, useRowDrag } from "./SidebarFolders";
 import type { AppView } from "./TitleBar";
 import { Logo } from "./ui";
 import { useServerTrouble } from "./Servers";
 
 const DAY = 86_400_000;
 const GROUPS_PT = ["Hoje", "Ontem", "Últimos 7 dias", "Mais antigas"] as const;
+const CLOSED_KEY = "zerith.sidebar.closed.v1";
+const NO_FOLDERS: Folder[] = [];
+
+interface Row {
+  s: Session;
+  time: string;
+  isPinned: boolean;
+}
+
+/** Date groups the user minimized, by their Portuguese name. */
+function loadClosed(): string[] {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(CLOSED_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Which date group a session falls in, counted from local midnight. */
 function group(ms: number, today: number): number {
@@ -91,6 +126,9 @@ export const Sidebar = memo(function Sidebar(props: {
   onToggleMemory: () => void;
   pinned?: string[];
   onTogglePin?: (id: string, pinned: boolean) => void;
+  folders?: Folder[];
+  onFolders?: (next: Folder[]) => void;
+  onNewInFolder?: (folder: string) => void;
   onRename?: (id: string, title: string) => void;
   onArchive?: (id: string) => void;
   onDelete?: (id: string) => void;
@@ -105,11 +143,30 @@ export const Sidebar = memo(function Sidebar(props: {
     title: string;
     x: number;
     y: number;
+    /** The menu of a folder, or the "move to" step of a conversation's. */
+    kind?: "folder" | "move";
   } | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; text: string } | null>(
     null,
   );
   const menuRef = useRef<HTMLDivElement>(null);
+  const folders = props.folders ?? NO_FOLDERS;
+  const setFolders = (next: Folder[]) => props.onFolders?.(next);
+  /** The folder being named: an id, or "" for a new one (with `session`). */
+  const [naming, setNaming] = useState<{ id: string; session?: string } | null>(null);
+  const [closed, setClosed] = useState(loadClosed);
+  const { drag, start: startDrag } = useRowDrag((session, folder) => {
+    if (folderOf(folders, session) !== folder) setFolders(moveTo(folders, session, folder));
+  });
+  const toggleGroup = (key: string) => {
+    const next = closed.includes(key) ? closed.filter((k) => k !== key) : [...closed, key];
+    setClosed(next);
+    try {
+      localStorage.setItem(CLOSED_KEY, JSON.stringify(next));
+    } catch {
+      // the choice then lasts until the window closes
+    }
+  };
 
   // Close context menu on outside click or Escape
   useEffect(() => {
@@ -147,29 +204,24 @@ export const Sidebar = memo(function Sidebar(props: {
 
   const pinnedSet = useMemo(() => new Set(props.pinned ?? []), [props.pinned]);
 
-  const groups = useMemo(() => {
+  const searching = !!props.query.trim();
+  const { groups, filed } = useMemo(() => {
     const q = props.query.trim().toLowerCase();
     const midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
-    const pinnedGroup = {
-      label: translateText("Fixadas", lang),
-      rows: [] as { s: Session; time: string; isPinned: boolean }[],
-    };
-    const labels = GROUPS_PT.map((l) => translateText(l, lang));
-    const out = labels.map((label) => ({
-      label,
-      rows: [] as { s: Session; time: string; isPinned: boolean }[],
-    }));
+    const pinnedGroup = { key: "Fixadas", rows: [] as Row[] };
+    const out = GROUPS_PT.map((key) => ({ key: key as string, rows: [] as Row[] }));
+    const filed = new Map(folders.map((f) => [f.id, [] as Row[]]));
+    const home = new Map(folders.flatMap((f) => f.sessions.map((id) => [id, f.id] as const)));
     for (const s of props.sessions) {
       if (q && !s.title.toLowerCase().includes(q)) continue;
       const ts = s.updated_at < 1e12 ? s.updated_at * 1000 : s.updated_at;
       const g = group(ts, midnight.getTime());
-      const isPinned = pinnedSet.has(s.id);
-      if (isPinned) {
-        pinnedGroup.rows.push({ s, time: when(ts, g), isPinned: true });
-      } else {
-        out[g].rows.push({ s, time: when(ts, g), isPinned: false });
-      }
+      const row = { s, time: when(ts, g), isPinned: pinnedSet.has(s.id) };
+      const folder = home.get(s.id);
+      // pinned stays on top, wherever it is kept
+      if (row.isPinned) pinnedGroup.rows.push(row);
+      else (folder ? filed.get(folder)! : out[g].rows).push(row);
     }
     if (props.pinned?.length) {
       pinnedGroup.rows.sort(
@@ -177,8 +229,10 @@ export const Sidebar = memo(function Sidebar(props: {
           props.pinned!.indexOf(a.s.id) - props.pinned!.indexOf(b.s.id),
       );
     }
-    return [pinnedGroup, ...out].filter((g) => g.rows.length > 0);
-  }, [props.sessions, props.query, props.pinned, pinnedSet, lang]);
+    for (const rows of filed.values()) rows.sort((a, b) => b.s.updated_at - a.s.updated_at);
+    return { groups: [pinnedGroup, ...out].filter((g) => g.rows.length > 0), filed };
+  }, [props.sessions, props.query, props.pinned, pinnedSet, folders]);
+  const shownFolders = searching ? folders.filter((f) => filed.get(f.id)?.length) : folders;
 
   const commitRename = () => {
     if (!renaming) return;
@@ -187,6 +241,223 @@ export const Sidebar = memo(function Sidebar(props: {
       props.onRename(renaming.id, clean);
     }
     setRenaming(null);
+  };
+
+  const renderRow = ({ s, time, isPinned }: Row) =>
+      renaming?.id === s.id ? (
+        <div
+          key={s.id}
+          className="list-row side-row on"
+          style={{ gap: 4, paddingRight: 6 }}
+        >
+          <Logo id={s.provider ?? s.model} size={16} />
+          <input
+            className="input"
+            style={{ height: 24, fontSize: 12, padding: "0 6px", flex: 1 }}
+            value={renaming.text}
+            autoFocus
+            onChange={(e) =>
+              setRenaming({ id: s.id, text: e.target.value })
+            }
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setRenaming(null);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="icon-btn sm"
+            onClick={commitRename}
+            title={translateText("Salvar", lang)}
+          >
+            <Check size={13} strokeWidth={2.25} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn sm"
+            onClick={() => setRenaming(null)}
+            title={translateText("Cancelar", lang)}
+          >
+            <X size={13} strokeWidth={2.25} />
+          </button>
+        </div>
+      ) : (
+        <button
+          key={s.id}
+          className={
+            "list-row side-row" +
+            (s.id === props.selected ? " on" : "") +
+            (drag?.id === s.id ? " dragging" : "")
+          }
+          aria-current={s.id === props.selected ? "page" : undefined}
+          onClick={() => props.onSelect(s.id)}
+          onPointerDown={folders.length ? (e) => startDrag(e, s.id, s.title) : undefined}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setMenu({
+              id: s.id,
+              title: s.title,
+              x: Math.min(e.clientX, window.innerWidth - 190),
+              y: Math.min(e.clientY, window.innerHeight - 280),
+            });
+          }}
+          title={
+            (s.workspace ? `${s.title}\n${s.workspace}` : s.title) +
+            ` (${tr(lang, "Clique direito para opções", "Right-click for options")})`
+          }
+        >
+          <Logo id={s.provider ?? s.model} size={16} />
+          <span className="side-row-title">{s.title}</span>
+          {isPinned ? (
+            <Pin
+              size={11}
+              strokeWidth={2}
+              style={{ opacity: 0.7, flexShrink: 0 }}
+            />
+          ) : null}
+          {(() => {
+            const state = props.status?.(s.id);
+            if (!state) return null;
+            const label =
+              state === "waiting"
+                ? tr(lang, "Esperando você", "Waiting for you")
+                : tr(lang, "Respondendo", "Responding");
+            return (
+              <span
+                className={"side-row-state " + state}
+                title={label}
+                aria-label={label}
+              >
+                {state === "waiting" ? (
+                  "!"
+                ) : (
+                  <Loader size={11} strokeWidth={2.5} />
+                )}
+              </span>
+            );
+          })()}
+          <span className="side-row-time">{time}</span>
+        </button>
+      );
+
+  const renderGroup = (g: { key: string; rows: Row[] }) => {
+    const open = searching || !closed.includes(g.key);
+    return (
+      <section key={g.key} className="side-group">
+        <h2 className="side-group-label">
+          <button type="button" aria-expanded={open} onClick={() => toggleGroup(g.key)}>
+            {translateText(g.key, lang)}
+            {open ? null : <span className="side-count">{g.rows.length}</span>}
+            <ChevronRight className="side-chevron" size={12} strokeWidth={2.25} aria-hidden />
+          </button>
+        </h2>
+        {open ? g.rows.map(renderRow) : null}
+      </section>
+    );
+  };
+
+  const renderFolder = (f: Folder) => {
+    if (naming?.id === f.id) {
+      return (
+        <FolderName
+          key={f.id}
+          value={f.name}
+          onSave={(name) => {
+            setFolders(renameFolder(folders, f.id, name));
+            setNaming(null);
+          }}
+          onCancel={() => setNaming(null)}
+        />
+      );
+    }
+    const rows = filed.get(f.id) ?? [];
+    const open = searching || f.open;
+    // a closed folder still tells that something inside needs the user
+    const states = open ? [] : rows.map((r) => props.status?.(r.s.id));
+    const state = states.includes("waiting") ? "waiting" : states.includes("busy") ? "busy" : null;
+    const holds = !open && rows.some((r) => r.s.id === props.selected);
+    return (
+      <section
+        key={f.id}
+        className={"side-folder" + (drag?.over === f.id ? " over" : "")}
+        data-drop={f.id}
+      >
+        <button
+          type="button"
+          className={"list-row side-row side-folder-head" + (holds ? " on" : "")}
+          aria-expanded={open}
+          title={f.name}
+          onClick={() => setFolders(toggleFolder(folders, f.id))}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setMenu({
+              kind: "folder",
+              id: f.id,
+              title: f.name,
+              x: Math.min(e.clientX, window.innerWidth - 200),
+              y: Math.min(e.clientY, window.innerHeight - 140),
+            });
+          }}
+        >
+          {open ? (
+            <FolderOpen size={16} strokeWidth={1.75} aria-hidden />
+          ) : (
+            <FolderIcon size={16} strokeWidth={1.75} aria-hidden />
+          )}
+          <span className="side-row-title">{f.name}</span>
+          {state ? (
+            <span
+              className={"side-row-state " + state}
+              aria-label={
+                state === "waiting"
+                  ? tr(lang, "Esperando você", "Waiting for you")
+                  : tr(lang, "Respondendo", "Responding")
+              }
+            >
+              {state === "waiting" ? "!" : <Loader size={11} strokeWidth={2.5} />}
+            </span>
+          ) : null}
+          <span className="side-count">{rows.length}</span>
+          <ChevronRight className="side-chevron" size={12} strokeWidth={2.25} aria-hidden />
+        </button>
+        {open ? (
+          <div className="side-folder-body">
+            {rows.length ? (
+              rows.map(renderRow)
+            ) : (
+              <p className="side-folder-empty">
+                {tr(lang, "Arraste uma conversa para cá", "Drag a chat here")}
+              </p>
+            )}
+          </div>
+        ) : null}
+      </section>
+    );
+  };
+
+  const dropFolder = async (id: string) => {
+    const f = folders.find((x) => x.id === id);
+    if (!f) return;
+    if (
+      f.sessions.length &&
+      !(await askConfirm({
+        title: tr(lang, "Remover pasta", "Remove folder"),
+        message: tr(
+          lang,
+          `Remover a pasta "${f.name}"? As conversas dela não são apagadas: voltam para a lista.`,
+          `Remove the folder "${f.name}"? Its chats are not deleted: they go back to the list.`,
+        ),
+        confirmLabel: tr(lang, "Remover", "Remove"),
+      }))
+    )
+      return;
+    setFolders(removeFolder(folders, id));
   };
 
   return (
@@ -250,6 +521,7 @@ export const Sidebar = memo(function Sidebar(props: {
         </button>
       </nav>
 
+      <div className="side-find">
       <label className="side-search">
         <Search size={14} strokeWidth={2} aria-hidden />
         <input
@@ -267,6 +539,18 @@ export const Sidebar = memo(function Sidebar(props: {
           onChange={(e) => props.onQuery(e.target.value)}
         />
       </label>
+      {props.view !== "bots" && props.onFolders ? (
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => setNaming({ id: "" })}
+          title={tr(lang, "Nova pasta", "New folder")}
+          aria-label={tr(lang, "Nova pasta", "New folder")}
+        >
+          <FolderPlus size={15} strokeWidth={1.75} />
+        </button>
+      ) : null}
+      </div>
 
       {props.view === "bots" ? (
         <nav className="side-list" aria-label="Bots">
@@ -403,122 +687,36 @@ export const Sidebar = memo(function Sidebar(props: {
         </nav>
       ) : (
       <nav className="side-list" aria-label={tr(lang, "Conversas", "Chats")}>
-        {groups.length === 0 ? (
+        {naming?.id === "" ? (
+          <FolderName
+            value=""
+            onSave={(name) => {
+              setFolders(addFolder(folders, crypto.randomUUID(), name, naming.session));
+              setNaming(null);
+            }}
+            onCancel={() => setNaming(null)}
+          />
+        ) : null}
+        {groups.length === 0 && shownFolders.length === 0 ? (
           <div className="side-empty">
             <MessageSquare size={18} strokeWidth={1.75} aria-hidden />
             <span>
-              {props.query.trim()
+              {searching
                 ? tr(lang, "Nada encontrado", "Nothing found")
                 : tr(lang, "Nenhuma conversa ainda", "No chats yet")}
             </span>
           </div>
-        ) : (
-          groups.map((g) => (
-            <section key={g.label} className="side-group">
-              <h2 className="side-group-label">{g.label}</h2>
-              {g.rows.map(({ s, time, isPinned }) =>
-                renaming?.id === s.id ? (
-                  <div
-                    key={s.id}
-                    className="list-row side-row on"
-                    style={{ gap: 4, paddingRight: 6 }}
-                  >
-                    <Logo id={s.provider ?? s.model} size={16} />
-                    <input
-                      className="input"
-                      style={{ height: 24, fontSize: 12, padding: "0 6px", flex: 1 }}
-                      value={renaming.text}
-                      autoFocus
-                      onChange={(e) =>
-                        setRenaming({ id: s.id, text: e.target.value })
-                      }
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitRename();
-                        } else if (e.key === "Escape") {
-                          e.preventDefault();
-                          setRenaming(null);
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="icon-btn sm"
-                      onClick={commitRename}
-                      title={translateText("Salvar", lang)}
-                    >
-                      <Check size={13} strokeWidth={2.25} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn sm"
-                      onClick={() => setRenaming(null)}
-                      title={translateText("Cancelar", lang)}
-                    >
-                      <X size={13} strokeWidth={2.25} />
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    key={s.id}
-                    className={
-                      "list-row side-row" + (s.id === props.selected ? " on" : "")
-                    }
-                    aria-current={s.id === props.selected ? "page" : undefined}
-                    onClick={() => props.onSelect(s.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setMenu({
-                        id: s.id,
-                        title: s.title,
-                        x: Math.min(e.clientX, window.innerWidth - 190),
-                        y: Math.min(e.clientY, window.innerHeight - 170),
-                      });
-                    }}
-                    title={
-                      (s.workspace ? `${s.title}\n${s.workspace}` : s.title) +
-                      ` (${tr(lang, "Clique direito para opções", "Right-click for options")})`
-                    }
-                  >
-                    <Logo id={s.provider ?? s.model} size={16} />
-                    <span className="side-row-title">{s.title}</span>
-                    {isPinned ? (
-                      <Pin
-                        size={11}
-                        strokeWidth={2}
-                        style={{ opacity: 0.7, flexShrink: 0 }}
-                      />
-                    ) : null}
-                    {(() => {
-                      const state = props.status?.(s.id);
-                      if (!state) return null;
-                      const label =
-                        state === "waiting"
-                          ? tr(lang, "Esperando você", "Waiting for you")
-                          : tr(lang, "Respondendo", "Responding");
-                      return (
-                        <span
-                          className={"side-row-state " + state}
-                          title={label}
-                          aria-label={label}
-                        >
-                          {state === "waiting" ? (
-                            "!"
-                          ) : (
-                            <Loader size={11} strokeWidth={2.5} />
-                          )}
-                        </span>
-                      );
-                    })()}
-                    <span className="side-row-time">{time}</span>
-                  </button>
-                ),
-              )}
-            </section>
-          ))
-        )}
+        ) : null}
+        {groups.filter((g) => g.key === "Fixadas").map(renderGroup)}
+        {shownFolders.map(renderFolder)}
+        <div className="side-loose" data-drop={folders.length ? "" : undefined}>
+          {groups.filter((g) => g.key !== "Fixadas").map(renderGroup)}
+          {drag && folderOf(folders, drag.id) ? (
+            <p className={"side-folder-empty" + (drag.over === "" ? " over" : "")}>
+              {tr(lang, "Solte aqui para tirar da pasta", "Drop here to take it out of the folder")}
+            </p>
+          ) : null}
+        </div>
       </nav>
       )}
 
@@ -533,12 +731,110 @@ export const Sidebar = memo(function Sidebar(props: {
             top: menu.y,
             zIndex: 80,
             minWidth: 175,
+            maxWidth: 260,
+            maxHeight: 260,
+            overflowY: "auto",
             padding: 4,
             display: "flex",
             flexDirection: "column",
             gap: 2,
           }}
         >
+          {menu.kind === "folder" ? (
+            <>
+              <button
+                type="button"
+                className="popup-row"
+                onClick={() => {
+                  props.onNewInFolder?.(menu.id);
+                  setMenu(null);
+                }}
+              >
+                <span className="popup-icon">
+                  <SquarePen size={14} strokeWidth={2} />
+                </span>
+                <span>{tr(lang, "Nova conversa aqui", "New chat here")}</span>
+              </button>
+              <button
+                type="button"
+                className="popup-row"
+                onClick={() => {
+                  setNaming({ id: menu.id });
+                  setMenu(null);
+                }}
+              >
+                <span className="popup-icon">
+                  <Pencil size={14} strokeWidth={2} />
+                </span>
+                <span>{translateText("Renomear", lang)}</span>
+              </button>
+              <button
+                type="button"
+                className="popup-row"
+                onClick={() => {
+                  void dropFolder(menu.id);
+                  setMenu(null);
+                }}
+              >
+                <span className="popup-icon">
+                  <FolderMinus size={14} strokeWidth={2} />
+                </span>
+                <span>{tr(lang, "Remover pasta", "Remove folder")}</span>
+              </button>
+            </>
+          ) : menu.kind === "move" ? (
+            <>
+              {folders.map((f) => {
+                const here = f.sessions.includes(menu.id);
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={"popup-row" + (here ? " on" : "")}
+                    onClick={() => {
+                      if (!here) setFolders(moveTo(folders, menu.id, f.id));
+                      setMenu(null);
+                    }}
+                  >
+                    <span className="popup-icon">
+                      <FolderIcon size={14} strokeWidth={2} />
+                    </span>
+                    <span className="side-row-title">{f.name}</span>
+                    {here ? <Check size={13} strokeWidth={2.25} aria-hidden /> : null}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className="popup-row"
+                onClick={() => {
+                  setNaming({ id: "", session: menu.id });
+                  setMenu(null);
+                }}
+              >
+                <span className="popup-icon">
+                  <FolderPlus size={14} strokeWidth={2} />
+                </span>
+                <span>{tr(lang, "Nova pasta", "New folder")}</span>
+              </button>
+              {folderOf(folders, menu.id) ? (
+              <button
+                type="button"
+                className="popup-row"
+                onClick={() => {
+                  setFolders(moveTo(folders, menu.id, null));
+                  setMenu(null);
+                }}
+              >
+                <span className="popup-icon">
+                  <FolderMinus size={14} strokeWidth={2} />
+                </span>
+                <span>{tr(lang, "Tirar da pasta", "Take out of the folder")}</span>
+              </button>
+              ) : null}
+            </>
+          ) : (
+            <>
           <button
             type="button"
             className="popup-row"
@@ -575,6 +871,18 @@ export const Sidebar = memo(function Sidebar(props: {
               </span>
             </button>
           ) : null}
+          {props.onFolders ? (
+            <button
+              type="button"
+              className="popup-row"
+              onClick={() => setMenu({ ...menu, kind: "move" })}
+            >
+              <span className="popup-icon">
+                <FolderInput size={14} strokeWidth={2} />
+              </span>
+              <span>{tr(lang, "Mover para pasta", "Move to folder")}</span>
+            </button>
+          ) : null}
           {props.onArchive ? (
             <button
               type="button"
@@ -605,6 +913,14 @@ export const Sidebar = memo(function Sidebar(props: {
               <span>{translateText("Excluir", lang)}</span>
             </button>
           ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {drag ? (
+        <div className="side-ghost" style={{ left: drag.x + 12, top: drag.y + 8 }} aria-hidden>
+          {drag.title}
         </div>
       ) : null}
 

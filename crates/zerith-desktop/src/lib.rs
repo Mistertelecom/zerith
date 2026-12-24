@@ -277,6 +277,8 @@ pub fn run() {
             commands::delete_session,
             commands::pinned_sessions,
             commands::set_session_pinned,
+            commands::session_folders,
+            commands::save_session_folders,
             commands::export_session,
             commands::save_prefs,
             commands::providers,

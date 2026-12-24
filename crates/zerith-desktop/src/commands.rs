@@ -4,10 +4,11 @@
 //! Everything blocking is `async` so Tauri runs it off the UI thread: a
 //! SQLite query or a keyring read must never stall a frame.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zerith_sessions::{Session, SessionFilter, SessionSource, Store};
+use zerith_sessions::{Folder, Session, SessionFilter, SessionSource, Store};
 
 use crate::state::AppState;
 use crate::types::{ChatMessage, Profile, ProviderView, Theme};
@@ -34,7 +35,7 @@ fn with_workspaces(st: &Store, list: Vec<Session>) -> Vec<SessionView> {
 }
 
 fn list_with_store(st: &Store, limit: usize) -> Cmd<Vec<SessionView>> {
-    let v = st
+    let mut v = st
         .list_sessions_filtered(&SessionFilter {
             archived: Some(false),
             exclude_source: Some(SessionSource::Subagent),
@@ -42,6 +43,16 @@ fn list_with_store(st: &Store, limit: usize) -> Cmd<Vec<SessionView>> {
             ..SessionFilter::default()
         })
         .map_err(|e| e.to_string())?;
+    // Past the limit only what the user pinned or put in a folder still comes:
+    // an old conversation used to vanish from where it had been kept.
+    if limit > 0 && v.len() >= limit {
+        let mut seen: HashSet<String> = v.iter().map(|s| s.id.clone()).collect();
+        for id in st.kept_sessions().unwrap_or_default() {
+            if seen.insert(id.clone()) {
+                v.extend(st.session(&id).ok().flatten().filter(|s| !s.archived));
+            }
+        }
+    }
     Ok(with_workspaces(st, v))
 }
 
@@ -368,6 +379,19 @@ pub async fn set_session_pinned(
 }
 
 #[tauri::command]
+pub async fn session_folders(state: tauri::State<'_, AppState>) -> Cmd<Vec<Folder>> {
+    state.with_store(|st| st.folders().map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn save_session_folders(
+    state: tauri::State<'_, AppState>,
+    folders: Vec<Folder>,
+) -> Cmd<Vec<Folder>> {
+    state.with_store(|st| st.save_folders(folders).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
 pub async fn export_session(state: tauri::State<'_, AppState>, id: String) -> Cmd<String> {
     let db = state.db();
     wire::export_session(&db, &id).map(|p| p.display().to_string())
@@ -468,6 +492,33 @@ pub async fn session_usage(
 mod tests {
     use super::is_hidden_transcript_row;
     use serde_json::json;
+    use zerith_sessions::{Folder, SessionSource, Store};
+
+    #[test]
+    fn a_kept_conversation_stays_listed_past_the_limit() {
+        let st = Store::open_in_memory().unwrap();
+        let new = |t: &str| st.create_session(t, SessionSource::Native).unwrap().id;
+        let (kept, gone, filed) = (new("fixada"), new("solta"), new("na pasta"));
+        st.set_session_pinned(&kept, true).unwrap();
+        st.save_folders(vec![Folder {
+            id: "p".into(),
+            name: "Clientes".into(),
+            open: false,
+            sessions: vec![filed.clone()],
+        }])
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let last = new("recente");
+        let ids: Vec<String> = super::list_with_store(&st, 1)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session.id)
+            .collect();
+        assert_eq!(ids, [last, kept, filed.clone()]);
+        assert!(!ids.contains(&gone));
+        st.set_archived(&filed, true).unwrap();
+        assert_eq!(super::list_with_store(&st, 1).unwrap().len(), 2);
+    }
 
     #[test]
     fn transcript_hides_synthetic_context_rows_including_dynamic_reminder() {

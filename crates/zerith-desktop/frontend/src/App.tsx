@@ -81,6 +81,7 @@ import { askConfirm, ConfirmHost } from "./components/ConfirmDialog";
 import { SessionCost } from "./components/SessionCost";
 import { AppVersion } from "./components/Update";
 import { WhatsNew } from "./components/WhatsNew";
+import { moveTo, type Folder } from "./lib/folders";
 import { FolderPill } from "./components/FolderPill";
 import { SessionsButton, SessionsPanel } from "./components/Sessions";
 import { onOpenSession, setSessionsBusy } from "./lib/sessions";
@@ -158,6 +159,11 @@ export default function App() {
       .catch(() => setHermesOffer(false));
   }, [sessions.length === 0]);
   const [pinnedSessions, setPinnedSessions] = useState<string[]>([]);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const foldersRef = useRef<Folder[]>([]);
+  foldersRef.current = folders;
+  /** Where the next new conversation goes ("Nova conversa aqui"). */
+  const newInFolder = useRef<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [messages, setMessages] = useState<Block[]>([]);
   // One live turn per conversation, keyed by session id: a chat that is not
@@ -165,6 +171,16 @@ export default function App() {
   // is the open one.
   const lang = useLang();
   useDomTranslator(lang);
+  // The window is the only writer: it shows the change at once, and goes back
+  // to what is stored if saving fails.
+  const handleFolders = useCallback((next: Folder[]) => {
+    foldersRef.current = next;
+    setFolders(next);
+    void api.saveSessionFolders(next).catch((e) => {
+      setStatus(String(e));
+      void api.sessionFolders().then(setFolders).catch(() => undefined);
+    });
+  }, []);
   // For listeners registered once (the turn events effect).
   const langRef = useRef(lang);
   langRef.current = lang;
@@ -682,6 +698,7 @@ export default function App() {
           .pinnedSessions()
           .then(setPinnedSessions)
           .catch(() => undefined);
+        void api.sessionFolders().then(setFolders).catch(() => undefined);
         void api
           .recentWorkspaces()
           .then(setRecent)
@@ -1429,6 +1446,10 @@ export default function App() {
         sessionsRef.current = [created, ...sessionsRef.current];
         setSessions((prev) => [created, ...prev]);
         id = created.id;
+        if (newInFolder.current) {
+          handleFolders(moveTo(foldersRef.current, id, newInFolder.current));
+          newInFolder.current = null;
+        }
         if (sendingSessionsRef.current.has(id)) return;
         sendingSessionsRef.current.add(id);
         extraSendKey = id;
@@ -1769,6 +1790,7 @@ export default function App() {
           .pinnedSessions()
           .then(setPinnedSessions)
           .catch(() => undefined);
+        void api.sessionFolders().then(setFolders).catch(() => undefined);
         void Promise.all([
           api.accounts(),
           api.routing().catch(() => ({}) as Routing),
@@ -2283,16 +2305,26 @@ export default function App() {
   }, [activeAgent]);
 
   const handleSelectSession = useCallback((id: string) => {
+    newInFolder.current = null;
     setActiveAgent(null);
     setSelected(id);
   }, []);
 
   const handleNewChat = useCallback(() => {
+    newInFolder.current = null;
     setActiveAgent(null);
     setSelected(null);
     setMessages([]);
     draftRef.current?.focus();
   }, []);
+
+  const handleNewInFolder = useCallback(
+    (folder: string) => {
+      handleNewChat();
+      newInFolder.current = folder;
+    },
+    [handleNewChat],
+  );
 
   const handleTogglePin = useCallback((id: string, pin: boolean) => {
     void api
@@ -2353,6 +2385,7 @@ export default function App() {
             sessionsRef.current = sessionsRef.current.filter((s) => s.id !== id);
             setSessions((prev) => prev.filter((s) => s.id !== id));
             setPinnedSessions((prev) => prev.filter((x) => x !== id));
+            setFolders((prev) => moveTo(prev, id, null));
             if (selectedRef.current === id) {
               setSelected(null);
               setMessages([]);
@@ -2511,6 +2544,9 @@ export default function App() {
           onNew={handleNewChat}
           pinned={pinnedSessions}
           onTogglePin={handleTogglePin}
+          folders={folders}
+          onFolders={handleFolders}
+          onNewInFolder={handleNewInFolder}
           onRename={handleRenameSession}
           onArchive={handleArchiveSession}
           onDelete={handleDeleteSession}

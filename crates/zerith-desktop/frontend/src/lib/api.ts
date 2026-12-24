@@ -2,6 +2,7 @@
 // in the shell is a type error here instead of a runtime surprise.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { Folder } from "./folders";
 
 export type Theme = "dark" | "light" | "system";
 export type Profile = "economy" | "balanced" | "performance";
@@ -1218,6 +1219,9 @@ export const api = {
   pinnedSessions: () => invoke<string[]>("pinned_sessions"),
   setSessionPinned: (id: string, pinned: boolean) =>
     invoke<string[]>("set_session_pinned", { id, pinned }),
+  sessionFolders: () => invoke<Folder[]>("session_folders"),
+  saveSessionFolders: (folders: Folder[]) =>
+    invoke<Folder[]>("save_session_folders", { folders }),
   exportSession: (id: string) => invoke<string>("export_session", { id }),
   savePrefs: (patch: {
     theme?: Theme;

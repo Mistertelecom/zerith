@@ -4,6 +4,26 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.35
+
+### Português
+
+**Novo**
+- Pastas para organizar conversas na barra lateral do PC: crie, arraste a conversa para dentro ou use o botão direito, renomeie e minimize. Remover a pasta não apaga as conversas.
+- Os grupos por data também minimizam, e o Zerith lembra o que ficou fechado.
+
+**Corrigido**
+- Conversa fixada antiga sumia da lista depois das 200 mais recentes. Agora as fixadas e as que estão em pastas aparecem sempre.
+
+### English
+
+**New**
+- Folders to organize chats in the desktop sidebar: create one, drag a chat into it or right-click, rename it and minimize it. Removing a folder does not delete its chats.
+- Date groups can be minimized too, and Zerith remembers what was closed.
+
+**Fixed**
+- An old pinned chat vanished from the list past the 200 most recent. Pinned chats and chats in folders now always show.
+
 ## 0.5.34
 
 ### Português

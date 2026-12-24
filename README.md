@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://github.com/Mistertelecom/zerith/releases">
-      <img alt="Release v0.5.34" src="https://img.shields.io/badge/release-v0.5.34-93b4f5?style=for-the-badge&labelColor=0d0f14" />
+      <img alt="Release v0.5.35" src="https://img.shields.io/badge/release-v0.5.35-93b4f5?style=for-the-badge&labelColor=0d0f14" />
     </a>
     <a href="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml">
       <img alt="CI Status" src="https://github.com/Mistertelecom/zerith/actions/workflows/zerith.yml/badge.svg" />

@@ -183,6 +183,52 @@ fn balanced_end(s: &str) -> Option<usize> {
     None
 }
 
+/// A `{"tool_calls": [...]}` object whose every call is complete but whose own
+/// `]}` is missing or wrong, closed properly, and where it ended. A model
+/// ended one with `}]}}</parameter></invoke>` and the whole call went to the
+/// user as the answer. Half a call (cut inside its arguments) is not repaired.
+fn close_wrapper(s: &str) -> Option<(String, usize)> {
+    let mut stack = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut last_call = None;
+    for (i, c) in s.char_indices() {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' | '[' => stack.push(c),
+            '}' | ']' => {
+                if stack.last() != Some(if c == '}' { &'{' } else { &'[' }) {
+                    break;
+                }
+                stack.pop();
+                if c == '}' && stack == ['{', '['] {
+                    last_call = Some(i + 1);
+                }
+            }
+            c if stack == ['{', '['] && c != ',' && !c.is_whitespace() => break,
+            _ => {}
+        }
+    }
+    // Something began after the last whole call: it was cut, so nothing runs.
+    let end = last_call.filter(|_| stack == ['{', '['])?;
+    let junk = s[end..].trim_start();
+    let upto = if junk.starts_with("</") || junk.trim_matches([']', '}', ' ', '\n']).is_empty() {
+        s.len()
+    } else {
+        end
+    };
+    Some((format!("{}]}}", &s[..end]), upto))
+}
+
 /// Whether `s` (starting at a `{`) opens a `{"tool_calls"` object.
 fn opens_tool_object(s: &str) -> bool {
     s.strip_prefix('{')
@@ -238,15 +284,19 @@ pub fn parse(text: &str, tools: &[ToolDef]) -> (String, Vec<ToolCall>) {
                 continue;
             }
             if rest.starts_with('{') && opens_tool_object(rest) {
-                if let Some(end) = balanced_end(rest) {
-                    if let Some(v) = loads_lenient(&rest[..end]) {
-                        let found = calls_in(&v, &known, false);
-                        if !found.is_empty() {
-                            calls.extend(found);
-                            spans.push((i, i + end));
-                            i += end;
-                            continue;
-                        }
+                let whole = balanced_end(rest)
+                    .and_then(|end| Some((loads_lenient(&rest[..end])?, end)))
+                    .or_else(|| {
+                        let (fixed, end) = close_wrapper(rest)?;
+                        Some((loads_lenient(&fixed)?, end))
+                    });
+                if let Some((v, end)) = whole {
+                    let found = calls_in(&v, &known, false);
+                    if !found.is_empty() {
+                        calls.extend(found);
+                        spans.push((i, i + end));
+                        i += end;
+                        continue;
                     }
                 }
             }
@@ -481,6 +531,30 @@ mod tests {
         // double-encoded JSON still parses
         let double = serde_json::to_string(CANNED).unwrap();
         assert_eq!(parse(&double, &tools()).1.len(), 1);
+    }
+
+    #[test]
+    fn a_wrapper_closed_wrong_still_runs_its_whole_calls() {
+        let call = r#"{"name":"bash","arguments":{"steps":[{"a":"x]}"},{"a":"y"}]}}"#;
+        for (reply, text, n) in [
+            (
+                format!("{{\"tool_calls\":[{call}</parameter>\n</invoke>\n"),
+                "",
+                1,
+            ),
+            (format!("{{\"tool_calls\":[{call}}}"), "", 1),
+            (format!("{{\"tool_calls\":[{call},{call}"), "", 2),
+            (format!("Vou ver. {{\"tool_calls\":[{call}"), "Vou ver.", 1),
+        ] {
+            let (t, calls) = parse(&reply, &tools());
+            assert_eq!((t.as_str(), calls.len()), (text, n), "{reply}");
+            let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(args["steps"][0]["a"], "x]}");
+            assert_eq!(run_gate(&[&reply[..20], &reply[20..]]).1.len(), n);
+        }
+        // The second call was cut in the middle: nothing runs.
+        let half = format!("{{\"tool_calls\":[{call},{{\"name\":\"bash\",\"argu");
+        assert!(parse(&half, &tools()).1.is_empty());
     }
 
     fn run_gate(chunks: &[&str]) -> (String, Vec<ToolCall>) {

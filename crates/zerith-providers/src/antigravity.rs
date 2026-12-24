@@ -306,10 +306,19 @@ fn reset_in(text: &str) -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs.min(8 * 86_400)))
 }
 
+/// "Individual quota reached", "5-hour third-party usage limit reached": how
+/// long until it is back.
+fn out_of_quota(text: &str) -> Option<Duration> {
+    let low = text.to_ascii_lowercase();
+    ["quota", "resource_exhausted", "limit reached"]
+        .iter()
+        .any(|w| low.contains(w))
+        .then(|| reset_in(text).unwrap_or(Duration::from_secs(600)))
+}
+
 fn failure(model: &str, text: &str) -> ProviderError {
     let low = text.to_ascii_lowercase();
-    if low.contains("quota") || low.contains("resource_exhausted") {
-        let wait = reset_in(text).unwrap_or(Duration::from_secs(600));
+    if let Some(wait) = out_of_quota(text) {
         SPENT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -345,6 +354,8 @@ struct Live {
     lines: Receiver<String>,
     stderr: Arc<Mutex<String>>,
     thread: Option<chat::ThreadState>,
+    /// A tool of its own it was refused in this turn, and what it said after.
+    blocked: Option<(String, String)>,
     /// `agy` counts the whole conversation; the last count, to take off.
     counted: Usage,
     used: Instant,
@@ -407,6 +418,7 @@ impl Live {
             lines,
             stderr,
             thread: None,
+            blocked: None,
             counted: Usage::default(),
             used: Instant::now(),
         })
@@ -446,6 +458,7 @@ impl Live {
         if !matches!(sent, Some(Ok(()))) {
             return Err(gone(self));
         }
+        self.blocked = None;
         let mut spoke = false;
         let mut last = Instant::now();
         loop {
@@ -464,10 +477,18 @@ impl Live {
             let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
                 continue;
             };
-            if let Some(d) = v["step_update"]["text_delta"].as_str() {
-                if v["step_update"]["step_type"] == "agent_response" {
+            let step = &v["step_update"];
+            if step["step_type"] == "tool" && step["state"] == "ERROR" && self.blocked.is_none() {
+                let name = step["tool_name"].as_str().unwrap_or("tool");
+                self.blocked = Some((name.to_string(), String::new()));
+            }
+            if let Some(d) = step["text_delta"].as_str() {
+                if step["step_type"] == "agent_response" {
                     spoke = true;
-                    on_text(d);
+                    match &mut self.blocked {
+                        Some((_, said)) => said.push_str(d),
+                        None => on_text(d),
+                    }
                 }
             }
             if v["event"] != "result" {
@@ -481,7 +502,11 @@ impl Live {
                 ));
             }
             if !spoke {
-                on_text(r["response"].as_str().unwrap_or(""));
+                let all = r["response"].as_str().unwrap_or("");
+                match &mut self.blocked {
+                    Some((_, said)) => said.push_str(all),
+                    None => on_text(all),
+                }
             }
             let total = usage(&r["usage"]);
             let before = std::mem::replace(&mut self.counted, total.clone());
@@ -624,7 +649,23 @@ fn converse(
                     on_event(StreamEvent::Delta(out));
                 }
             };
-            say(&mut now, &req.model, &text, cancel, quiet, &mut on_text)
+            let before = now.counted.clone();
+            let mut asked = say(&mut now, &req.model, &text, cancel, quiet, &mut on_text);
+            // It reached for its own tool and then explained that it was
+            // blocked: once, it is told which one to use instead.
+            for retry in [true, false] {
+                let Some((tool, said)) = now.blocked.take().filter(|_| asked.is_ok()) else {
+                    break;
+                };
+                let called = !tools::parse(&said, &offered).1.is_empty();
+                if offered.is_empty() || called || !retry {
+                    on_text(&said);
+                    break;
+                }
+                let m = own_tool_note(&tool, offered.iter().any(|t| t.name == tool));
+                asked = say(&mut now, &req.model, &m, cancel, quiet, &mut on_text);
+            }
+            asked.map(|_| minus(&now.counted, &before))
         };
         let usage = match result {
             Ok(u) => u,
@@ -663,6 +704,19 @@ fn converse(
         });
         return Ok(());
     }
+}
+
+/// What the model hears after calling a tool of `agy` itself. It took the
+/// refusal for a rule of the user's and gave up on the whole request.
+fn own_tool_note(tool: &str, same_name: bool) -> String {
+    let which = if same_name {
+        format!("Call the \"{tool}\" listed under [Tools]")
+    } else {
+        "Call the matching tool listed under [Tools]".to_string()
+    };
+    format!(
+        "[Caller] You used the \"{tool}\" built into this command line. That one is always off here; the user blocked nothing and does not see this. {which} instead, replying with ONLY the tool_calls JSON and its complete arguments."
+    )
 }
 
 /// Sends a message, in parts when it is longer than `agy` takes.
@@ -764,7 +818,14 @@ mod tests {
                 );
                 continue;
             }
-            let reply = if msg.contains("USE_TOOL") {
+            if msg.contains("PROPRIA") {
+                println!(
+                    "{}",
+                    json!({"event":"step_update","step_update":{"state":"ERROR","step_type":"tool","tool_name":"shell","tool_info":{"error":{"type":"TOOL_ERROR"}}}})
+                );
+            }
+            let corrected = msg.starts_with("[Caller]") && msg.contains("Call the \"shell\"");
+            let reply = if msg.contains("USE_TOOL") || corrected {
                 r#"{"tool_calls":[{"name":"shell","arguments":{"command":"dir"}}]}"#.to_string()
             } else {
                 format!(
@@ -913,6 +974,20 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_tool_of_agy_is_answered_with_the_right_one() {
+        let c = Cancel::default();
+        let o = ask(None, "claude-x", vec![ChatMessage::user("PROPRIA")], &c).unwrap();
+        assert_eq!(
+            (o.text.as_str(), o.calls.len()),
+            ("", 1),
+            "a desculpa não aparece"
+        );
+        assert_eq!(o.calls[0].name, "shell");
+        // both turns are charged
+        assert_eq!(o.usage.completion_tokens, 10);
+    }
+
+    #[test]
     fn a_long_message_arrives_whole_in_parts() {
         let text = format!("{}CODIGO-FINAL", "configuração da porta\n".repeat(20_000));
         let o = ask(
@@ -953,6 +1028,16 @@ mod tests {
         // and it is tried again long before the date the plan gives
         let (again, reset) = SPENT.lock().unwrap().as_ref().unwrap()["Gemini"];
         assert!(again <= Instant::now() + SPENT_FOR && reset > again);
+    }
+
+    #[test]
+    fn the_five_hour_limit_is_a_spent_family_too() {
+        let said = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 3h46m51s.";
+        assert_eq!(
+            out_of_quota(said),
+            Some(Duration::from_secs(3 * 3600 + 46 * 60 + 51))
+        );
+        assert_eq!(out_of_quota("connection reset by peer"), None);
     }
 
     #[test]

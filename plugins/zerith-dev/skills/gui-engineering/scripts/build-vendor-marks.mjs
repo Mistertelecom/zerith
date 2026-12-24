@@ -1,7 +1,8 @@
 // Builds ../assets/vendor-marks.js from ../assets/vendors/*.svg + vendors.json.
 //   node scripts/build-vendor-marks.mjs
-// To add a vendor: put its OFFICIAL symbol in assets/vendors/<id>.svg (never a
-// redrawn one), add or edit its line in vendors.json, and run this again.
+// To add a vendor: put its symbol in assets/vendors/<id>.svg (the official file
+// when there is one, else drawn after it: 24x24, one path, no fill), add or
+// edit its line in vendors.json, and run this again.
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,8 @@ for (const v of vendors) {
     Object.assign(e, clean(v.id, readFileSync(join(dir, `${v.id}.svg`), "utf8")));
     if (v.wide) e.wide = 1;
     if (!v.ownColors) {
-      e.inner = e.inner.replace(/\sfill="#\w+"/g, "");
+      // "flat": the file paints itself in the one brand colour; drop it.
+      if (v.flat) e.inner = e.inner.replace(/\sfill="#\w+"/g, "");
       // The brand colour, or the text colour where it would disappear.
       e.light = contrast(v.color, "#ffffff") >= 3 ? v.color : "";
       e.dark = contrast(v.color, "#15171c") >= 3 ? v.color : "";

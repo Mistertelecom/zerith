@@ -3,7 +3,7 @@ their owners; nothing here implies a partnership.
 
 - Simple Icons 16 (https://simpleicons.org), CC0 1.0: every file except the ones below.
 - Wikimedia Commons, public domain (text or simple shapes, trademarked):
-  zte.svg, arista.svg, aruba.svg, vyos.svg, zabbix.svg.
-- Parks, FiberHome, Datacom, Intelbras, V-SOL, Cambium, Mimosa and D-Link have no
-  file here: no source with a clear licence was found. They show initials. Put the
-  official file in this folder and run scripts/build-vendor-marks.mjs.
+  zte.svg, arista.svg, aruba.svg, vyos.svg, zabbix.svg, cambium.svg (symbol only).
+- Drawn for Zerith after each vendor's own logo, simplified for small sizes; not
+  the vendor's file: parks.svg, fiberhome.svg, datacom.svg, intelbras.svg,
+  vsol.svg, mimosa.svg, dlink.svg.

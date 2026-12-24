@@ -71,7 +71,7 @@ Vale para toda tela. Em projeto que já tem design system, use os valores dele. 
 ## 3. Equipamentos: símbolo do fabricante sempre
 Toda tela que mostra roteador, switch, OLT, ONT, rádio, servidor ou firewall traz o símbolo do fabricante ao lado do nome: tabela, cartão, detalhe, seletor, resultado de busca e nó de mapa. Quem opera reconhece o equipamento pelo símbolo antes de ler.
 
-**Os símbolos vêm prontos com esta skill.** Não desenhe logo à mão, não use emoji e não baixe da internet. Também não precisa ler o arquivo de símbolos (87 KB): copie e chame.
+**Os símbolos vêm prontos com esta skill.** Para os fabricantes da lista, não desenhe outro, não use emoji e não baixe da internet. Também não precisa ler o arquivo de símbolos (87 KB): copie e chame.
 
 - **Web, Tauri, Electron:** copie `assets/vendor-marks.js` para o projeto. Funciona com `<script src="vendor-marks.js"></script>`, inclusive em `file://`, ou com `import "./vendor-marks.js"`. As funções ficam globais e devolvem HTML:
   ```js
@@ -82,7 +82,7 @@ Toda tela que mostra roteador, switch, OLT, ONT, rádio, servidor ou firewall tr
   deviceIcon("ont", { size: 20 })                      // router switch olt ont ap radio server firewall device
   ```
   Em React, `<span dangerouslySetInnerHTML={{ __html: deviceBadge(d) }} />`; em Vue, `v-html`. É seguro: nomes e rótulos já saem escapados. Em TypeScript, declare as funções num `.d.ts`.
-- **Python (Tkinter, PyQt, PySide):** copie `scripts/vendor_marks.py` e a pasta `assets/vendors/` (como `vendors/`) lado a lado. `tk_symbol("CCR1036", 24, dark=True)` serve no Tk 9; no PyQt use `QSvgRenderer(vendor_svg(...).encode())`. Sem suporte a SVG (Tk 8.6), mostre as iniciais.
+- **Python (Tkinter, PyQt, PySide):** copie `scripts/vendor_marks.py` e a pasta `assets/vendors/` (como `vendors/`) lado a lado. `tk_symbol("CCR1036", 24, dark=True)` serve no Tk 9; no PyQt use `QSvgRenderer(vendor_svg(...).encode())`. Sem suporte a SVG (Tk 8.6), mostre as duas primeiras letras do fabricante.
 - **WPF, WinForms e outros:** use os SVG de `assets/vendors/`, com a cor de `vendors.json`.
 
 Regras:
@@ -91,7 +91,7 @@ Regras:
 - Um símbolo por equipamento, do mesmo tamanho na lista inteira: 20–24 px em tabela, 32 em cartão, 40–48 no detalhe. A cor do símbolo é a da marca; não pinte com a cor do estado. O estado fica ao lado.
 - Símbolo não substitui texto: nome e modelo continuam escritos.
 - Projeto que já tem um componente de fabricante usa o dele; complete o que faltar com estes arquivos.
-- Parks, FiberHome, Datacom, Intelbras, V-SOL, Cambium, Mimosa e D-Link aparecem com iniciais, por falta de arquivo com licença clara. Se o usuário tiver o arquivo oficial, salve como `assets/vendors/<id>.svg`, troque `initials` por `color` em `vendors.json` e rode `node scripts/build-vendor-marks.mjs`.
+- São 46 fabricantes. Para incluir outro: use o arquivo oficial se houver licença; se não, desenhe a partir do logo original (quadro de 24×24, forma cheia numa cor só, só o elemento que se reconhece em 20 px, sem o nome por extenso). Salve em `assets/vendors/<id>.svg`, acrescente a linha com a cor da marca em `vendors.json` e rode `node scripts/build-vendor-marks.mjs`. Compare com o original em 20 e 32 px, nos dois temas.
 
 **O que uma tela de equipamentos precisa ter**
 - **Lista:** símbolo, nome com modelo abaixo, estado, IP em mono, cliente ou local, os 1 ou 2 números que decidem algo (sinal, tráfego, CPU) e a hora da leitura. Problemas primeiro; busca por nome, IP e serial.

@@ -8,7 +8,9 @@
 //  - elements wider than the viewport (horizontal scroll on a phone),
 //  - tap targets under 44x44 px on touch widths,
 //  - text smaller than 11 px (11-12 px uppercase labels are a common choice),
-//  - images without alt.
+//  - images without alt,
+//  - text too faint to read (contrast under 4.5:1, or 3:1 for large text),
+//  - a device row that names its vendor but shows no symbol.
 (() => {
   const vw = document.documentElement.clientWidth;
   const touch = vw <= 768;
@@ -30,6 +32,38 @@
     return r.width > 0 && r.height > 0;
   };
 
+  // Any CSS colour (oklch, color-mix...) to sRGB, through a canvas.
+  const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+  const seen = new Map();
+  const rgba = (c) => {
+    if (!seen.has(c)) {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = c;
+      ctx.fillRect(0, 0, 1, 1);
+      const d = ctx.getImageData(0, 0, 1, 1).data;
+      seen.set(c, [d[0], d[1], d[2], d[3] / 255]);
+    }
+    return seen.get(c);
+  };
+  const over = (f, b) => [0, 1, 2].map((i) => f[i] * f[3] + b[i] * (1 - f[3]));
+  // The solid colour behind an element; null when an image or gradient is there.
+  const behind = (el) => {
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (cs.backgroundImage !== "none" || +cs.opacity < 1 || cs.position === "absolute" || cs.position === "fixed") return null;
+      const c = rgba(cs.backgroundColor);
+      if (c[3] > 0) layers.push(c);
+      if (c[3] === 1) break;
+    }
+    return layers.reduceRight((b, f) => over(f, b), [255, 255, 255]);
+  };
+  const lum = (c) => {
+    const [r, g, b] = c.map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const VENDOR = /\b(mikrotik|huawei|cisco|juniper|zte|parks|fiberhome|datacom|intelbras|v-?sol|nokia|ubiquiti|fortinet|proxmox|arista|vyos|tp-?link)\b/i;
+
   for (const el of document.querySelectorAll("body *")) {
     if (!visible(el)) continue;
     const cs = getComputedStyle(el);
@@ -47,6 +81,20 @@
       const px = parseFloat(cs.fontSize);
       if (px < 11) problems.push({ kind: "tiny-text", el: label(el), font_px: px });
     }
+
+    if (hasText && !el.closest("[disabled], [aria-disabled=true]")) {
+      const bg = behind(el);
+      if (bg) {
+        const [a, b] = [lum(over(rgba(cs.color), bg)), lum(bg)].sort((x, y) => y - x);
+        const ratio = (a + 0.05) / (b + 0.05);
+        const size = parseFloat(cs.fontSize);
+        const large = size >= 24 || (size >= 18.66 && +cs.fontWeight >= 700);
+        if (ratio < (large ? 3 : 4.5)) problems.push({ kind: "low-contrast", el: label(el), ratio: +ratio.toFixed(2), needs: large ? 3 : 4.5 });
+      }
+    }
+    // A device in a table, a list or a [data-device] card shows who made it.
+    if (el.matches("tbody tr, li, [role=row], [role=listitem], [data-device]") && (el.innerText || "").length < 240 && VENDOR.test(el.innerText) && !el.querySelector("svg, img, .vm"))
+      problems.push({ kind: "device-without-symbol", el: label(el) });
 
     // 2. Off the viewport sideways (not inside a deliberate horizontal scroller).
     if (r.right > vw + 1 || r.left < -1) {

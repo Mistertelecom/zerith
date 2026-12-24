@@ -1,2 +1,6 @@
 Vendor brand icons in this directory are sourced from Simple Icons
-(https://github.com/simple-icons/simple-icons) and licensed under CC0 1.0 Universal.
+(https://github.com/simple-icons/simple-icons) and licensed under CC0 1.0 Universal, except:
+- zte.svg, arista.svg, vyos.svg: Wikimedia Commons, public domain.
+- parks.svg, fiberhome.svg, datacom.svg, vsol.svg: drawn for Zerith after each
+  vendor's own logo.
+All are trademarks of their owners, used only to say who made a device.

@@ -1,4 +1,4 @@
-// Vendor SVG marks bundled from Simple Icons (CC0 1.0, ../assets/vendors/).
+// Vendor SVG marks (sources and licences in ../assets/vendors/).
 // Automatically maps device vendor IDs and metadata hints to the crisp vector brand logo.
 
 const VENDOR_SVGS = import.meta.glob("../assets/vendors/*.svg", {
@@ -23,6 +23,13 @@ export type VendorBrand =
   | "proxmox"
   | "fortinet"
   | "juniper"
+  | "zte"
+  | "fiberhome"
+  | "parks"
+  | "vsol"
+  | "datacom"
+  | "arista"
+  | "vyos"
   | "linux";
 
 export interface VendorHints {
@@ -42,6 +49,13 @@ const HARDWARE_BRANDS: readonly VendorBrand[] = [
   "proxmox",
   "fortinet",
   "juniper",
+  "zte",
+  "fiberhome",
+  "parks",
+  "vsol",
+  "datacom",
+  "arista",
+  "vyos",
 ];
 
 function buildTokens(hay: string): Set<string> {
@@ -195,6 +209,22 @@ function vendorIdToBrand(vendor: string): VendorBrand | null {
       return "fortinet";
     case "juniper_junos":
       return "juniper";
+    case "zte_olt":
+      return "zte";
+    case "fiberhome_olt":
+      return "fiberhome";
+    case "parks_olt":
+      return "parks";
+    case "vsol_olt":
+      return "vsol";
+    case "datacom":
+    case "datacom_dmos":
+    case "datacom_dmswitch":
+      return "datacom";
+    case "arista_eos":
+      return "arista";
+    case "vyos":
+      return "vyos";
     case "linux":
       return "linux";
     default:
@@ -231,7 +261,7 @@ export function VendorLogo(props: { brand: VendorBrand; size?: number }) {
       className={`inv-vendor-mark brand-${props.brand}`}
       style={{ width: px, height: px }}
       aria-hidden
-      // Trusted local CC0 SVGs bundled from assets/vendors/
+      // Trusted local SVGs bundled from assets/vendors/
       dangerouslySetInnerHTML={{ __html: svg }}
     />
   );

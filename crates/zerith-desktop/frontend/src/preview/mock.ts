@@ -1147,10 +1147,14 @@ export function installMock(theme: string) {
             { client: "ISP Exemplo", devices: [
               dev("core-01", "10.0.0.1", { description: "Core BNG ASR1001-X", jump_host: "gw-01" }),
               dev("borda-mk", "203.0.113.10", { vendor: "mikrotik_router_os", role: "border", port: 2222, secret_set: false }),
-              dev("olt-norte", "10.0.20.5", { vendor: "huawei_smartax", role: "olt", transport: "telnet", port: 23, site: "POP Norte" }),
+              dev("olt-norte", "10.0.20.5", { vendor: "huawei_olt", role: "olt", transport: "telnet", port: 23, site: "POP Norte" }),
             ] },
             { client: "Provedor Sul", devices: [
               dev("sw-acesso-01", "10.20.10.30", { vendor: "datacom_dmos", role: "access", site: "POP Sul" }),
+              dev("olt-parks", "10.20.20.10", { vendor: "parks_olt", role: "olt", site: "POP Sul" }),
+              dev("olt-fh", "10.20.20.11", { vendor: "fiberhome_olt", role: "olt", site: "POP Sul" }),
+              dev("olt-zte", "10.20.20.12", { vendor: "zte_olt", role: "olt", site: "POP Sul" }),
+              dev("olt-vsol", "10.20.20.13", { vendor: "vsol_olt", role: "olt", site: "POP Sul" }),
             ] },
             { client: null, devices: [dev("lab-pve", "192.168.1.50", { vendor: "proxmox", role: "lab", secret_ref: null, secret_set: null })] },
           ];

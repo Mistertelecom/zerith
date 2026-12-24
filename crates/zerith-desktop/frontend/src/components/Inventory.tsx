@@ -82,6 +82,13 @@ const BRAND_FILTER_LABELS: Record<VendorBrand, string> = {
   proxmox: "Proxmox",
   fortinet: "Fortinet",
   juniper: "Juniper",
+  zte: "ZTE",
+  fiberhome: "FiberHome",
+  parks: "Parks",
+  vsol: "V-SOL",
+  datacom: "Datacom",
+  arista: "Arista",
+  vyos: "VyOS",
   linux: "Linux",
 };
 

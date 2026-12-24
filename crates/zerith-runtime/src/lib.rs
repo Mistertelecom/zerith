@@ -2642,9 +2642,10 @@ pub fn skills_block(lib: &zerith_skills::Library, prompt: &str, budget: usize) -
 
 /// Header of the preloaded-skills block in the turn reminder.
 const PRELOADED_SKILLS_HEADER: &str =
-    "# Skills pré-carregadas para este pedido (siga diretamente sem chamar `skill` para elas)";
+    "# Skills pré-carregadas para este pedido (siga diretamente; só chame `skill` para a que estiver marcada como CORTADA)";
 
 /// The skills [`auto_inline_skills`] put in `reminder` (its `## name` lines).
+/// A skill's own `## Section` headings are not names: a name is one word.
 pub fn preloaded_skill_names(reminder: &str) -> Vec<String> {
     let Some((_, block)) = reminder.split_once(PRELOADED_SKILLS_HEADER) else {
         return Vec::new();
@@ -2654,7 +2655,11 @@ pub fn preloaded_skill_names(reminder: &str) -> Vec<String> {
         .take_while(|l| !l.starts_with("# ") && !l.starts_with("</system-reminder>"))
         .filter_map(|l| l.strip_prefix("## "))
         .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
+        .filter(|n| {
+            !n.is_empty()
+                && !n.starts_with(|c: char| c.is_uppercase())
+                && !n.contains(char::is_whitespace)
+        })
         .collect()
 }
 
@@ -2739,6 +2744,11 @@ fn auto_inline_skills(
                 }
                 out.push_str(take.trim());
                 spent += take.len() + name.len() + 6;
+                if take.len() < body.trim_end().len() {
+                    let note = cut_skill_note(name, &body[take.len()..]);
+                    spent += note.len();
+                    out.push_str(&note);
+                }
                 let _ = lib.record_use(name);
                 added = true;
             }
@@ -2749,6 +2759,26 @@ fn auto_inline_skills(
     } else {
         String::new()
     }
+}
+
+/// Says that a preloaded body was cut and what is missing. Without it the
+/// header ("follow it, do not call `skill`") hid the rest of every long skill
+/// the user asked for by name: its checks at the end never ran.
+fn cut_skill_note(name: &str, rest: &str) -> String {
+    let titles: Vec<&str> = rest
+        .lines()
+        .filter_map(|l| l.strip_prefix("## "))
+        .map(str::trim)
+        .take(12)
+        .collect();
+    let missing = if titles.is_empty() {
+        String::new()
+    } else {
+        format!(" Faltam: {}.", titles.join("; "))
+    };
+    format!(
+        "\n[CORTADA AQUI: este é só o começo. Antes de agir, chame `skill` com name \"{name}\" e siga o texto inteiro.{missing}]"
+    )
 }
 
 /// Which skills a section lists, and whether that is only part of them.
@@ -3769,6 +3799,29 @@ CORPO-{name}
             3600,
         );
         assert!(named.contains("CORPO-security-audit"), "{named}");
+        assert!(!named.contains("CORTADA AQUI"), "{named}");
+        // A long body says it was cut and names the sections that are missing.
+        let long = src.join("long-skill");
+        std::fs::create_dir_all(&long).unwrap();
+        std::fs::write(
+            long.join("SKILL.md"),
+            format!(
+                "---\nname: long-skill\ndescription: \"Long.\"\n---\n\n## Início\n{}\n## Verificação final\nção\n",
+                "é ".repeat(3000)
+            ),
+        )
+        .unwrap();
+        lib.install(&long, "t").unwrap();
+        let cut = auto_inline_skills(
+            &lib,
+            &[("long-skill".into(), "Long.".into())],
+            "use a skill long-skill",
+            &[],
+            3600,
+        );
+        assert!(cut.contains("CORTADA AQUI"), "{cut}");
+        assert!(cut.contains("Faltam: Verificação final."), "{cut}");
+        assert_eq!(preloaded_skill_names(&cut), ["long-skill"]);
         // Pinned by the agent (`skills:`): loaded whatever the prompt says;
         // a pinned name not installed is skipped.
         let pinned = auto_inline_skills(

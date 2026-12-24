@@ -4,6 +4,30 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.34
+
+### Português
+
+**Corrigido**
+- Skill pedida pelo nome chegava cortada ao modelo quando era longa, sem aviso. Agora ele sabe do corte e lê o texto inteiro antes de agir.
+- Conta do Antigravity: chamada de ferramenta mal fechada não aparece mais como texto na resposta, o modelo não desiste ao tentar a ferramenta interna do agy, e o limite de 5 horas é tratado como cota.
+
+**Melhorado**
+- Skill gui-engineering refeita: padrão de acabamento, regras para telas de equipamentos e símbolo do fabricante em cada um, com 46 fabricantes prontos para telas web e programas em Python.
+- Auditoria de tela também acusa texto apagado e equipamento sem símbolo.
+- Inventário no PC mostra o símbolo de Parks, FiberHome, ZTE, V-SOL, Datacom, Arista e VyOS, na lista e no filtro de marcas.
+
+### English
+
+**Fixed**
+- A long skill asked for by name reached the model cut short, with no warning. Now it knows about the cut and reads the whole text before acting.
+- Antigravity account: a tool call closed wrong no longer shows up as text in the answer, the model does not give up after trying agy's built-in tool, and the 5-hour limit is treated as quota.
+
+**Improved**
+- The gui-engineering skill was rewritten: a finish standard, rules for equipment screens and the vendor's symbol on each device, with 46 vendors ready for web screens and Python programs.
+- The screen audit also reports faint text and devices without a symbol.
+- The desktop inventory shows the symbol of Parks, FiberHome, ZTE, V-SOL, Datacom, Arista and VyOS, in the list and in the brand filter.
+
 ## 0.5.33
 
 ### Português

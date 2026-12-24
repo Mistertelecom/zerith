@@ -152,7 +152,15 @@ mod tests {
         let live = format!("http://{}", open.local_addr().unwrap());
         assert!(listening(&live));
         drop(open);
-        assert!(!listening(&live));
+        // On Linux a process another test is starting holds a copy of the
+        // socket for an instant.
+        let closed = (0..40).any(|_| {
+            !listening(&live) || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                false
+            }
+        });
+        assert!(closed);
         assert!(!listening("http://nao-e-um-endereco"));
 
         let now = || CONVERSATION.with(|c| c.borrow().clone());

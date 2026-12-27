@@ -4,6 +4,22 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.36
+
+### Português
+
+**Corrigido**
+- Conversa com acesso a equipamentos podia ser recusada pela Anthropic (HTTP 400 em `tool_use.id`). A proteção de senhas confundia o identificador da chamada com uma chave. As conversas afetadas voltam a funcionar sem fazer nada, e as senhas continuam mascaradas.
+- Nessas mesmas conversas, a resposta do equipamento sumia do histórico e o modelo lia "turno interrompido". Agora ele volta a ver o que o equipamento respondeu.
+- Trocar para um modelo da Anthropic no meio de uma conversa iniciada em outro provedor não falha mais por causa do identificador das chamadas.
+
+### English
+
+**Fixed**
+- A chat that accessed network devices could be refused by Anthropic (HTTP 400 on `tool_use.id`). Password protection mistook the call's identifier for a key. Affected chats work again with nothing to do, and passwords stay masked.
+- In those same chats, the device's answer vanished from the history and the model read "turn interrupted". It now sees what the device answered again.
+- Switching to an Anthropic model midway through a chat started with another provider no longer fails because of the call identifiers.
+
 ## 0.5.35
 
 ### Português

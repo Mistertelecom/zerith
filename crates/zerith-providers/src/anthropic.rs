@@ -75,6 +75,24 @@ fn claude_gen(model: &str) -> ClaudeGen {
     }
 }
 
+/// A tool call id Anthropic accepts (`^[a-zA-Z0-9_-]+$`). History may hold
+/// calls another provider made, and one id outside the pattern
+/// (`functions.shell:0`) fails every later request with HTTP 400. The hash
+/// keeps two ids that differ only in the replaced characters apart; a call
+/// and its result go through here alike, so they still match.
+fn tool_id(id: &str) -> std::borrow::Cow<'_, str> {
+    let valid = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !id.is_empty() && id.chars().all(valid) {
+        return id.into();
+    }
+    // FNV-1a: the same id on every run, so the cached prefix still matches.
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let safe: String = id.chars().map(|c| if valid(c) { c } else { '_' }).collect();
+    format!("{safe}_{hash:016x}").into()
+}
+
 pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
     let image_turns =
         crate::images::active_image_message_indices(&req.messages, crate::images::MAX_IMAGE_TURNS);
@@ -110,14 +128,14 @@ pub(crate) fn body(req: &ChatRequest, stream: bool) -> Value {
                         .ok()
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    b.push(json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input}));
+                    b.push(json!({"type": "tool_use", "id": tool_id(&c.id), "name": c.name, "input": input}));
                 }
                 ("assistant", b)
             }
             Role::Tool => {
                 let mut r = json!({
                     "type": "tool_result",
-                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "tool_use_id": tool_id(m.tool_call_id.as_deref().unwrap_or_default()),
                     "content": m.content
                 });
                 if m.is_error {
@@ -790,6 +808,36 @@ mod tests {
         assert_eq!(msgs[1]["content"][2]["input"], json!({}));
         assert_eq!(msgs[2]["role"], "user");
         assert_eq!(msgs[2]["content"][1]["tool_use_id"], "b");
+    }
+
+    #[test]
+    fn ids_from_other_providers_fit_the_pattern_and_still_pair() {
+        let ids = ["functions.shell:0", "functions_shell:0", "toolu_01-a", ""];
+        let calls = ids
+            .iter()
+            .map(|id| ToolCall {
+                id: id.to_string(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+            })
+            .collect();
+        let mut msgs = vec![ChatMessage::user("u"), ChatMessage::assistant("", calls)];
+        msgs.extend(ids.iter().map(|id| ChatMessage::tool(*id, "r")));
+        let b = body(&ChatRequest::new("claude", msgs), false);
+        let mut seen = std::collections::HashSet::new();
+        for (i, original) in ids.iter().enumerate() {
+            let id = b["messages"][1]["content"][i]["id"].as_str().unwrap();
+            assert_eq!(b["messages"][2]["content"][i]["tool_use_id"], id);
+            assert!(
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+                "{original} -> {id}"
+            );
+            assert!(seen.insert(id.to_string()), "{id} repeats");
+        }
+        assert!(seen.contains("toolu_01-a"), "a valid id is left alone");
     }
 
     #[test]

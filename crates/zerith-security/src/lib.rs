@@ -1950,6 +1950,8 @@ pub fn is_strict_call(name: &str, args: &serde_json::Value) -> bool {
 /// passwords. Every other call is the model's own text (code it wrote, the
 /// name of a vault entry for `fill_secret`) and loses only certain secrets
 /// ([`redact_exact`]); arguments that lose nothing keep their exact text.
+/// Only `arguments` is ever masked: the id pairs the call with its result,
+/// and a random one (`call_00_` + 24 characters) reads as a key.
 pub fn redact_calls(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match v {
@@ -1963,10 +1965,12 @@ pub fn redact_calls(v: &serde_json::Value) -> serde_json::Value {
             };
             let strict =
                 is_device_tool(name) || parsed.as_ref().is_some_and(|a| is_strict_call(name, a));
-            if strict {
-                return redact_json(v);
-            }
             let masked = match (raw, parsed) {
+                // Through an object, so arguments kept as JSON text are
+                // masked inside.
+                _ if strict => {
+                    redact_json(&serde_json::json!({ "arguments": raw }))["arguments"].take()
+                }
                 (Value::String(_), Some(inner)) => {
                     let m = redact_exact_json(&inner);
                     if m == inner {
@@ -2982,6 +2986,25 @@ mod tests {
             redact_calls(&snmp)["arguments"]["community_secret_ref"],
             "olt-ro"
         );
+    }
+
+    #[test]
+    fn a_device_call_keeps_the_id_its_result_answers() {
+        use serde_json::json;
+        // 32 mixed characters: the entropy check takes it for a key.
+        let id = "call_00_wtUnWvKXHLF9r1XuWoDP0863";
+        assert_eq!(redact(id), "[redacted]");
+        for arguments in [
+            json!({"host": "10.0.0.1", "password": "Adm1n@x"}),
+            json!("{\"host\":\"10.0.0.1\",\"password\":\"Adm1n@x\"}"),
+            json!("cut short, password Adm1n@x"),
+        ] {
+            let call = json!([{"id": id, "name": "net_connect", "arguments": arguments}]);
+            let out = redact_calls(&call);
+            assert_eq!(out[0]["id"], id);
+            assert_eq!(out[0]["name"], "net_connect");
+            assert!(!out.to_string().contains("Adm1n@x"), "{out}");
+        }
     }
 
     #[test]

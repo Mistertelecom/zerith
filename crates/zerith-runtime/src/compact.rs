@@ -1918,13 +1918,16 @@ pub fn replay_items(rows: &[Message]) -> Vec<Item> {
         .filter_map(|m| summary(m).map(|(lo, hi, _)| (lo, hi)))
         .collect();
 
+    let healed = heal_masked_ids(rows);
+    let calls_of = |m: &Message| healed.get(&m.id).cloned().or_else(|| m.tool_calls.clone());
+
     // Calls that logged into equipment or another machine: their output is
     // replayed with the strict masking, also when it was stored before the
     // pipeline masked it.
     let strict: HashSet<String> = rows
         .iter()
         .filter(|m| m.role == Role::Assistant)
-        .filter_map(|m| m.tool_calls.as_ref()?.as_array().cloned())
+        .filter_map(|m| calls_of(m)?.as_array().cloned())
         .flatten()
         .filter(|c| {
             let args = match &c["arguments"] {
@@ -1957,12 +1960,56 @@ pub fn replay_items(rows: &[Message]) -> Vec<Item> {
         if superseded.contains(&m.id) || ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&m.id)) {
             continue;
         }
-        if let Some(msg) = row_to_chat(m, &strict) {
+        if let Some(msg) = row_to_chat(m, healed.get(&m.id), &strict) {
             out.push((m.id * 2, Item::row(msg, m.id)));
         }
     }
     out.sort_by_key(|(k, _)| *k);
     pair(out.into_iter().map(|(_, i)| i).collect())
+}
+
+/// Tool calls, by row, whose id was stored as `[redacted]`: until 0.5.35 the
+/// masking of device calls took a random id for a key. The result rows kept
+/// the real one, so each masked call takes back the id of the first unclaimed
+/// result of the same tool. Without this the result is dropped as unpaired
+/// and Anthropic refuses the whole conversation (HTTP 400) over the id.
+fn heal_masked_ids(rows: &[Message]) -> HashMap<i64, serde_json::Value> {
+    const MASK: &str = "[redacted]";
+    let masked = |c: &serde_json::Value| c["id"].as_str().is_some_and(|i| i.contains(MASK));
+    let mut healed = HashMap::new();
+    for (at, m) in rows.iter().enumerate() {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        let Some(calls) = m.tool_calls.as_ref().and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if !calls.iter().any(masked) {
+            continue;
+        }
+        let mut results: Vec<(&str, &str)> = rows[at + 1..]
+            .iter()
+            .take_while(|r| r.role != Role::Assistant)
+            .filter(|r| r.role == Role::Tool)
+            .filter_map(|r| {
+                let id = r.tool_calls.as_ref()?["tool_call_id"].as_str()?;
+                Some((id, r.tool_name.as_deref().unwrap_or("")))
+            })
+            .filter(|(id, _)| !calls.iter().any(|c| c["id"] == *id))
+            .collect();
+        let mut calls = calls.clone();
+        for (i, c) in calls.iter_mut().enumerate().filter(|(_, c)| masked(c)) {
+            let name = c["name"].as_str().unwrap_or("");
+            let id = match results.iter().position(|(_, tool)| *tool == name) {
+                Some(p) => results.remove(p).0.to_string(),
+                // Never answered: any id does, as long as it is unique.
+                None => format!("call_masked_{}_{i}", m.id),
+            };
+            c["id"] = json!(id);
+        }
+        healed.insert(m.id, serde_json::Value::Array(calls));
+    }
+    healed
 }
 
 pub(crate) fn is_synthetic_raw(raw: Option<&serde_json::Value>) -> bool {
@@ -2023,7 +2070,13 @@ pub(crate) fn strip_acp_notices(text: &str) -> String {
         .to_string()
 }
 
-fn row_to_chat(m: &Message, strict: &HashSet<String>) -> Option<ChatMessage> {
+/// `healed`: the row's tool calls after [`heal_masked_ids`], when it had any
+/// to fix.
+fn row_to_chat(
+    m: &Message,
+    healed: Option<&serde_json::Value>,
+    strict: &HashSet<String>,
+) -> Option<ChatMessage> {
     match m.role {
         Role::User | Role::System => {
             if m.content.trim().is_empty() {
@@ -2050,9 +2103,8 @@ fn row_to_chat(m: &Message, strict: &HashSet<String>) -> Option<ChatMessage> {
             Some(msg)
         }
         Role::Assistant => {
-            let calls: Vec<ToolCall> = m
-                .tool_calls
-                .as_ref()
+            let calls: Vec<ToolCall> = healed
+                .or(m.tool_calls.as_ref())
                 .map(zerith_security::redact_calls)
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
@@ -2202,6 +2254,66 @@ mod tests {
         let w = serde_json::to_string(&replay(&rows)).unwrap();
         assert!(w.contains("dev123"), "{w}");
     }
+
+    /// Conversations stored while the masking still ate call ids: the calls
+    /// get their results back, and no id repeats or reaches the API invalid.
+    #[test]
+    fn a_masked_call_id_is_taken_back_from_its_result() {
+        let row = |id, role, tool: Option<&str>, content: &str, tool_calls| Message {
+            id,
+            session_id: "s".into(),
+            role,
+            content: content.into(),
+            tool_name: tool.map(String::from),
+            tool_calls: Some(tool_calls),
+            reasoning: None,
+            token_count: None,
+            created_at: 0,
+            raw: None,
+        };
+        let call = |id: &str, name: &str| json!({"id": id, "name": name, "arguments": "{}"});
+        let result = |id: &str| json!({"tool_call_id": id});
+        let (a, b) = (
+            "call_01_L7cYDBCma6NSw6nukZQd5359",
+            "call_02_oxeAReTZqnrRBhRypdHs1910",
+        );
+        let rows = vec![
+            row(
+                1,
+                Role::Assistant,
+                None,
+                "",
+                json!([
+                    call("c0", "shell"),
+                    call("[redacted]", "terminal_send"),
+                    call("[redacted]", "net_connect"),
+                    call("[redacted]", "net_connect")
+                ]),
+            ),
+            // Out of order: the tool's name decides, not the position.
+            row(2, Role::Tool, Some("net_connect"), "conectado", result(b)),
+            row(3, Role::Tool, Some("shell"), "ok", result("c0")),
+            row(
+                4,
+                Role::Tool,
+                Some("terminal_send"),
+                "password Adm1n@x",
+                result(a),
+            ),
+        ];
+        let msgs = replay(&rows);
+        let ids: Vec<&str> = msgs[0].tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c0", a, b, "call_masked_1_3"]);
+        let of = |id: &str| {
+            let m = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some(id));
+            m.unwrap().content.as_str()
+        };
+        assert_eq!(of(b), "conectado");
+        assert_eq!(of("call_masked_1_3"), INTERRUPTED);
+        // Paired again, the device output is masked as a device's.
+        assert!(!of(a).contains("Adm1n@x"), "{}", of(a));
+    }
+
     /// The proxy's compaction line is for the transcript, not for the model:
     /// replaying it injects internal ranges and a turn-integrity warning.
     #[test]

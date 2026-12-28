@@ -4,6 +4,20 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.38
+
+### Português
+
+**Corrigido**
+- O relatório final podia sumir no fim do turno, com a palavra "MANTER" no lugar dele. Agora o relatório sempre fica na tela.
+- Quando o turno fecha com código editado e não verificado, o Zerith avisa quais arquivos ficaram sem teste.
+
+### English
+
+**Fixed**
+- The final report could vanish at the end of a turn, with the word "MANTER" in its place. The report now always stays on the screen.
+- When a turn closes with edited code that was not checked, Zerith tells you which files were left untested.
+
 ## 0.5.37
 
 ### Português

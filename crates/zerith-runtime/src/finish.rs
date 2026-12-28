@@ -7,16 +7,41 @@
 //! goes back to the model once: it does what belongs to the request, or
 //! answers [`KEEP`] when the question is really for the person. The person
 //! never sees that word, and their answer stays as it was.
+//!
+//! The checklist is the other sign: of 38 turns that kept one, 26 ended with
+//! steps still open, most without a question the text check could see. Those
+//! go back too ([`plan_note`]), with the open steps by name.
 
 /// The whole reply of a model that stands by its question.
 const KEEP: &str = "MANTER";
+/// The whole reply of a model whose open steps were done, only not ticked.
+const DONE: &str = "PRONTO";
+
+/// Times a turn goes back over open steps, each one only after new work.
+pub(crate) const PLAN_PUSHES: u8 = 3;
 
 /// What sends the model back. Shown once per turn.
 pub(crate) const NOTE: &str = "[Concluir] A resposta acima termina perguntando ou oferecendo, e neste modo você tem autonomia para fazer. Releia o pedido e decida:\n\
-- Faz parte do que foi pedido, ou é uma leitura ou teste que falta para responder, e dá para fazer com as suas ferramentas: faça agora, confira e entregue o resultado. Se há mais de uma interpretação, descubra lendo; se ainda restar, siga a mais provável e diga qual assumiu.\n\
+- Faz parte do que foi pedido, ou é uma leitura ou teste que falta para responder, e dá para fazer com as suas ferramentas: faça agora, confira e entregue o resultado. Se há mais de uma interpretação, descubra lendo; se ainda restar, siga a mais provável e diga qual assumiu. Se você já sugeriu uma opção, adote a sugestão e diga que adotou.\n\
+- Pediu para você contar antes (\"me fale primeiro o que vai fazer\"): a resposta acima já contou. Isso não é pedir para esperar, a menos que a pessoa tenha dito para aguardar o OK dela. Siga.\n\
 - Depende mesmo da pessoa: pode derrubar a gerência ou a redundância, apaga sem volta, precisa de alguém no local ou de um dado que só ela tem, ela pediu só análise ou proposta, ou uma regra dela manda perguntar. Ou é um extra que ela não pediu. Não faça: responda apenas MANTER, e a resposta acima fica como está.\n\
 Este aviso não aprova nada que você precisaria perguntar. Se fizer algo, sua próxima resposta substitui a anterior: escreva o relatório completo.\n\
 [aviso automático do Zerith, não escrito pelo usuário]";
+
+/// [`NOTE`] for a turn that stops with steps of its checklist open.
+pub(crate) fn plan_note(open: &[String]) -> String {
+    let steps: Vec<String> = open.iter().map(|t| format!("- {t}")).collect();
+    format!(
+        "[Concluir] A resposta acima encerraria o turno, mas a sua lista ainda tem etapas abertas:\n{}\n\n\
+Releia o pedido e decida:\n\
+- Dá para fazer com as suas ferramentas: continue agora, até a última etapa, sem pedir permissão de novo. Se perguntou uma preferência e já sugeriu uma opção, adote a sugestão e diga que adotou. Se a pessoa pediu para você contar antes (\"me fale primeiro o que vai fazer\"), a resposta acima já contou: isso não é pedir para esperar, a menos que ela tenha dito para aguardar o OK dela. Se só uma parte depende dela, faça o resto.\n\
+- As etapas já estão feitas e só faltou marcar: responda apenas PRONTO, e a resposta acima fica como está.\n\
+- Tudo o que falta depende mesmo da pessoa: pode derrubar a gerência ou a redundância, apaga sem volta, precisa de alguém no local ou de um dado que só ela tem, ela pediu só análise ou proposta, mandou parar, ou uma regra dela manda perguntar. Não faça: responda apenas MANTER, e a resposta acima fica como está.\n\
+Este aviso não aprova nada que você precisaria perguntar. Se fizer algo, termine com o relatório completo.\n\
+[aviso automático do Zerith, não escrito pelo usuário]",
+        steps.join("\n")
+    )
+}
 
 /// Whether the end of an answer offers to do something, or says it could.
 pub(crate) fn offers(text: &str) -> bool {
@@ -62,16 +87,24 @@ fn bare(text: &str) -> &str {
     text.trim_matches(|c: char| !c.is_alphanumeric())
 }
 
-/// Whether the reply is [`KEEP`] and nothing else.
+/// Whether the reply is [`KEEP`] or [`DONE`] and nothing else: the answer
+/// before the note stands.
 pub(crate) fn keeps(text: &str) -> bool {
-    bare(text).eq_ignore_ascii_case(KEEP)
+    bare(text).eq_ignore_ascii_case(KEEP) || ticks(text)
 }
 
-/// Whether a reply still being streamed may turn out to be [`KEEP`]: it is
-/// held back until it is known.
+/// Whether the reply says the open steps were already done ([`DONE`]).
+pub(crate) fn ticks(text: &str) -> bool {
+    bare(text).eq_ignore_ascii_case(DONE)
+}
+
+/// Whether a reply still being streamed may turn out to be [`KEEP`] or
+/// [`DONE`]: it is held back until it is known.
 pub(crate) fn may_keep(so_far: &str) -> bool {
     let t = bare(so_far);
-    t.len() <= KEEP.len() && KEEP.as_bytes()[..t.len()].eq_ignore_ascii_case(t.as_bytes())
+    [KEEP, DONE]
+        .iter()
+        .any(|w| t.len() <= w.len() && w.as_bytes()[..t.len()].eq_ignore_ascii_case(t.as_bytes()))
 }
 
 #[cfg(test)]
@@ -108,6 +141,8 @@ mod tests {
             assert!(keeps(t) && may_keep(t), "{t}");
         }
         assert!(may_keep("") && may_keep("MAN") && !keeps("MAN"));
+        assert!(keeps("Pronto.") && ticks("**PRONTO**") && may_keep("PRON"));
+        assert!(!ticks("MANTER") && !keeps("Pronto: publiquei"));
         for t in ["Mantive a regra", "MANTER a regra 3", "Feito", "É"] {
             assert!(!keeps(t) && !may_keep(t), "{t}");
         }

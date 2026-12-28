@@ -980,6 +980,13 @@ fn turn_body(
     // the note that is waiting for its reply.
     let mut finish_nudged = false;
     let mut finish_note: Option<i64> = None;
+    // Times it went back over open steps, and whether it did anything since:
+    // a model that stands by its answer is not asked the same thing again.
+    let mut plan_pushes = 0u8;
+    let mut worked = true;
+    // The last note listed the open steps, and the model said they are done
+    // (`finish::ticks`): the word ticks only steps it was shown.
+    let (mut steps_shown, mut plan_ticked) = (false, false);
     // A wire-level compaction notice from the billion-context proxy: the
     // proxy wrote it, not the model. Its plan may have been folded away, so
     // re-anchor the open tasks after each notice, and never let the notice
@@ -1481,7 +1488,8 @@ fn turn_body(
         }
         if let Some(note) = kept {
             store.supersede_message(session_id, note)?;
-            log.emit("finish/kept", json!({"step": step}));
+            plan_ticked = steps_shown && crate::finish::ticks(&out.text);
+            log.emit("finish/kept", json!({"step": step, "ticked": plan_ticked}));
             out.text = last.1.clone();
         }
         let id = if kept.is_some() {
@@ -1516,6 +1524,10 @@ fn turn_body(
                    "completion_tokens": out.usage.as_ref().map(|u| u.completion_tokens),
                    "token_scale": token_scale}),
         );
+        if !out.calls.is_empty() {
+            worked = true;
+            plan_ticked = false;
+        }
         let acp_compacted = crate::compact::has_acp_notice(&out.text);
         // The notice is for the transcript, not for the model: replaying it
         // gives the model internal message ranges and turn-integrity warnings.
@@ -1679,15 +1691,28 @@ fn turn_body(
             let asked = asks_the_person(&visible);
             // Where nothing is asked, that ending is first checked against
             // the request: most of these were work left undone (`finish`).
-            let push_on = step < max_steps
+            let on_its_own = step < max_steps
                 && step > 1
-                && !finish_nudged
+                && worked
                 && agent.subagents.depth == 0
                 && agent.policy.is_some_and(|p| {
                     use zerith_security::Mode;
                     matches!(p.mode(), Mode::Bypass | Mode::AutoSafe)
-                })
-                && (asked || crate::finish::offers(&visible));
+                });
+            // The checklist says it too, whatever the text ends on. Not while
+            // a background job runs: its end wakes the conversation.
+            let left = if on_its_own
+                && !refused
+                && plan_pushes < crate::finish::PLAN_PUSHES
+                && stuck.plan_touched()
+                && !has_running_job(session_id)
+            {
+                crate::tasks::left_open(store, session_id)
+            } else {
+                Vec::new()
+            };
+            let push_on = !left.is_empty()
+                || (on_its_own && !finish_nudged && (asked || crate::finish::offers(&visible)));
             if asked
                 && !push_on
                 && !unverified.is_empty()
@@ -1703,8 +1728,10 @@ fn turn_body(
             let check = !verify_nudged && !unverified.is_empty();
             let look = !look_nudged && !unseen.is_empty();
             let device = !device_nudged && device_code;
+            // Steps still open come first: what they edit is checked after.
             if step < max_steps
                 && !asked
+                && left.is_empty()
                 && (check || look || device)
                 && ctx.settings.is_none_or(|s| s.context.verify_on_stop)
             {
@@ -1741,16 +1768,27 @@ fn turn_body(
             }
             if push_on {
                 finish_nudged = true;
+                worked = false;
+                steps_shown = !left.is_empty();
+                let note = if left.is_empty() {
+                    crate::finish::NOTE.to_string()
+                } else {
+                    plan_pushes += 1;
+                    crate::finish::plan_note(&left)
+                };
                 let id = store.append(
                     session_id,
                     &NewMessage {
                         raw: Some(json!({"tool_context": true, "nudge": true})),
-                        ..NewMessage::new(Role::User, crate::finish::NOTE)
+                        ..NewMessage::new(Role::User, note.clone())
                     },
                 )?;
                 finish_note = Some(id);
-                log.emit("finish/nudge", json!({"message_id": id, "asked": asked}));
-                hist.push(ChatMessage::synthetic_user(crate::finish::NOTE), id);
+                log.emit(
+                    "finish/nudge",
+                    json!({"message_id": id, "asked": asked, "open_steps": left.len()}),
+                );
+                hist.push(ChatMessage::synthetic_user(note), id);
                 continue;
             }
             // Plan mode, and the plan only in the text: back once to hand it
@@ -2507,7 +2545,8 @@ fn turn_body(
     if reason == "done"
         && stuck.plan_touched()
         && !hooked
-        && crate::tasks::end_turn(store, session_id)
+        && (plan_ticked && crate::tasks::tick_open(store, session_id)
+            || crate::tasks::end_turn(store, session_id))
     {
         if let Ok(items) = store.todo_list(session_id) {
             on_event(RunEvent::Tasks { items });

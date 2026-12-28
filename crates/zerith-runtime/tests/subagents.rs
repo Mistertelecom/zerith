@@ -3168,6 +3168,80 @@ fn an_offer_goes_back_once_and_a_real_question_stays_as_it_was() {
     assert_eq!((n, text.as_str()), (0, offer));
 }
 
+/// A turn does not end over open steps of its own checklist: it goes back
+/// with them by name, and again only after new work. What the model stands by,
+/// or had only forgotten to tick, stays as it was answered.
+#[test]
+fn a_turn_does_not_end_with_steps_of_its_checklist_open() {
+    let plan = |b: &'static str, c: &'static str| {
+        json!({"steps": [{"title": "medir", "status": "completed"},
+            {"title": "corrigir o motor", "status": b}, {"title": "publicar", "status": c}]})
+    };
+    let report = "Achei três causas e vou corrigir o motor.";
+    let run = |mode: Mode, reply: &'static str| {
+        let notes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&notes);
+        let url = serve(move |b| {
+            let note = messages(b).last().cloned().unwrap_or_default();
+            let noted = note["content"].to_string().contains("[Concluir]");
+            if noted {
+                seen.fetch_add(1, Ordering::Relaxed);
+                assert!(note["content"].to_string().contains("- publicar"), "{note}");
+            }
+            match (tool_msgs(b).len(), noted) {
+                (0, _) => calls(&[("p1", "task_plan", plan("in_progress", "pending"))]),
+                (1, false) => text(report),
+                (1, true) if reply == "trabalha" => {
+                    calls(&[("g", "glob", json!({"pattern": "*.go"}))])
+                }
+                (1, true) => text(reply),
+                // Stops again half way: new work, so it goes back again.
+                (2, false) => text("Corrigi o motor."),
+                (2, true) => calls(&[("p2", "task_plan", plan("completed", "completed"))]),
+                _ => text("Corrigido e publicado."),
+            }
+        });
+        let e = env(mode);
+        let mut shown = String::new();
+        let r = turn(
+            &e,
+            &url,
+            &Registry::new(),
+            AgentOptions::default(),
+            TurnContext::default(),
+            "ajuste o motor de alerta",
+            &Cancel::default(),
+            |ev| {
+                if let RunEvent::Delta(t) = ev {
+                    shown.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        let open = e.store.todo_list(&e.sid).unwrap();
+        let open = open
+            .iter()
+            .filter(|t| t.status != zerith_sessions::TodoStatus::Completed)
+            .count();
+        (notes.load(Ordering::Relaxed), r.text, shown, open)
+    };
+    let (n, text, _, open) = run(Mode::Bypass, "trabalha");
+    assert_eq!((n, text.as_str(), open), (2, "Corrigido e publicado.", 0));
+    let (n, text, shown, open) = run(Mode::Bypass, "MANTER");
+    assert_eq!(
+        (n, text.as_str(), shown.as_str(), open),
+        (1, report, report, 2)
+    );
+    let (n, text, shown, open) = run(Mode::Bypass, "PRONTO");
+    assert_eq!(
+        (n, text.as_str(), shown.as_str(), open),
+        (1, report, report, 0)
+    );
+    // Where the person approves each change, the turn is theirs to resume.
+    let (n, text, _, open) = run(Mode::Default, "MANTER");
+    assert_eq!((n, text.as_str(), open), (0, report, 2));
+}
+
 /// Code that types into a network device is not delivered before its commands
 /// were compared with what the device takes; asked once, and not at all when
 /// the comparison was already made.

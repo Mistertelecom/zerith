@@ -58,6 +58,37 @@ pub fn begin_turn(store: &Store, session: &str) -> (bool, bool) {
     (false, ok)
 }
 
+/// The steps a turn that is about to end would leave undone, by title. One
+/// step alone under way is the answer itself ([`end_turn`]), not work left.
+pub fn left_open(store: &Store, session: &str) -> Vec<String> {
+    let open: Vec<Todo> = store
+        .todo_list(session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.status != TodoStatus::Completed)
+        .collect();
+    match open.as_slice() {
+        [only] if only.status == TodoStatus::InProgress => Vec::new(),
+        _ => open.into_iter().map(|t| t.subject).collect(),
+    }
+}
+
+/// Every open step is done: the model said so instead of ticking them.
+/// Returns whether anything changed.
+pub fn tick_open(store: &Store, session: &str) -> bool {
+    let done = TodoPatch {
+        status: Some(TodoStatus::Completed),
+        ..Default::default()
+    };
+    let mut changed = false;
+    for t in store.todo_list(session).unwrap_or_default() {
+        if t.status != TodoStatus::Completed {
+            changed |= store.todo_update(session, t.id, &done).is_ok();
+        }
+    }
+    changed
+}
+
 /// The answer was delivered: when the one step still open is the one under
 /// way, the answer was it. Two or more open steps stay as the model left
 /// them, because nobody said they were done. Returns whether it changed.
@@ -356,6 +387,28 @@ mod tests {
         go("task_update", json!({"id": 1, "status": "deleted"})).unwrap();
         assert!(!go("task_list", json!({})).unwrap().contains("#1"));
         assert!(go("task_update", json!({"id": 99, "status": "completed"})).is_err());
+    }
+
+    #[test]
+    fn work_left_is_more_than_the_step_the_answer_closes() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(root).unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let sid = store.create_session("t", SessionSource::Native).unwrap().id;
+        let left = |a: &str, b: &str| {
+            let steps =
+                json!({"steps": [{"title": "A", "status": a}, {"title": "B", "status": b}]});
+            run(&db, &sid, "task_plan", &steps).unwrap();
+            left_open(&store, &sid)
+        };
+        assert!(left("completed", "in_progress").is_empty());
+        assert!(left("failed", "skipped").is_empty());
+        assert_eq!(left("completed", "pending"), ["B"]);
+        assert_eq!(left("in_progress", "pending"), ["A", "B"]);
+        assert!(tick_open(&store, &sid) && left_open(&store, &sid).is_empty());
+        assert!(!tick_open(&store, &sid), "nothing left to tick");
     }
 
     #[test]

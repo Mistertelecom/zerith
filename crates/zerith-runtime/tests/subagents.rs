@@ -3242,6 +3242,80 @@ fn a_turn_does_not_end_with_steps_of_its_checklist_open() {
     assert_eq!((n, text.as_str(), open), (0, report, 2));
 }
 
+/// The word that keeps an answer never takes its place, whichever note it
+/// replies to: said to the note about unchecked code, it was the whole answer
+/// the person got, instead of the report.
+#[test]
+fn the_word_that_keeps_an_answer_never_replaces_the_report() {
+    if jail_unavailable() {
+        return;
+    }
+    let report = "Publiquei nos dois servidores. Falta alguém mandar /ajuda no grupo.";
+    let run = |works: bool| {
+        let url = serve(move |b| {
+            let msgs = messages(b);
+            let last = msgs.last().cloned().unwrap_or_default()["content"].to_string();
+            match tool_msgs(b).len() {
+                0 => calls(&[(
+                    "p",
+                    "task_plan",
+                    json!({"steps": [{"title": "publicar", "status": "completed"},
+                        {"title": "prova real no grupo", "status": "pending"}]}),
+                )]),
+                1 => calls(&[(
+                    "w",
+                    "write_file",
+                    json!({"path": "calc.py", "content": "x = 1\n"}),
+                )]),
+                2 if last.contains("[Verificação]") => {
+                    // The note it already answered is out of the request.
+                    let all = serde_json::to_string(&msgs).unwrap();
+                    assert!(!all.contains("[Concluir]"), "{all}");
+                    if works {
+                        calls(&[("g", "glob", json!({"pattern": "*.py"}))])
+                    } else {
+                        text("MANTER")
+                    }
+                }
+                2 if last.contains("[Concluir]") => text("MANTER"),
+                2 => text(report),
+                _ => text("MANTER"),
+            }
+        });
+        let e = env(Mode::Bypass);
+        let (mut shown, mut notices) = (String::new(), String::new());
+        let r = turn(
+            &e,
+            &url,
+            &Registry::new(),
+            AgentOptions::default(),
+            TurnContext::default(),
+            "publique",
+            &Cancel::default(),
+            |ev| match ev {
+                RunEvent::Delta(t) => shown.push_str(&t),
+                RunEvent::Notice { text } => notices.push_str(&text),
+                _ => {}
+            },
+        )
+        .unwrap();
+        let stored = e.store.messages(&e.sid, 100, 0).unwrap();
+        assert_eq!(r.text, report);
+        assert!(!shown.contains("MANTER"), "{shown}");
+        assert!(stored.iter().all(|m| m.content != "MANTER"));
+        let end = stored.last().unwrap();
+        assert_eq!((end.id, end.content.as_str()), (r.message_id, report));
+        (shown.matches(report).count(), notices)
+    };
+    // Nothing done after the note: the same answer, once, and the person is
+    // told what was left unchecked.
+    let (times, notices) = run(false);
+    assert_eq!(times, 1);
+    assert!(notices.contains("calc.py"), "{notices}");
+    // Worked first: the report is given again, below that work.
+    assert_eq!(run(true).0, 2);
+}
+
 /// Code that types into a network device is not delivered before its commands
 /// were compared with what the device takes; asked once, and not at all when
 /// the comparison was already made.

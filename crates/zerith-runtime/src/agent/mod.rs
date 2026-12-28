@@ -980,6 +980,11 @@ fn turn_body(
     // the note that is waiting for its reply.
     let mut finish_nudged = false;
     let mut finish_note: Option<i64> = None;
+    // The same for a note asking to check the work (`verify_nudge`), and the
+    // report that was on the screen when the latest note went out: the word
+    // that keeps an answer (`finish::keeps`) stands for it, never replaces it.
+    let mut check_note: Option<i64> = None;
+    let mut report: Option<String> = None;
     // Times it went back over open steps, and whether it did anything since:
     // a model that stands by its answer is not asked the same thing again.
     let mut plan_pushes = 0u8;
@@ -1199,9 +1204,9 @@ fn turn_body(
         // pause, instead of ending a long task on one overloaded answer.
         let mut step_retry = 0u32;
         let mut overflow_shrinks = 0usize;
-        // The reply to `finish::NOTE` is held while it may be the bare word
-        // that keeps the answer already on the screen.
-        let mut holding = finish_note.is_some();
+        // After a note, a text is held while it may be the bare word that
+        // keeps the answer already on the screen.
+        let mut holding = report.is_some();
         let mut held = String::new();
         let out = loop {
             let out = request(
@@ -1481,16 +1486,31 @@ fn turn_body(
 
         // The model stands by its question: the note and this word leave the
         // conversation, and the turn ends on the answer it already gave.
-        let noted = finish_note.take();
-        let kept = noted.filter(|_| out.calls.is_empty() && crate::finish::keeps(&out.text));
-        if noted.is_some() && kept.is_none() && !held.is_empty() {
-            on_event(RunEvent::Delta(std::mem::take(&mut held)));
-        }
+        let checking = check_note.is_some();
+        let noted = finish_note.take().or(check_note.take());
+        let keeps =
+            report.is_some() && out.calls.is_empty() && !cut && crate::finish::keeps(&out.text);
+        let kept = noted.filter(|_| keeps);
         if let Some(note) = kept {
             store.supersede_message(session_id, note)?;
-            plan_ticked = steps_shown && crate::finish::ticks(&out.text);
+            // Left in the request, it was answered again: the next note (to
+            // verify) got the word instead of a check.
+            hist.items.retain(|i| (i.lo, i.hi) != (note, note));
+            plan_ticked |= steps_shown && crate::finish::ticks(&out.text);
             log.emit("finish/kept", json!({"step": step, "ticked": plan_ticked}));
             out.text = last.1.clone();
+            if checking && !unverified.is_empty() {
+                on_event(RunEvent::Notice {
+                    text: unverified_notice(&unverified),
+                });
+            }
+        } else if let (true, Some(text)) = (keeps, &report) {
+            // Said after more work: the report is given again, under it.
+            log.emit("finish/kept", json!({"step": step, "restated": true}));
+            out.text = text.clone();
+            on_event(RunEvent::Delta(text.clone()));
+        } else if !held.is_empty() {
+            on_event(RunEvent::Delta(std::mem::take(&mut held)));
         }
         let id = if kept.is_some() {
             last.0
@@ -1763,6 +1783,9 @@ fn turn_body(
                     "verify/nudge",
                     json!({"message_id": id, "files": unverified.len(), "unseen": unseen.len()}),
                 );
+                check_note = Some(id);
+                report = Some(last.1.clone());
+                steps_shown = false;
                 hist.push(ChatMessage::synthetic_user(msg), id);
                 continue;
             }
@@ -1784,6 +1807,7 @@ fn turn_body(
                     },
                 )?;
                 finish_note = Some(id);
+                report = Some(last.1.clone());
                 log.emit(
                     "finish/nudge",
                     json!({"message_id": id, "asked": asked, "open_steps": left.len()}),

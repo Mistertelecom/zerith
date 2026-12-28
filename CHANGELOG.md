@@ -4,6 +4,26 @@ Cada versão traz os mesmos pontos em português e inglês. O app e a página da
 release mostram este texto, e a publicação para se faltar um dos idiomas.
 Every version carries the same points in Portuguese and English.
 
+## 0.5.37
+
+### Português
+
+**Corrigido**
+- O turno encerrava com etapas da lista ainda abertas. Nos modos bypass e auto-safe, o Zerith agora confere a lista antes de fechar e manda continuar o que falta.
+- Pedir "me fale primeiro o que vai fazer" fazia o trabalho parar ali. Agora ele conta e segue; para ele esperar, diga que quer dar o OK.
+
+**Melhorado**
+- Quando pergunta uma preferência e já sugere uma opção, o Zerith adota a sugestão e avisa qual foi. Continua parando se houver risco de perder a gerência, algo sem volta ou algo que só você pode resolver.
+
+### English
+
+**Fixed**
+- A turn ended with steps of its checklist still open. In bypass and auto-safe modes, Zerith now checks the list before closing and carries on with what is left.
+- Asking "tell me first what you will do" stopped the work right there. It now tells you and goes on; to make it wait, say you want to give the OK.
+
+**Improved**
+- When it asks about a preference and already suggests an option, Zerith takes the suggestion and says which one. It still stops at the risk of losing device management, anything that cannot be undone, or what only you can settle.
+
 ## 0.5.36
 
 ### Português
